@@ -45,7 +45,7 @@ use zeroize::Zeroizing;
 use crate::act_auth::ActAuthGuard;
 use crate::mcp_act::ActMcpServer;
 use crate::mcp_readonly::ReadonlyMcpServer;
-use crate::state::{DaemonState, VD_IDLE_TIMEOUT_SECS, now_epoch_ms};
+use crate::state::{DaemonState, VdFrameOutcome, now_epoch_ms};
 
 #[derive(Debug, Parser)]
 #[command(name = "phone-mcpd", about = "Standalone PQC-secured Android Phone MCP Daemon")]
@@ -238,9 +238,198 @@ fn build_dual_mcp_router(
         .nest_service("/mcp/act", act_svc)
 }
 
+fn header_safe_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if (0x20..=0x7E).contains(&b) && b != b'%' {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn parse_query_u32(query: &str, key: &str) -> Option<u32> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return v.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+fn parse_vd_frame_route(
+    path: &str,
+    query: &str,
+) -> Option<Result<(Option<u32>, bool), StatusCode>> {
+    if path == "/internal/vd/active/frame" {
+        return Some(Ok((
+            parse_query_u32(query, "display_id").filter(|&id| id > 0),
+            true,
+        )));
+    }
+    if let Some(rest) = path.strip_prefix("/internal/vd/")
+        && let Some(id_str) = rest.strip_suffix("/frame")
+        && !id_str.contains('/')
+    {
+        return match id_str.parse::<u32>() {
+            Ok(id) if id > 0 => Some(Ok((Some(id), false))),
+            _ => Some(Err(StatusCode::BAD_REQUEST)),
+        };
+    }
+    None
+}
+
+async fn handle_internal_vd_frame(
+    req: Request<Incoming>,
+    state: DaemonState,
+    auth: TlsSessionAuth,
+    requested_id: Option<u32>,
+    fallback_to_first: bool,
+) -> axum::response::Response {
+    if !auth.role.allows_readonly() && !auth.role.allows_act() {
+        return axum::response::Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .body(Body::empty())
+            .unwrap();
+    }
+    if req.method() != http::Method::GET {
+        return axum::response::Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .body(Body::empty())
+            .unwrap();
+    }
+    let query = req.uri().query().unwrap_or("");
+    let max_width = parse_query_u32(query, "max_width")
+        .unwrap_or(480)
+        .clamp(160, 720);
+    let quality = parse_query_u32(query, "quality")
+        .unwrap_or(65)
+        .clamp(30, 85) as u8;
+
+    match state
+        .capture_guarded_vd_frame(requested_id, fallback_to_first, max_width, quality)
+        .await
+    {
+        Ok(VdFrameOutcome::NoActiveVd) => axum::response::Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header(http::header::CACHE_CONTROL, "no-store")
+            .body(Body::empty())
+            .unwrap(),
+        Ok(VdFrameOutcome::Blocked {
+            display_id,
+            name,
+            reason,
+            displays,
+        }) => {
+            let all_ids = displays
+                .iter()
+                .filter_map(|d| d.display_id.map(|id| id.to_string()))
+                .collect::<Vec<_>>()
+                .join(",");
+            let body = serde_json::json!({
+                "blocked": true,
+                "display_id": display_id,
+                "name": name,
+                "reason": reason,
+            })
+            .to_string();
+            axum::response::Response::builder()
+                .status(StatusCode::LOCKED)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .header(http::header::CACHE_CONTROL, "no-store")
+                .header("X-VD-Id", display_id.to_string())
+                .header("X-VD-Name", header_safe_value(&name))
+                .header("X-VD-All-Ids", all_ids)
+                .body(Body::from(body))
+                .unwrap()
+        }
+        Ok(VdFrameOutcome::Frame {
+            display_id,
+            name,
+            foreground_pkg,
+            jpeg_bytes,
+            displays,
+            ..
+        }) => {
+            let all_ids = displays
+                .iter()
+                .filter_map(|d| d.display_id.map(|id| id.to_string()))
+                .collect::<Vec<_>>()
+                .join(",");
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "image/jpeg")
+                .header(http::header::CACHE_CONTROL, "no-store")
+                .header("X-VD-Id", display_id.to_string())
+                .header("X-VD-Name", header_safe_value(&name))
+                .header("X-VD-Package", header_safe_value(&foreground_pkg))
+                .header("X-VD-All-Ids", all_ids)
+                .body(Body::from(jpeg_bytes))
+                .unwrap()
+        }
+        Err(e) => {
+            let body = serde_json::json!({
+                "error": format!("vd frame capture failed: {e}"),
+            })
+            .to_string();
+            axum::response::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        }
+    }
+}
+
+async fn handle_internal_vd_pause(
+    req: Request<Incoming>,
+    state: DaemonState,
+    auth: TlsSessionAuth,
+    act_guard: ActAuthGuard,
+) -> axum::response::Response {
+    if req.method() != http::Method::POST {
+        return axum::response::Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .body(Body::empty())
+            .unwrap();
+    }
+    if let Err(err_resp) = act_guard.authenticate_emergency_request(req, &auth).await {
+        return err_resp;
+    }
+
+    let mut ks = state.kill_switch();
+    ks.act_paused = true;
+    state.set_kill_switch(ks);
+    let destroyed_count = state.destroy_all_vds().await.unwrap_or(0);
+    // Ensure VdStateEvent is pushed even when destroyed_count == 0
+    if destroyed_count == 0 {
+        let _ = state.write_health_file().await;
+        state.notify_vd_state_changed().await;
+    }
+
+    let body = serde_json::json!({
+        "ok": true,
+        "act_paused": true,
+        "destroyed_count": destroyed_count,
+    })
+    .to_string();
+    axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .header(http::header::CACHE_CONTROL, "no-store")
+        .body(Body::from(body))
+        .unwrap()
+}
+
 async fn dispatch_authed_http(
     req: Request<Incoming>,
     mut router: Router,
+    state: DaemonState,
     auth: TlsSessionAuth,
     act_guard: ActAuthGuard,
 ) -> Result<axum::response::Response, std::convert::Infallible> {
@@ -261,6 +450,24 @@ async fn dispatch_authed_http(
         return match act_guard.authenticate_request(req, &auth).await {
             Ok(authed_req) => router.call(authed_req).await,
             Err(err_resp) => Ok(err_resp),
+        };
+    }
+
+    if path == "/internal/vd/pause" {
+        return Ok(handle_internal_vd_pause(req, state, auth, act_guard).await);
+    }
+
+    let query = req.uri().query().unwrap_or("");
+    if let Some(route_res) = parse_vd_frame_route(path, query) {
+        return match route_res {
+            Ok((requested_id, fallback_to_first)) => {
+                Ok(handle_internal_vd_frame(req, state, auth, requested_id, fallback_to_first)
+                    .await)
+            }
+            Err(status) => Ok(axum::response::Response::builder()
+                .status(status)
+                .body(Body::empty())
+                .unwrap()),
         };
     }
 
@@ -320,17 +527,7 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                 tokio::select! {
                     _ = bg_cancel.cancelled() => break,
                     _ = health_tick.tick() => {
-                        if let Some(vd) = bg_state.active_vd_state() {
-                            let idle_ms = now_epoch_ms().saturating_sub(vd.last_used_ms);
-                            if idle_ms >= (VD_IDLE_TIMEOUT_SECS as i64) * 1_000 {
-                                tracing::info!(
-                                    display_id = vd.display_id,
-                                    idle_secs = idle_ms / 1_000,
-                                    "VirtualDisplay idle timeout reached; destroying"
-                                );
-                                let _ = bg_state.destroy_vd().await;
-                            }
-                        }
+                        let _ = bg_state.reap_idle_vds().await;
                         let _ = bg_state.write_health_file().await;
                     }
                     _ = ttl_tick.tick() => {
@@ -386,6 +583,7 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                 let _ = tcp.set_nodelay(true);
                 let acceptor = acceptor.clone();
                 let app = app.clone();
+                let conn_state = state.clone();
                 let act_guard = act_guard.clone();
                 let allowlist_path = allowlist_path.clone();
 
@@ -429,7 +627,13 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                     );
 
                     let svc = tower::service_fn(move |req: Request<Incoming>| {
-                        dispatch_authed_http(req, app.clone(), session_auth.clone(), act_guard.clone())
+                        dispatch_authed_http(
+                            req,
+                            app.clone(),
+                            conn_state.clone(),
+                            session_auth.clone(),
+                            act_guard.clone(),
+                        )
                     });
 
                     let io = TokioIo::new(tls_stream);
@@ -446,7 +650,7 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
     }
 
     cancel.cancel();
-    let _ = state.destroy_vd().await;
+    let _ = state.destroy_all_vds().await;
     state.android.shutdown().await;
     state.store.shutdown();
     let _ = state.write_health_file().await;
@@ -886,18 +1090,26 @@ mod tests {
         let act_guard = ActAuthGuard::new(600.0, 20.0);
         let acceptor = TlsAcceptor::from(srv_cfg);
 
-        // --- A. client-readonly MUST get 403 Forbidden on /mcp/act ---
+        // --- A. client-readonly MUST get 403 Forbidden on /mcp/act and /internal/vd/pause,
+        //        while GET /internal/vd/active/frame returns 204 when no VD is active ---
         {
             let (srv_io, cli_io) = tokio::io::duplex(256 * 1024);
             let acc = acceptor.clone();
             let al = allowlist.clone();
             let router = app.clone();
+            let st = state.clone();
             let guard = act_guard.clone();
             let srv = tokio::spawn(async move {
                 let tls = acc.accept(srv_io).await.unwrap();
                 let auth = extract_server_session_auth(tls.get_ref().1, &al).unwrap();
                 let svc = tower::service_fn(move |req: Request<Incoming>| {
-                    dispatch_authed_http(req, router.clone(), auth.clone(), guard.clone())
+                    dispatch_authed_http(
+                        req,
+                        router.clone(),
+                        st.clone(),
+                        auth.clone(),
+                        guard.clone(),
+                    )
                 });
                 let _ = AutoServerBuilder::new(TokioExecutor::new())
                     .serve_connection(TokioIo::new(tls), TowerToHyperService::new(svc))
@@ -908,6 +1120,7 @@ mod tests {
                 .connect(ServerName::try_from("cas.phone-mcp.internal").unwrap(), cli_io)
                 .await
                 .unwrap();
+            let ro_exporter = export_client_keying_material(cli_tls.get_ref().1).unwrap();
             let (mut sender, drv) =
                 hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(cli_tls))
                     .await
@@ -923,21 +1136,55 @@ mod tests {
                 .unwrap();
             let resp = sender.send_request(req).await.unwrap();
             assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+            // client-readonly MUST get 403 on POST /internal/vd/pause (even with a valid ML-DSA-87 signature!)
+            let pause_ro_req = sign_http_req(
+                "POST",
+                "https://cas.phone-mcp.internal/internal/vd/pause",
+                "",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64,
+                &generate_act_nonce().unwrap(),
+                &ro_exporter,
+                b"",
+                &ro_key_pem,
+            );
+            let pause_ro_resp = sender.send_request(pause_ro_req).await.unwrap();
+            assert_eq!(pause_ro_resp.status(), StatusCode::FORBIDDEN);
+
+            // client-readonly CAN poll GET /internal/vd/active/frame -> 204 when idle
+            let frame_ro_req = Request::builder()
+                .method("GET")
+                .uri("https://cas.phone-mcp.internal/internal/vd/active/frame?max_width=480&quality=65")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let frame_ro_resp = sender.send_request(frame_ro_req).await.unwrap();
+            assert_eq!(frame_ro_resp.status(), StatusCode::NO_CONTENT);
+
             drv_h.abort();
             srv.abort();
         }
 
-        // --- B. client-act full channel-bound verification + tamper/replay/size/elicitation checks ---
+        // --- B. client-act full channel-bound verification + tamper/replay/size/elicitation + internal VD routes ---
         let (srv_io, cli_io) = tokio::io::duplex(512 * 1024);
         let acc = acceptor.clone();
         let al = allowlist.clone();
         let router = app.clone();
+        let st = state.clone();
         let guard = act_guard.clone();
         let srv = tokio::spawn(async move {
             let tls = acc.accept(srv_io).await.unwrap();
             let auth = extract_server_session_auth(tls.get_ref().1, &al).unwrap();
             let svc = tower::service_fn(move |req: Request<Incoming>| {
-                dispatch_authed_http(req, router.clone(), auth.clone(), guard.clone())
+                dispatch_authed_http(
+                    req,
+                    router.clone(),
+                    st.clone(),
+                    auth.clone(),
+                    guard.clone(),
+                )
             });
             let _ = AutoServerBuilder::new(TokioExecutor::new())
                 .serve_connection(TokioIo::new(tls), TowerToHyperService::new(svc))
@@ -1465,6 +1712,7 @@ mod tests {
             capture_paused: false,
             act_paused: true,
             allow_lockscreen_vd: false,
+            vd_bubble_enabled: true,
         });
         let paused_body = serde_json::json!({
             "jsonrpc": "2.0",
@@ -1528,6 +1776,154 @@ mod tests {
         )
         .unwrap();
         assert!(paused_vd_txt.contains("ACT_PAUSED_BY_USER"), "got: {paused_vd_txt}");
+
+        // 12. Phase 3B internal mTLS endpoints: GET /internal/vd/.../frame (204 / 423 / 200 JPEG)
+        //     and POST /internal/vd/pause (401 bad sig / 200 valid signed sets act_paused=true & destroys all VDs)
+        state.set_kill_switch(KillSwitch {
+            capture_paused: false,
+            act_paused: false,
+            allow_lockscreen_vd: false,
+            vd_bubble_enabled: true,
+        });
+
+        // 12a. No active VD -> 204 No Content
+        let f204 = sender
+            .send_request(
+                Request::builder()
+                    .method("GET")
+                    .uri("https://cas.phone-mcp.internal/internal/vd/active/frame")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(f204.status(), StatusCode::NO_CONTENT);
+
+        // Seed 2 VDs in pool
+        let wgen = state.android.worker_generation();
+        state
+            .insert_vd_entry(crate::state::ManagedVdEntry {
+                display_id: 3,
+                name: "qq".into(),
+                width: 1080,
+                height: 2340,
+                dpi: 440,
+                allow_lockscreen_vd: false,
+                last_used_ms: now_epoch_ms(),
+                worker_gen: wgen,
+                created_seq: 0,
+            })
+            .unwrap();
+        state
+            .insert_vd_entry(crate::state::ManagedVdEntry {
+                display_id: 4,
+                name: "bili".into(),
+                width: 1080,
+                height: 2340,
+                dpi: 440,
+                allow_lockscreen_vd: false,
+                last_used_ms: now_epoch_ms(),
+                worker_gen: wgen,
+                created_seq: 0,
+            })
+            .unwrap();
+
+        // 12b. Layer 1/2 blocked -> 423 Locked with JSON reason and zero JPEG bytes
+        *state.test_vd_frame_hook.write().unwrap() = Some(
+            crate::state::TestVdFrameBehavior::Blocked("BLOCKED_SENSITIVE_CONTEXT: FLAG_SECURE".into()),
+        );
+        let f423 = sender
+            .send_request(
+                Request::builder()
+                    .method("GET")
+                    .uri("https://cas.phone-mcp.internal/internal/vd/active/frame")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(f423.status(), StatusCode::LOCKED);
+        assert_eq!(f423.headers().get("x-vd-id").unwrap(), "3");
+        assert_eq!(f423.headers().get("x-vd-all-ids").unwrap(), "3,4");
+        let f423_body = String::from_utf8(
+            f423.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        )
+        .unwrap();
+        assert!(f423_body.contains("BLOCKED_SENSITIVE_CONTEXT"));
+
+        // 12c. Active & clear -> 200 OK image/jpeg + X-VD-* headers (and targeting specific /internal/vd/4/frame)
+        let mut sample_png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            540,
+            1170,
+            image::Rgba([30, 60, 120, 255]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut sample_png), image::ImageFormat::Png)
+        .unwrap();
+        *state.test_vd_frame_hook.write().unwrap() = Some(crate::state::TestVdFrameBehavior::Png {
+            foreground_pkg: "tv.danmaku.bili".into(),
+            png_bytes: sample_png,
+        });
+        let f200 = sender
+            .send_request(
+                Request::builder()
+                    .method("GET")
+                    .uri("https://cas.phone-mcp.internal/internal/vd/4/frame?max_width=320&quality=65")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(f200.status(), StatusCode::OK);
+        assert_eq!(f200.headers().get(http::header::CONTENT_TYPE).unwrap(), "image/jpeg");
+        assert_eq!(f200.headers().get("x-vd-id").unwrap(), "4");
+        assert_eq!(f200.headers().get("x-vd-name").unwrap(), "bili");
+        assert_eq!(f200.headers().get("x-vd-package").unwrap(), "tv.danmaku.bili");
+        assert_eq!(f200.headers().get("x-vd-all-ids").unwrap(), "3,4");
+        let jpeg_bytes = f200.into_body().collect().await.unwrap().to_bytes();
+        assert!(jpeg_bytes.len() > 200 && jpeg_bytes[0] == 0xFF && jpeg_bytes[1] == 0xD8);
+        assert!(state.snapshots.latest().is_none(), "preview polling must not mutate SnapshotCache");
+        *state.test_vd_frame_hook.write().unwrap() = None;
+
+        // 12d. POST /internal/vd/pause without valid ML-DSA-87 signature -> 401 Unauthorized
+        let bad_pause = sender
+            .send_request(
+                Request::builder()
+                    .method("POST")
+                    .uri("https://cas.phone-mcp.internal/internal/vd/pause")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_pause.status(), StatusCode::UNAUTHORIZED);
+        assert!(!state.kill_switch().act_paused);
+        assert_eq!(state.active_vd_ids().len(), 2);
+
+        // 12e. POST /internal/vd/pause with valid channel-bound ML-DSA-87 signature -> 200 OK, sets act_paused=true & destroys all VDs
+        let pause_uri = "https://cas.phone-mcp.internal/internal/vd/pause";
+        let ok_pause_req = sign_http_req(
+            "POST",
+            pause_uri,
+            "",
+            now_ts(),
+            &generate_act_nonce().unwrap(),
+            &cli_exporter,
+            b"",
+            &act_key_pem,
+        );
+        let ok_pause_resp = sender.send_request(ok_pause_req).await.unwrap();
+        assert_eq!(ok_pause_resp.status(), StatusCode::OK);
+        let ok_pause_txt = String::from_utf8(
+            ok_pause_resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        )
+        .unwrap();
+        let pause_json: serde_json::Value = serde_json::from_str(&ok_pause_txt).unwrap();
+        assert_eq!(pause_json["ok"], true);
+        assert_eq!(pause_json["act_paused"], true);
+        assert_eq!(pause_json["destroyed_count"], 2);
+        assert!(state.kill_switch().act_paused);
+        assert!(state.active_vd_ids().is_empty());
 
         drop(sender);
         drv_h.abort();

@@ -116,6 +116,11 @@ impl SnapshotCache {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|s| s.display_id != display_id);
     }
+
+    pub fn clear_non_primary_displays(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|s| s.display_id == 0);
+    }
 }
 
 pub fn make_snapshot(

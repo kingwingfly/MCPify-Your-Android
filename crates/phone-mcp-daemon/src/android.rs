@@ -89,6 +89,8 @@ pub struct ShellVdCreateResponse {
     #[serde(default)]
     pub display_id: Option<u32>,
     #[serde(default)]
+    pub name: String,
+    #[serde(default)]
     pub width: Option<u32>,
     #[serde(default)]
     pub height: Option<u32>,
@@ -103,10 +105,24 @@ pub struct ShellVdCreateResponse {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct ShellVdListEntry {
+    pub display_id: u32,
+    #[serde(default)]
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub dpi: u32,
+    #[serde(default)]
+    pub allow_lockscreen: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct ShellVdInfoResponse {
     pub ok: bool,
     #[serde(default)]
     pub active: bool,
+    #[serde(default)]
+    pub displays: Vec<ShellVdListEntry>,
     #[serde(default)]
     pub display_id: Option<u32>,
     #[serde(default)]
@@ -116,7 +132,6 @@ pub struct ShellVdInfoResponse {
     #[serde(default)]
     pub dpi: Option<u32>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub allow_lockscreen: bool,
     #[serde(default)]
     #[allow(dead_code)]
@@ -128,6 +143,8 @@ struct ShellVdDestroyResponse {
     pub ok: bool,
     #[serde(default)]
     pub destroyed: bool,
+    #[serde(default)]
+    pub destroyed_count: Option<usize>,
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -267,6 +284,9 @@ pub struct AndroidBridge {
     is_root: bool,
     worker: Arc<Mutex<Option<WorkerProcess>>>,
     worker_gen: Arc<AtomicU64>,
+    /// Global clipboard paste lock so concurrent VirtualDisplays never clobber
+    /// each other's save/set/paste/restore clipboard sequence.
+    clip_mutex: Arc<Mutex<()>>,
 }
 
 impl AndroidBridge {
@@ -275,6 +295,7 @@ impl AndroidBridge {
             is_root,
             worker: Arc::new(Mutex::new(None)),
             worker_gen: Arc::new(AtomicU64::new(0)),
+            clip_mutex: Arc::new(Mutex::new(())),
         }
     }
 
@@ -417,23 +438,23 @@ impl AndroidBridge {
         unreachable!()
     }
 
-    /// Create or reuse singleton managed VirtualDisplay via warm `ShellHelper`.
+    /// Create or reuse a named VirtualDisplay in the 3-VD pool via warm `ShellHelper`.
     /// Passes `allow_lockscreen` explicitly so Android omits `VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED (0x1000)`
     /// unless the user explicitly enabled lockscreen VD on the phone.
     pub async fn vd_create(
         &self,
+        name: &str,
         width: u32,
         height: u32,
         dpi: u32,
-        name: &str,
         allow_lockscreen: bool,
     ) -> Result<ShellVdCreateResponse> {
         let req = serde_json::json!({
             "cmd": "vd-create",
+            "name": name,
             "width": width,
             "height": height,
             "dpi": dpi,
-            "name": name,
             "allow_lockscreen": allow_lockscreen,
         })
         .to_string();
@@ -449,25 +470,29 @@ impl AndroidBridge {
         Ok(resp)
     }
 
-    /// Query VirtualDisplay status from the currently running `ShellHelper` worker.
+    /// Query all active VirtualDisplays from the currently running `ShellHelper` worker.
     /// Does not spawn a new worker if none is running.
-    pub async fn vd_info_if_running(&self) -> Result<Option<ShellVdInfoResponse>> {
+    pub async fn vd_list_if_running(&self) -> Result<Option<ShellVdInfoResponse>> {
         if !self.is_worker_running().await {
             return Ok(None);
         }
-        let req = serde_json::json!({ "cmd": "vd-info" }).to_string();
+        let req = serde_json::json!({ "cmd": "vd-list" }).to_string();
         let line = self.send_worker_line(&req).await?;
         let resp: ShellVdInfoResponse = serde_json::from_str(line.trim())
-            .with_context(|| format!("parse ShellHelper vd-info JSON: {}", line.trim()))?;
+            .with_context(|| format!("parse ShellHelper vd-list JSON: {}", line.trim()))?;
         Ok(Some(resp))
     }
 
-    /// Destroy active VirtualDisplay inside `ShellHelper` (no-op if worker is not running).
-    pub async fn vd_destroy(&self) -> Result<bool> {
+    /// Destroy a specific VirtualDisplay inside `ShellHelper` (no-op if worker is not running).
+    pub async fn vd_destroy_one(&self, display_id: u32) -> Result<bool> {
         if !self.is_worker_running().await {
             return Ok(false);
         }
-        let req = serde_json::json!({ "cmd": "vd-destroy" }).to_string();
+        let req = serde_json::json!({
+            "cmd": "vd-destroy",
+            "display_id": display_id,
+        })
+        .to_string();
         let line = self.send_worker_line(&req).await?;
         let resp: ShellVdDestroyResponse = serde_json::from_str(line.trim())
             .with_context(|| format!("parse ShellHelper vd-destroy JSON: {}", line.trim()))?;
@@ -477,12 +502,40 @@ impl AndroidBridge {
                 resp.error.unwrap_or_else(|| "unknown".into())
             );
         }
-        Ok(resp.destroyed)
+        Ok(resp.destroyed || resp.destroyed_count.unwrap_or(0) > 0)
     }
 
-    /// Capture raw PNG bytes directly from the managed VirtualDisplay's `ImageReader` via `ShellHelper`.
-    pub async fn vd_grab_png(&self, expected_display_id: u32) -> Result<Vec<u8>> {
-        let req = serde_json::json!({ "cmd": "vd-grab" }).to_string();
+    /// Destroy ALL active VirtualDisplays inside `ShellHelper` (no-op if worker is not running).
+    pub async fn vd_destroy_all(&self) -> Result<usize> {
+        if !self.is_worker_running().await {
+            return Ok(0);
+        }
+        let req = serde_json::json!({
+            "cmd": "vd-destroy",
+            "all": true,
+        })
+        .to_string();
+        let line = self.send_worker_line(&req).await?;
+        let resp: ShellVdDestroyResponse = serde_json::from_str(line.trim())
+            .with_context(|| format!("parse ShellHelper vd-destroy(all) JSON: {}", line.trim()))?;
+        if !resp.ok {
+            bail!(
+                "ShellHelper vd-destroy(all) failed: {}",
+                resp.error.unwrap_or_else(|| "unknown".into())
+            );
+        }
+        Ok(resp
+            .destroyed_count
+            .unwrap_or(usize::from(resp.destroyed)))
+    }
+
+    /// Capture raw PNG bytes directly from the target VirtualDisplay's `ImageReader` via `ShellHelper`.
+    pub async fn vd_grab_png(&self, display_id: u32) -> Result<Vec<u8>> {
+        let req = serde_json::json!({
+            "cmd": "vd-grab",
+            "display_id": display_id,
+        })
+        .to_string();
         let line = self.send_worker_line(&req).await?;
         let resp: ShellVdGrabResponse = serde_json::from_str(line.trim())
             .with_context(|| format!("parse ShellHelper vd-grab JSON: {}", line.trim()))?;
@@ -493,10 +546,10 @@ impl AndroidBridge {
             );
         }
         if let Some(actual_id) = resp.display_id
-            && actual_id != expected_display_id
+            && actual_id != display_id
         {
             bail!(
-                "ShellHelper vd-grab returned display_id={actual_id}, expected {expected_display_id}"
+                "ShellHelper vd-grab returned display_id={actual_id}, expected {display_id}"
             );
         }
         let b64 = resp
@@ -592,7 +645,9 @@ impl AndroidBridge {
 
     /// Atomically paste UTF-8/CJK text via warm ShellHelper `clip-paste`
     /// targeting `display_id` (0 = primary display, >0 = managed VirtualDisplay).
+    /// Serialized by a global clipboard mutex so concurrent VDs never race on `IClipboard`.
     pub async fn clip_paste(&self, text: &str, display_id: u32) -> Result<()> {
+        let _clip_guard = self.clip_mutex.lock().await;
         let req = serde_json::json!({
             "cmd": "clip-paste",
             "text": text,

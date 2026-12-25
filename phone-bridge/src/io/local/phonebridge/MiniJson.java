@@ -130,6 +130,20 @@ public final class MiniJson {
         return v instanceof Number ? ((Number) v).intValue() : def;
     }
 
+    @SuppressWarnings("unchecked")
+    public static List<Object> getList(Map<String, Object> obj, String key) {
+        if (obj == null) return null;
+        Object v = obj.get(key);
+        return v instanceof List ? (List<Object>) v : null;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static Map<String, Object> getMap(Map<String, Object> obj, String key) {
+        if (obj == null) return null;
+        Object v = obj.get(key);
+        return v instanceof Map ? (Map<String, Object>) v : null;
+    }
+
     private static final class Parser {
         final String s;
         final int len;

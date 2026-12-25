@@ -145,11 +145,12 @@ pub async fn preflight_act_on_display(
     if ks.act_paused {
         bail!("ACT_PAUSED_BY_USER: actuation is paused via kill-switch");
     }
-    let active_vd = state.active_vd_id();
+    let active_vd = state.is_active_vd(display_id).then_some(display_id);
     if display_id > 0 {
-        if active_vd != Some(display_id) {
+        if active_vd.is_none() {
+            let active_ids = state.active_vd_ids();
             bail!(
-                "INVALID_DISPLAY_ID: display_id {display_id} is not the active managed VirtualDisplay (active={active_vd:?})"
+                "INVALID_DISPLAY_ID: display_id {display_id} is not an active managed VirtualDisplay (active={active_ids:?})"
             );
         }
         state.touch_vd(display_id);
@@ -317,8 +318,7 @@ pub struct ScrollFeedParamsInternal {
 /// Resolve display `(width_px, height_px)` for swipe bounds (VD dimensions when `display_id > 0`).
 pub async fn resolve_display_dimensions(state: &DaemonState, display_id: u32) -> (u32, u32) {
     if display_id > 0
-        && let Some(vd) = state.active_vd_state()
-        && vd.display_id == display_id
+        && let Some(vd) = state.active_vd(display_id)
     {
         return (vd.width, vd.height);
     }

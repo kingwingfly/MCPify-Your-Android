@@ -1,7 +1,10 @@
 mod biometric;
+mod preview;
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -35,6 +38,10 @@ use tracing::{info, warn};
 use zeroize::Zeroizing;
 
 use crate::biometric::BiometricGate;
+use crate::preview::{
+    DEFAULT_CREATE_GRACE, FramePollResult, PreviewHandle, PreviewTransport, VdTrigger,
+    detect_vd_trigger, has_gui_session, is_env_silent_preview, parse_vd_all_ids,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -65,6 +72,9 @@ enum Commands {
         /// Session unlock TTL in seconds for `/mcp/act` (default: 600 = 10 min)
         #[arg(long, default_value_t = 600)]
         biometric_ttl_secs: u64,
+        /// Disable macOS native floating VirtualDisplay preview panel (or set PHONE_MCP_SILENT_PREVIEW=1)
+        #[arg(long, default_value_t = false)]
+        silent_preview: bool,
     },
     /// Run a local loopback HTTP reverse proxy backed by the PQC mTLS h2 client
     Serve {
@@ -86,6 +96,9 @@ enum Commands {
         /// Session unlock TTL in seconds for `/mcp/act` (default: 600 = 10 min)
         #[arg(long, default_value_t = 600)]
         biometric_ttl_secs: u64,
+        /// Disable macOS native floating VirtualDisplay preview panel (or set PHONE_MCP_SILENT_PREVIEW=1)
+        #[arg(long, default_value_t = false)]
+        silent_preview: bool,
     },
 }
 
@@ -136,6 +149,7 @@ struct PqcMtlsClient {
     act_signer: Option<Arc<ActRequestSigner>>,
     biometric: Arc<BiometricGate>,
     auto_adb_forward: bool,
+    preview: Option<PreviewHandle>,
     conn: Mutex<Option<ActiveUpstream>>,
 }
 
@@ -176,6 +190,7 @@ impl PqcMtlsClient {
         role: ClientRole,
         auto_adb_forward: bool,
         biometric: Arc<BiometricGate>,
+        preview: Option<PreviewHandle>,
     ) -> Result<Self> {
         let ca_pem = std::fs::read(&config.ca_cert_path).with_context(|| {
             format!("failed to read CA cert {}", config.ca_cert_path.display())
@@ -222,6 +237,7 @@ impl PqcMtlsClient {
             act_signer,
             biometric,
             auto_adb_forward,
+            preview,
             conn: Mutex::new(None),
         })
     }
@@ -356,13 +372,55 @@ impl PqcMtlsClient {
             }
         }
 
+        let vd_trigger = if self.role == ClientRole::Act && method == Method::POST {
+            detect_vd_trigger(&body_bytes)
+        } else {
+            None
+        };
+
+        // Arm preview BEFORE sending long-running VD tool calls (e.g. `read_scroll_feed` / `create`)
+        // so live frames render during execution; defer `CheckAfterDestroy` until response returns.
+        if let (Some(preview), Some(trig @ VdTrigger::Arm { .. })) = (&self.preview, vd_trigger) {
+            preview.apply_trigger(trig, DEFAULT_CREATE_GRACE);
+        }
+
+        let res = self
+            .send_raw(
+                method,
+                path_and_query,
+                base_headers,
+                body_bytes,
+                self.act_signer.is_some(),
+            )
+            .await;
+
+        if let (Ok(_), Some(preview), Some(trig @ VdTrigger::CheckAfterDestroy { .. })) =
+            (&res, &self.preview, vd_trigger)
+        {
+            preview.apply_trigger(trig, DEFAULT_CREATE_GRACE);
+        }
+
+        res
+    }
+
+    /// Low-level PQC mTLS request sender used by both `/mcp/*` forwarding and `/internal/vd/*`
+    /// preview/emergency-pause calls. Caller explicitly controls biometric gating and whether
+    /// to attach channel-bound detached `ML-DSA-87` headers (`sign_act`).
+    async fn send_raw(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        base_headers: &HeaderMap,
+        body_bytes: Bytes,
+        sign_act: bool,
+    ) -> Result<Response<Incoming>> {
         let host_val = HeaderValue::from_str(&self.config.server_name)
             .context("invalid server_name header value")?;
         let parsed_pq = Uri::try_from(path_and_query)
             .with_context(|| format!("invalid request path_and_query '{path_and_query}'"))?;
         let path_str = parsed_pq.path();
         let query_str = parsed_pq.query().unwrap_or("");
-        let body_hash = if self.act_signer.is_some() {
+        let body_hash = if sign_act && self.act_signer.is_some() {
             Some(sha384(&body_bytes))
         } else {
             None
@@ -391,7 +449,8 @@ impl PqcMtlsClient {
             let mut req_builder = Request::builder().method(method.clone());
             if alpn == "h2" {
                 let uri_str = format!("https://{}{}", self.config.server_name, path_and_query);
-                req_builder = req_builder.uri(Uri::try_from(uri_str).context("failed to build h2 URI")?);
+                req_builder = req_builder
+                    .uri(Uri::try_from(uri_str).context("failed to build h2 URI")?);
             } else {
                 req_builder = req_builder
                     .uri(Uri::try_from(path_and_query).context("failed to build h1 URI")?)
@@ -409,31 +468,33 @@ impl PqcMtlsClient {
             }
 
             // Channel-bound detached ML-DSA-87 signature over THIS exact socket's exporter_key
-            if let (Some(signer), Some(b_hash)) = (&self.act_signer, &body_hash) {
-                let ts = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64;
-                let nonce = generate_act_nonce()?;
-                let session_id = base_headers
-                    .get("mcp-session-id")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                let transcript = build_act_transcript(
-                    method.as_str(),
-                    path_str,
-                    query_str,
-                    session_id,
-                    ts,
-                    &nonce,
-                    &exporter_key,
-                    b_hash,
-                );
-                let sig_b64 = signer.sign_transcript(&transcript)?;
-                req_builder = req_builder
-                    .header(HEADER_ACT_TS, ts.to_string())
-                    .header(HEADER_ACT_NONCE, nonce)
-                    .header(HEADER_ACT_SIG, sig_b64);
+            if sign_act {
+                if let (Some(signer), Some(b_hash)) = (&self.act_signer, &body_hash) {
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64;
+                    let nonce = generate_act_nonce()?;
+                    let session_id = base_headers
+                        .get("mcp-session-id")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let transcript = build_act_transcript(
+                        method.as_str(),
+                        path_str,
+                        query_str,
+                        session_id,
+                        ts,
+                        &nonce,
+                        &exporter_key,
+                        b_hash,
+                    );
+                    let sig_b64 = signer.sign_transcript(&transcript)?;
+                    req_builder = req_builder
+                        .header(HEADER_ACT_TS, ts.to_string())
+                        .header(HEADER_ACT_NONCE, nonce)
+                        .header(HEADER_ACT_SIG, sig_b64);
+                }
             }
 
             let req = req_builder.body(Full::new(body_bytes.clone()))?;
@@ -465,6 +526,146 @@ impl PqcMtlsClient {
             }
         }
         unreachable!()
+    }
+}
+
+fn header_str(headers: &HeaderMap, name: &str) -> String {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string()
+}
+
+impl PreviewTransport for PqcMtlsClient {
+    fn fetch_frame(
+        &self,
+        display_id: Option<u32>,
+        max_width: u32,
+        quality: u8,
+    ) -> Pin<Box<dyn Future<Output = Result<FramePollResult>> + Send + '_>> {
+        Box::pin(async move {
+            let path = match display_id {
+                Some(id) if id > 0 => {
+                    format!("/internal/vd/{id}/frame?max_width={max_width}&quality={quality}")
+                }
+                _ => format!("/internal/vd/active/frame?max_width={max_width}&quality={quality}"),
+            };
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert(
+                http::header::ACCEPT,
+                HeaderValue::from_static("image/jpeg, application/json"),
+            );
+            // Pure CNSA 2.0 mTLS GET: bypasses Touch ID and skips detached signing overhead.
+            let resp = self
+                .send_raw(Method::GET, &path, &hdrs, Bytes::new(), false)
+                .await?;
+            let status = resp.status();
+            let vd_id = header_str(resp.headers(), "x-vd-id").parse::<u32>().ok();
+            let vd_name = header_str(resp.headers(), "x-vd-name");
+            let vd_pkg = header_str(resp.headers(), "x-vd-package");
+            let all_ids = parse_vd_all_ids(&header_str(resp.headers(), "x-vd-all-ids"), vd_id);
+
+            match status {
+                StatusCode::NO_CONTENT => Ok(FramePollResult::NoActiveVd),
+                StatusCode::OK => {
+                    let bytes = resp
+                        .into_body()
+                        .collect()
+                        .await
+                        .context("failed to read preview JPEG body")?
+                        .to_bytes();
+                    Ok(FramePollResult::Frame {
+                        display_id: vd_id.unwrap_or(display_id.unwrap_or(0)),
+                        name: vd_name,
+                        package: vd_pkg,
+                        all_ids,
+                        jpeg: bytes.to_vec(),
+                    })
+                }
+                StatusCode::LOCKED => {
+                    let body = resp
+                        .into_body()
+                        .collect()
+                        .await
+                        .map(|c| c.to_bytes())
+                        .unwrap_or_default();
+                    let reason = serde_json::from_slice::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("reason")
+                                .or_else(|| v.get("error"))
+                                .and_then(|s| s.as_str())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| "敏感界面已屏蔽".to_string());
+                    Ok(FramePollResult::Redacted {
+                        display_id: vd_id.or(display_id),
+                        name: vd_name,
+                        package: vd_pkg,
+                        all_ids,
+                        reason,
+                    })
+                }
+                other => {
+                    let body = resp
+                        .into_body()
+                        .collect()
+                        .await
+                        .map(|c| String::from_utf8_lossy(&c.to_bytes()).into_owned())
+                        .unwrap_or_default();
+                    bail!(
+                        "preview frame endpoint returned HTTP {}: {}",
+                        other.as_u16(),
+                        body.trim()
+                    );
+                }
+            }
+        })
+    }
+
+    fn send_emergency_pause(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            hdrs.insert(
+                http::header::ACCEPT,
+                HeaderValue::from_static("application/json"),
+            );
+            // Bypasses Touch ID for instant 1-click stop, while STILL attaching full channel-bound
+            // ML-DSA-87 detached signature required by daemon `ActAuthGuard`.
+            let resp = self
+                .send_raw(
+                    Method::POST,
+                    "/internal/vd/pause",
+                    &hdrs,
+                    Bytes::from_static(b"{}"),
+                    true,
+                )
+                .await?;
+            let status = resp.status();
+            if status.is_success() {
+                Ok(())
+            } else {
+                let body = resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .map(|c| String::from_utf8_lossy(&c.to_bytes()).into_owned())
+                    .unwrap_or_default();
+                bail!(
+                    "POST /internal/vd/pause rejected HTTP {}: {}",
+                    status.as_u16(),
+                    body.trim()
+                );
+            }
+        })
     }
 }
 
@@ -1016,8 +1217,102 @@ async fn handle_local_http(
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+async fn run_mode(
+    command: Commands,
+    preview_handle: Option<PreviewHandle>,
+) -> Result<(Arc<PqcMtlsClient>, Result<()>)> {
+    match command {
+        Commands::Stdio {
+            endpoint,
+            config,
+            auto_adb_forward,
+            no_biometric,
+            biometric_ttl_secs,
+            silent_preview: _,
+        } => {
+            let cfg = ProxyConfig::load(&config)?;
+            let bio = Arc::new(BiometricGate::new(
+                endpoint == ClientRole::Act && !no_biometric,
+                Duration::from_secs(biometric_ttl_secs),
+            ));
+            let client = Arc::new(PqcMtlsClient::new(
+                cfg,
+                endpoint,
+                auto_adb_forward,
+                bio,
+                preview_handle,
+            )?);
+            let res = run_with_signals(run_stdio(client.clone())).await;
+            Ok((client, res))
+        }
+        Commands::Serve {
+            listen,
+            endpoint,
+            config,
+            auto_adb_forward,
+            no_biometric,
+            biometric_ttl_secs,
+            silent_preview: _,
+        } => {
+            let cfg = ProxyConfig::load(&config)?;
+            let bio = Arc::new(BiometricGate::new(
+                endpoint == ClientRole::Act && !no_biometric,
+                Duration::from_secs(biometric_ttl_secs),
+            ));
+            let client = Arc::new(PqcMtlsClient::new(
+                cfg,
+                endpoint,
+                auto_adb_forward,
+                bio,
+                preview_handle,
+            )?);
+            let res = run_with_signals(run_http_proxy(listen, client.clone())).await;
+            Ok((client, res))
+        }
+    }
+}
+
+async fn run_with_signals<F: Future<Output = Result<()>>>(fut: F) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            res = fut => res,
+            _ = tokio::signal::ctrl_c() => {
+                info!("received SIGINT, shutting down phone-mcp-proxy");
+                Ok(())
+            }
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                info!("received SIGTERM, shutting down phone-mcp-proxy");
+                Ok(())
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::select! {
+            res = fut => res,
+            _ = tokio::signal::ctrl_c() => Ok(()),
+        }
+    }
+}
+
+fn should_enable_macos_preview(endpoint: ClientRole, silent_preview: bool) -> bool {
+    cfg!(target_os = "macos")
+        && endpoint == ClientRole::Act
+        && !silent_preview
+        && !is_env_silent_preview()
+        && has_gui_session()
+}
+
+fn main() -> Result<()> {
     // Log exclusively to stderr so `stdio` stdout remains clean JSON-RPC!
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -1028,39 +1323,94 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    match cli.command {
+    let (endpoint, silent_preview) = match &cli.command {
         Commands::Stdio {
             endpoint,
-            config,
-            auto_adb_forward,
-            no_biometric,
-            biometric_ttl_secs,
-        } => {
-            let cfg = ProxyConfig::load(&config)?;
-            let bio = Arc::new(BiometricGate::new(
-                endpoint == ClientRole::Act && !no_biometric,
-                Duration::from_secs(biometric_ttl_secs),
-            ));
-            let client = Arc::new(PqcMtlsClient::new(cfg, endpoint, auto_adb_forward, bio)?);
-            run_stdio(client).await
+            silent_preview,
+            ..
         }
-        Commands::Serve {
-            listen,
+        | Commands::Serve {
             endpoint,
-            config,
-            auto_adb_forward,
-            no_biometric,
-            biometric_ttl_secs,
-        } => {
-            let cfg = ProxyConfig::load(&config)?;
-            let bio = Arc::new(BiometricGate::new(
-                endpoint == ClientRole::Act && !no_biometric,
-                Duration::from_secs(biometric_ttl_secs),
-            ));
-            let client = Arc::new(PqcMtlsClient::new(cfg, endpoint, auto_adb_forward, bio)?);
-            run_http_proxy(listen, client).await
-        }
+            silent_preview,
+            ..
+        } => (*endpoint, *silent_preview),
+    };
+
+    #[cfg(target_os = "macos")]
+    if should_enable_macos_preview(endpoint, silent_preview) {
+        let (preview_rt, preview_handle, action_tx) =
+            crate::preview::PreviewRuntime::new(crate::preview::DEFAULT_POLL_INTERVAL);
+        let cmd = cli.command;
+        return crate::preview::run_with_macos_preview_loop(action_tx, move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("failed to build Tokio runtime")?;
+            rt.block_on(async move {
+                let (cfg, auto_adb_forward, no_biometric, biometric_ttl_secs, listen_opt) =
+                    match cmd {
+                        Commands::Stdio {
+                            config,
+                            auto_adb_forward,
+                            no_biometric,
+                            biometric_ttl_secs,
+                            ..
+                        } => (config, auto_adb_forward, no_biometric, biometric_ttl_secs, None),
+                        Commands::Serve {
+                            listen,
+                            config,
+                            auto_adb_forward,
+                            no_biometric,
+                            biometric_ttl_secs,
+                            ..
+                        } => (
+                            config,
+                            auto_adb_forward,
+                            no_biometric,
+                            biometric_ttl_secs,
+                            Some(listen),
+                        ),
+                    };
+                let proxy_cfg = ProxyConfig::load(&cfg)?;
+                let bio = Arc::new(BiometricGate::new(
+                    !no_biometric,
+                    Duration::from_secs(biometric_ttl_secs),
+                ));
+                let client = Arc::new(PqcMtlsClient::new(
+                    proxy_cfg,
+                    ClientRole::Act,
+                    auto_adb_forward,
+                    bio,
+                    Some(preview_handle),
+                )?);
+
+                let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+                let preview_task = tokio::spawn(preview_rt.run(
+                    client.clone(),
+                    Arc::new(crate::preview::MacOsPreviewSink),
+                    shut_rx,
+                ));
+
+                let res = match listen_opt {
+                    None => run_with_signals(run_stdio(client.clone())).await,
+                    Some(listen) => run_with_signals(run_http_proxy(listen, client.clone())).await,
+                };
+                let _ = shut_tx.send(true);
+                let _ = preview_task.await;
+                res
+            })
+        });
     }
+
+    let _ = (endpoint, silent_preview, should_enable_macos_preview);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to build Tokio runtime")?;
+    rt.block_on(async move {
+        let (_client, res) = run_mode(cli.command, None).await?;
+        res
+    })
 }
 
 #[cfg(test)]
@@ -1431,6 +1781,7 @@ mod tests {
             act_signer: Some(signer),
             biometric: Arc::new(BiometricGate::new(false, Duration::from_secs(600))),
             auto_adb_forward: false,
+            preview: None,
             conn: Mutex::new(Some(ActiveUpstream {
                 sender: UpstreamSender::Http2(h2_sender.clone()),
                 exporter_key: cli_exporter,
@@ -1498,5 +1849,232 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn preview_transport_fetches_frames_and_signs_emergency_pause_without_biometric() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ca = generate_root_ca("Preview mTLS CA", 365).unwrap();
+        let (srv_key, csr) = generate_server_key_and_csr(
+            "cas.phone-mcp.internal",
+            &["cas.phone-mcp.internal".into()],
+        )
+        .unwrap();
+        let (srv_cert, srv_fp_hex) =
+            verify_and_sign_server_csr(&csr, &ca.ca_key_pem, &ca.ca_meta, 180).unwrap();
+        let (act_cert, act_key, act_fp_hex) =
+            issue_client_cert("client-act", ClientRole::Act, &ca.ca_key_pem, &ca.ca_meta, 30)
+                .unwrap();
+
+        let mut allowlist = AllowedClients::default();
+        allowlist.add_or_update("client-act", &act_fp_hex, ClientRole::Act);
+
+        let srv_cfg = build_server_tls_config(
+            ca.ca_cert_pem.as_bytes(),
+            srv_cert.as_bytes(),
+            srv_key.as_bytes(),
+        )
+        .unwrap();
+        let cli_cfg = build_client_tls_config(
+            ca.ca_cert_pem.as_bytes(),
+            act_cert.as_bytes(),
+            act_key.as_bytes(),
+            Some(parse_sha384_hex(&srv_fp_hex).unwrap()),
+        )
+        .unwrap();
+
+        let pause_verified = Arc::new(AtomicUsize::new(0));
+        let pause_verified_srv = pause_verified.clone();
+        let (s_io, c_io) = tokio::io::duplex(128 * 1024);
+
+        let acc = TlsAcceptor::from(srv_cfg);
+        let _srv = tokio::spawn(async move {
+            let tls = acc.accept(s_io).await.unwrap();
+            let auth = Arc::new(extract_server_session_auth(tls.get_ref().1, &allowlist).unwrap());
+            let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                let auth = auth.clone();
+                let pause_verified_srv = pause_verified_srv.clone();
+                async move {
+                    let method = req.method().as_str().to_string();
+                    let path = req.uri().path().to_string();
+                    let query = req.uri().query().unwrap_or("").to_string();
+                    match (method.as_str(), path.as_str()) {
+                        ("GET", "/internal/vd/active/frame") => Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(http::header::CONTENT_TYPE, "image/jpeg")
+                                .header("x-vd-id", "6")
+                                .header("x-vd-name", "default")
+                                .header("x-vd-package", "com.android.settings")
+                                .header("x-vd-all-ids", "6,7")
+                                .body(full_box_body(Bytes::from_static(b"\xff\xd8\xff\xd9")))
+                                .unwrap(),
+                        ),
+                        ("GET", "/internal/vd/7/frame") => Ok(Response::builder()
+                            .status(StatusCode::LOCKED)
+                            .header(http::header::CONTENT_TYPE, "application/json")
+                            .header("x-vd-id", "7")
+                            .header("x-vd-name", "work")
+                            .header("x-vd-all-ids", "6,7")
+                            .body(full_box_body(Bytes::from_static(
+                                br#"{"reason":"FLAG_SECURE_BLOCKED"}"#,
+                            )))
+                            .unwrap()),
+                        ("GET", "/internal/vd/9/frame") => Ok(Response::builder()
+                            .status(StatusCode::NO_CONTENT)
+                            .body(full_box_body(Bytes::new()))
+                            .unwrap()),
+                        ("POST", "/internal/vd/pause") => {
+                            let ts: i64 = req
+                                .headers()
+                                .get(HEADER_ACT_TS)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(0);
+                            let nonce = req
+                                .headers()
+                                .get(HEADER_ACT_NONCE)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            let sig = req
+                                .headers()
+                                .get(HEADER_ACT_SIG)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let b_hash = sha384(&body);
+                            let transcript = build_act_transcript(
+                                "POST",
+                                &path,
+                                &query,
+                                "",
+                                ts,
+                                &nonce,
+                                &auth.exporter_key,
+                                &b_hash,
+                            );
+                            if verify_act_request(&auth.client_cert_der, &transcript, &sig).is_err()
+                            {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::UNAUTHORIZED)
+                                    .body(full_box_body(Bytes::from_static(b"bad sig")))
+                                    .unwrap());
+                            }
+                            pause_verified_srv.fetch_add(1, Ordering::SeqCst);
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .body(full_box_body(Bytes::from_static(
+                                    br#"{"ok":true,"act_paused":true,"destroyed_count":2}"#,
+                                )))
+                                .unwrap())
+                        }
+                        _ => Ok(Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(full_box_body(Bytes::new()))
+                            .unwrap()),
+                    }
+                }
+            });
+            let _ = AutoServerBuilder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls), svc)
+                .await;
+        });
+
+        let cli_tls = TlsConnector::from(cli_cfg.clone())
+            .connect(ServerName::try_from("cas.phone-mcp.internal").unwrap(), c_io)
+            .await
+            .unwrap();
+        let cli_exporter = export_client_keying_material(cli_tls.get_ref().1).unwrap();
+        let (h2_sender, driver) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(cli_tls))
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ = driver.await;
+        });
+
+        // Deliberately configure an ENABLED biometric gate that always fails, proving preview
+        // polling and 1-click emergency pause bypass Touch ID while keeping ML-DSA-87 signing!
+        let bio_calls = Arc::new(AtomicUsize::new(0));
+        let bio_calls_c = bio_calls.clone();
+        let failing_bio = Arc::new(BiometricGate::with_verifier(
+            true,
+            Duration::from_secs(600),
+            Arc::new(move |_| {
+                bio_calls_c.fetch_add(1, Ordering::SeqCst);
+                bail!("biometric must not be invoked for preview or emergency pause")
+            }),
+        ));
+
+        let client = Arc::new(PqcMtlsClient {
+            config: ProxyConfig {
+                target_addr: "127.0.0.1:0".into(),
+                server_name: "cas.phone-mcp.internal".into(),
+                server_cert_sha384: srv_fp_hex,
+                ca_cert_path: PathBuf::new(),
+                readonly_cert_path: PathBuf::new(),
+                readonly_key_path: PathBuf::new(),
+                act_cert_path: None,
+                act_key_path: None,
+                adb_serial: None,
+                adb_port: 8765,
+            },
+            role: ClientRole::Act,
+            connector: TlsConnector::from(cli_cfg),
+            act_signer: Some(Arc::new(ActRequestSigner::from_pem(&act_key).unwrap())),
+            biometric: failing_bio,
+            auto_adb_forward: false,
+            preview: None,
+            conn: Mutex::new(Some(ActiveUpstream {
+                sender: UpstreamSender::Http2(h2_sender),
+                exporter_key: cli_exporter,
+                alpn: "h2".into(),
+            })),
+        });
+
+        // 1) 200 OK JPEG frame with multi-VD headers
+        assert_eq!(
+            client.fetch_frame(None, 480, 65).await.unwrap(),
+            FramePollResult::Frame {
+                display_id: 6,
+                name: "default".into(),
+                package: "com.android.settings".into(),
+                all_ids: vec![6, 7],
+                jpeg: vec![0xff, 0xd8, 0xff, 0xd9],
+            }
+        );
+
+        // 2) 423 Locked redaction
+        assert_eq!(
+            client.fetch_frame(Some(7), 480, 65).await.unwrap(),
+            FramePollResult::Redacted {
+                display_id: Some(7),
+                name: "work".into(),
+                package: String::new(),
+                all_ids: vec![6, 7],
+                reason: "FLAG_SECURE_BLOCKED".into(),
+            }
+        );
+
+        // 3) 204 No Content
+        assert_eq!(
+            client.fetch_frame(Some(9), 480, 65).await.unwrap(),
+            FramePollResult::NoActiveVd
+        );
+
+        // 4) Emergency pause: signed ML-DSA-87 succeeds WITHOUT invoking Touch ID!
+        client.send_emergency_pause().await.unwrap();
+        assert_eq!(pause_verified.load(Ordering::SeqCst), 1);
+        assert_eq!(bio_calls.load(Ordering::SeqCst), 0);
+
+        // 5) Tampered exporter_key MUST reject POST /internal/vd/pause with 401
+        {
+            let mut guard = client.conn.lock().await;
+            guard.as_mut().unwrap().exporter_key[0] ^= 0xff;
+        }
+        assert!(client.send_emergency_pause().await.is_err());
     }
 }

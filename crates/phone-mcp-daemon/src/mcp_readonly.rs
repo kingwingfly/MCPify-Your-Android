@@ -156,13 +156,14 @@ impl ReadonlyMcpServer {
         &self,
         display_id: u32,
     ) -> Result<gate::DeviceWindowState, McpError> {
-        let active_vd = self.state.active_vd_id();
+        let active_vd = self.state.is_active_vd(display_id).then_some(display_id);
         let allow_lockscreen_vd = self.state.effective_vd_allow_lockscreen(display_id);
         if display_id > 0 {
-            if active_vd != Some(display_id) {
+            if active_vd.is_none() {
+                let active_ids = self.state.active_vd_ids();
                 return Err(McpError::invalid_request(
                     format!(
-                        "INVALID_DISPLAY_ID: display_id {display_id} is not the active managed VirtualDisplay (active={active_vd:?})"
+                        "INVALID_DISPLAY_ID: display_id {display_id} is not an active managed VirtualDisplay (active={active_ids:?})"
                     ),
                     None,
                 ));
@@ -176,8 +177,7 @@ impl ReadonlyMcpServer {
 
     async fn display_dimensions(&self, display_id: u32) -> (u32, u32) {
         if display_id > 0
-            && let Some(vd) = self.state.active_vd_state()
-            && vd.display_id == display_id
+            && let Some(vd) = self.state.active_vd(display_id)
         {
             return (vd.width, vd.height);
         }
@@ -186,14 +186,18 @@ impl ReadonlyMcpServer {
     }
 
     async fn read_status_resource(&self) -> Result<String, McpError> {
-        let (health, stats, battery, display, win_state, vd_info) = tokio::join!(
+        let (health, stats, battery, display, win_state, vd_list) = tokio::join!(
             self.state.health_status(),
             self.state.store.stats(),
             self.state.android.read_battery(),
             self.state.android.read_display_metrics(),
             gate::probe_window_state(),
-            self.state.sync_vd_status(),
+            self.state.sync_vd_list(),
         );
+        let vd_info = vd_list
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.state.inactive_vd_info());
         let stats = stats.unwrap_or(crate::storage::StorageStats {
             total_events: 0,
             unread_events: 0,
@@ -227,6 +231,7 @@ impl ReadonlyMcpServer {
                 "rotation": display.rotation,
             },
             "virtual_display": vd_info,
+            "virtual_displays": vd_list,
             "total_buffer_count": stats.total_events,
             "unread_buffer_count": stats.unread_events,
             "latest_event_id": stats.latest_id,
@@ -235,6 +240,7 @@ impl ReadonlyMcpServer {
             "capture_paused": health.capture_paused,
             "act_paused": health.act_paused,
             "allow_lockscreen_vd": health.allow_lockscreen_vd,
+            "vd_bubble_enabled": health.vd_bubble_enabled,
             "uptime_s": uptime_s,
             "server_time_ms": now,
         });

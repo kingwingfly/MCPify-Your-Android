@@ -645,6 +645,55 @@ fn cmd_backup_master_key(
     Ok(())
 }
 
+fn format_health_status_line(mode: RuntimeMode, h: &HealthStatus) -> String {
+    let mut active_vds: Vec<&phone_mcp_core::types::VirtualDisplayInfo> =
+        h.virtual_displays.iter().filter(|vd| vd.active).collect();
+    if active_vds.is_empty() {
+        if let Some(vd) = h.virtual_display.as_ref().filter(|vd| vd.active) {
+            active_vds.push(vd);
+        }
+    }
+    let vd_str = if active_vds.is_empty() {
+        " vds=0".to_string()
+    } else {
+        let items: Vec<String> = active_vds
+            .iter()
+            .map(|vd| {
+                let name = if vd.name.is_empty() {
+                    "default"
+                } else {
+                    vd.name.as_str()
+                };
+                format!(
+                    "id={}({},{}x{}@{},pkg={})",
+                    vd.display_id.unwrap_or(0),
+                    name,
+                    vd.width.unwrap_or(0),
+                    vd.height.unwrap_or(0),
+                    vd.dpi.unwrap_or(0),
+                    vd.foreground_pkg.as_deref().unwrap_or("-")
+                )
+            })
+            .collect();
+        format!(" vds={} [{}]", active_vds.len(), items.join(", "))
+    };
+    format!(
+        "Device ({mode}): UP daemon={} uid={} bridge_connected={} events={} rules={} capture_paused={} act_paused={} lockscreen_vd={} vd_bubble={} pqc={}/{}{}",
+        h.daemon_ver,
+        h.uid,
+        h.bridge_connected,
+        h.event_count,
+        h.rule_count,
+        h.capture_paused,
+        h.act_paused,
+        h.allow_lockscreen_vd,
+        h.vd_bubble_enabled,
+        h.pqc_kex,
+        h.pqc_sig,
+        vd_str
+    )
+}
+
 fn cmd_status(
     pki_dir: &Path,
     mode: RuntimeMode,
@@ -680,31 +729,7 @@ fn cmd_status(
     match health_raw {
         Ok(raw) => match extract_json_object(&raw).and_then(|j| Ok(serde_json::from_str::<HealthStatus>(j)?)) {
             Ok(h) => {
-                let vd_str = match &h.virtual_display {
-                    Some(vd) if vd.active => format!(
-                        " vd=active(id={:?},{}x{}@{},pkg={})",
-                        vd.display_id.unwrap_or(0),
-                        vd.width.unwrap_or(0),
-                        vd.height.unwrap_or(0),
-                        vd.dpi.unwrap_or(0),
-                        vd.foreground_pkg.as_deref().unwrap_or("-")
-                    ),
-                    _ => String::new(),
-                };
-                println!(
-                    "Device ({mode}): UP daemon={} uid={} bridge_connected={} events={} rules={} capture_paused={} act_paused={} lockscreen_vd={} pqc={}/{}{}",
-                    h.daemon_ver,
-                    h.uid,
-                    h.bridge_connected,
-                    h.event_count,
-                    h.rule_count,
-                    h.capture_paused,
-                    h.act_paused,
-                    h.allow_lockscreen_vd,
-                    h.pqc_kex,
-                    h.pqc_sig,
-                    vd_str
-                );
+                println!("{}", format_health_status_line(mode, &h));
             }
             Err(_) => println!("Device ({mode}): raw health.json: {}", raw.trim()),
         },
@@ -934,5 +959,57 @@ mod tests {
         assert_eq!(ro["args"][2], "readonly");
         assert_eq!(act["args"][2], "act");
         assert_eq!(act["args"][5], "--auto-adb-forward");
+    }
+
+    #[test]
+    fn formats_multi_vd_and_vd_bubble_status_line() {
+        let health = HealthStatus {
+            daemon_ver: "0.1.0".into(),
+            mode: RuntimeMode::Root,
+            uid: 0,
+            started_at_ms: 1,
+            updated_at_ms: 2,
+            bridge_connected: true,
+            bridge_flavor: Some("root".into()),
+            bridge_uid: Some(10225),
+            capture_paused: false,
+            act_paused: false,
+            allow_lockscreen_vd: false,
+            vd_bubble_enabled: true,
+            event_count: 12,
+            rule_count: 3,
+            listen_addr: "127.0.0.1:8765".into(),
+            pqc_kex: "SECP384R1MLKEM1024".into(),
+            pqc_sig: "ML-DSA-87".into(),
+            virtual_display: None,
+            virtual_displays: vec![
+                phone_mcp_core::types::VirtualDisplayInfo {
+                    active: true,
+                    name: "default".into(),
+                    display_id: Some(6),
+                    width: Some(1080),
+                    height: Some(2340),
+                    dpi: Some(440),
+                    foreground_pkg: Some("com.android.settings".into()),
+                    idle_timeout_secs: 600,
+                    allow_lockscreen_vd: false,
+                },
+                phone_mcp_core::types::VirtualDisplayInfo {
+                    active: true,
+                    name: "reader".into(),
+                    display_id: Some(7),
+                    width: Some(1080),
+                    height: Some(2340),
+                    dpi: Some(440),
+                    foreground_pkg: None,
+                    idle_timeout_secs: 600,
+                    allow_lockscreen_vd: false,
+                },
+            ],
+        };
+        let line = format_health_status_line(RuntimeMode::Root, &health);
+        assert!(line.contains("lockscreen_vd=false"));
+        assert!(line.contains("vd_bubble=true"));
+        assert!(line.contains("vds=2 [id=6(default,1080x2340@440,pkg=com.android.settings), id=7(reader,1080x2340@440,pkg=-)]"));
     }
 }

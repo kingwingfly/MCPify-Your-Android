@@ -85,8 +85,14 @@ pub struct ManageCaptureRulesParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ManageVirtualDisplayParams {
-    /// Operation: "create", "status", or "destroy".
+    /// Operation: "create", "status", "list", "destroy", or "destroy_all".
     pub op: VirtualDisplayOp,
+    /// Optional logical name for op="create" (default "default"; pool supports up to 3 concurrent VDs).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Optional target display ID for op="destroy" (required when >1 VD is active unless using op="destroy_all").
+    #[serde(default)]
+    pub display_id: Option<u32>,
     /// Virtual display width in pixels for op="create" (default 1080, range 360..=2160).
     #[serde(default = "default_vd_width")]
     pub width: u32,
@@ -419,9 +425,9 @@ impl ActMcpServer {
 
     #[tool(
         name = "manage_virtual_display",
-        description = "Create, query status of, or destroy the singleton off-screen managed VirtualDisplay (600s idle auto-reaper, immediate teardown on act_paused or disabling allow_lockscreen_vd; lockscreen operation disabled by default until enabled in 棱镜 -> 总览). Blocked when act_paused=true.",
+        description = "Create, list/query, or destroy off-screen managed VirtualDisplays (up to 3 concurrent named VDs; per-VD 600s idle auto-reaper; immediate all-VD teardown on act_paused or allow_lockscreen_vd change; lockscreen disabled by default until enabled in 棱镜 -> 总览). Blocked when act_paused=true.",
         annotations(
-            title = "Manage Off-Screen VirtualDisplay",
+            title = "Manage Off-Screen VirtualDisplays (Pool up to 3)",
             read_only_hint = false,
             destructive_hint = false,
             idempotent_hint = true,
@@ -440,7 +446,7 @@ impl ActMcpServer {
             ));
         }
 
-        let (virtual_display, changed) = match p.op {
+        let (virtual_display, virtual_displays, changed) = match p.op {
             VirtualDisplayOp::Create => {
                 if gate::probe_keyguard_locked().await && !ks.allow_lockscreen_vd {
                     return Err(McpError::invalid_request(
@@ -455,23 +461,50 @@ impl ActMcpServer {
                     ));
                 }
                 self.state
-                    .create_or_get_vd(p.width, p.height, p.dpi)
+                    .create_or_get_vd(p.name.as_deref(), p.width, p.height, p.dpi)
                     .await
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?
+                    .map_err(|e| {
+                        let msg = e.to_string();
+                        if msg.contains("MAX_VIRTUAL_DISPLAYS_REACHED") {
+                            McpError::invalid_request(msg, None)
+                        } else {
+                            McpError::internal_error(msg, None)
+                        }
+                    })?
             }
-            VirtualDisplayOp::Status => (self.state.sync_vd_status().await, false),
+            VirtualDisplayOp::Status | VirtualDisplayOp::List => {
+                let list = self.state.sync_vd_list().await;
+                let first = list
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| self.state.inactive_vd_info());
+                (first, list, false)
+            }
             VirtualDisplayOp::Destroy => {
-                let destroyed = self
+                let (destroyed, remaining) = self
                     .state
-                    .destroy_vd()
+                    .destroy_vd_by_id(p.display_id)
+                    .await
+                    .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+                let first = remaining
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| self.state.inactive_vd_info());
+                (first, remaining, destroyed)
+            }
+            VirtualDisplayOp::DestroyAll => {
+                let count = self
+                    .state
+                    .destroy_all_vds()
                     .await
                     .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-                (self.state.virtual_display_info(None), destroyed)
+                (self.state.inactive_vd_info(), Vec::new(), count > 0)
             }
         };
 
         let resp = McpManageVirtualDisplayResponse {
             virtual_display,
+            virtual_displays,
             changed,
         };
         let json = serde_json::to_string_pretty(&resp)
@@ -832,7 +865,13 @@ impl ActMcpServer {
             .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
         if display_id > 0 {
-            gate::probe_and_check_foreground_conflict(&p.package)
+            let other_vd_ids: Vec<u32> = self
+                .state
+                .active_vd_ids()
+                .into_iter()
+                .filter(|&id| id != display_id)
+                .collect();
+            gate::probe_and_check_launch_conflicts(&p.package, display_id, &other_vd_ids)
                 .await
                 .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
         }
@@ -843,6 +882,10 @@ impl ActMcpServer {
             .launch_app(&p.package, p.activity.as_deref(), display_id)
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+
+        if display_id > 0 {
+            self.state.notify_vd_state_changed().await;
+        }
 
         let resp = McpActExecResponse {
             executed: true,

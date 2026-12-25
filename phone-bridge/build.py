@@ -10,8 +10,8 @@ Zero-bloat dual-flavor APK builder for 棱镜 / Prism (io.local.phonebridge).
   resources.arsc (mipmap xxxhdpi + anydpi-v26), 4-byte-aligned ZIP, and APK Signature Scheme
   v2 + v3 (APK Sig Block 42) in pure Python + local openssl.
 - Outputs:
-    phone-bridge/dist/phone-bridge-root.apk   (ZERO INTERNET / ZERO permissions!)
-    phone-bridge/dist/phone-bridge-noroot.apk (adds android.permission.INTERNET for 127.0.0.1 IPC)
+    phone-bridge/dist/phone-bridge-root.apk   (ONLY POST_NOTIFICATIONS — ZERO INTERNET / ZERO SYSTEM_ALERT_WINDOW!)
+    phone-bridge/dist/phone-bridge-noroot.apk (POST_NOTIFICATIONS + android.permission.INTERNET for 127.0.0.1 IPC)
 """
 
 import hashlib
@@ -60,8 +60,10 @@ MANIFEST_ATTR_RES_IDS = [
     ("name", 0x01010003),
     ("permission", 0x01010006),
     ("exported", 0x01010010),
+    ("taskAffinity", 0x01010012),
     ("excludeFromRecents", 0x01010017),
     ("launchMode", 0x0101001D),
+    ("configChanges", 0x0101001F),
     ("mimeType", 0x01010026),
     ("minSdkVersion", 0x0101020C),
     ("versionCode", 0x0101021B),
@@ -69,7 +71,11 @@ MANIFEST_ATTR_RES_IDS = [
     ("noHistory", 0x0101022D),
     ("targetSdkVersion", 0x01010270),
     ("allowBackup", 0x01010280),
+    ("allowEmbedded", 0x010103F5),
+    ("documentLaunchMode", 0x01010445),
     ("usesCleartextTraffic", 0x010104EC),
+    ("resizeableActivity", 0x010104F6),
+    ("supportsPictureInPicture", 0x010104F7),
     ("roundIcon", 0x0101052C),
     ("compileSdkVersion", 0x01010572),
     ("compileSdkVersionCodename", 0x01010573),
@@ -82,6 +88,7 @@ ADAPTIVE_ICON_ATTR_RES_IDS = [
 TYPE_REFERENCE = 0x01
 TYPE_STRING = 0x03
 TYPE_INT_DEC = 0x10
+TYPE_INT_HEX = 0x11
 TYPE_INT_BOOLEAN = 0x12
 
 
@@ -359,7 +366,7 @@ class AxmlBuilder:
                 sidx = self.intern(val)
                 raw_val = sidx
                 data = sidx
-            elif vtype in (TYPE_INT_DEC, TYPE_REFERENCE):
+            elif vtype in (TYPE_INT_DEC, TYPE_INT_HEX, TYPE_REFERENCE):
                 raw_val = 0xFFFFFFFF
                 data = val & 0xFFFFFFFF
             elif vtype == TYPE_INT_BOOLEAN:
@@ -429,6 +436,12 @@ def build_manifest(include_internet: bool) -> bytes:
     ])
     ax.end_tag("uses-sdk")
 
+    # Native Bubbles require POST_NOTIFICATIONS on Android 13+; zero SYSTEM_ALERT_WINDOW, zero INTERNET on root
+    ax.start_tag("uses-permission", [
+        (ANDROID_NS, "name", TYPE_STRING, "android.permission.POST_NOTIFICATIONS"),
+    ])
+    ax.end_tag("uses-permission")
+
     if include_internet:
         ax.start_tag("uses-permission", [
             (ANDROID_NS, "name", TYPE_STRING, "android.permission.INTERNET"),
@@ -487,7 +500,42 @@ def build_manifest(include_internet: bool) -> bytes:
     ax.end_tag("intent-filter")
     ax.end_tag("activity")
 
-    # 3. Silent Capture NotificationListenerService
+    # 3. Native Bubble Floating Console Activity (allowEmbedded, resizeableActivity, documentLaunchMode=always)
+    ax.start_tag("activity", [
+        (ANDROID_NS, "name", TYPE_STRING, ".BubbleActivity"),
+        (ANDROID_NS, "label", TYPE_STRING, APP_LABEL),
+        (ANDROID_NS, "theme", TYPE_REFERENCE, THEME_MATERIAL_NO_ACTION_BAR),
+        (ANDROID_NS, "allowEmbedded", TYPE_INT_BOOLEAN, True),
+        (ANDROID_NS, "resizeableActivity", TYPE_INT_BOOLEAN, True),
+        (ANDROID_NS, "documentLaunchMode", TYPE_INT_DEC, 2),  # always
+        (ANDROID_NS, "configChanges", TYPE_INT_HEX, 0x0D80),  # orientation|screenLayout|screenSize|smallestScreenSize
+        (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, False),
+    ])
+    ax.end_tag("activity")
+
+    # 4. Sibling Picture-in-Picture Preview Activity (singleTask, dedicated .pip affinity, 9:19 portrait PiP)
+    ax.start_tag("activity", [
+        (ANDROID_NS, "name", TYPE_STRING, ".PipPreviewActivity"),
+        (ANDROID_NS, "label", TYPE_STRING, APP_LABEL),
+        (ANDROID_NS, "theme", TYPE_REFERENCE, THEME_MATERIAL_NO_ACTION_BAR),
+        (ANDROID_NS, "supportsPictureInPicture", TYPE_INT_BOOLEAN, True),
+        (ANDROID_NS, "resizeableActivity", TYPE_INT_BOOLEAN, True),
+        (ANDROID_NS, "launchMode", TYPE_INT_DEC, 2),  # singleTask
+        (ANDROID_NS, "taskAffinity", TYPE_STRING, PKG_NAME + ".pip"),
+        (ANDROID_NS, "excludeFromRecents", TYPE_INT_BOOLEAN, True),
+        (ANDROID_NS, "configChanges", TYPE_INT_HEX, 0x0D80),
+        (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, False),
+    ])
+    ax.end_tag("activity")
+
+    # 5. Non-exported BroadcastReceiver for native PiP RemoteAction buttons
+    ax.start_tag("receiver", [
+        (ANDROID_NS, "name", TYPE_STRING, ".PipActionReceiver"),
+        (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, False),
+    ])
+    ax.end_tag("receiver")
+
+    # 6. Silent Capture NotificationListenerService
     ax.start_tag("service", [
         (ANDROID_NS, "name", TYPE_STRING, ".BridgeNotificationService"),
         (ANDROID_NS, "label", TYPE_STRING, APP_LABEL),

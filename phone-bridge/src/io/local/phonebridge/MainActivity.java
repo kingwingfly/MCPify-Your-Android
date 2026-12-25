@@ -156,6 +156,7 @@ public final class MainActivity extends Activity {
         @JavascriptInterface
         public String getAppMeta() {
             BridgeIpcServer ipc = BridgeApp.ensureIpc(MainActivity.this);
+            BubbleManager bm = BubbleManager.get(MainActivity.this);
             Map<String, Object> m = new LinkedHashMap<String, Object>();
             m.put("flavor", BuildFlavor.NAME);
             m.put("local_uds", Boolean.valueOf(BuildFlavor.IS_ROOT));
@@ -163,12 +164,15 @@ public final class MainActivity extends Activity {
             m.put("uid", Integer.valueOf(Process.myUid()));
             m.put("listener_granted", Boolean.valueOf(isListenerGrantedInSettings()));
             m.put("listener_connected", Boolean.valueOf(BridgeNotificationService.isConnected()));
+            m.put("bubbles_allowed", Boolean.valueOf(bm.areBubblesAllowed()));
+            m.put("bubble_pref", Integer.valueOf(bm.getBubblePreference()));
             m.put("ipc_connected", Boolean.valueOf(ipc.isConnected()));
             m.put("daemon_ver", ipc.getLastDaemonVer());
             m.put("daemon_mode", ipc.getLastDaemonMode());
             m.put("queued_shares", Integer.valueOf(ipc.getQueuedShareCount()));
             String json = MiniJson.stringify(m);
-            Log.i(TAG, "JS_GET_APP_META ipc=" + ipc.isConnected() + " listener=" + BridgeNotificationService.isConnected());
+            Log.i(TAG, "JS_GET_APP_META ipc=" + ipc.isConnected() + " listener=" + BridgeNotificationService.isConnected()
+                    + " bubbles=" + bm.areBubblesAllowed());
             return json;
         }
 
@@ -219,6 +223,40 @@ public final class MainActivity extends Activity {
                     } catch (Throwable t) {
                         Log.w(TAG, "Unable to open notification listener settings: " + t.getMessage());
                     }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void openBubbleSettings() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Intent intent = new Intent("android.settings.APP_NOTIFICATION_BUBBLE_SETTINGS");
+                        intent.putExtra("android.provider.extra.APP_PACKAGE", getPackageName());
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(intent);
+                    } catch (Throwable t) {
+                        try {
+                            Intent fallback = new Intent("android.settings.APP_NOTIFICATION_SETTINGS");
+                            fallback.putExtra("android.provider.extra.APP_PACKAGE", getPackageName());
+                            fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(fallback);
+                        } catch (Throwable ignored) {
+                            Log.w(TAG, "Unable to open bubble settings: " + t.getMessage());
+                        }
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void openVdConsole(final int displayId) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    BubbleManager.get(MainActivity.this).openBubbleFromUi(displayId);
                 }
             });
         }

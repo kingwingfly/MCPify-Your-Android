@@ -98,17 +98,32 @@ pub struct CaptureRule {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct KillSwitch {
     pub capture_paused: bool,
     pub act_paused: bool,
     #[serde(default)]
     pub allow_lockscreen_vd: bool,
+    #[serde(default = "default_true")]
+    pub vd_bubble_enabled: bool,
+}
+
+impl Default for KillSwitch {
+    fn default() -> Self {
+        Self {
+            capture_paused: false,
+            act_paused: false,
+            allow_lockscreen_vd: false,
+            vd_bubble_enabled: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VirtualDisplayInfo {
     pub active: bool,
+    #[serde(default)]
+    pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -140,6 +155,8 @@ pub struct HealthStatus {
     pub act_paused: bool,
     #[serde(default)]
     pub allow_lockscreen_vd: bool,
+    #[serde(default = "default_true")]
+    pub vd_bubble_enabled: bool,
     pub event_count: u64,
     pub rule_count: usize,
     pub listen_addr: String,
@@ -147,6 +164,8 @@ pub struct HealthStatus {
     pub pqc_sig: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub virtual_display: Option<VirtualDisplayInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub virtual_displays: Vec<VirtualDisplayInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -373,7 +392,7 @@ pub struct McpManageRulesResponse {
 }
 
 // ---------------------------------------------------------------------------
-// Phase 3A Shared DTOs (Managed VirtualDisplay)
+// Phase 3A/3B Shared DTOs (Managed VirtualDisplay Pool)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -381,12 +400,16 @@ pub struct McpManageRulesResponse {
 pub enum VirtualDisplayOp {
     Create,
     Status,
+    List,
     Destroy,
+    DestroyAll,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct McpManageVirtualDisplayResponse {
     pub virtual_display: VirtualDisplayInfo,
+    #[serde(default)]
+    pub virtual_displays: Vec<VirtualDisplayInfo>,
     pub changed: bool,
 }
 
@@ -396,6 +419,13 @@ mod tests {
 
     #[test]
     fn phase3_virtual_display_dtos_and_backward_compat_defaults() {
+        // KillSwitch::default() keeps allow_lockscreen_vd=false and vd_bubble_enabled=true
+        let ks_default = KillSwitch::default();
+        assert!(!ks_default.capture_paused);
+        assert!(!ks_default.act_paused);
+        assert!(!ks_default.allow_lockscreen_vd);
+        assert!(ks_default.vd_bubble_enabled);
+
         // Legacy ScreenTreeDto & McpActExecResponse without display_id default to 0
         let tree: ScreenTreeDto = serde_json::from_str(
             r#"{"snapshot_id":"s1","captured_at_ms":1,"foreground_pkg":"pkg","display":[1080,2340],"source":"shell_helper","elements":[]}"#,
@@ -409,38 +439,67 @@ mod tests {
         .unwrap();
         assert_eq!(act.display_id, 0);
 
-        // Legacy KillSwitch & HealthStatus without allow_lockscreen_vd default to false
+        // Legacy KillSwitch & HealthStatus without Phase 3A/3B fields default safely
         let ks: KillSwitch = serde_json::from_str(
             r#"{"capture_paused":false,"act_paused":false}"#,
         )
         .unwrap();
         assert!(!ks.allow_lockscreen_vd);
+        assert!(ks.vd_bubble_enabled);
 
         let health: HealthStatus = serde_json::from_str(
             r#"{"daemon_ver":"0.1.0","mode":"root","uid":0,"started_at_ms":1,"updated_at_ms":2,"bridge_connected":true,"capture_paused":false,"act_paused":false,"event_count":0,"rule_count":0,"listen_addr":"127.0.0.1:8765","pqc_kex":"SECP384R1MLKEM1024","pqc_sig":"ML-DSA-87"}"#,
         )
         .unwrap();
         assert!(!health.allow_lockscreen_vd);
+        assert!(health.vd_bubble_enabled);
         assert!(health.virtual_display.is_none());
+        assert!(health.virtual_displays.is_empty());
 
-        // VirtualDisplayOp & McpManageVirtualDisplayResponse round-trip
-        let op: VirtualDisplayOp = serde_json::from_str("\"create\"").unwrap();
-        assert_eq!(op, VirtualDisplayOp::Create);
+        // Legacy VirtualDisplayInfo without `name` defaults to empty string
+        let legacy_vd: VirtualDisplayInfo = serde_json::from_str(
+            r#"{"active":true,"display_id":4,"idle_timeout_secs":600}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_vd.name, "");
+        assert!(!legacy_vd.allow_lockscreen_vd);
+
+        // VirtualDisplayOp (including List & DestroyAll) & McpManageVirtualDisplayResponse round-trip
+        assert_eq!(serde_json::from_str::<VirtualDisplayOp>("\"create\"").unwrap(), VirtualDisplayOp::Create);
+        assert_eq!(serde_json::from_str::<VirtualDisplayOp>("\"list\"").unwrap(), VirtualDisplayOp::List);
+        assert_eq!(serde_json::from_str::<VirtualDisplayOp>("\"destroy_all\"").unwrap(), VirtualDisplayOp::DestroyAll);
+        assert_eq!(serde_json::to_string(&VirtualDisplayOp::DestroyAll).unwrap(), "\"destroy_all\"");
+
+        let vd1 = VirtualDisplayInfo {
+            active: true,
+            name: "default".into(),
+            display_id: Some(4),
+            width: Some(1080),
+            height: Some(2340),
+            dpi: Some(440),
+            foreground_pkg: Some("com.android.settings".into()),
+            idle_timeout_secs: 600,
+            allow_lockscreen_vd: false,
+        };
+        let vd2 = VirtualDisplayInfo {
+            active: true,
+            name: "reader".into(),
+            display_id: Some(5),
+            width: Some(1080),
+            height: Some(2340),
+            dpi: Some(440),
+            foreground_pkg: None,
+            idle_timeout_secs: 600,
+            allow_lockscreen_vd: false,
+        };
         let resp = McpManageVirtualDisplayResponse {
-            virtual_display: VirtualDisplayInfo {
-                active: true,
-                display_id: Some(4),
-                width: Some(1080),
-                height: Some(2340),
-                dpi: Some(440),
-                foreground_pkg: Some("com.android.settings".into()),
-                idle_timeout_secs: 600,
-                allow_lockscreen_vd: false,
-            },
+            virtual_display: vd1.clone(),
+            virtual_displays: vec![vd1, vd2],
             changed: true,
         };
         let enc = serde_json::to_string(&resp).unwrap();
         let dec: McpManageVirtualDisplayResponse = serde_json::from_str(&enc).unwrap();
         assert_eq!(dec, resp);
+        assert_eq!(dec.virtual_displays.len(), 2);
     }
 }

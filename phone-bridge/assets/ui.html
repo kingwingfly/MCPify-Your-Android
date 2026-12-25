@@ -224,9 +224,9 @@
   }
   .alert-banner-text { font-size: 12px; color: #fde68a; }
   .vd-banner {
-    margin-top: 11px;
-    padding: 9px 12px;
-    border-radius: 12px;
+    margin-top: 10px;
+    padding: 10px 12px;
+    border-radius: 13px;
     background: linear-gradient(125deg, rgba(56, 189, 248, 0.12), rgba(192, 132, 252, 0.12));
     border: 1px solid rgba(56, 189, 248, 0.34);
     display: flex;
@@ -235,6 +235,12 @@
     gap: 8px;
     font-size: 12px;
     color: #e0f2fe;
+  }
+  .vd-banner-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
   }
   .vd-banner-left {
     display: flex;
@@ -245,11 +251,19 @@
   .vd-banner-meta {
     font-size: 11px;
     color: #bae6fd;
+    word-break: break-all;
+  }
+  .vd-banner-actions {
+    display: flex;
+    gap: 6px;
+    flex-shrink: 0;
   }
   .subtle-link-row {
     margin-top: 10px;
     display: flex;
     justify-content: flex-end;
+    gap: 8px;
+    flex-wrap: wrap;
   }
 
   /* Tactile Pill Switch Rows */
@@ -621,19 +635,18 @@
           </div>
         </div>
 
-        <div class="vd-banner hidden" id="vdActiveBanner">
-          <span class="vd-banner-left">
-            <span class="pulse-dot ok"></span>
-            <span id="vdActiveText">后台副屏运行中</span>
-          </span>
-          <span class="vd-banner-meta mono" id="vdActiveMeta"></span>
-        </div>
+        <div id="vdActiveList" class="hidden"></div>
 
         <div class="alert-banner hidden" id="notifGrantBanner">
           <span class="alert-banner-text">尚未授予通知使用权，静默捕获暂不可用</span>
           <button class="btn btn-primary btn-sm" onclick="openListenerSettings()">前往授权</button>
         </div>
+        <div class="alert-banner hidden" id="bubbleGrantBanner">
+          <span class="alert-banner-text">系统气泡尚未对棱镜开启，开启后可自动弹出副屏控制台</span>
+          <button class="btn btn-primary btn-sm" onclick="openBubbleSettings()">开启气泡</button>
+        </div>
         <div class="subtle-link-row" id="notifSettingsRow">
+          <button class="btn btn-ghost btn-sm" onclick="openBubbleSettings()">气泡权限设置</button>
           <button class="btn btn-ghost btn-sm" onclick="openListenerSettings()">通知使用权设置</button>
         </div>
       </div>
@@ -660,6 +673,13 @@
             <div class="switch-desc">默认关闭；仅需锁屏后台操作时手动开启，关闭立即销毁副屏</div>
           </div>
           <button id="swLockVd" class="pill-switch" onclick="toggleKill('lock_vd')" aria-label="允许锁屏后台副屏"></button>
+        </div>
+        <div class="switch-row">
+          <div>
+            <div class="switch-title">副屏操作弹出气泡</div>
+            <div class="switch-desc">默认开启；后台副屏活跃时自动弹出侧边气泡，可一键切换画中画</div>
+          </div>
+          <button id="swVdBubble" class="pill-switch on" onclick="toggleKill('vd_bubble')" aria-label="副屏操作弹出气泡"></button>
         </div>
       </div>
 
@@ -799,7 +819,7 @@
 
   const pendingRpcs = {};
   let rpcCounter = 1;
-  let currentKill = { capture_paused: false, act_paused: false, allow_lockscreen_vd: false };
+  let currentKill = { capture_paused: false, act_paused: false, allow_lockscreen_vd: false, vd_bubble_enabled: true };
   let cachedRules = [];
   let editingRuleId = null;
   let formPseudo = true;
@@ -850,20 +870,40 @@
     sa.classList.toggle('danger-on', !!currentKill.act_paused);
     const sl = document.getElementById('swLockVd');
     sl.classList.toggle('on', !!currentKill.allow_lockscreen_vd);
+    const sb = document.getElementById('swVdBubble');
+    sb.classList.toggle('on', currentKill.vd_bubble_enabled !== false);
   }
 
-  function renderVdBanner(vd) {
-    const banner = document.getElementById('vdActiveBanner');
-    if (vd && vd.active && vd.display_id != null) {
-      document.getElementById('vdActiveText').textContent = '后台副屏运行中 · ID #' + vd.display_id;
-      const parts = [];
-      if (vd.width && vd.height) parts.push(vd.width + '×' + vd.height);
-      if (vd.foreground_pkg) parts.push(APP_LABELS[vd.foreground_pkg] || vd.foreground_pkg);
-      document.getElementById('vdActiveMeta').textContent = parts.join(' · ');
-      banner.classList.remove('hidden');
-    } else {
-      banner.classList.add('hidden');
+  function renderVdList(displays) {
+    const box = document.getElementById('vdActiveList');
+    const activeList = (Array.isArray(displays) ? displays : []).filter(v => v && v.active && v.display_id != null);
+    if (!activeList.length) {
+      box.innerHTML = '';
+      box.classList.add('hidden');
+      return;
     }
+    box.innerHTML = activeList.map(vd => {
+      const nameStr = vd.name ? (' · ' + vd.name) : '';
+      const metaParts = [];
+      if (vd.width && vd.height) metaParts.push(vd.width + '×' + vd.height);
+      if (vd.foreground_pkg) metaParts.push(APP_LABELS[vd.foreground_pkg] || vd.foreground_pkg);
+      return `
+        <div class="vd-banner">
+          <div class="vd-banner-info">
+            <span class="vd-banner-left">
+              <span class="pulse-dot ok"></span>
+              <span>后台副屏 #${escapeHtml(String(vd.display_id))}${escapeHtml(nameStr)}</span>
+            </span>
+            <span class="vd-banner-meta mono">${escapeHtml(metaParts.join(' · ') || '运行中')}</span>
+          </div>
+          <div class="vd-banner-actions">
+            <button class="btn btn-primary btn-sm" data-vd-id="${escapeHtml(String(vd.display_id))}" onclick="openVdConsole(Number(this.dataset.vdId))">控制台</button>
+            <button class="btn btn-danger btn-sm" data-vd-id="${escapeHtml(String(vd.display_id))}" onclick="destroyVd(Number(this.dataset.vdId))">销毁</button>
+          </div>
+        </div>
+      `;
+    }).join('');
+    box.classList.remove('hidden');
   }
 
   function renderFormSwitches() {
@@ -1044,11 +1084,19 @@
         } else if (ks.allow_lockscreen_vd != null) {
           currentKill.allow_lockscreen_vd = !!ks.allow_lockscreen_vd;
         }
+        if (st.data.vd_bubble_enabled != null) {
+          currentKill.vd_bubble_enabled = !!st.data.vd_bubble_enabled;
+        } else if (ks.vd_bubble_enabled != null) {
+          currentKill.vd_bubble_enabled = !!ks.vd_bubble_enabled;
+        }
         document.getElementById('eventCount').textContent = st.data.event_count != null ? String(st.data.event_count) : '0';
         if (st.data.rule_count != null) {
           document.getElementById('ruleCount').textContent = String(st.data.rule_count);
         }
-        renderVdBanner(st.data.virtual_display || null);
+        const vds = Array.isArray(st.data.virtual_displays) && st.data.virtual_displays.length
+          ? st.data.virtual_displays
+          : (st.data.virtual_display && st.data.virtual_display.active ? [st.data.virtual_display] : []);
+        renderVdList(vds);
       }
       const rl = await callRpc('list_rules', {});
       if (rl.ok && rl.data) {
@@ -1056,8 +1104,12 @@
       }
     } else {
       document.getElementById('eventCount').textContent = '--';
-      renderVdBanner(null);
+      renderVdList([]);
       renderRules([]);
+    }
+    const bubBanner = document.getElementById('bubbleGrantBanner');
+    if (bubBanner) {
+      bubBanner.classList.toggle('hidden', !currentKill.vd_bubble_enabled || !!meta.bubbles_allowed);
     }
     renderKillSwitches();
   }
@@ -1066,7 +1118,8 @@
     const next = {
       capture_paused: which === 'capture' ? !currentKill.capture_paused : currentKill.capture_paused,
       act_paused: which === 'act' ? !currentKill.act_paused : currentKill.act_paused,
-      allow_lockscreen_vd: which === 'lock_vd' ? !currentKill.allow_lockscreen_vd : currentKill.allow_lockscreen_vd
+      allow_lockscreen_vd: which === 'lock_vd' ? !currentKill.allow_lockscreen_vd : currentKill.allow_lockscreen_vd,
+      vd_bubble_enabled: which === 'vd_bubble' ? !currentKill.vd_bubble_enabled : currentKill.vd_bubble_enabled
     };
     const res = await callRpc('set_kill_switch', next);
     if (res.ok) {
@@ -1075,12 +1128,37 @@
       if (which === 'lock_vd') {
         showToast(next.allow_lockscreen_vd ? '已开启锁屏后台副屏' : '已关闭锁屏后台副屏并销毁副屏');
         refreshAll();
+      } else if (which === 'vd_bubble') {
+        showToast(next.vd_bubble_enabled ? '已开启副屏操作弹出气泡' : '已关闭副屏操作弹出气泡');
+        refreshAll();
       } else {
         showToast('熔断状态已更新');
         if (which === 'act' && next.act_paused) refreshAll();
       }
     } else {
       showToast('更新失败: ' + (res.error || '守护进程未连接'));
+    }
+  }
+
+  async function destroyVd(displayId) {
+    const res = await callRpc('destroy_vd', { display_id: displayId });
+    if (res.ok) {
+      showToast('已销毁后台副屏 #' + displayId);
+      refreshAll();
+    } else {
+      showToast('销毁失败: ' + (res.error || 'unknown'));
+    }
+  }
+
+  function openVdConsole(displayId) {
+    if (window.LocalBridge && window.LocalBridge.openVdConsole) {
+      window.LocalBridge.openVdConsole(displayId);
+    }
+  }
+
+  function openBubbleSettings() {
+    if (window.LocalBridge && window.LocalBridge.openBubbleSettings) {
+      window.LocalBridge.openBubbleSettings();
     }
   }
 

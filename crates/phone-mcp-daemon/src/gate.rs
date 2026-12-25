@@ -170,10 +170,79 @@ pub fn check_main_display_foreground_conflict(
     Ok(())
 }
 
-/// Live probe + Foreground Anti-Steal Guard before `launch_app(..., display_id > 0)`.
-pub async fn probe_and_check_foreground_conflict(target_pkg: &str) -> Result<()> {
-    let main_state = probe_display_window_state(0).await?;
-    check_main_display_foreground_conflict(&main_state, target_pkg)
+/// Cross-VD Single-Instance App Collision Guard (pure, unit-testable):
+/// Rejects launching `target_pkg` on `target_display_id` if `target_pkg` is already active
+/// on any OTHER active VirtualDisplay `other_id != target_display_id`.
+pub fn check_cross_vd_app_conflict(
+    dumpsys_window_displays: &str,
+    windows: &[VisibleWindow],
+    target_pkg: &str,
+    target_display_id: u32,
+    other_vd_ids: &[u32],
+) -> Result<()> {
+    let pkg = target_pkg.trim();
+    if pkg.is_empty() {
+        return Ok(());
+    }
+    for &other_id in other_vd_ids {
+        if other_id == 0 || other_id == target_display_id {
+            continue;
+        }
+        let (other_fg, _) = parse_foreground_for_display(dumpsys_window_displays, other_id);
+        let in_other_vd = other_fg == pkg
+            || windows
+                .iter()
+                .any(|w| w.display_id == other_id && w.is_on_screen && w.package == pkg);
+        if in_other_vd {
+            bail!(
+                "VD_APP_CONFLICT: package '{pkg}' is already active on virtual display {other_id}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Live probe + BOTH Foreground Anti-Steal Guard (display 0) AND Cross-VD Collision Guard
+/// (all other active VDs) before `launch_app(..., display_id > 0)`.
+pub async fn probe_and_check_launch_conflicts(
+    target_pkg: &str,
+    target_display_id: u32,
+    other_vd_ids: &[u32],
+) -> Result<()> {
+    let (disp, wdisp, wpolicy, wwins) = tokio::join!(
+        run_dumpsys(&["display"]),
+        run_dumpsys(&["window", "displays"]),
+        run_dumpsys(&["window", "policy"]),
+        run_dumpsys(&["window", "windows"]),
+    );
+    let screen_on = parse_screen_on(&disp, &wpolicy);
+    let locked = parse_keyguard_showing(&wpolicy);
+    let (fg0, act0) = parse_foreground_for_display(&wdisp, 0);
+    let all_windows = parse_windows(&wwins);
+    let d0_windows: Vec<VisibleWindow> = all_windows
+        .iter()
+        .filter(|w| w.display_id == 0)
+        .cloned()
+        .collect();
+    let main_state = DeviceWindowState {
+        display_id: 0,
+        screen_on,
+        locked,
+        ce_unlocked: true,
+        foreground_pkg: fg0,
+        foreground_activity: act0,
+        flag_secure: d0_windows.iter().any(|w| w.is_on_screen && w.flag_secure),
+        visible_windows: d0_windows,
+    };
+    check_main_display_foreground_conflict(&main_state, target_pkg)?;
+    check_cross_vd_app_conflict(
+        &wdisp,
+        &all_windows,
+        target_pkg,
+        target_display_id,
+        other_vd_ids,
+    )?;
+    Ok(())
 }
 
 /// Live per-display pre-flight safety check for `/mcp/readonly` and `/mcp/act`.
@@ -241,6 +310,7 @@ pub async fn probe_display_window_state(display_id: u32) -> Result<DeviceWindowS
 }
 
 /// Lightweight probe for current foreground package on a specific display (for status reporting).
+#[allow(dead_code)]
 pub async fn probe_display_foreground_pkg(display_id: u32) -> Option<String> {
     let wdisp = run_dumpsys(&["window", "displays"]).await;
     let (pkg, _) = parse_foreground_for_display(&wdisp, display_id);
@@ -250,6 +320,25 @@ pub async fn probe_display_foreground_pkg(display_id: u32) -> Option<String> {
     } else {
         Some(trimmed.to_string())
     }
+}
+
+/// Probe current foreground package for multiple displays with a single `dumpsys window displays` call.
+pub async fn probe_foreground_pkgs_for_displays(
+    display_ids: &[u32],
+) -> std::collections::HashMap<u32, String> {
+    let mut out = std::collections::HashMap::new();
+    if display_ids.is_empty() {
+        return out;
+    }
+    let wdisp = run_dumpsys(&["window", "displays"]).await;
+    for &did in display_ids {
+        let (pkg, _) = parse_foreground_for_display(&wdisp, did);
+        let trimmed = pkg.trim();
+        if !trimmed.is_empty() {
+            out.insert(did, trimmed.to_string());
+        }
+    }
+    out
 }
 
 /// Verify post-first-unlock FBE Credential-Encrypted storage availability (`sys.user.0.ce_available == "true"`).
@@ -682,6 +771,46 @@ mod tests {
         let mut main_off = main_qq_active;
         main_off.screen_on = false;
         assert!(check_main_display_foreground_conflict(&main_off, "com.tencent.mobileqq").is_ok());
+    }
+
+    #[test]
+    fn cross_vd_app_collision_guard_blocks_duplicate_pkg_on_other_vd() {
+        let wdisp = r#"
+  Display: mDisplayId=3 (organized)
+    mCurrentFocus=Window{a1 u0 com.tencent.mobileqq/com.tencent.mobileqq.activity.SplashActivity}
+  Display: mDisplayId=4 (organized)
+    mCurrentFocus=Window{b2 u0 com.android.settings/com.android.settings.Settings}
+  Display: mDisplayId=0 (organized)
+    mCurrentFocus=Window{c3 u0 com.android.launcher3/com.android.launcher3.uioverrides.QuickstepLauncher}
+"#;
+        let wins = vec![
+            VisibleWindow {
+                display_id: 3,
+                title: "com.tencent.mobileqq/.activity.SplashActivity".into(),
+                package: "com.tencent.mobileqq".into(),
+                is_on_screen: true,
+                flag_secure: false,
+            },
+            VisibleWindow {
+                display_id: 4,
+                title: "com.android.settings/.Settings".into(),
+                package: "com.android.settings".into(),
+                is_on_screen: true,
+                flag_secure: false,
+            },
+        ];
+
+        // Launching QQ on VD 4 while QQ is active on VD 3 -> VD_APP_CONFLICT!
+        let err = check_cross_vd_app_conflict(wdisp, &wins, "com.tencent.mobileqq", 4, &[3])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("VD_APP_CONFLICT") && err.contains("3"), "got: {err}");
+
+        // Launching QQ on VD 3 itself (same VD) -> allowed
+        assert!(check_cross_vd_app_conflict(wdisp, &wins, "com.tencent.mobileqq", 3, &[4]).is_ok());
+
+        // Launching Bilibili on VD 4 -> allowed
+        assert!(check_cross_vd_app_conflict(wdisp, &wins, "tv.danmaku.bili", 4, &[3]).is_ok());
     }
 
     #[test]

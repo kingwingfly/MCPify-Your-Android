@@ -4,7 +4,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
 use crate::pqc::{aes256_gcm_open, aes256_gcm_seal};
-use crate::types::{RuleAction, RuntimeMode};
+use crate::types::{RuleAction, RuntimeMode, VirtualDisplayInfo};
+
+fn default_true() -> bool {
+    true
+}
 
 pub const IPC_VERSION: u8 = 0x01;
 pub const DIR_BRIDGE_TO_DAEMON: u8 = 0x01;
@@ -48,6 +52,8 @@ pub enum UiRpcCmd {
     UpsertRule,
     DeleteRule,
     SubmitInboxNote,
+    GetVdFrame,
+    DestroyVd,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -113,6 +119,14 @@ pub enum IpcMessage {
         data: Option<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    VdStateEvent {
+        #[serde(default)]
+        active_displays: Vec<VirtualDisplayInfo>,
+        #[serde(default = "default_true")]
+        vd_bubble_enabled: bool,
+        #[serde(default)]
+        act_paused: bool,
     },
 }
 
@@ -287,5 +301,46 @@ mod tests {
         let last_idx = frame3.len() - 1;
         frame3[last_idx] ^= 0x01;
         assert!(bridge.decode_frame(&frame3[4..]).is_err());
+
+        // Phase 3B VdStateEvent (Daemon -> Bridge) & GetVdFrame / DestroyVd UiRpc roundtrip
+        let vd_evt = IpcMessage::VdStateEvent {
+            active_displays: vec![VirtualDisplayInfo {
+                active: true,
+                name: "default".into(),
+                display_id: Some(6),
+                width: Some(1080),
+                height: Some(2340),
+                dpi: Some(440),
+                foreground_pkg: Some("com.android.settings".into()),
+                idle_timeout_secs: 600,
+                allow_lockscreen_vd: false,
+            }],
+            vd_bubble_enabled: true,
+            act_paused: false,
+        };
+        let vd_json = serde_json::to_value(&vd_evt).unwrap();
+        assert_eq!(vd_json["type"], "vd_state_event");
+        assert_eq!(vd_json["vd_bubble_enabled"], true);
+        assert_eq!(vd_json["active_displays"][0]["display_id"], 6);
+        let frame4 = daemon.encode_frame(&vd_evt).unwrap();
+        assert_eq!(bridge.decode_frame(&frame4[4..]).unwrap(), vd_evt);
+
+        let rpc_frame = IpcMessage::UiRpc {
+            req_id: "r-frame".into(),
+            cmd: UiRpcCmd::GetVdFrame,
+            payload: serde_json::json!({"display_id": 6, "max_width": 420, "quality": 60}),
+        };
+        assert_eq!(serde_json::to_value(&rpc_frame).unwrap()["cmd"], "get_vd_frame");
+        let frame5 = bridge.encode_frame(&rpc_frame).unwrap();
+        assert_eq!(daemon.decode_frame(&frame5[4..]).unwrap(), rpc_frame);
+
+        let rpc_destroy = IpcMessage::UiRpc {
+            req_id: "r-destroy".into(),
+            cmd: UiRpcCmd::DestroyVd,
+            payload: serde_json::json!({"all": true}),
+        };
+        assert_eq!(serde_json::to_value(&rpc_destroy).unwrap()["cmd"], "destroy_vd");
+        let frame6 = bridge.encode_frame(&rpc_destroy).unwrap();
+        assert_eq!(daemon.decode_frame(&frame6[4..]).unwrap(), rpc_destroy);
     }
 }

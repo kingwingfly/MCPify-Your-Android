@@ -7,6 +7,8 @@ public final class Bitmap {
     public static Bitmap createBitmap(int w, int h, Config c) { return null; }
     public int getWidth() { return 0; }
     public int getHeight() { return 0; }
+    public void eraseColor(int color) {}
+    public void setPixel(int x, int y, int color) {}
     public void copyPixelsFromBuffer(Buffer src) {}
     public boolean compress(CompressFormat fmt, int quality, OutputStream out) { return false; }
     public void recycle() {}

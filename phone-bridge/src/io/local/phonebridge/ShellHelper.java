@@ -42,6 +42,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -52,52 +53,86 @@ import java.util.Map;
  *
  * Verified Android 17 (SDK 37) invariants:
  * - Looper.prepareMainLooper() mandatory before UiAutomation.connect() and DisplayManager creation
- * - Public 2-arg new UiAutomation(looper, new UiAutomationConnection())
- * - Display 0: 15ms poll on getRootInActiveWindow(), immediate disconnect()+destroy() in finally
- * - Display >0: FLAG_RETRIEVE_INTERACTIVE_WINDOWS (0x40) + getWindowsOnAllDisplays(), disconnect()+destroy()
- * - VirtualDisplay: ActivityThread + FakeShellContext + DisplayManager(Context) with flag mask 0x0001FDCB
- *   (omits VIRTUAL_DISPLAY_FLAG_SECURE 0x4 so FLAG_SECURE windows render black) + ImageReader RGBA_8888
- * - SDK 37 4-arg IClipboard with EXTRA_IS_SENSITIVE & lockscreen detection
+ * - Multi-VD Pool (MAX_VIRTUAL_DISPLAYS = 3) backed by per-VD ImageReader RGBA_8888 + cached Bitmap
+ * - Base flag mask 0x0001EDCB omits VIRTUAL_DISPLAY_FLAG_SECURE (0x4) & ALWAYS_UNLOCKED (0x1000);
+ *   0x0001FDCB adds ALWAYS_UNLOCKED ONLY when allow_lockscreen == true (still omits SECURE)
+ * - Display 0: fast getRootInActiveWindow(); Display >0: FLAG_RETRIEVE_INTERACTIVE_WINDOWS + getWindowsOnAllDisplays()
+ * - SDK 37 4-arg IClipboard with EXTRA_IS_SENSITIVE & fail-closed lockscreen clipboard protection
  */
 public final class ShellHelper {
     private static final String CALLING_PKG = "com.android.shell";
     private static final int MAX_NODES = 2000;
     private static final int MAX_DEPTH = 48;
 
-    // Exact Android 17 (SDK 37) verified VirtualDisplay flag masks:
-    // Base (0x0001EDCB): PUBLIC(0x1) | PRESENTATION(0x2) | OWN_CONTENT_ONLY(0x8) |
-    //   SUPPORTS_TOUCH(0x40) | ROTATES_WITH_CONTENT(0x80) | DESTROY_CONTENT_ON_REMOVAL(0x100) |
-    //   TRUSTED(0x400) | OWN_DISPLAY_GROUP(0x800) | TOUCH_FEEDBACK_DISABLED(0x2000) |
-    //   OWN_FOCUS(0x4000) | DEVICE_DISPLAY_GROUP(0x8000) | STEAL_TOP_FOCUS_DISABLED(0x10000).
-    // Intentionally OMITS VIRTUAL_DISPLAY_FLAG_SECURE (0x4) in ALL modes so FLAG_SECURE windows render black.
-    // VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED (0x1000) is ONLY set when allow_lockscreen == true (default false).
+    private static final int MAX_VIRTUAL_DISPLAYS = 3;
     private static final int VD_FLAGS_LOCKSCREEN_OFF = 0x0001EDCB;
     private static final int VD_FLAGS_LOCKSCREEN_ON  = 0x0001FDCB;
     private static final int VD_DEFAULT_WIDTH = 1080;
     private static final int VD_DEFAULT_HEIGHT = 2340;
     private static final int VD_DEFAULT_DPI = 440;
-    private static final String VD_DEFAULT_NAME = "prism_vd";
+    private static final String VD_DEFAULT_NAME = "default";
     private static final int VD_MIN_DIM = 240;
     private static final int VD_MAX_DIM = 4096;
     private static final int VD_MIN_DPI = 120;
     private static final int VD_MAX_DPI = 640;
 
     private static final Object VD_LOCK = new Object();
-    private static final Object IMG_LOCK = new Object();
 
     private static Context sFakeShellContext = null;
     private static HandlerThread sVdImgHt = null;
     private static Handler sVdImgHandler = null;
-    private static VirtualDisplay sVd = null;
-    private static ImageReader sVdReader = null;
-    private static int sVdDisplayId = -1;
-    private static int sVdWidth = 0;
-    private static int sVdHeight = 0;
-    private static int sVdDpi = 0;
-    private static boolean sVdAllowLockscreen = false;
+    private static final LinkedHashMap<Integer, VdEntry> sVds = new LinkedHashMap<Integer, VdEntry>();
 
-    private static Image sLatestImage = null;
-    private static Bitmap sCachedBitmap = null;
+    private static final class VdEntry {
+        final int displayId;
+        final String name;
+        final int width;
+        final int height;
+        final int dpi;
+        final boolean allowLockscreen;
+        final VirtualDisplay vd;
+        final ImageReader reader;
+        final Object imgLock = new Object();
+        Image latestImage = null;
+        Bitmap cachedBitmap = null;
+        volatile boolean closed = false;
+
+        VdEntry(int displayId, String name, int width, int height, int dpi, boolean allowLockscreen,
+                VirtualDisplay vd, ImageReader reader) {
+            this.displayId = displayId;
+            this.name = name;
+            this.width = width;
+            this.height = height;
+            this.dpi = dpi;
+            this.allowLockscreen = allowLockscreen;
+            this.vd = vd;
+            this.reader = reader;
+        }
+
+        void closeQuietly() {
+            closed = true;
+            synchronized (imgLock) {
+                if (latestImage != null) {
+                    try { latestImage.close(); } catch (Throwable ignored) {}
+                    latestImage = null;
+                }
+                if (cachedBitmap != null) {
+                    try {
+                        if (!cachedBitmap.isRecycled()) {
+                            cachedBitmap.recycle();
+                        }
+                    } catch (Throwable ignored) {}
+                    cachedBitmap = null;
+                }
+            }
+            if (vd != null) {
+                try { vd.release(); } catch (Throwable ignored) {}
+            }
+            if (reader != null) {
+                try { reader.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
 
     private ShellHelper() {}
 
@@ -106,7 +141,7 @@ public final class ShellHelper {
         Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
             @Override
             public void run() {
-                cleanupVirtualDisplayQuietly();
+                cleanupAllVirtualDisplaysQuietly();
             }
         }, "LocalBridgeVdCleanup"));
 
@@ -141,7 +176,7 @@ public final class ShellHelper {
                 }
             }
         } finally {
-            cleanupVirtualDisplayQuietly();
+            cleanupAllVirtualDisplaysQuietly();
             synchronized (VD_LOCK) {
                 if (sVdImgHt != null) {
                     try { sVdImgHt.quitSafely(); } catch (Throwable ignored) {}
@@ -172,14 +207,17 @@ public final class ShellHelper {
                     boolean allowLockscreen = MiniJson.getBool(req, "allow_lockscreen", false);
                     return runVdCreate(w, h, dpi, name, allowLockscreen);
                 }
-                if ("vd-info".equals(c)) {
-                    return runVdInfo();
+                if ("vd-info".equals(c) || "vd-list".equals(c)) {
+                    return runVdList();
                 }
                 if ("vd-destroy".equals(c)) {
-                    return runVdDestroy();
+                    boolean all = MiniJson.getBool(req, "all", false);
+                    int displayId = MiniJson.getInt(req, "display_id", -1);
+                    return runVdDestroy(displayId, all);
                 }
                 if ("vd-grab".equals(c)) {
-                    return runVdGrab(ht);
+                    int displayId = MiniJson.getInt(req, "display_id", -1);
+                    return runVdGrab(ht, displayId);
                 }
                 if ("clip-get".equals(c)) {
                     return runClipGet();
@@ -202,14 +240,14 @@ public final class ShellHelper {
             if ("dump".equals(line) || line.startsWith("dump ")) {
                 return runFastDump(ht, line.contains("--compressed"), 0);
             }
-            if ("vd-info".equals(line)) {
-                return runVdInfo();
+            if ("vd-info".equals(line) || "vd-list".equals(line)) {
+                return runVdList();
             }
             if ("vd-destroy".equals(line)) {
-                return runVdDestroy();
+                return runVdDestroy(-1, true);
             }
             if ("vd-grab".equals(line)) {
-                return runVdGrab(ht);
+                return runVdGrab(ht, -1);
             }
             if ("clip-get".equals(line)) {
                 return runClipGet();
@@ -234,7 +272,7 @@ public final class ShellHelper {
     }
 
     // ------------------------------------------------------------------
-    // VirtualDisplay Engine (SDK 37 ActivityThread + FakeShellContext)
+    // Multi-VirtualDisplay Pool Engine (MAX_VIRTUAL_DISPLAYS = 3)
     // ------------------------------------------------------------------
 
     private static Context getOrCreateFakeShellContextLocked() throws Exception {
@@ -290,34 +328,12 @@ public final class ShellHelper {
         FakeShellContext(Context base) {
             super(base);
         }
-
-        @Override
-        public String getPackageName() {
-            return CALLING_PKG;
-        }
-
-        @Override
-        public String getOpPackageName() {
-            return CALLING_PKG;
-        }
-
-        @Override
-        public Context getApplicationContext() {
-            return this;
-        }
-
-        @Override
-        public Context createPackageContext(String pkg, int flags) {
-            return this;
-        }
-
-        @Override
-        public int getDeviceId() {
-            return 0;
-        }
-
-        @Override
-        public AttributionSource getAttributionSource() {
+        @Override public String getPackageName() { return CALLING_PKG; }
+        @Override public String getOpPackageName() { return CALLING_PKG; }
+        @Override public Context getApplicationContext() { return this; }
+        @Override public Context createPackageContext(String pkg, int flags) { return this; }
+        @Override public int getDeviceId() { return 0; }
+        @Override public AttributionSource getAttributionSource() {
             return new AttributionSource.Builder(Process.myUid())
                     .setPackageName(CALLING_PKG)
                     .build();
@@ -332,41 +348,12 @@ public final class ShellHelper {
         }
     }
 
-    private static boolean destroyVdLocked() {
-        boolean hadActive = (sVd != null || sVdReader != null);
-        synchronized (IMG_LOCK) {
-            if (sLatestImage != null) {
-                try { sLatestImage.close(); } catch (Throwable ignored) {}
-                sLatestImage = null;
-            }
-            if (sCachedBitmap != null) {
-                try {
-                    if (!sCachedBitmap.isRecycled()) {
-                        sCachedBitmap.recycle();
-                    }
-                } catch (Throwable ignored) {}
-                sCachedBitmap = null;
-            }
-        }
-        if (sVd != null) {
-            try { sVd.release(); } catch (Throwable ignored) {}
-            sVd = null;
-        }
-        if (sVdReader != null) {
-            try { sVdReader.close(); } catch (Throwable ignored) {}
-            sVdReader = null;
-        }
-        sVdDisplayId = -1;
-        sVdWidth = 0;
-        sVdHeight = 0;
-        sVdDpi = 0;
-        sVdAllowLockscreen = false;
-        return hadActive;
-    }
-
-    private static void cleanupVirtualDisplayQuietly() {
+    private static void cleanupAllVirtualDisplaysQuietly() {
         synchronized (VD_LOCK) {
-            destroyVdLocked();
+            for (VdEntry e : sVds.values()) {
+                e.closeQuietly();
+            }
+            sVds.clear();
         }
     }
 
@@ -393,17 +380,30 @@ public final class ShellHelper {
         int vdFlags = allowLockscreen ? VD_FLAGS_LOCKSCREEN_ON : VD_FLAGS_LOCKSCREEN_OFF;
 
         synchronized (VD_LOCK) {
-            if (sVd != null && sVdDisplayId > 0) {
-                if (sVdWidth == width && sVdHeight == height && sVdDpi == dpi
-                        && sVdAllowLockscreen == allowLockscreen) {
-                    return "{\"ok\":true,\"display_id\":" + sVdDisplayId
-                            + ",\"width\":" + sVdWidth
-                            + ",\"height\":" + sVdHeight
-                            + ",\"dpi\":" + sVdDpi
-                            + ",\"allow_lockscreen\":" + sVdAllowLockscreen
+            VdEntry existingByName = null;
+            for (VdEntry e : sVds.values()) {
+                if (name.equals(e.name)) {
+                    existingByName = e;
+                    break;
+                }
+            }
+            if (existingByName != null) {
+                if (existingByName.width == width
+                        && existingByName.height == height
+                        && existingByName.dpi == dpi
+                        && existingByName.allowLockscreen == allowLockscreen) {
+                    return "{\"ok\":true,\"display_id\":" + existingByName.displayId
+                            + ",\"name\":" + MiniJson.quote(existingByName.name)
+                            + ",\"width\":" + existingByName.width
+                            + ",\"height\":" + existingByName.height
+                            + ",\"dpi\":" + existingByName.dpi
+                            + ",\"allow_lockscreen\":" + existingByName.allowLockscreen
                             + ",\"created\":false}";
                 }
-                destroyVdLocked();
+                sVds.remove(existingByName.displayId);
+                existingByName.closeQuietly();
+            } else if (sVds.size() >= MAX_VIRTUAL_DISPLAYS) {
+                return errJson("MAX_VIRTUAL_DISPLAYS_REACHED");
             }
 
             ImageReader reader = null;
@@ -413,6 +413,7 @@ public final class ShellHelper {
                 ensureVdImgThreadLocked();
 
                 reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3);
+                final VdEntry[] entryHolder = new VdEntry[1];
                 reader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
                     @Override
                     public void onImageAvailable(ImageReader r) {
@@ -423,15 +424,20 @@ public final class ShellHelper {
                             return;
                         }
                         if (img == null) return;
-                        synchronized (IMG_LOCK) {
-                            if (sVdReader != r) {
+                        VdEntry entry = entryHolder[0];
+                        if (entry == null || entry.closed) {
+                            try { img.close(); } catch (Throwable ignored) {}
+                            return;
+                        }
+                        synchronized (entry.imgLock) {
+                            if (entry.closed) {
                                 try { img.close(); } catch (Throwable ignored) {}
                                 return;
                             }
-                            if (sLatestImage != null) {
-                                try { sLatestImage.close(); } catch (Throwable ignored) {}
+                            if (entry.latestImage != null) {
+                                try { entry.latestImage.close(); } catch (Throwable ignored) {}
                             }
-                            sLatestImage = img;
+                            entry.latestImage = img;
                         }
                     }
                 }, sVdImgHandler);
@@ -440,11 +446,9 @@ public final class ShellHelper {
                 dmCtor.setAccessible(true);
                 DisplayManager dm = dmCtor.newInstance(fakeCtx);
 
-                // Register sVdReader before createVirtualDisplay so early frames are accepted
-                sVdReader = reader;
-                vd = dm.createVirtualDisplay(name, width, height, dpi, reader.getSurface(), vdFlags);
+                String osVdName = "prism_vd_" + name;
+                vd = dm.createVirtualDisplay(osVdName, width, height, dpi, reader.getSurface(), vdFlags);
                 if (vd == null || vd.getDisplay() == null) {
-                    sVdReader = null;
                     try { reader.close(); } catch (Throwable ignored) {}
                     return errJson("create_virtual_display_returned_null");
                 }
@@ -452,21 +456,18 @@ public final class ShellHelper {
                 int displayId = disp.getDisplayId();
                 if (displayId <= 0) {
                     try { vd.release(); } catch (Throwable ignored) {}
-                    sVdReader = null;
                     try { reader.close(); } catch (Throwable ignored) {}
                     return errJson("invalid_virtual_display_id");
                 }
 
-                sVd = vd;
-                sVdDisplayId = displayId;
-                sVdWidth = width;
-                sVdHeight = height;
-                sVdDpi = dpi;
-                sVdAllowLockscreen = allowLockscreen;
+                VdEntry entry = new VdEntry(displayId, name, width, height, dpi, allowLockscreen, vd, reader);
+                entryHolder[0] = entry;
+                sVds.put(displayId, entry);
 
                 setDisplayImePolicyQuietly(displayId, 0);
 
                 return "{\"ok\":true,\"display_id\":" + displayId
+                        + ",\"name\":" + MiniJson.quote(name)
                         + ",\"width\":" + width
                         + ",\"height\":" + height
                         + ",\"dpi\":" + dpi
@@ -476,7 +477,6 @@ public final class ShellHelper {
                 if (vd != null) {
                     try { vd.release(); } catch (Throwable ignored) {}
                 }
-                sVdReader = null;
                 if (reader != null) {
                     try { reader.close(); } catch (Throwable ignored) {}
                 }
@@ -486,23 +486,78 @@ public final class ShellHelper {
         }
     }
 
-    private static String runVdInfo() {
+    private static String runVdList() {
         synchronized (VD_LOCK) {
-            if (sVd != null && sVdDisplayId > 0) {
-                return "{\"ok\":true,\"active\":true,\"display_id\":" + sVdDisplayId
-                        + ",\"width\":" + sVdWidth
-                        + ",\"height\":" + sVdHeight
-                        + ",\"dpi\":" + sVdDpi
-                        + ",\"allow_lockscreen\":" + sVdAllowLockscreen + "}";
+            StringBuilder arr = new StringBuilder("[");
+            VdEntry first = null;
+            int idx = 0;
+            for (VdEntry e : sVds.values()) {
+                if (first == null) first = e;
+                if (idx++ > 0) arr.append(',');
+                arr.append("{\"display_id\":").append(e.displayId)
+                   .append(",\"name\":").append(MiniJson.quote(e.name))
+                   .append(",\"width\":").append(e.width)
+                   .append(",\"height\":").append(e.height)
+                   .append(",\"dpi\":").append(e.dpi)
+                   .append(",\"allow_lockscreen\":").append(e.allowLockscreen)
+                   .append('}');
             }
-            return "{\"ok\":true,\"active\":false,\"display_id\":null,\"width\":null,\"height\":null,\"dpi\":null,\"allow_lockscreen\":false}";
+            arr.append(']');
+
+            if (first != null) {
+                return "{\"ok\":true,\"active\":true"
+                        + ",\"display_id\":" + first.displayId
+                        + ",\"name\":" + MiniJson.quote(first.name)
+                        + ",\"width\":" + first.width
+                        + ",\"height\":" + first.height
+                        + ",\"dpi\":" + first.dpi
+                        + ",\"allow_lockscreen\":" + first.allowLockscreen
+                        + ",\"displays\":" + arr + "}";
+            }
+            return "{\"ok\":true,\"active\":false,\"display_id\":null,\"name\":null,\"width\":null,\"height\":null,\"dpi\":null,\"allow_lockscreen\":false,\"displays\":[]}";
         }
     }
 
-    private static String runVdDestroy() {
+    private static String runVdDestroy(int displayId, boolean all) {
         synchronized (VD_LOCK) {
-            boolean destroyed = destroyVdLocked();
-            return "{\"ok\":true,\"destroyed\":" + destroyed + "}";
+            if (all) {
+                int count = sVds.size();
+                StringBuilder ids = new StringBuilder("[");
+                int idx = 0;
+                for (VdEntry e : sVds.values()) {
+                    if (idx++ > 0) ids.append(',');
+                    ids.append(e.displayId);
+                    e.closeQuietly();
+                }
+                ids.append(']');
+                sVds.clear();
+                return "{\"ok\":true,\"destroyed\":" + (count > 0)
+                        + ",\"destroyed_count\":" + count
+                        + ",\"destroyed_ids\":" + ids + "}";
+            }
+
+            if (displayId > 0) {
+                VdEntry removed = sVds.remove(displayId);
+                if (removed != null) {
+                    removed.closeQuietly();
+                    return "{\"ok\":true,\"destroyed\":true,\"display_id\":" + displayId
+                            + ",\"destroyed_count\":1,\"destroyed_ids\":[" + displayId + "]}";
+                }
+                return "{\"ok\":true,\"destroyed\":false,\"display_id\":" + displayId
+                        + ",\"destroyed_count\":0,\"destroyed_ids\":[]}";
+            }
+
+            if (sVds.isEmpty()) {
+                return "{\"ok\":true,\"destroyed\":false,\"destroyed_count\":0,\"destroyed_ids\":[]}";
+            }
+            if (sVds.size() == 1) {
+                VdEntry only = sVds.values().iterator().next();
+                sVds.remove(only.displayId);
+                only.closeQuietly();
+                return "{\"ok\":true,\"destroyed\":true,\"display_id\":" + only.displayId
+                        + ",\"destroyed_count\":1,\"destroyed_ids\":[" + only.displayId + "]}";
+            }
+            return errJson("multiple_vds_specify_display_id_or_all");
         }
     }
 
@@ -561,68 +616,69 @@ public final class ShellHelper {
         }
     }
 
-    private static String runVdGrab(HandlerThread uiHt) {
+    private static String runVdGrab(HandlerThread uiHt, int requestedDisplayId) {
         long t0 = System.nanoTime();
-        int displayId;
-        ImageReader reader;
+        VdEntry entry;
         synchronized (VD_LOCK) {
-            if (sVd == null || sVdReader == null || sVdDisplayId <= 0) {
-                return errJson("no_active_virtual_display");
+            if (requestedDisplayId > 0) {
+                entry = sVds.get(requestedDisplayId);
+            } else {
+                entry = sVds.isEmpty() ? null : sVds.values().iterator().next();
             }
-            displayId = sVdDisplayId;
-            reader = sVdReader;
         }
-
-        byte[] pngBytes = null;
-        int outW = 0;
-        int outH = 0;
+        if (entry == null || entry.closed) {
+            return errJson("no_active_virtual_display");
+        }
+        int displayId = entry.displayId;
+        byte[] pngBytes;
+        int outW;
+        int outH;
 
         try {
             Bitmap targetBmp = null;
-            synchronized (IMG_LOCK) {
-                // Opportunistically drain any newly queued buffer before callback fires
+            synchronized (entry.imgLock) {
+                if (entry.closed) {
+                    return errJson("no_active_virtual_display");
+                }
                 try {
-                    Image fresh = reader.acquireLatestImage();
+                    Image fresh = entry.reader.acquireLatestImage();
                     if (fresh != null) {
-                        if (sLatestImage != null) {
-                            try { sLatestImage.close(); } catch (Throwable ignored) {}
+                        if (entry.latestImage != null) {
+                            try { entry.latestImage.close(); } catch (Throwable ignored) {}
                         }
-                        sLatestImage = fresh;
+                        entry.latestImage = fresh;
                     }
                 } catch (Throwable ignored) {}
 
-                if (sLatestImage != null) {
+                if (entry.latestImage != null) {
                     try {
-                        Bitmap next = imageToBitmap(sLatestImage);
-                        if (sCachedBitmap != null && !sCachedBitmap.isRecycled()) {
-                            sCachedBitmap.recycle();
+                        Bitmap next = imageToBitmap(entry.latestImage);
+                        if (entry.cachedBitmap != null && !entry.cachedBitmap.isRecycled()) {
+                            entry.cachedBitmap.recycle();
                         }
-                        sCachedBitmap = next;
+                        entry.cachedBitmap = next;
                     } finally {
-                        try { sLatestImage.close(); } catch (Throwable ignored) {}
-                        sLatestImage = null;
+                        try { entry.latestImage.close(); } catch (Throwable ignored) {}
+                        entry.latestImage = null;
                     }
                 }
 
-                if (sCachedBitmap != null && !sCachedBitmap.isRecycled()) {
-                    targetBmp = sCachedBitmap;
+                if (entry.cachedBitmap != null && !entry.cachedBitmap.isRecycled()) {
+                    targetBmp = entry.cachedBitmap;
                 }
             }
 
             boolean fallbackOwned = false;
             if (targetBmp == null) {
-                // Fallback to UiAutomation.takeScreenshot(displayId) before ImageReader produces first frame
                 Bitmap shot = takeUiAutomationScreenshot(uiHt, displayId);
                 if (shot != null) {
-                    synchronized (VD_LOCK) {
-                        synchronized (IMG_LOCK) {
-                            if (sVdDisplayId == displayId && (sCachedBitmap == null || sCachedBitmap.isRecycled())) {
-                                sCachedBitmap = shot;
-                                targetBmp = sCachedBitmap;
-                            } else {
-                                targetBmp = shot;
-                                fallbackOwned = true;
-                            }
+                    synchronized (entry.imgLock) {
+                        if (!entry.closed && (entry.cachedBitmap == null || entry.cachedBitmap.isRecycled())) {
+                            entry.cachedBitmap = shot;
+                            targetBmp = entry.cachedBitmap;
+                        } else {
+                            targetBmp = shot;
+                            fallbackOwned = true;
                         }
                     }
                 }
@@ -915,7 +971,8 @@ public final class ShellHelper {
             }
             boolean allowLock;
             synchronized (VD_LOCK) {
-                allowLock = (sVd != null && sVdDisplayId == displayId && sVdAllowLockscreen);
+                VdEntry e = sVds.get(displayId);
+                allowLock = (e != null && !e.closed && e.allowLockscreen);
             }
             String errCode = allowLock ? "DEVICE_LOCKED_CLIPBOARD_PROTECTED" : "LOCKSCREEN_VD_DISABLED";
             return "{\"ok\":false,\"uid\":" + Process.myUid()
@@ -956,7 +1013,6 @@ public final class ShellHelper {
                     : new ProcessBuilder("/system/bin/input", "keyevent", "279");
             java.lang.Process p = pb.start();
             int rc = p.waitFor();
-            // Settle delay so target EditText finishes reading clipboard before restore/clear
             Thread.sleep(120);
             restoreClipboard(cb, hadOrig, orig, origSensitive);
             restored = true;
