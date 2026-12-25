@@ -1,10 +1,12 @@
+use std::collections::BTreeMap;
+
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
 use crate::pqc::{aes256_gcm_open, aes256_gcm_seal};
-use crate::types::{RuleAction, RuntimeMode, VirtualDisplayInfo};
+use crate::types::{PeerRole, RuleAction, RuntimeMode, VdInputEvent, VirtualDisplayInfo};
 
 fn default_true() -> bool {
     true
@@ -54,6 +56,96 @@ pub enum UiRpcCmd {
     SubmitInboxNote,
     GetVdFrame,
     DestroyVd,
+    VdInput,
+    SetVdHumanLock,
+    VdHumanRelease,
+}
+
+impl UiRpcCmd {
+    /// Strict fail-closed per-peer IPC command allowlist:
+    /// - `PeerRole::VdHost` (`io.local.vdhost`): VD frame/input/lock/release/destroy + read status only.
+    /// - `PeerRole::Bridge` (`io.local.phonebridge`): config/kill-switch/rules/inbox/destroy + status only.
+    pub const fn allowed_for(self, role: PeerRole) -> bool {
+        match role {
+            PeerRole::VdHost => matches!(
+                self,
+                Self::VdInput
+                    | Self::SetVdHumanLock
+                    | Self::VdHumanRelease
+                    | Self::GetVdFrame
+                    | Self::DestroyVd
+                    | Self::GetStatus
+            ),
+            PeerRole::Bridge => matches!(
+                self,
+                Self::GetStatus
+                    | Self::SetKillSwitch
+                    | Self::ListRules
+                    | Self::UpsertRule
+                    | Self::DeleteRule
+                    | Self::SubmitInboxNote
+                    | Self::DestroyVd
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VdInputPayload {
+    pub display_id: u32,
+    pub event: VdInputEvent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetVdHumanLockPayload {
+    pub display_id: u32,
+    pub locked: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VdHumanReleasePayload {
+    pub display_id: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetVdFramePayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_none_match_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VdFrameRespData {
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_pkg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_label: Option<String>,
+    #[serde(default)]
+    pub blocked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jpeg_base64: Option<String>,
+    #[serde(default)]
+    pub human_locked: bool,
+    #[serde(default)]
+    pub human_yield_remaining_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub displays: Vec<VirtualDisplayInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -127,6 +219,9 @@ pub enum IpcMessage {
         vd_bubble_enabled: bool,
         #[serde(default)]
         act_paused: bool,
+        /// Optional map of `icon_sha256 -> base64(PNG)` sent ONLY to `PeerRole::VdHost` when changed.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        icons: BTreeMap<String, String>,
     },
 }
 
@@ -302,7 +397,22 @@ mod tests {
         frame3[last_idx] ^= 0x01;
         assert!(bridge.decode_frame(&frame3[4..]).is_err());
 
-        // Phase 3B VdStateEvent (Daemon -> Bridge) & GetVdFrame / DestroyVd UiRpc roundtrip
+        // Phase 3B/3C VdStateEvent (Daemon -> Peer), strict PeerRole allowlists & typed UiRpc payloads
+        assert!(UiRpcCmd::VdInput.allowed_for(PeerRole::VdHost));
+        assert!(!UiRpcCmd::VdInput.allowed_for(PeerRole::Bridge));
+        assert!(UiRpcCmd::SetVdHumanLock.allowed_for(PeerRole::VdHost));
+        assert!(!UiRpcCmd::SetVdHumanLock.allowed_for(PeerRole::Bridge));
+        assert!(UiRpcCmd::VdHumanRelease.allowed_for(PeerRole::VdHost));
+        assert!(!UiRpcCmd::VdHumanRelease.allowed_for(PeerRole::Bridge));
+        assert!(UiRpcCmd::GetVdFrame.allowed_for(PeerRole::VdHost));
+        assert!(!UiRpcCmd::GetVdFrame.allowed_for(PeerRole::Bridge));
+        assert!(UiRpcCmd::SetKillSwitch.allowed_for(PeerRole::Bridge));
+        assert!(!UiRpcCmd::SetKillSwitch.allowed_for(PeerRole::VdHost));
+        assert!(UiRpcCmd::DestroyVd.allowed_for(PeerRole::Bridge));
+        assert!(UiRpcCmd::DestroyVd.allowed_for(PeerRole::VdHost));
+
+        let mut icons = BTreeMap::new();
+        icons.insert("deadbeef".to_string(), "iVBORw0KGgo=".to_string());
         let vd_evt = IpcMessage::VdStateEvent {
             active_displays: vec![VirtualDisplayInfo {
                 active: true,
@@ -312,27 +422,76 @@ mod tests {
                 height: Some(2340),
                 dpi: Some(440),
                 foreground_pkg: Some("com.android.settings".into()),
+                app_label: Some("设置".into()),
+                icon_sha256: Some("deadbeef".into()),
                 idle_timeout_secs: 600,
                 allow_lockscreen_vd: false,
+                human_locked: false,
+                human_yield_remaining_ms: 0,
             }],
             vd_bubble_enabled: true,
             act_paused: false,
+            icons,
         };
         let vd_json = serde_json::to_value(&vd_evt).unwrap();
         assert_eq!(vd_json["type"], "vd_state_event");
         assert_eq!(vd_json["vd_bubble_enabled"], true);
         assert_eq!(vd_json["active_displays"][0]["display_id"], 6);
+        assert_eq!(vd_json["icons"]["deadbeef"], "iVBORw0KGgo=");
         let frame4 = daemon.encode_frame(&vd_evt).unwrap();
         assert_eq!(bridge.decode_frame(&frame4[4..]).unwrap(), vd_evt);
 
+        let frame_req = GetVdFramePayload {
+            display_id: Some(6),
+            quality: Some(65),
+            max_width: Some(480),
+            if_none_match_hash: Some("hash123".into()),
+        };
         let rpc_frame = IpcMessage::UiRpc {
             req_id: "r-frame".into(),
             cmd: UiRpcCmd::GetVdFrame,
-            payload: serde_json::json!({"display_id": 6, "max_width": 420, "quality": 60}),
+            payload: serde_json::to_value(&frame_req).unwrap(),
         };
         assert_eq!(serde_json::to_value(&rpc_frame).unwrap()["cmd"], "get_vd_frame");
         let frame5 = bridge.encode_frame(&rpc_frame).unwrap();
         assert_eq!(daemon.decode_frame(&frame5[4..]).unwrap(), rpc_frame);
+
+        let input_req = VdInputPayload {
+            display_id: 6,
+            event: VdInputEvent::Touch {
+                action: crate::types::VdTouchAction::Move,
+                x: 240.0,
+                y: 512.5,
+            },
+        };
+        let rpc_input = IpcMessage::UiRpc {
+            req_id: "r-input".into(),
+            cmd: UiRpcCmd::VdInput,
+            payload: serde_json::to_value(&input_req).unwrap(),
+        };
+        assert_eq!(serde_json::to_value(&rpc_input).unwrap()["cmd"], "vd_input");
+        let frame6 = bridge.encode_frame(&rpc_input).unwrap();
+        assert_eq!(daemon.decode_frame(&frame6[4..]).unwrap(), rpc_input);
+
+        let frame_resp = VdFrameRespData {
+            active: true,
+            display_id: Some(6),
+            name: Some("default".into()),
+            foreground_pkg: Some("com.android.settings".into()),
+            app_label: Some("设置".into()),
+            blocked: false,
+            reason: None,
+            unchanged: true,
+            frame_hash: Some("hash123".into()),
+            jpeg_base64: None,
+            human_locked: false,
+            human_yield_remaining_ms: 4800,
+            displays: vec![],
+        };
+        let resp_val = serde_json::to_value(&frame_resp).unwrap();
+        assert_eq!(resp_val["unchanged"], true);
+        assert_eq!(resp_val["frame_hash"], "hash123");
+        assert!(resp_val.get("jpeg_base64").is_none());
 
         let rpc_destroy = IpcMessage::UiRpc {
             req_id: "r-destroy".into(),
@@ -340,7 +499,7 @@ mod tests {
             payload: serde_json::json!({"all": true}),
         };
         assert_eq!(serde_json::to_value(&rpc_destroy).unwrap()["cmd"], "destroy_vd");
-        let frame6 = bridge.encode_frame(&rpc_destroy).unwrap();
-        assert_eq!(daemon.decode_frame(&frame6[4..]).unwrap(), rpc_destroy);
+        let frame7 = bridge.encode_frame(&rpc_destroy).unwrap();
+        assert_eq!(daemon.decode_frame(&frame7[4..]).unwrap(), rpc_destroy);
     }
 }

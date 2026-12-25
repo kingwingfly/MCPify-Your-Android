@@ -1,4 +1,5 @@
 package android.content;
+import android.net.Uri;
 import java.util.ArrayList;
 public class Intent {
     public static final String ACTION_VIEW = "android.intent.action.VIEW";
@@ -12,6 +13,7 @@ public class Intent {
     public Intent(String action) {}
     public Intent(Context packageContext, Class<?> cls) {}
     public Intent setAction(String action) { return this; }
+    public Intent setData(Uri data) { return this; }
     public Intent setPackage(String packageName) { return this; }
     public Intent addFlags(int flags) { return this; }
     public Intent putExtra(String name, int value) { return this; }

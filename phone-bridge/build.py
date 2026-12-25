@@ -9,13 +9,15 @@ Zero-bloat dual-flavor APK builder for 棱镜 / Prism (io.local.phonebridge).
 - Generates binary AndroidManifest.xml (AXML), binary <adaptive-icon> XMLs, full aapt2-compliant
   resources.arsc (mipmap xxxhdpi + anydpi-v26), 4-byte-aligned ZIP, and APK Signature Scheme
   v2 + v3 (APK Sig Block 42) in pure Python + local openssl.
-- Outputs:
-    phone-bridge/dist/phone-bridge-root.apk   (ONLY POST_NOTIFICATIONS — ZERO INTERNET / ZERO SYSTEM_ALERT_WINDOW!)
-    phone-bridge/dist/phone-bridge-noroot.apk (POST_NOTIFICATIONS + android.permission.INTERNET for 127.0.0.1 IPC)
+- Outputs (all versionCode=1, versionName="0.1.0"):
+    phone-bridge/dist/phone-bridge-root.apk   (LITERAL 0 PERMISSIONS — ZERO POST_NOTIFICATIONS, ZERO INTERNET, ZERO Shizuku)
+    phone-bridge/dist/phone-bridge-noroot.apk (INTERNET + moe.shizuku.manager.permission.API_V23 + ShizukuReceiverProvider)
 """
+from __future__ import annotations
 
 import hashlib
 import io
+import re
 import shutil
 import struct
 import subprocess
@@ -31,6 +33,8 @@ SHARED_CACHE = REPO_ROOT / ".cache"
 BUILD_DIR = BRIDGE_DIR / "build"
 DIST_DIR = BRIDGE_DIR / "dist"
 SRC_DIR = BRIDGE_DIR / "src"
+SRC_ROOT_DIR = BRIDGE_DIR / "src_root"
+SRC_NOROOT_DIR = BRIDGE_DIR / "src_noroot"
 STUBS_DIR = BRIDGE_DIR / "stubs"
 ASSETS_DIR = BRIDGE_DIR / "assets"
 
@@ -60,10 +64,10 @@ MANIFEST_ATTR_RES_IDS = [
     ("name", 0x01010003),
     ("permission", 0x01010006),
     ("exported", 0x01010010),
-    ("taskAffinity", 0x01010012),
+    ("multiprocess", 0x01010013),
     ("excludeFromRecents", 0x01010017),
+    ("authorities", 0x01010018),
     ("launchMode", 0x0101001D),
-    ("configChanges", 0x0101001F),
     ("mimeType", 0x01010026),
     ("minSdkVersion", 0x0101020C),
     ("versionCode", 0x0101021B),
@@ -71,11 +75,7 @@ MANIFEST_ATTR_RES_IDS = [
     ("noHistory", 0x0101022D),
     ("targetSdkVersion", 0x01010270),
     ("allowBackup", 0x01010280),
-    ("allowEmbedded", 0x010103F5),
-    ("documentLaunchMode", 0x01010445),
     ("usesCleartextTraffic", 0x010104EC),
-    ("resizeableActivity", 0x010104F6),
-    ("supportsPictureInPicture", 0x010104F7),
     ("roundIcon", 0x0101052C),
     ("compileSdkVersion", 0x01010572),
     ("compileSdkVersionCodename", 0x01010573),
@@ -436,15 +436,14 @@ def build_manifest(include_internet: bool) -> bytes:
     ])
     ax.end_tag("uses-sdk")
 
-    # Native Bubbles require POST_NOTIFICATIONS on Android 13+; zero SYSTEM_ALERT_WINDOW, zero INTERNET on root
-    ax.start_tag("uses-permission", [
-        (ANDROID_NS, "name", TYPE_STRING, "android.permission.POST_NOTIFICATIONS"),
-    ])
-    ax.end_tag("uses-permission")
-
+    # Root flavor: LITERAL ZERO <uses-permission>! (No POST_NOTIFICATIONS, no INTERNET, no Shizuku)
     if include_internet:
         ax.start_tag("uses-permission", [
             (ANDROID_NS, "name", TYPE_STRING, "android.permission.INTERNET"),
+        ])
+        ax.end_tag("uses-permission")
+        ax.start_tag("uses-permission", [
+            (ANDROID_NS, "name", TYPE_STRING, "moe.shizuku.manager.permission.API_V23"),
         ])
         ax.end_tag("uses-permission")
 
@@ -500,42 +499,7 @@ def build_manifest(include_internet: bool) -> bytes:
     ax.end_tag("intent-filter")
     ax.end_tag("activity")
 
-    # 3. Native Bubble Floating Console Activity (allowEmbedded, resizeableActivity, documentLaunchMode=always)
-    ax.start_tag("activity", [
-        (ANDROID_NS, "name", TYPE_STRING, ".BubbleActivity"),
-        (ANDROID_NS, "label", TYPE_STRING, APP_LABEL),
-        (ANDROID_NS, "theme", TYPE_REFERENCE, THEME_MATERIAL_NO_ACTION_BAR),
-        (ANDROID_NS, "allowEmbedded", TYPE_INT_BOOLEAN, True),
-        (ANDROID_NS, "resizeableActivity", TYPE_INT_BOOLEAN, True),
-        (ANDROID_NS, "documentLaunchMode", TYPE_INT_DEC, 2),  # always
-        (ANDROID_NS, "configChanges", TYPE_INT_HEX, 0x0D80),  # orientation|screenLayout|screenSize|smallestScreenSize
-        (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, False),
-    ])
-    ax.end_tag("activity")
-
-    # 4. Sibling Picture-in-Picture Preview Activity (singleTask, dedicated .pip affinity, 9:19 portrait PiP)
-    ax.start_tag("activity", [
-        (ANDROID_NS, "name", TYPE_STRING, ".PipPreviewActivity"),
-        (ANDROID_NS, "label", TYPE_STRING, APP_LABEL),
-        (ANDROID_NS, "theme", TYPE_REFERENCE, THEME_MATERIAL_NO_ACTION_BAR),
-        (ANDROID_NS, "supportsPictureInPicture", TYPE_INT_BOOLEAN, True),
-        (ANDROID_NS, "resizeableActivity", TYPE_INT_BOOLEAN, True),
-        (ANDROID_NS, "launchMode", TYPE_INT_DEC, 2),  # singleTask
-        (ANDROID_NS, "taskAffinity", TYPE_STRING, PKG_NAME + ".pip"),
-        (ANDROID_NS, "excludeFromRecents", TYPE_INT_BOOLEAN, True),
-        (ANDROID_NS, "configChanges", TYPE_INT_HEX, 0x0D80),
-        (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, False),
-    ])
-    ax.end_tag("activity")
-
-    # 5. Non-exported BroadcastReceiver for native PiP RemoteAction buttons
-    ax.start_tag("receiver", [
-        (ANDROID_NS, "name", TYPE_STRING, ".PipActionReceiver"),
-        (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, False),
-    ])
-    ax.end_tag("receiver")
-
-    # 6. Silent Capture NotificationListenerService
+    # 3. Silent Capture NotificationListenerService
     ax.start_tag("service", [
         (ANDROID_NS, "name", TYPE_STRING, ".BridgeNotificationService"),
         (ANDROID_NS, "label", TYPE_STRING, APP_LABEL),
@@ -547,6 +511,17 @@ def build_manifest(include_internet: bool) -> bytes:
     ax.end_tag("action")
     ax.end_tag("intent-filter")
     ax.end_tag("service")
+
+    # 4. NoRoot flavor ONLY: Shizuku v13 binder receiver ContentProvider
+    if include_internet:
+        ax.start_tag("provider", [
+            (ANDROID_NS, "name", TYPE_STRING, ".ShizukuReceiverProvider"),
+            (ANDROID_NS, "authorities", TYPE_STRING, PKG_NAME + ".shizuku"),
+            (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, True),
+            (ANDROID_NS, "multiprocess", TYPE_INT_BOOLEAN, False),
+            (ANDROID_NS, "permission", TYPE_STRING, "android.permission.INTERACT_ACROSS_USERS_FULL"),
+        ])
+        ax.end_tag("provider")
 
     ax.end_tag("application")
     ax.end_tag("manifest")
@@ -830,16 +805,16 @@ cd /work
 # 1. Compile minimal compile-time Android SDK stubs
 javac -encoding UTF-8 --release 11 -d build/cls_stubs $(find stubs -name '*.java') >&2
 
-# 2. Compile root flavor -> classes.dex
+# 2. Compile root flavor -> classes.dex (src + src_root ONLY — ZERO Shizuku bytecode!)
 javac -encoding UTF-8 --release 11 -cp build/cls_stubs -d build/cls_root \
-  $(find src -name '*.java') \
+  $(find src src_root -name '*.java') \
   build/gen_root/io/local/phonebridge/BuildFlavor.java >&2
 java -cp r8.jar com.android.tools.r8.D8 --release --min-api 31 \
   --output build/dex_root $(find build/cls_root -name '*.class') >&2
 
-# 3. Compile noroot flavor -> classes.dex
+# 3. Compile noroot flavor -> classes.dex (src + src_noroot incl. Shizuku v13)
 javac -encoding UTF-8 --release 11 -cp build/cls_stubs -d build/cls_noroot \
-  $(find src -name '*.java') \
+  $(find src src_noroot -name '*.java') \
   build/gen_noroot/io/local/phonebridge/BuildFlavor.java >&2
 java -cp r8.jar com.android.tools.r8.D8 --release --min-api 31 \
   --output build/dex_noroot $(find build/cls_noroot -name '*.class') >&2
@@ -850,6 +825,8 @@ tar cf - -C /work/build dex_root/classes.dex dex_noroot/classes.dex
     with tarfile.open(fileobj=buf, mode="w") as tf:
         tf.add(STUBS_DIR, arcname="stubs")
         tf.add(SRC_DIR, arcname="src")
+        tf.add(SRC_ROOT_DIR, arcname="src_root")
+        tf.add(SRC_NOROOT_DIR, arcname="src_noroot")
         tf.add(BUILD_DIR / "gen_root", arcname="build/gen_root")
         tf.add(BUILD_DIR / "gen_noroot", arcname="build/gen_noroot")
         tf.add(R8_JAR, arcname="r8.jar")
@@ -862,13 +839,22 @@ tar cf - -C /work/build dex_root/classes.dex dex_noroot/classes.dex
         ],
         input=buf.getvalue(),
         capture_output=True,
-        check=True,
     )
     if proc.stderr:
         sys.stderr.write(proc.stderr.decode("utf-8", errors="replace"))
+    if proc.returncode != 0:
+        raise SystemExit(f"podman compile failed with exit {proc.returncode}")
     with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tf:
-        tf.extractall(BUILD_DIR, filter="data")
+        tf.extractall(BUILD_DIR)
     return time.monotonic() - t0
+
+
+def prepare_ui_html(include_internet: bool) -> bytes:
+    html = (ASSETS_DIR / "ui.html").read_text(encoding="utf-8")
+    if not include_internet:
+        html = re.sub(r"<!--\s*NOROOT_ONLY_START\s*-->.*?<!--\s*NOROOT_ONLY_END\s*-->", "", html, flags=re.S)
+        html = re.sub(r"/\*\s*NOROOT_ONLY_START\s*\*/.*?/\*\s*NOROOT_ONLY_END\s*\*/", "", html, flags=re.S)
+    return html.encode("utf-8")
 
 
 def package_flavor(include_internet: bool, dex_path: Path, icon_pngs: dict[str, bytes],
@@ -876,7 +862,7 @@ def package_flavor(include_internet: bool, dex_path: Path, icon_pngs: dict[str, 
     t0 = time.monotonic()
     manifest = build_manifest(include_internet=include_internet)
     dex = dex_path.read_bytes()
-    ui_html = (ASSETS_DIR / "ui.html").read_bytes()
+    ui_html = prepare_ui_html(include_internet=include_internet)
 
     entries = [
         ("AndroidManifest.xml", manifest, True),

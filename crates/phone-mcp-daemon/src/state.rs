@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine as _;
 use phone_mcp_core::config::{DaemonConfig, ModePaths, RulesFile};
 use phone_mcp_core::ipc::IpcMessage;
 use phone_mcp_core::pqc::{
@@ -12,13 +13,14 @@ use phone_mcp_core::pqc::{
 };
 use phone_mcp_core::safety;
 use phone_mcp_core::types::{
-    CaptureRule, HealthStatus, KillSwitch, RuleAction, RuntimeMode, VirtualDisplayInfo,
+    CaptureRule, HealthStatus, KillSwitch, PeerRole, RuleAction, RuntimeMode, VirtualDisplayInfo,
 };
 use regex::Regex;
+use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
 use zeroize::Zeroizing;
 
-use crate::android::AndroidBridge;
+use crate::android::{AndroidBridge, ShellVdGrabPreview};
 use crate::gate;
 use crate::image_som;
 use crate::screen_tree::SnapshotCache;
@@ -27,6 +29,7 @@ use crate::storage::EventStore;
 pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MAX_VIRTUAL_DISPLAYS: usize = 3;
 pub const VD_IDLE_TIMEOUT_SECS: u64 = 600;
+pub const HUMAN_YIELD_DURATION_MS: i64 = 5_000;
 pub const DEFAULT_VD_NAME: &str = "default";
 
 #[derive(Debug, Clone, Default)]
@@ -39,6 +42,13 @@ pub struct BridgeConnInfo {
 }
 
 #[derive(Debug, Clone)]
+pub struct CachedAppIcon {
+    pub label: String,
+    pub icon_sha256: String,
+    pub icon_png_b64: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct ManagedVdEntry {
     pub display_id: u32,
     pub name: String,
@@ -46,6 +56,12 @@ pub struct ManagedVdEntry {
     pub height: u32,
     pub dpi: u32,
     pub allow_lockscreen_vd: bool,
+    pub foreground_pkg: Option<String>,
+    pub app_label: Option<String>,
+    pub icon_sha256: Option<String>,
+    pub icon_png_b64: Option<String>,
+    pub human_yield_until_ms: i64,
+    pub human_locked: bool,
     pub last_used_ms: i64,
     pub worker_gen: u64,
     pub created_seq: u64,
@@ -57,24 +73,38 @@ pub struct MatchedRule {
     pub pseudonymize: bool,
 }
 
-/// Unified outcome of a guarded VirtualDisplay preview frame grab
-/// (shared by `GET /internal/vd/.../frame` and `ui_rpc` `get_vd_frame`).
+/// Outcome of a guarded VirtualDisplay preview frame grab for `PeerRole::VdHost` `get_vd_frame`.
 #[derive(Debug)]
 pub enum VdFrameOutcome {
     NoActiveVd,
     Blocked {
         display_id: u32,
         name: String,
+        app_label: Option<String>,
         reason: String,
+        human_locked: bool,
+        human_yield_remaining_ms: u64,
+        displays: Vec<VirtualDisplayInfo>,
+    },
+    Unchanged {
+        display_id: u32,
+        name: String,
+        foreground_pkg: String,
+        app_label: Option<String>,
+        frame_hash: String,
+        human_locked: bool,
+        human_yield_remaining_ms: u64,
         displays: Vec<VirtualDisplayInfo>,
     },
     Frame {
         display_id: u32,
         name: String,
         foreground_pkg: String,
-        jpeg_bytes: Vec<u8>,
-        width: u32,
-        height: u32,
+        app_label: Option<String>,
+        frame_hash: Option<String>,
+        jpeg_base64: String,
+        human_locked: bool,
+        human_yield_remaining_ms: u64,
         displays: Vec<VirtualDisplayInfo>,
     },
 }
@@ -86,6 +116,7 @@ pub enum TestVdFrameBehavior {
     Png {
         foreground_pkg: String,
         png_bytes: Vec<u8>,
+        frame_hash: Option<String>,
     },
 }
 
@@ -101,12 +132,19 @@ pub struct DaemonState {
     pub rules: Arc<RwLock<Vec<CaptureRule>>>,
     pub kill_switch: Arc<RwLock<KillSwitch>>,
     pub bridge: Arc<RwLock<BridgeConnInfo>>,
+    pub vdhost: Arc<RwLock<BridgeConnInfo>>,
     pub vds: Arc<RwLock<HashMap<u32, ManagedVdEntry>>>,
+    icon_cache: Arc<RwLock<HashMap<String, CachedAppIcon>>>,
     vd_seq: Arc<AtomicU64>,
     bridge_push_tx: Arc<RwLock<Option<UnboundedSender<IpcMessage>>>>,
+    vdhost_push_tx: Arc<RwLock<Option<UnboundedSender<IpcMessage>>>>,
+    vdhost_sent_icons: Arc<StdMutex<HashSet<String>>>,
+    pub vdhost_wake_notify: Arc<Notify>,
     pub started_at_ms: i64,
     #[cfg(test)]
     pub test_vd_frame_hook: Arc<RwLock<Option<TestVdFrameBehavior>>>,
+    #[cfg(test)]
+    pub test_vd_input_log: Arc<StdMutex<Option<Vec<(u32, String)>>>>,
 }
 
 pub fn sanitize_vd_name(raw: Option<&str>) -> String {
@@ -145,7 +183,11 @@ impl DaemonState {
             b"phone-mcp:v1:pseudonym-key",
         )?;
         let store = EventStore::open(paths.db_path.clone(), master_key, initial_cutoff)?;
-        let android = AndroidBridge::new(mode == RuntimeMode::Root);
+        let android = AndroidBridge::with_paths(
+            mode == RuntimeMode::Root,
+            config.vdhost_package.clone(),
+            paths.shell_helper_dex_path.clone(),
+        );
 
         // Strip any rule that violates immutable Layer 1 hard deny-list on load
         let clean_rules: Vec<CaptureRule> = rules
@@ -164,12 +206,19 @@ impl DaemonState {
             rules: Arc::new(RwLock::new(clean_rules)),
             kill_switch: Arc::new(RwLock::new(KillSwitch::default())),
             bridge: Arc::new(RwLock::new(BridgeConnInfo::default())),
+            vdhost: Arc::new(RwLock::new(BridgeConnInfo::default())),
             vds: Arc::new(RwLock::new(HashMap::new())),
+            icon_cache: Arc::new(RwLock::new(HashMap::new())),
             vd_seq: Arc::new(AtomicU64::new(1)),
             bridge_push_tx: Arc::new(RwLock::new(None)),
+            vdhost_push_tx: Arc::new(RwLock::new(None)),
+            vdhost_sent_icons: Arc::new(StdMutex::new(HashSet::new())),
+            vdhost_wake_notify: Arc::new(Notify::new()),
             started_at_ms: now_ms,
             #[cfg(test)]
             test_vd_frame_hook: Arc::new(RwLock::new(None)),
+            #[cfg(test)]
+            test_vd_input_log: Arc::new(StdMutex::new(None)),
         })
     }
 
@@ -181,16 +230,41 @@ impl DaemonState {
         *self.kill_switch.write().unwrap_or_else(|e| e.into_inner()) = ks;
     }
 
-    pub fn set_bridge_connected(&self, info: BridgeConnInfo) {
-        *self.bridge.write().unwrap_or_else(|e| e.into_inner()) = info;
+    pub fn set_peer_connected(&self, role: PeerRole, info: BridgeConnInfo) {
+        match role {
+            PeerRole::Bridge => {
+                *self.bridge.write().unwrap_or_else(|e| e.into_inner()) = info;
+            }
+            PeerRole::VdHost => {
+                *self.vdhost.write().unwrap_or_else(|e| e.into_inner()) = info;
+            }
+        }
     }
 
     pub fn bridge_info(&self) -> BridgeConnInfo {
         self.bridge.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub fn set_bridge_push_tx(&self, tx: Option<UnboundedSender<IpcMessage>>) {
-        *self.bridge_push_tx.write().unwrap_or_else(|e| e.into_inner()) = tx;
+    pub fn vdhost_info(&self) -> BridgeConnInfo {
+        self.vdhost.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_peer_push_tx(&self, role: PeerRole, tx: Option<UnboundedSender<IpcMessage>>) {
+        match role {
+            PeerRole::Bridge => {
+                *self.bridge_push_tx.write().unwrap_or_else(|e| e.into_inner()) = tx;
+            }
+            PeerRole::VdHost => {
+                // Reset per-connection icon dedup table whenever VdHost connects or disconnects
+                // so a fresh VdHost connection immediately receives all active VD icons.
+                let mut sent = self
+                    .vdhost_sent_icons
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                sent.clear();
+                *self.vdhost_push_tx.write().unwrap_or_else(|e| e.into_inner()) = tx;
+            }
+        }
     }
 
     /// Return all live managed VirtualDisplays in deterministic creation order,
@@ -288,6 +362,195 @@ impl DaemonState {
         }
     }
 
+    /// Record human touch/key/paste interaction on `display_id`:
+    /// - Extends 5s `HUMAN_ACTIVE_YIELD` window (`now + 5_000ms`),
+    /// - Refreshes `last_used_ms` so idle reaper doesn't destroy an actively used VD,
+    /// - Immediately clears `SnapshotCache` for THIS `display_id` ONLY so AI never acts on stale coords.
+    /// Returns `Ok(true)` ONLY on initial transition into the yield window (caller skips redundant
+    /// `VdStateEvent` spam during `ACTION_MOVE` drags).
+    pub fn record_human_input(&self, display_id: u32) -> Result<bool> {
+        if display_id == 0 {
+            bail!("INVALID_DISPLAY_ID: human VD input requires display_id > 0");
+        }
+        let cur_gen = self.android.worker_generation();
+        let newly_yielding = {
+            let mut guard = self.vds.write().unwrap_or_else(|e| e.into_inner());
+            let Some(vd) = guard.get_mut(&display_id) else {
+                bail!("INVALID_DISPLAY_ID: display_id {display_id} is not an active VirtualDisplay");
+            };
+            if vd.worker_gen != cur_gen {
+                bail!("INVALID_DISPLAY_ID: display_id {display_id} belongs to a stale worker");
+            }
+            let now = now_epoch_ms();
+            let was_yielding = now < vd.human_yield_until_ms;
+            vd.human_yield_until_ms = now.saturating_add(HUMAN_YIELD_DURATION_MS);
+            vd.last_used_ms = now;
+            !was_yielding
+        };
+        self.snapshots.clear_display(display_id);
+        Ok(newly_yielding)
+    }
+
+    /// Immediately clear the 5s human-priority yield window for `display_id`
+    /// (invoked when the user collapses the Bubble or switches to PiP).
+    pub fn release_human_yield(&self, display_id: u32) -> Result<bool> {
+        if display_id == 0 {
+            bail!("INVALID_DISPLAY_ID: vd_human_release requires display_id > 0");
+        }
+        let cur_gen = self.android.worker_generation();
+        let mut guard = self.vds.write().unwrap_or_else(|e| e.into_inner());
+        let Some(vd) = guard.get_mut(&display_id) else {
+            bail!("INVALID_DISPLAY_ID: display_id {display_id} is not an active VirtualDisplay");
+        };
+        if vd.worker_gen != cur_gen {
+            bail!("INVALID_DISPLAY_ID: display_id {display_id} belongs to a stale worker");
+        }
+        let now = now_epoch_ms();
+        let was_yielding = now < vd.human_yield_until_ms;
+        vd.human_yield_until_ms = 0;
+        Ok(was_yielding)
+    }
+
+    /// Toggle per-VD manual takeover lock (`human_locked`) on `display_id` ONLY,
+    /// invalidating stale snapshots on that VD.
+    pub fn set_vd_human_lock(&self, display_id: u32, locked: bool) -> Result<bool> {
+        if display_id == 0 {
+            bail!("INVALID_DISPLAY_ID: set_vd_human_lock requires display_id > 0");
+        }
+        let cur_gen = self.android.worker_generation();
+        let changed = {
+            let mut guard = self.vds.write().unwrap_or_else(|e| e.into_inner());
+            let Some(vd) = guard.get_mut(&display_id) else {
+                bail!("INVALID_DISPLAY_ID: display_id {display_id} is not an active VirtualDisplay");
+            };
+            if vd.worker_gen != cur_gen {
+                bail!("INVALID_DISPLAY_ID: display_id {display_id} belongs to a stale worker");
+            }
+            let changed = vd.human_locked != locked;
+            vd.human_locked = locked;
+            vd.last_used_ms = now_epoch_ms();
+            changed
+        };
+        self.snapshots.clear_display(display_id);
+        Ok(changed)
+    }
+
+    /// Enforce per-VD human-priority control before ANY `/mcp/act` mutating operation on `display_id > 0`.
+    /// - Locked VD -> `VD_HUMAN_LOCKED`
+    /// - Active 5s yield window -> `HUMAN_ACTIVE_YIELD` with `retry_after_ms` and `get_screen_tree` refresh guidance.
+    pub fn check_vd_human_control(&self, display_id: u32) -> Result<()> {
+        if display_id == 0 {
+            return Ok(());
+        }
+        let Some(vd) = self.active_vd(display_id) else {
+            return Ok(());
+        };
+        if vd.human_locked {
+            bail!(
+                "VD_HUMAN_LOCKED: virtual display {display_id} ('{}') is locked by the user for manual takeover; wait until unlocked in the bubble toolbar",
+                vd.name
+            );
+        }
+        let now = now_epoch_ms();
+        if now < vd.human_yield_until_ms {
+            let retry_after_ms = (vd.human_yield_until_ms - now) as u64;
+            bail!(
+                "HUMAN_ACTIVE_YIELD: user is actively controlling virtual display {display_id} ('{}'); retry_after_ms={retry_after_ms}. Wait {retry_after_ms}ms and call get_screen_tree(display_id={display_id}) before retrying.",
+                vd.name
+            );
+        }
+        Ok(())
+    }
+
+    /// Wake the `PeerRole::VdHost` IPC supervisor out of its reconnect backoff immediately.
+    pub fn wake_vdhost_supervisor(&self) {
+        self.vdhost_wake_notify.notify_one();
+    }
+
+    #[cfg(test)]
+    pub fn seed_icon_cache(&self, pkg: &str, icon: CachedAppIcon) {
+        self.icon_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pkg.to_string(), icon);
+    }
+
+    /// Populate/refresh localized app label & adaptive icon PNG for `display_id` (cached by package).
+    /// Never fetches icons for Layer 1 hard-denied packages.
+    /// Returns `true` if foreground package, app label, or icon metadata changed on `display_id`.
+    pub async fn refresh_vd_app_metadata(&self, display_id: u32, pkg: &str) -> bool {
+        let pkg = pkg.trim();
+        if display_id == 0 || pkg.is_empty() || safety::is_hard_denied_package(pkg) {
+            return false;
+        }
+        let needs_update = {
+            let guard = self.vds.read().unwrap_or_else(|e| e.into_inner());
+            guard.get(&display_id).is_some_and(|vd| {
+                vd.foreground_pkg.as_deref() != Some(pkg) || vd.icon_sha256.is_none()
+            })
+        };
+        if !needs_update {
+            return false;
+        }
+
+        let cached = {
+            let cache = self.icon_cache.read().unwrap_or_else(|e| e.into_inner());
+            cache.get(pkg).cloned()
+        };
+        let resolved = match cached {
+            Some(c) => Some(c),
+            None if self.android.is_worker_running().await => {
+                match self.android.fetch_app_icon(pkg).await {
+                    Ok(icon) => {
+                        let entry = CachedAppIcon {
+                            label: icon.label,
+                            icon_sha256: icon.icon_sha256,
+                            icon_png_b64: icon.icon_png_b64,
+                        };
+                        self.icon_cache
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(pkg.to_string(), entry.clone());
+                        Some(entry)
+                    }
+                    Err(e) => {
+                        tracing::debug!(package = pkg, error = %e, "app-icon fetch skipped");
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+
+        let mut guard = self.vds.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(vd) = guard.get_mut(&display_id) {
+            let mut changed = false;
+            if vd.foreground_pkg.as_deref() != Some(pkg) {
+                vd.foreground_pkg = Some(pkg.to_string());
+                changed = true;
+            }
+            if let Some(meta) = resolved {
+                if vd.app_label.as_deref() != Some(meta.label.as_str()) {
+                    vd.app_label = Some(meta.label);
+                    changed = true;
+                }
+                if vd.icon_sha256.as_deref() != Some(meta.icon_sha256.as_str()) {
+                    vd.icon_sha256 = Some(meta.icon_sha256);
+                    changed = true;
+                }
+                if vd.icon_png_b64.as_deref() != Some(meta.icon_png_b64.as_str()) {
+                    vd.icon_png_b64 = Some(meta.icon_png_b64);
+                    changed = true;
+                }
+            } else if vd.app_label.is_none() {
+                vd.app_label = Some(pkg.to_string());
+                changed = true;
+            }
+            return changed;
+        }
+        false
+    }
+
     pub fn inactive_vd_info(&self) -> VirtualDisplayInfo {
         VirtualDisplayInfo {
             active: false,
@@ -297,8 +560,12 @@ impl DaemonState {
             height: None,
             dpi: None,
             foreground_pkg: None,
+            app_label: None,
+            icon_sha256: None,
             idle_timeout_secs: VD_IDLE_TIMEOUT_SECS,
             allow_lockscreen_vd: self.kill_switch().allow_lockscreen_vd,
+            human_locked: false,
+            human_yield_remaining_ms: 0,
         }
     }
 
@@ -308,6 +575,10 @@ impl DaemonState {
         foreground_pkg: Option<String>,
     ) -> VirtualDisplayInfo {
         let allow_lockscreen = self.kill_switch().allow_lockscreen_vd && entry.allow_lockscreen_vd;
+        let human_yield_remaining_ms = entry
+            .human_yield_until_ms
+            .saturating_sub(now_epoch_ms())
+            .max(0) as u64;
         VirtualDisplayInfo {
             active: true,
             display_id: Some(entry.display_id),
@@ -315,9 +586,13 @@ impl DaemonState {
             width: Some(entry.width),
             height: Some(entry.height),
             dpi: Some(entry.dpi),
-            foreground_pkg,
+            foreground_pkg: foreground_pkg.or_else(|| entry.foreground_pkg.clone()),
+            app_label: entry.app_label.clone(),
+            icon_sha256: entry.icon_sha256.clone(),
             idle_timeout_secs: VD_IDLE_TIMEOUT_SECS,
             allow_lockscreen_vd: allow_lockscreen,
+            human_locked: entry.human_locked,
+            human_yield_remaining_ms,
         }
     }
 
@@ -334,8 +609,7 @@ impl DaemonState {
             .collect()
     }
 
-    /// Build a `VdStateEvent` message capturing current active VDs, bubble toggle, and act_paused.
-    pub async fn build_vd_state_event(&self) -> IpcMessage {
+    async fn collect_vd_state_snapshot(&self) -> (Vec<ManagedVdEntry>, HashMap<u32, String>) {
         let entries = self.active_vds();
         let ids: Vec<u32> = entries.iter().map(|e| e.display_id).collect();
         let fg_map = if ids.is_empty() {
@@ -343,28 +617,109 @@ impl DaemonState {
         } else {
             gate::probe_foreground_pkgs_for_displays(&ids).await
         };
-        let active_displays = entries
+        for (&did, pkg) in &fg_map {
+            self.refresh_vd_app_metadata(did, pkg).await;
+        }
+        (self.active_vds(), fg_map)
+    }
+
+    fn send_vd_state_event_to_role(
+        &self,
+        role: PeerRole,
+        entries: &[ManagedVdEntry],
+        fg_map: &HashMap<u32, String>,
+    ) {
+        let ks = self.kill_switch();
+        let active_displays: Vec<VirtualDisplayInfo> = entries
             .iter()
             .map(|e| self.entry_to_vd_info(e, fg_map.get(&e.display_id).cloned()))
             .collect();
-        let ks = self.kill_switch();
-        IpcMessage::VdStateEvent {
-            active_displays,
-            vd_bubble_enabled: ks.vd_bubble_enabled,
-            act_paused: ks.act_paused,
+
+        match role {
+            PeerRole::Bridge => {
+                let tx_opt = self
+                    .bridge_push_tx
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(tx) = tx_opt {
+                    // NEVER attach icon PNG bytes on PeerRole::Bridge
+                    let _ = tx.send(IpcMessage::VdStateEvent {
+                        active_displays,
+                        vd_bubble_enabled: ks.vd_bubble_enabled,
+                        act_paused: ks.act_paused,
+                        icons: BTreeMap::new(),
+                    });
+                }
+            }
+            PeerRole::VdHost => {
+                // Hold vdhost_sent_icons mutex across dedup + unbounded channel send
+                // so concurrent pushes never race or duplicate icons on the wire.
+                let mut sent = self
+                    .vdhost_sent_icons
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let tx_opt = self
+                    .vdhost_push_tx
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(tx) = tx_opt {
+                    let mut icons = BTreeMap::new();
+                    for e in entries {
+                        if let (Some(sha), Some(b64)) = (&e.icon_sha256, &e.icon_png_b64)
+                            && !sha.is_empty()
+                            && !b64.is_empty()
+                            && !sent.contains(sha)
+                        {
+                            icons.insert(sha.clone(), b64.clone());
+                        }
+                    }
+                    let newly_sent: Vec<String> = icons.keys().cloned().collect();
+                    let ev = IpcMessage::VdStateEvent {
+                        active_displays,
+                        vd_bubble_enabled: ks.vd_bubble_enabled,
+                        act_paused: ks.act_paused,
+                        icons,
+                    };
+                    if tx.send(ev).is_ok() {
+                        for sha in newly_sent {
+                            sent.insert(sha);
+                        }
+                    }
+                }
+            }
         }
     }
 
-    /// Proactively push `VdStateEvent` to the connected `phone-bridge` session (non-blocking).
+    /// Push an immediate `VdStateEvent` to one peer (e.g. right after handshake).
+    pub async fn send_vd_state_to_peer(&self, role: PeerRole) {
+        let (entries, fg_map) = self.collect_vd_state_snapshot().await;
+        self.send_vd_state_event_to_role(role, &entries, &fg_map);
+    }
+
+    /// Proactively fan out `VdStateEvent` to BOTH connected peers (`Bridge` without icons,
+    /// `VdHost` with per-connection deduplicated icons).
     pub async fn notify_vd_state_changed(&self) {
-        let tx_opt = self
+        let has_bridge = self
             .bridge_push_tx
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(tx) = tx_opt {
-            let ev = self.build_vd_state_event().await;
-            let _ = tx.send(ev);
+            .is_some();
+        let has_vdhost = self
+            .vdhost_push_tx
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if !has_bridge && !has_vdhost {
+            return;
+        }
+        let (entries, fg_map) = self.collect_vd_state_snapshot().await;
+        if has_bridge {
+            self.send_vd_state_event_to_role(PeerRole::Bridge, &entries, &fg_map);
+        }
+        if has_vdhost {
+            self.send_vd_state_event_to_role(PeerRole::VdHost, &entries, &fg_map);
         }
     }
 
@@ -382,10 +737,19 @@ impl DaemonState {
         let d = dpi.clamp(120, 640);
         let allow_lockscreen = self.kill_switch().allow_lockscreen_vd;
 
-        // Enforce 3-VD pool cap before invoking ShellHelper if creating a brand-new name
+        // Enforce 3-VD pool cap and human-control lock/yield before invoking ShellHelper:
+        // if an existing same-name VD would be destroyed+recreated due to differing dimensions or flags,
+        // prevent bypassing VD_HUMAN_LOCKED / HUMAN_ACTIVE_YIELD via resize-recreate.
         let existing = self.active_vds();
-        let has_same_name = existing.iter().any(|e| e.name == clean_name);
-        if !has_same_name && existing.len() >= MAX_VIRTUAL_DISPLAYS {
+        if let Some(same_name) = existing.iter().find(|e| e.name == clean_name) {
+            let would_recreate = same_name.width != w
+                || same_name.height != h
+                || same_name.dpi != d
+                || same_name.allow_lockscreen_vd != allow_lockscreen;
+            if would_recreate {
+                self.check_vd_human_control(same_name.display_id)?;
+            }
+        } else if existing.len() >= MAX_VIRTUAL_DISPLAYS {
             bail!(
                 "MAX_VIRTUAL_DISPLAYS_REACHED (max {MAX_VIRTUAL_DISPLAYS}): destroy an existing virtual display before creating '{clean_name}'"
             );
@@ -408,11 +772,8 @@ impl DaemonState {
         let actual_h = resp.height.unwrap_or(h);
         let actual_d = resp.dpi.unwrap_or(d);
 
-        let existing_seq = existing
-            .iter()
-            .find(|e| e.display_id == display_id)
-            .map(|e| e.created_seq)
-            .unwrap_or(0);
+        let prev_entry = existing.iter().find(|e| e.display_id == display_id);
+        let existing_seq = prev_entry.map(|e| e.created_seq).unwrap_or(0);
 
         self.insert_vd_entry(ManagedVdEntry {
             display_id,
@@ -421,10 +782,28 @@ impl DaemonState {
             height: actual_h,
             dpi: actual_d,
             allow_lockscreen_vd: resp.allow_lockscreen,
+            foreground_pkg: prev_entry.and_then(|e| e.foreground_pkg.clone()),
+            app_label: prev_entry.and_then(|e| e.app_label.clone()),
+            icon_sha256: prev_entry.and_then(|e| e.icon_sha256.clone()),
+            icon_png_b64: prev_entry.and_then(|e| e.icon_png_b64.clone()),
+            human_yield_until_ms: prev_entry.map(|e| e.human_yield_until_ms).unwrap_or(0),
+            human_locked: prev_entry.is_some_and(|e| e.human_locked),
             last_used_ms: now_epoch_ms(),
             worker_gen: self.android.worker_generation(),
             created_seq: existing_seq,
         })?;
+
+        // Best-effort wakeup of headless io.local.vdhost + immediate supervisor backoff interrupt
+        if !self.vdhost_info().connected {
+            self.wake_vdhost_supervisor();
+            let android = self.android.clone();
+            tokio::spawn(async move {
+                if let Err(e) = android.wake_vdhost_service().await {
+                    tracing::debug!(error = %e, "best-effort vdhost wakeup on vd-create skipped");
+                }
+            });
+        }
+
         let _ = self.write_health_file().await;
         self.notify_vd_state_changed().await;
 
@@ -478,8 +857,9 @@ impl DaemonState {
                             changed = true;
                         }
                         for (did, name, w, h, dpi, allow_ls) in live_list {
-                            let existing_last = guard
-                                .get(&did)
+                            let prev = guard.get(&did).cloned();
+                            let (last_used, created_seq) = prev
+                                .as_ref()
                                 .map(|e| (e.last_used_ms, e.created_seq))
                                 .unwrap_or_else(|| {
                                     (now_epoch_ms(), self.vd_seq.fetch_add(1, Ordering::Relaxed))
@@ -497,9 +877,18 @@ impl DaemonState {
                                     height: h,
                                     dpi,
                                     allow_lockscreen_vd: allow_ls,
-                                    last_used_ms: existing_last.0,
+                                    foreground_pkg: prev.as_ref().and_then(|e| e.foreground_pkg.clone()),
+                                    app_label: prev.as_ref().and_then(|e| e.app_label.clone()),
+                                    icon_sha256: prev.as_ref().and_then(|e| e.icon_sha256.clone()),
+                                    icon_png_b64: prev.as_ref().and_then(|e| e.icon_png_b64.clone()),
+                                    human_yield_until_ms: prev
+                                        .as_ref()
+                                        .map(|e| e.human_yield_until_ms)
+                                        .unwrap_or(0),
+                                    human_locked: prev.as_ref().is_some_and(|e| e.human_locked),
+                                    last_used_ms: last_used,
                                     worker_gen: cur_gen,
-                                    created_seq: existing_last.1,
+                                    created_seq,
                                 },
                             );
                         }
@@ -637,15 +1026,16 @@ impl DaemonState {
         reaped
     }
 
-    /// Guarded live preview frame grab shared by `GET /internal/vd/.../frame` and `ui_rpc` `get_vd_frame`.
-    /// Enforces Layer 1/2 `check_display_context` BEFORE grabbing pixels, NEVER mutates `SnapshotCache`,
-    /// and does NOT reset the 600s idle reaper timer.
+    /// Guarded live preview frame grab for `PeerRole::VdHost` `ui_rpc` `get_vd_frame`.
+    /// Enforces Layer 1/2 `check_display_context` BEFORE grabbing pixels, supports `if_none_match_hash`
+    /// zero-encode unchanged fast-path, NEVER mutates `SnapshotCache`, and does NOT reset the 600s idle reaper.
     pub async fn capture_guarded_vd_frame(
         &self,
         requested_display_id: Option<u32>,
         fallback_to_first: bool,
         max_width: u32,
         quality: u8,
+        if_none_match_hash: Option<&str>,
     ) -> Result<VdFrameOutcome> {
         let active = self.active_vds();
         if active.is_empty() {
@@ -661,6 +1051,10 @@ impl DaemonState {
             None => active[0].clone(),
         };
 
+        let human_yield_remaining_ms = target
+            .human_yield_until_ms
+            .saturating_sub(now_epoch_ms())
+            .max(0) as u64;
         let empty_fg = HashMap::new();
         let displays_meta = self.virtual_displays_snapshot(&empty_fg);
 
@@ -676,28 +1070,60 @@ impl DaemonState {
                 TestVdFrameBehavior::Blocked(reason) => Ok(VdFrameOutcome::Blocked {
                     display_id: target.display_id,
                     name: target.name,
+                    app_label: target.app_label,
                     reason,
+                    human_locked: target.human_locked,
+                    human_yield_remaining_ms,
                     displays: displays_meta,
                 }),
                 TestVdFrameBehavior::Png {
                     foreground_pkg,
                     png_bytes,
+                    frame_hash,
                 } => {
-                    let (jpeg_bytes, width, height) = tokio::task::spawn_blocking(move || {
+                    if !foreground_pkg.is_empty()
+                        && self
+                            .refresh_vd_app_metadata(target.display_id, &foreground_pkg)
+                            .await
+                    {
+                        self.notify_vd_state_changed().await;
+                    }
+                    let updated_target = self.active_vd(target.display_id).unwrap_or(target);
+                    let mut fg_map = HashMap::new();
+                    fg_map.insert(updated_target.display_id, foreground_pkg.clone());
+                    let displays = self.virtual_displays_snapshot(&fg_map);
+                    if let (Some(req_h), Some(cur_h)) = (if_none_match_hash, frame_hash.as_deref())
+                        && !req_h.is_empty()
+                        && req_h == cur_h
+                    {
+                        return Ok(VdFrameOutcome::Unchanged {
+                            display_id: updated_target.display_id,
+                            name: updated_target.name,
+                            foreground_pkg,
+                            app_label: updated_target.app_label,
+                            frame_hash: cur_h.to_string(),
+                            human_locked: updated_target.human_locked,
+                            human_yield_remaining_ms,
+                            displays,
+                        });
+                    }
+                    let (jpeg_bytes, _w, _h) = tokio::task::spawn_blocking(move || {
                         image_som::encode_preview_jpeg(&png_bytes, max_width, quality)
                     })
                     .await
                     .context("preview jpeg join error")??;
-                    let mut fg_map = HashMap::new();
-                    fg_map.insert(target.display_id, foreground_pkg.clone());
+                    let jpeg_base64 =
+                        base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
                     Ok(VdFrameOutcome::Frame {
-                        display_id: target.display_id,
-                        name: target.name,
+                        display_id: updated_target.display_id,
+                        name: updated_target.name,
                         foreground_pkg,
-                        jpeg_bytes,
-                        width,
-                        height,
-                        displays: self.virtual_displays_snapshot(&fg_map),
+                        app_label: updated_target.app_label,
+                        frame_hash,
+                        jpeg_base64,
+                        human_locked: updated_target.human_locked,
+                        human_yield_remaining_ms,
+                        displays,
                     })
                 }
             };
@@ -716,32 +1142,87 @@ impl DaemonState {
                 return Ok(VdFrameOutcome::Blocked {
                     display_id: target.display_id,
                     name: target.name,
+                    app_label: target.app_label,
                     reason: e.to_string(),
+                    human_locked: target.human_locked,
+                    human_yield_remaining_ms,
                     displays: displays_meta,
                 });
             }
         };
 
-        let raw_png = self.android.vd_grab_png(target.display_id).await?;
-        let (jpeg_bytes, width, height) = tokio::task::spawn_blocking(move || {
-            image_som::encode_preview_jpeg(&raw_png, max_width, quality)
-        })
-        .await
-        .context("preview jpeg worker join error")??;
-
+        if !win_state.foreground_pkg.is_empty()
+            && self
+                .refresh_vd_app_metadata(target.display_id, &win_state.foreground_pkg)
+                .await
+        {
+            self.notify_vd_state_changed().await;
+        }
+        let updated_target = self.active_vd(target.display_id).unwrap_or(target);
         let mut fg_map = HashMap::new();
         if !win_state.foreground_pkg.is_empty() {
-            fg_map.insert(target.display_id, win_state.foreground_pkg.clone());
+            fg_map.insert(updated_target.display_id, win_state.foreground_pkg.clone());
         }
-        Ok(VdFrameOutcome::Frame {
-            display_id: target.display_id,
-            name: target.name,
-            foreground_pkg: win_state.foreground_pkg,
-            jpeg_bytes,
-            width,
-            height,
-            displays: self.virtual_displays_snapshot(&fg_map),
-        })
+        let displays = self.virtual_displays_snapshot(&fg_map);
+
+        match self
+            .android
+            .vd_grab_preview(
+                updated_target.display_id,
+                quality,
+                max_width,
+                if_none_match_hash,
+            )
+            .await?
+        {
+            ShellVdGrabPreview::Unchanged { frame_hash } => Ok(VdFrameOutcome::Unchanged {
+                display_id: updated_target.display_id,
+                name: updated_target.name,
+                foreground_pkg: win_state.foreground_pkg,
+                app_label: updated_target.app_label,
+                frame_hash,
+                human_locked: updated_target.human_locked,
+                human_yield_remaining_ms,
+                displays,
+            }),
+            ShellVdGrabPreview::Jpeg {
+                jpeg_base64,
+                frame_hash,
+                ..
+            } => Ok(VdFrameOutcome::Frame {
+                display_id: updated_target.display_id,
+                name: updated_target.name,
+                foreground_pkg: win_state.foreground_pkg,
+                app_label: updated_target.app_label,
+                frame_hash,
+                jpeg_base64,
+                human_locked: updated_target.human_locked,
+                human_yield_remaining_ms,
+                displays,
+            }),
+            ShellVdGrabPreview::Png {
+                png_bytes,
+                frame_hash,
+            } => {
+                let (jpeg_bytes, _w, _h) = tokio::task::spawn_blocking(move || {
+                    image_som::encode_preview_jpeg(&png_bytes, max_width, quality)
+                })
+                .await
+                .context("preview jpeg worker join error")??;
+                let jpeg_base64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
+                Ok(VdFrameOutcome::Frame {
+                    display_id: updated_target.display_id,
+                    name: updated_target.name,
+                    foreground_pkg: win_state.foreground_pkg,
+                    app_label: updated_target.app_label,
+                    frame_hash,
+                    jpeg_base64,
+                    human_locked: updated_target.human_locked,
+                    human_yield_remaining_ms,
+                    displays,
+                })
+            }
+        }
     }
 
     pub fn list_rules(&self) -> Vec<CaptureRule> {
@@ -854,6 +1335,7 @@ impl DaemonState {
         });
         let ks = self.kill_switch();
         let bridge = self.bridge_info();
+        let vdhost = self.vdhost_info();
         let rule_count = self.rules.read().unwrap_or_else(|e| e.into_inner()).len();
         #[cfg(unix)]
         let uid = unsafe { libc::getuid() };
@@ -874,6 +1356,7 @@ impl DaemonState {
             started_at_ms: self.started_at_ms,
             updated_at_ms: now_epoch_ms(),
             bridge_connected: bridge.connected,
+            vdhost_connected: vdhost.connected,
             bridge_flavor: bridge.flavor,
             bridge_uid: bridge.bridge_uid,
             capture_paused: ks.capture_paused,
@@ -987,6 +1470,12 @@ mod tests {
                     height: 2340,
                     dpi: 440,
                     allow_lockscreen_vd: false,
+                    foreground_pkg: None,
+                    app_label: None,
+                    icon_sha256: None,
+                    icon_png_b64: None,
+                    human_yield_until_ms: 0,
+                    human_locked: false,
                     last_used_ms: now_epoch_ms() - (idx as i64) * 1000,
                     worker_gen: wgen,
                     created_seq: 0,
@@ -994,6 +1483,60 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(state.active_vd_ids(), vec![3, 4, 5]);
+
+        // Per-VD 5s human-priority yield & lock isolation
+        state.snapshots.insert(crate::screen_tree::make_snapshot(
+            "snap_vd3".into(),
+            1000,
+            3,
+            "com.tencent.mobileqq".into(),
+            1080,
+            2340,
+            vec![],
+        ));
+        state.snapshots.insert(crate::screen_tree::make_snapshot(
+            "snap_vd4".into(),
+            1000,
+            4,
+            "tv.danmaku.bili".into(),
+            1080,
+            2340,
+            vec![],
+        ));
+        // First human input transitions into 5s yield and clears ONLY VD 3 snapshots
+        assert!(state.record_human_input(3).unwrap());
+        // Second input (e.g. ACTION_MOVE) refreshes timer without re-triggering transition
+        assert!(!state.record_human_input(3).unwrap());
+        assert!(state.snapshots.latest_for_display(3).is_none());
+        assert!(state.snapshots.latest_for_display(4).is_some());
+        let yield_err = state.check_vd_human_control(3).unwrap_err().to_string();
+        assert!(
+            yield_err.contains("HUMAN_ACTIVE_YIELD")
+                && yield_err.contains("retry_after_ms=")
+                && yield_err.contains("get_screen_tree"),
+            "got: {yield_err}"
+        );
+        assert!(state.check_vd_human_control(4).is_ok());
+        // Releasing human yield immediately restores AI control on VD 3
+        assert!(state.release_human_yield(3).unwrap());
+        assert!(state.check_vd_human_control(3).is_ok());
+
+        // Per-VD human lock blocks ONLY VD 4, leaving VD 3 & VD 5 unaffected
+        assert!(state.set_vd_human_lock(4, true).unwrap());
+        assert!(state.snapshots.latest_for_display(4).is_none());
+        let lock_err = state.check_vd_human_control(4).unwrap_err().to_string();
+        assert!(lock_err.contains("VD_HUMAN_LOCKED"), "got: {lock_err}");
+        // Attempting to resize-recreate locked VD "bili" MUST be rejected with VD_HUMAN_LOCKED!
+        let resize_err = state
+            .create_or_get_vd(Some("bili"), 720, 1560, 320)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(resize_err.contains("VD_HUMAN_LOCKED"), "got: {resize_err}");
+        assert!(state.check_vd_human_control(3).is_ok());
+        assert!(state.check_vd_human_control(5).is_ok());
+        assert!(state.set_vd_human_lock(4, false).unwrap());
+        assert!(state.check_vd_human_control(4).is_ok());
 
         // 4th distinct VD MUST fail with MAX_VIRTUAL_DISPLAYS_REACHED
         let err = state

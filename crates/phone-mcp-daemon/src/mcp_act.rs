@@ -465,7 +465,10 @@ impl ActMcpServer {
                     .await
                     .map_err(|e| {
                         let msg = e.to_string();
-                        if msg.contains("MAX_VIRTUAL_DISPLAYS_REACHED") {
+                        if msg.contains("MAX_VIRTUAL_DISPLAYS_REACHED")
+                            || msg.contains("VD_HUMAN_LOCKED")
+                            || msg.contains("HUMAN_ACTIVE_YIELD")
+                        {
                             McpError::invalid_request(msg, None)
                         } else {
                             McpError::internal_error(msg, None)
@@ -481,6 +484,23 @@ impl ActMcpServer {
                 (first, list, false)
             }
             VirtualDisplayOp::Destroy => {
+                let check_id = match p.display_id {
+                    Some(id) if id > 0 => Some(id),
+                    None => {
+                        let active = self.state.active_vds();
+                        if active.len() == 1 {
+                            Some(active[0].display_id)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(did) = check_id {
+                    self.state
+                        .check_vd_human_control(did)
+                        .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+                }
                 let (destroyed, remaining) = self
                     .state
                     .destroy_vd_by_id(p.display_id)
@@ -493,6 +513,11 @@ impl ActMcpServer {
                 (first, remaining, destroyed)
             }
             VirtualDisplayOp::DestroyAll => {
+                for vd in self.state.active_vds() {
+                    self.state
+                        .check_vd_human_control(vd.display_id)
+                        .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+                }
                 let count = self
                     .state
                     .destroy_all_vds()
@@ -884,6 +909,9 @@ impl ActMcpServer {
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
         if display_id > 0 {
+            self.state
+                .refresh_vd_app_metadata(display_id, &p.package)
+                .await;
             self.state.notify_vd_state_changed().await;
         }
 

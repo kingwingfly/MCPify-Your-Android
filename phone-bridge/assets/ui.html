@@ -266,6 +266,40 @@
     flex-wrap: wrap;
   }
 
+  /* Compact Environment Self-Check Card */
+  .selfcheck-pill {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+    border-radius: 14px;
+    background: rgba(52, 211, 153, 0.10);
+    border: 1px solid rgba(52, 211, 153, 0.30);
+    color: #a7f3d0;
+    font-size: 12.5px;
+    font-weight: 600;
+    margin-bottom: 13px;
+    cursor: pointer;
+  }
+  .selfcheck-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 0;
+  }
+  .selfcheck-row + .selfcheck-row {
+    border-top: 1px solid var(--border);
+  }
+  .selfcheck-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .selfcheck-name { font-size: 13px; font-weight: 600; color: var(--text); }
+  .selfcheck-sub { font-size: 11px; color: var(--muted); }
+
   /* Tactile Pill Switch Rows */
   .switch-row {
     display: flex;
@@ -607,6 +641,19 @@
   <main>
     <!-- TAB 1: 总览 -->
     <section id="tab-overview" class="tab-panel active">
+      <!-- 环境自检（全部通过自动折叠为单行绿胶囊） -->
+      <div class="selfcheck-pill hidden" id="selfCheckCollapsed" onclick="toggleSelfCheckExpand()">
+        <span><span class="pulse-dot ok" style="display:inline-block;margin-right:7px;vertical-align:middle;"></span>环境自检全部通过</span>
+        <span style="font-size:11px;color:#6ee7b7;">展开详情 ▾</span>
+      </div>
+      <div class="card hidden" id="selfCheckCard">
+        <div class="card-title">
+          <span>环境自检</span>
+          <span class="mode-chip" id="selfCheckBadge" onclick="toggleSelfCheckExpand()" style="cursor:pointer;">检查中</span>
+        </div>
+        <div id="selfCheckList"></div>
+      </div>
+
       <div class="card">
         <div class="card-title">
           <span>运行总览</span>
@@ -641,12 +688,8 @@
           <span class="alert-banner-text">尚未授予通知使用权，静默捕获暂不可用</span>
           <button class="btn btn-primary btn-sm" onclick="openListenerSettings()">前往授权</button>
         </div>
-        <div class="alert-banner hidden" id="bubbleGrantBanner">
-          <span class="alert-banner-text">系统气泡尚未对棱镜开启，开启后可自动弹出副屏控制台</span>
-          <button class="btn btn-primary btn-sm" onclick="openBubbleSettings()">开启气泡</button>
-        </div>
         <div class="subtle-link-row" id="notifSettingsRow">
-          <button class="btn btn-ghost btn-sm" onclick="openBubbleSettings()">气泡权限设置</button>
+          <button class="btn btn-ghost btn-sm" onclick="openBatterySettings()">电池优化白名单</button>
           <button class="btn btn-ghost btn-sm" onclick="openListenerSettings()">通知使用权设置</button>
         </div>
       </div>
@@ -677,21 +720,33 @@
         <div class="switch-row">
           <div>
             <div class="switch-title">副屏操作弹出气泡</div>
-            <div class="switch-desc">默认开启；后台副屏活跃时自动弹出侧边气泡，可一键切换画中画</div>
+            <div class="switch-desc">默认开启；由伴生宿主在后台副屏活跃时按应用独立弹出侧边气泡</div>
           </div>
           <button id="swVdBubble" class="pill-switch on" onclick="toggleKill('vd_bubble')" aria-label="副屏操作弹出气泡"></button>
         </div>
       </div>
 
-      <div class="card hidden" id="pairingCard">
-        <div class="card-title"><span>本地回环配对密钥</span><span class="mode-chip">127.0.0.1:18765</span></div>
-        <p class="note-hint">请通过终端标准输入导入配对密钥（切勿写入命令行参数）。</p>
-        <div class="secret-box mono" id="secretBox">••••••••••••••••••••••••••••••••</div>
+      <!-- NOROOT_ONLY_START -->
+      <div class="card hidden" id="shizukuCard">
+        <div class="card-title"><span>Shizuku 非 Root 启动器</span><span class="mode-chip" id="shizukuBadge">检测中</span></div>
+        <p class="note-hint" id="shizukuDesc">无需连接电脑，通过 Shizuku v13 以 Shell 权限拉起本地守护进程。</p>
         <div class="btn-row">
-          <button class="btn btn-primary btn-sm" style="flex:1;" onclick="toggleSecret()">显示 / 隐藏</button>
-          <button class="btn btn-danger btn-sm" style="flex:1;" onclick="regenSecret()">重新生成密钥</button>
+          <button class="btn btn-ghost btn-sm" style="flex:1;" id="btnShizukuPerm" onclick="requestShizukuPerm()">申请 Shizuku 授权</button>
+          <button class="btn btn-primary btn-sm" style="flex:1;" id="btnShizukuStart" onclick="startViaShizuku()">启动守护进程</button>
         </div>
       </div>
+
+      <div class="card hidden" id="pairingCard">
+        <div class="card-title"><span>本地回环配对密钥</span><span class="mode-chip">127.0.0.1:18765</span></div>
+        <p class="note-hint">点击复制后在终端执行 <span class="mono">phone-mcpd import-noroot-key --peer bridge --from-clipboard</span> 即可免手抄配对。</p>
+        <div class="secret-box mono" id="secretBox">••••••••••••••••••••••••••••••••</div>
+        <div class="btn-row">
+          <button class="btn btn-primary btn-sm" style="flex:1;" onclick="copySecret()">复制密钥</button>
+          <button class="btn btn-ghost btn-sm" style="flex:1;" onclick="toggleSecret()">显示 / 隐藏</button>
+          <button class="btn btn-danger btn-sm" style="flex:1;" onclick="regenSecret()">重生成</button>
+        </div>
+      </div>
+      <!-- NOROOT_ONLY_END -->
     </section>
 
     <!-- TAB 2: 随手记 -->
@@ -825,6 +880,8 @@
   let formPseudo = true;
   let formEnabled = true;
   let secretVisible = false;
+  let selfCheckExpanded = false;
+  let lastSelfCheckAllOk = false;
 
   function showToast(msg) {
     const el = document.getElementById('toast');
@@ -883,21 +940,21 @@
       return;
     }
     box.innerHTML = activeList.map(vd => {
-      const nameStr = vd.name ? (' · ' + vd.name) : '';
+      const titleStr = vd.app_label || (vd.foreground_pkg ? (APP_LABELS[vd.foreground_pkg] || vd.foreground_pkg) : (vd.name || '副屏'));
       const metaParts = [];
       if (vd.width && vd.height) metaParts.push(vd.width + '×' + vd.height);
-      if (vd.foreground_pkg) metaParts.push(APP_LABELS[vd.foreground_pkg] || vd.foreground_pkg);
+      if (vd.human_locked) metaParts.push('已锁定接管');
+      else if (vd.human_yield_remaining_ms > 0) metaParts.push('人工操作礼让中');
       return `
         <div class="vd-banner">
           <div class="vd-banner-info">
             <span class="vd-banner-left">
               <span class="pulse-dot ok"></span>
-              <span>后台副屏 #${escapeHtml(String(vd.display_id))}${escapeHtml(nameStr)}</span>
+              <span>#${escapeHtml(String(vd.display_id))} · ${escapeHtml(titleStr)}</span>
             </span>
             <span class="vd-banner-meta mono">${escapeHtml(metaParts.join(' · ') || '运行中')}</span>
           </div>
           <div class="vd-banner-actions">
-            <button class="btn btn-primary btn-sm" data-vd-id="${escapeHtml(String(vd.display_id))}" onclick="openVdConsole(Number(this.dataset.vdId))">控制台</button>
             <button class="btn btn-danger btn-sm" data-vd-id="${escapeHtml(String(vd.display_id))}" onclick="destroyVd(Number(this.dataset.vdId))">销毁</button>
           </div>
         </div>
@@ -905,6 +962,106 @@
     }).join('');
     box.classList.remove('hidden');
   }
+
+  function toggleSelfCheckExpand() {
+    selfCheckExpanded = !selfCheckExpanded;
+    const collapsed = document.getElementById('selfCheckCollapsed');
+    const card = document.getElementById('selfCheckCard');
+    if (lastSelfCheckAllOk) {
+      collapsed.classList.toggle('hidden', selfCheckExpanded);
+      card.classList.toggle('hidden', !selfCheckExpanded);
+    }
+  }
+
+  function renderSelfCheck(meta, vdhostConnected) {
+    const vdOk = !!vdhostConnected || !!meta.vdhost_installed;
+    const items = [
+      {
+        name: '通知使用权',
+        ok: !!meta.listener_connected,
+        warn: !!meta.listener_granted && !meta.listener_connected,
+        sub: meta.listener_connected ? '已绑定系统通知监听' : (meta.listener_granted ? '已授权，等待系统恢复' : '未开启，静默捕获暂不可用'),
+        btn: meta.listener_connected ? '' : '<button class="btn btn-primary btn-sm" onclick="openListenerSettings()">去开启</button>'
+      },
+      {
+        name: '电池优化白名单',
+        ok: !!meta.battery_opt_ignored,
+        warn: false,
+        sub: meta.battery_opt_ignored ? '已忽略电池优化' : '建议设为不受限制防止后台断开',
+        btn: meta.battery_opt_ignored ? '' : '<button class="btn btn-ghost btn-sm" onclick="openBatterySettings()">去设置</button>'
+      },
+      {
+        name: '守护进程加密通道',
+        ok: !!meta.ipc_connected,
+        warn: false,
+        sub: meta.ipc_connected ? '本地加密守护服务在线' : '未连接，等待守护进程启动',
+        btn: meta.ipc_connected ? '' : '<button class="btn btn-ghost btn-sm" onclick="refreshAll()">重检</button>'
+      },
+      {
+        name: '伴生副屏宿主 (vdhost)',
+        ok: vdOk,
+        warn: false,
+        sub: vdhostConnected ? 'io.local.vdhost 已连接就绪' : (meta.vdhost_installed ? '已安装，创建副屏时自动唤醒' : '未检测到活跃连接（可无头兜底）'),
+        btn: ''
+      }
+    ];
+    const okCount = items.filter(i => i.ok).length;
+    lastSelfCheckAllOk = (okCount === items.length);
+    document.getElementById('selfCheckBadge').textContent = lastSelfCheckAllOk ? '全部通过 ▴' : (okCount + '/' + items.length + ' 项通过');
+    document.getElementById('selfCheckList').innerHTML = items.map(it => {
+      const dotCls = it.ok ? 'ok' : (it.warn ? 'warn' : 'danger');
+      return `
+        <div class="selfcheck-row">
+          <div class="selfcheck-left">
+            <span class="pulse-dot ${dotCls}"></span>
+            <div>
+              <div class="selfcheck-name">${escapeHtml(it.name)}</div>
+              <div class="selfcheck-sub">${escapeHtml(it.sub)}</div>
+            </div>
+          </div>
+          ${it.btn}
+        </div>
+      `;
+    }).join('');
+    const collapsed = document.getElementById('selfCheckCollapsed');
+    const card = document.getElementById('selfCheckCard');
+    if (lastSelfCheckAllOk && !selfCheckExpanded) {
+      collapsed.classList.remove('hidden');
+      card.classList.add('hidden');
+    } else {
+      collapsed.classList.add('hidden');
+      card.classList.remove('hidden');
+    }
+  }
+
+  /* NOROOT_ONLY_START */
+  function renderExternalStarterCard(localUds) {
+    const card = document.getElementById('shizukuCard');
+    if (!card || localUds || !window.LocalBridge || !window.LocalBridge.getExternalStarterStatus) {
+      if (card) card.classList.add('hidden');
+      return;
+    }
+    let st = { supported: false };
+    try { st = JSON.parse(window.LocalBridge.getExternalStarterStatus()); } catch (e) {}
+    if (!st.supported) {
+      card.classList.add('hidden');
+      return;
+    }
+    card.classList.remove('hidden');
+    const badge = document.getElementById('shizukuBadge');
+    const desc = document.getElementById('shizukuDesc');
+    if (!st.binder_alive) {
+      badge.textContent = '未运行';
+      desc.textContent = '未检测到 Shizuku 服务，请先在 Shizuku App 中通过无线调试启动。';
+    } else if (!st.permission_granted) {
+      badge.textContent = '待授权 · v' + (st.server_version || '?');
+      desc.textContent = '已发现 Shizuku (UID ' + st.server_uid + ')，请先授予棱镜调用权限。';
+    } else {
+      badge.textContent = '已授权 · UID ' + st.server_uid;
+      desc.textContent = 'Shizuku v' + st.server_version + ' 就绪，可一键拉起非 Root 守护进程。';
+    }
+  }
+  /* NOROOT_ONLY_END */
 
   function renderFormSwitches() {
     document.getElementById('swPseudo').classList.toggle('on', !!formPseudo);
@@ -1028,7 +1185,8 @@
     const meta = JSON.parse(window.LocalBridge.getAppMeta());
     const localUds = !!meta.local_uds;
     document.getElementById('modeBadge').textContent = localUds ? '本地 · 零联网' : '回环 · 127.0.0.1';
-    document.getElementById('pairingCard').classList.toggle('hidden', localUds);
+    const pairCard = document.getElementById('pairingCard');
+    if (pairCard) pairCard.classList.toggle('hidden', localUds);
     document.getElementById('verSub').textContent = 'v' + (meta.app_ver || '0.1.0');
     document.getElementById('queueSub').textContent = '离线暂存: ' + (meta.queued_shares || 0);
 
@@ -1073,6 +1231,7 @@
       banner.classList.remove('hidden');
     }
 
+    let vdhostConnected = false;
     if (meta.ipc_connected) {
       const st = await callRpc('get_status', {});
       if (st.ok && st.data) {
@@ -1088,6 +1247,9 @@
           currentKill.vd_bubble_enabled = !!st.data.vd_bubble_enabled;
         } else if (ks.vd_bubble_enabled != null) {
           currentKill.vd_bubble_enabled = !!ks.vd_bubble_enabled;
+        }
+        if (st.data.vdhost_connected != null) {
+          vdhostConnected = !!st.data.vdhost_connected;
         }
         document.getElementById('eventCount').textContent = st.data.event_count != null ? String(st.data.event_count) : '0';
         if (st.data.rule_count != null) {
@@ -1107,10 +1269,8 @@
       renderVdList([]);
       renderRules([]);
     }
-    const bubBanner = document.getElementById('bubbleGrantBanner');
-    if (bubBanner) {
-      bubBanner.classList.toggle('hidden', !currentKill.vd_bubble_enabled || !!meta.bubbles_allowed);
-    }
+    renderSelfCheck(meta, vdhostConnected);
+    if (typeof renderExternalStarterCard === 'function') renderExternalStarterCard(localUds);
     renderKillSwitches();
   }
 
@@ -1150,17 +1310,41 @@
     }
   }
 
-  function openVdConsole(displayId) {
-    if (window.LocalBridge && window.LocalBridge.openVdConsole) {
-      window.LocalBridge.openVdConsole(displayId);
+  function openBatterySettings() {
+    if (window.LocalBridge && window.LocalBridge.openBatterySettings) {
+      window.LocalBridge.openBatterySettings();
     }
   }
 
-  function openBubbleSettings() {
-    if (window.LocalBridge && window.LocalBridge.openBubbleSettings) {
-      window.LocalBridge.openBubbleSettings();
-    }
+  /* NOROOT_ONLY_START */
+  function copySecret() {
+    if (!window.LocalBridge || !window.LocalBridge.copyPairingSecretToClipboard) return;
+    const ok = window.LocalBridge.copyPairingSecretToClipboard();
+    showToast(ok ? '已复制配对密钥（已标记敏感保护）' : '复制失败');
   }
+
+  function requestShizukuPerm() {
+    if (!window.LocalBridge || !window.LocalBridge.requestExternalStarterPermission) return;
+    const ok = window.LocalBridge.requestExternalStarterPermission();
+    showToast(ok ? '已发起 Shizuku 授权请求' : 'Shizuku 服务未连接');
+    setTimeout(refreshAll, 1200);
+  }
+
+  function startViaShizuku() {
+    if (!window.LocalBridge || !window.LocalBridge.startDaemonExternallyAsync) return;
+    showToast('正在通过 Shizuku 启动守护进程...');
+    const id = 'sz' + (rpcCounter++);
+    pendingRpcs[id] = (res) => {
+      if (res && res.ok) {
+        showToast('守护进程启动命令已发送 (' + (res.method || 'ok') + ')');
+        setTimeout(refreshAll, 1200);
+      } else {
+        showToast('启动失败: ' + ((res && res.error) || 'unknown'));
+      }
+    };
+    window.LocalBridge.startDaemonExternallyAsync(id);
+  }
+  /* NOROOT_ONLY_END */
 
   async function submitNote() {
     const titleEl = document.getElementById('noteTitle');
@@ -1233,6 +1417,7 @@
     if (window.LocalBridge) window.LocalBridge.openListenerSettings();
   }
 
+  /* NOROOT_ONLY_START */
   function toggleSecret() {
     if (!window.LocalBridge) return;
     secretVisible = !secretVisible;
@@ -1248,6 +1433,7 @@
     document.getElementById('secretBox').textContent = hex || '(error)';
     showToast('已生成新配对密钥，请重新导入');
   }
+  /* NOROOT_ONLY_END */
 
   window.__bridgeRefresh = refreshAll;
   renderFormSwitches();

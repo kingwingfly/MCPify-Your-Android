@@ -75,6 +75,60 @@ impl ClientRole {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerRole {
+    Bridge,
+    #[serde(rename = "vdhost", alias = "vd_host")]
+    VdHost,
+}
+
+impl fmt::Display for PeerRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bridge => f.write_str("bridge"),
+            Self::VdHost => f.write_str("vdhost"),
+        }
+    }
+}
+
+impl FromStr for PeerRole {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bridge" | "prism" => Ok(Self::Bridge),
+            "vdhost" | "vd_host" | "vd-host" => Ok(Self::VdHost),
+            other => anyhow::bail!("invalid peer role '{other}' (expected 'bridge' or 'vdhost')"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum VdTouchAction {
+    Down,
+    Move,
+    Up,
+    Cancel,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum VdInputEvent {
+    Touch {
+        action: VdTouchAction,
+        x: f32,
+        y: f32,
+    },
+    Key {
+        keycode: i32,
+    },
+    TextPaste {
+        text: String,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleAction {
@@ -134,9 +188,17 @@ pub struct VirtualDisplayInfo {
     pub dpi: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreground_pkg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_sha256: Option<String>,
     pub idle_timeout_secs: u64,
     #[serde(default)]
     pub allow_lockscreen_vd: bool,
+    #[serde(default)]
+    pub human_locked: bool,
+    #[serde(default)]
+    pub human_yield_remaining_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -147,6 +209,8 @@ pub struct HealthStatus {
     pub started_at_ms: i64,
     pub updated_at_ms: i64,
     pub bridge_connected: bool,
+    #[serde(default)]
+    pub vdhost_connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge_flavor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -453,16 +517,42 @@ mod tests {
         .unwrap();
         assert!(!health.allow_lockscreen_vd);
         assert!(health.vd_bubble_enabled);
+        assert!(!health.vdhost_connected);
         assert!(health.virtual_display.is_none());
         assert!(health.virtual_displays.is_empty());
 
-        // Legacy VirtualDisplayInfo without `name` defaults to empty string
+        // Legacy VirtualDisplayInfo without Phase 3B/3C fields defaults cleanly
         let legacy_vd: VirtualDisplayInfo = serde_json::from_str(
             r#"{"active":true,"display_id":4,"idle_timeout_secs":600}"#,
         )
         .unwrap();
         assert_eq!(legacy_vd.name, "");
         assert!(!legacy_vd.allow_lockscreen_vd);
+        assert!(!legacy_vd.human_locked);
+        assert_eq!(legacy_vd.human_yield_remaining_ms, 0);
+        assert!(legacy_vd.app_label.is_none());
+        assert!(legacy_vd.icon_sha256.is_none());
+
+        // PeerRole & VdInputEvent roundtrip
+        assert_eq!("bridge".parse::<PeerRole>().unwrap(), PeerRole::Bridge);
+        assert_eq!("vdhost".parse::<PeerRole>().unwrap(), PeerRole::VdHost);
+        assert_eq!("vd_host".parse::<PeerRole>().unwrap(), PeerRole::VdHost);
+        assert_eq!(serde_json::to_string(&PeerRole::VdHost).unwrap(), "\"vdhost\"");
+
+        let touch_ev = VdInputEvent::Touch {
+            action: VdTouchAction::Down,
+            x: 320.5,
+            y: 640.0,
+        };
+        let touch_json = serde_json::to_value(&touch_ev).unwrap();
+        assert_eq!(touch_json["kind"], "touch");
+        assert_eq!(touch_json["action"], "down");
+        assert_eq!(serde_json::from_value::<VdInputEvent>(touch_json).unwrap(), touch_ev);
+
+        let key_ev = VdInputEvent::Key { keycode: 4 };
+        assert_eq!(serde_json::to_value(&key_ev).unwrap()["kind"], "key");
+        let paste_ev = VdInputEvent::TextPaste { text: "你好".into() };
+        assert_eq!(serde_json::to_value(&paste_ev).unwrap()["kind"], "text_paste");
 
         // VirtualDisplayOp (including List & DestroyAll) & McpManageVirtualDisplayResponse round-trip
         assert_eq!(serde_json::from_str::<VirtualDisplayOp>("\"create\"").unwrap(), VirtualDisplayOp::Create);
@@ -478,8 +568,12 @@ mod tests {
             height: Some(2340),
             dpi: Some(440),
             foreground_pkg: Some("com.android.settings".into()),
+            app_label: Some("设置".into()),
+            icon_sha256: Some("aabbcc".into()),
             idle_timeout_secs: 600,
             allow_lockscreen_vd: false,
+            human_locked: false,
+            human_yield_remaining_ms: 0,
         };
         let vd2 = VirtualDisplayInfo {
             active: true,
@@ -489,8 +583,12 @@ mod tests {
             height: Some(2340),
             dpi: Some(440),
             foreground_pkg: None,
+            app_label: None,
+            icon_sha256: None,
             idle_timeout_secs: 600,
             allow_lockscreen_vd: false,
+            human_locked: true,
+            human_yield_remaining_ms: 4200,
         };
         let resp = McpManageVirtualDisplayResponse {
             virtual_display: vd1.clone(),

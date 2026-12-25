@@ -19,6 +19,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use axum::Router;
 use axum::body::Body;
+use base64::Engine as _;
 use clap::{Parser, Subcommand};
 use http::{Request, StatusCode};
 use hyper::body::Incoming;
@@ -32,7 +33,7 @@ use phone_mcp_core::pqc::{
     build_server_tls_config, extract_server_session_auth, generate_server_key_and_csr, hex_decode,
     hex_encode, random_bytes, wrap_master_key_mlkem1024, write_secret_file,
 };
-use phone_mcp_core::types::{RuntimeMode, TlsSessionAuth};
+use phone_mcp_core::types::{PeerRole, RuntimeMode, TlsSessionAuth};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
@@ -43,9 +44,10 @@ use tower::Service;
 use zeroize::Zeroizing;
 
 use crate::act_auth::ActAuthGuard;
+use crate::android::AndroidBridge;
 use crate::mcp_act::ActMcpServer;
 use crate::mcp_readonly::ReadonlyMcpServer;
-use crate::state::{DaemonState, VdFrameOutcome, now_epoch_ms};
+use crate::state::{DaemonState, now_epoch_ms};
 
 #[derive(Debug, Parser)]
 #[command(name = "phone-mcpd", about = "Standalone PQC-secured Android Phone MCP Daemon")]
@@ -73,8 +75,15 @@ enum Commands {
         #[arg(long = "san")]
         sans: Vec<String>,
     },
-    /// Import 64-hex (32-byte) noroot IPC secret from stdin into <data_dir>/noroot_ipc.secret (0600).
-    ImportNorootKey,
+    /// Import 32-byte (64-hex or base64) noroot IPC secret from stdin or device clipboard into <data_dir>/noroot[_vdhost]_ipc.secret (0600).
+    ImportNorootKey {
+        /// Target IPC peer: "bridge" (default) or "vdhost".
+        #[arg(long, default_value = "bridge")]
+        peer: PeerRole,
+        /// Read the 32-byte pairing secret from Android clipboard via ShellHelper and immediately clear clipboard after saving.
+        #[arg(long, default_value_t = false)]
+        from_clipboard: bool,
+    },
     /// Wrap master.key using recipient ML-KEM-1024 public key and print backup capsule JSON to stdout.
     ExportMasterKeyBackup {
         /// Path to file containing recipient ML-KEM-1024 public key (base64).
@@ -92,7 +101,10 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::InitCsr { cn, sans } => cmd_init_csr(&paths, &cn, sans),
-        Commands::ImportNorootKey => cmd_import_noroot_key(&paths),
+        Commands::ImportNorootKey {
+            peer,
+            from_clipboard,
+        } => cmd_import_noroot_key(cli.mode, &paths, peer, from_clipboard).await,
         Commands::ExportMasterKeyBackup { recipient_pub } => {
             cmd_export_master_key_backup(&paths, &recipient_pub)
         }
@@ -140,27 +152,109 @@ fn cmd_init_csr(paths: &ModePaths, cn: &str, extra_sans: Vec<String>) -> Result<
     Ok(())
 }
 
-fn cmd_import_noroot_key(paths: &ModePaths) -> Result<()> {
-    sys_unix::disable_core_dumps()?;
-    paths.ensure_dirs()?;
-
-    let mut input = Zeroizing::new(String::new());
-    std::io::stdin()
-        .read_to_string(&mut input)
-        .context("read noroot IPC key from stdin")?;
-    let trimmed = input.trim();
-    let decoded = Zeroizing::new(hex_decode(trimmed).context("noroot key must be valid hex")?);
+fn decode_noroot_secret_bytes(raw: &str) -> Result<Zeroizing<[u8; 32]>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("noroot IPC key input is empty");
+    }
+    let decoded = if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Zeroizing::new(hex_decode(trimmed).context("noroot key must be valid hex")?)
+    } else {
+        let b64_bytes = base64::engine::general_purpose::STANDARD
+            .decode(trimmed)
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(trimmed))
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
+            .context("noroot key must be 64-char hex or base64-encoded 32 bytes")?;
+        Zeroizing::new(b64_bytes)
+    };
     if decoded.len() != 32 {
         bail!(
-            "noroot IPC key must decode to exactly 32 bytes (64 hex chars), got {} bytes",
+            "noroot IPC key must decode to exactly 32 bytes (64 hex chars or 32-byte base64), got {} bytes",
             decoded.len()
         );
     }
-    let normalized = Zeroizing::new(hex_encode(&decoded));
-    write_secret_file(&paths.noroot_secret_path, normalized.as_bytes())?;
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&decoded);
+    Ok(out)
+}
+
+async fn cmd_import_noroot_key(
+    mode: RuntimeMode,
+    paths: &ModePaths,
+    peer: PeerRole,
+    from_clipboard: bool,
+) -> Result<()> {
+    sys_unix::disable_core_dumps()?;
+    paths.ensure_dirs()?;
+
+    let raw_input = if from_clipboard {
+        let cfg = DaemonConfig::load_or_default(&paths.config_path).unwrap_or_default();
+        let android = AndroidBridge::with_paths(
+            mode == RuntimeMode::Root,
+            cfg.vdhost_package,
+            paths.shell_helper_dex_path.clone(),
+        );
+        let snap_res = android.read_clipboard_raw(true).await;
+        let snap = match snap_res {
+            Ok(s) => s,
+            Err(e) => {
+                android.shutdown().await;
+                return Err(e.context("read noroot IPC key from Android clipboard"));
+            }
+        };
+        if !snap.ok {
+            android.shutdown().await;
+            bail!(
+                "ShellHelper clipboard read failed: {}",
+                snap.error.unwrap_or_else(|| "unknown".into())
+            );
+        }
+        if snap.locked {
+            android.shutdown().await;
+            bail!("device is locked; unlock the phone before running import-noroot-key --from-clipboard");
+        }
+        let text = match snap.text {
+            Some(t) if !t.trim().is_empty() => Zeroizing::new(t),
+            _ => {
+                android.shutdown().await;
+                bail!("Android clipboard is empty or unreadable (ensure the pairing key is copied)");
+            }
+        };
+        let secret = match decode_noroot_secret_bytes(&text) {
+            Ok(s) => s,
+            Err(e) => {
+                android.shutdown().await;
+                return Err(e);
+            }
+        };
+        let target_path = paths.noroot_secret_for(peer);
+        let normalized = Zeroizing::new(hex_encode(secret.as_ref()));
+        write_secret_file(target_path, normalized.as_bytes())?;
+        if let Err(e) = android.clear_clipboard().await {
+            eprintln!("warning: imported secret to {}, but failed to clear clipboard: {e}", target_path.display());
+        }
+        android.shutdown().await;
+        println!(
+            "Imported 32-byte noroot IPC secret for peer '{peer}' to {} (0600) and cleared clipboard",
+            target_path.display()
+        );
+        return Ok(());
+    } else {
+        let mut input = Zeroizing::new(String::new());
+        std::io::stdin()
+            .read_to_string(&mut input)
+            .context("read noroot IPC key from stdin")?;
+        input
+    };
+
+    let secret = decode_noroot_secret_bytes(&raw_input)?;
+    let target_path = paths.noroot_secret_for(peer);
+    let normalized = Zeroizing::new(hex_encode(secret.as_ref()));
+    write_secret_file(target_path, normalized.as_bytes())?;
     println!(
-        "Imported 32-byte noroot IPC secret to {} (0600)",
-        paths.noroot_secret_path.display()
+        "Imported 32-byte noroot IPC secret for peer '{peer}' to {} (0600)",
+        target_path.display()
     );
     Ok(())
 }
@@ -238,154 +332,6 @@ fn build_dual_mcp_router(
         .nest_service("/mcp/act", act_svc)
 }
 
-fn header_safe_value(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if (0x20..=0x7E).contains(&b) && b != b'%' {
-            out.push(b as char);
-        } else {
-            use std::fmt::Write as _;
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
-}
-
-fn parse_query_u32(query: &str, key: &str) -> Option<u32> {
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == key
-        {
-            return v.parse::<u32>().ok();
-        }
-    }
-    None
-}
-
-fn parse_vd_frame_route(
-    path: &str,
-    query: &str,
-) -> Option<Result<(Option<u32>, bool), StatusCode>> {
-    if path == "/internal/vd/active/frame" {
-        return Some(Ok((
-            parse_query_u32(query, "display_id").filter(|&id| id > 0),
-            true,
-        )));
-    }
-    if let Some(rest) = path.strip_prefix("/internal/vd/")
-        && let Some(id_str) = rest.strip_suffix("/frame")
-        && !id_str.contains('/')
-    {
-        return match id_str.parse::<u32>() {
-            Ok(id) if id > 0 => Some(Ok((Some(id), false))),
-            _ => Some(Err(StatusCode::BAD_REQUEST)),
-        };
-    }
-    None
-}
-
-async fn handle_internal_vd_frame(
-    req: Request<Incoming>,
-    state: DaemonState,
-    auth: TlsSessionAuth,
-    requested_id: Option<u32>,
-    fallback_to_first: bool,
-) -> axum::response::Response {
-    if !auth.role.allows_readonly() && !auth.role.allows_act() {
-        return axum::response::Response::builder()
-            .status(StatusCode::FORBIDDEN)
-            .body(Body::empty())
-            .unwrap();
-    }
-    if req.method() != http::Method::GET {
-        return axum::response::Response::builder()
-            .status(StatusCode::METHOD_NOT_ALLOWED)
-            .body(Body::empty())
-            .unwrap();
-    }
-    let query = req.uri().query().unwrap_or("");
-    let max_width = parse_query_u32(query, "max_width")
-        .unwrap_or(480)
-        .clamp(160, 720);
-    let quality = parse_query_u32(query, "quality")
-        .unwrap_or(65)
-        .clamp(30, 85) as u8;
-
-    match state
-        .capture_guarded_vd_frame(requested_id, fallback_to_first, max_width, quality)
-        .await
-    {
-        Ok(VdFrameOutcome::NoActiveVd) => axum::response::Response::builder()
-            .status(StatusCode::NO_CONTENT)
-            .header(http::header::CACHE_CONTROL, "no-store")
-            .body(Body::empty())
-            .unwrap(),
-        Ok(VdFrameOutcome::Blocked {
-            display_id,
-            name,
-            reason,
-            displays,
-        }) => {
-            let all_ids = displays
-                .iter()
-                .filter_map(|d| d.display_id.map(|id| id.to_string()))
-                .collect::<Vec<_>>()
-                .join(",");
-            let body = serde_json::json!({
-                "blocked": true,
-                "display_id": display_id,
-                "name": name,
-                "reason": reason,
-            })
-            .to_string();
-            axum::response::Response::builder()
-                .status(StatusCode::LOCKED)
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .header(http::header::CACHE_CONTROL, "no-store")
-                .header("X-VD-Id", display_id.to_string())
-                .header("X-VD-Name", header_safe_value(&name))
-                .header("X-VD-All-Ids", all_ids)
-                .body(Body::from(body))
-                .unwrap()
-        }
-        Ok(VdFrameOutcome::Frame {
-            display_id,
-            name,
-            foreground_pkg,
-            jpeg_bytes,
-            displays,
-            ..
-        }) => {
-            let all_ids = displays
-                .iter()
-                .filter_map(|d| d.display_id.map(|id| id.to_string()))
-                .collect::<Vec<_>>()
-                .join(",");
-            axum::response::Response::builder()
-                .status(StatusCode::OK)
-                .header(http::header::CONTENT_TYPE, "image/jpeg")
-                .header(http::header::CACHE_CONTROL, "no-store")
-                .header("X-VD-Id", display_id.to_string())
-                .header("X-VD-Name", header_safe_value(&name))
-                .header("X-VD-Package", header_safe_value(&foreground_pkg))
-                .header("X-VD-All-Ids", all_ids)
-                .body(Body::from(jpeg_bytes))
-                .unwrap()
-        }
-        Err(e) => {
-            let body = serde_json::json!({
-                "error": format!("vd frame capture failed: {e}"),
-            })
-            .to_string();
-            axum::response::Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body))
-                .unwrap()
-        }
-    }
-}
-
 async fn handle_internal_vd_pause(
     req: Request<Incoming>,
     state: DaemonState,
@@ -416,6 +362,41 @@ async fn handle_internal_vd_pause(
         "ok": true,
         "act_paused": true,
         "destroyed_count": destroyed_count,
+    })
+    .to_string();
+    axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .header(http::header::CACHE_CONTROL, "no-store")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+async fn handle_internal_vd_resume(
+    req: Request<Incoming>,
+    state: DaemonState,
+    auth: TlsSessionAuth,
+    act_guard: ActAuthGuard,
+) -> axum::response::Response {
+    if req.method() != http::Method::POST {
+        return axum::response::Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .body(Body::empty())
+            .unwrap();
+    }
+    if let Err(err_resp) = act_guard.authenticate_emergency_request(req, &auth).await {
+        return err_resp;
+    }
+
+    let mut ks = state.kill_switch();
+    ks.act_paused = false;
+    state.set_kill_switch(ks);
+    let _ = state.write_health_file().await;
+    state.notify_vd_state_changed().await;
+
+    let body = serde_json::json!({
+        "ok": true,
+        "act_paused": false,
     })
     .to_string();
     axum::response::Response::builder()
@@ -457,21 +438,11 @@ async fn dispatch_authed_http(
         return Ok(handle_internal_vd_pause(req, state, auth, act_guard).await);
     }
 
-    let query = req.uri().query().unwrap_or("");
-    if let Some(route_res) = parse_vd_frame_route(path, query) {
-        return match route_res {
-            Ok((requested_id, fallback_to_first)) => {
-                Ok(handle_internal_vd_frame(req, state, auth, requested_id, fallback_to_first)
-                    .await)
-            }
-            Err(status) => Ok(axum::response::Response::builder()
-                .status(status)
-                .body(Body::empty())
-                .unwrap()),
-        };
+    if path == "/internal/vd/resume" {
+        return Ok(handle_internal_vd_resume(req, state, auth, act_guard).await);
     }
 
-    // Strictly 404 all other paths (no unauthenticated or authenticated /healthz over TCP)
+    // Strictly 404 all other paths (no unauthenticated/authenticated /healthz and no legacy /internal/vd/.../frame over TCP)
     Ok(axum::response::Response::builder()
         .status(StatusCode::NOT_FOUND)
         .body(Body::empty())
@@ -513,8 +484,8 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
 
     let cancel = CancellationToken::new();
 
-    // 1. Background Bridge IPC supervisor
-    bridge_ipc::spawn_bridge_supervisor(state.clone(), cancel.clone());
+    // 1. Background dual-peer IPC supervisors (PeerRole::Bridge + PeerRole::VdHost)
+    bridge_ipc::spawn_peer_supervisors(state.clone(), cancel.clone());
 
     // 2. Background TTL reaper (default 7 days) + periodic health.json refresh
     {
@@ -1087,7 +1058,7 @@ mod tests {
             ],
             &cancel,
         );
-        let act_guard = ActAuthGuard::new(600.0, 20.0);
+        let act_guard = ActAuthGuard::new(600.0, 40.0);
         let acceptor = TlsAcceptor::from(srv_cfg);
 
         // --- A. client-readonly MUST get 403 Forbidden on /mcp/act and /internal/vd/pause,
@@ -1137,7 +1108,7 @@ mod tests {
             let resp = sender.send_request(req).await.unwrap();
             assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-            // client-readonly MUST get 403 on POST /internal/vd/pause (even with a valid ML-DSA-87 signature!)
+            // client-readonly MUST get 403 on POST /internal/vd/pause AND POST /internal/vd/resume
             let pause_ro_req = sign_http_req(
                 "POST",
                 "https://cas.phone-mcp.internal/internal/vd/pause",
@@ -1154,14 +1125,35 @@ mod tests {
             let pause_ro_resp = sender.send_request(pause_ro_req).await.unwrap();
             assert_eq!(pause_ro_resp.status(), StatusCode::FORBIDDEN);
 
-            // client-readonly CAN poll GET /internal/vd/active/frame -> 204 when idle
-            let frame_ro_req = Request::builder()
-                .method("GET")
-                .uri("https://cas.phone-mcp.internal/internal/vd/active/frame?max_width=480&quality=65")
-                .body(Full::new(Bytes::new()))
-                .unwrap();
-            let frame_ro_resp = sender.send_request(frame_ro_req).await.unwrap();
-            assert_eq!(frame_ro_resp.status(), StatusCode::NO_CONTENT);
+            let resume_ro_req = sign_http_req(
+                "POST",
+                "https://cas.phone-mcp.internal/internal/vd/resume",
+                "",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64,
+                &generate_act_nonce().unwrap(),
+                &ro_exporter,
+                b"",
+                &ro_key_pem,
+            );
+            let resume_ro_resp = sender.send_request(resume_ro_req).await.unwrap();
+            assert_eq!(resume_ro_resp.status(), StatusCode::FORBIDDEN);
+
+            // Legacy GET /internal/vd/.../frame endpoints MUST be removed (404 Not Found)
+            for removed_uri in [
+                "https://cas.phone-mcp.internal/internal/vd/active/frame?max_width=480&quality=65",
+                "https://cas.phone-mcp.internal/internal/vd/3/frame",
+            ] {
+                let frame_ro_req = Request::builder()
+                    .method("GET")
+                    .uri(removed_uri)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+                let frame_ro_resp = sender.send_request(frame_ro_req).await.unwrap();
+                assert_eq!(frame_ro_resp.status(), StatusCode::NOT_FOUND);
+            }
 
             drv_h.abort();
             srv.abort();
@@ -1777,8 +1769,9 @@ mod tests {
         .unwrap();
         assert!(paused_vd_txt.contains("ACT_PAUSED_BY_USER"), "got: {paused_vd_txt}");
 
-        // 12. Phase 3B internal mTLS endpoints: GET /internal/vd/.../frame (204 / 423 / 200 JPEG)
-        //     and POST /internal/vd/pause (401 bad sig / 200 valid signed sets act_paused=true & destroys all VDs)
+        // 12. Phase 3C: legacy GET /internal/vd/.../frame removed (404),
+        //     human-priority yield & per-VD lock enforced on /mcp/act,
+        //     and POST /internal/vd/{pause,resume} channel-bound ML-DSA-87 signed!
         state.set_kill_switch(KillSwitch {
             capture_paused: false,
             act_paused: false,
@@ -1786,18 +1779,23 @@ mod tests {
             vd_bubble_enabled: true,
         });
 
-        // 12a. No active VD -> 204 No Content
-        let f204 = sender
-            .send_request(
-                Request::builder()
-                    .method("GET")
-                    .uri("https://cas.phone-mcp.internal/internal/vd/active/frame")
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(f204.status(), StatusCode::NO_CONTENT);
+        // 12a. Legacy HTTP frame routes return 404 even for client-act
+        for removed_uri in [
+            "https://cas.phone-mcp.internal/internal/vd/active/frame",
+            "https://cas.phone-mcp.internal/internal/vd/3/frame",
+        ] {
+            let resp = sender
+                .send_request(
+                    Request::builder()
+                        .method("GET")
+                        .uri(removed_uri)
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        }
 
         // Seed 2 VDs in pool
         let wgen = state.android.worker_generation();
@@ -1809,6 +1807,12 @@ mod tests {
                 height: 2340,
                 dpi: 440,
                 allow_lockscreen_vd: false,
+                foreground_pkg: Some("com.tencent.mobileqq".into()),
+                app_label: Some("QQ".into()),
+                icon_sha256: None,
+                icon_png_b64: None,
+                human_yield_until_ms: 0,
+                human_locked: false,
                 last_used_ms: now_epoch_ms(),
                 worker_gen: wgen,
                 created_seq: 0,
@@ -1822,81 +1826,209 @@ mod tests {
                 height: 2340,
                 dpi: 440,
                 allow_lockscreen_vd: false,
+                foreground_pkg: Some("tv.danmaku.bili".into()),
+                app_label: Some("哔哩哔哩".into()),
+                icon_sha256: None,
+                icon_png_b64: None,
+                human_yield_until_ms: 0,
+                human_locked: false,
                 last_used_ms: now_epoch_ms(),
                 worker_gen: wgen,
                 created_seq: 0,
             })
             .unwrap();
 
-        // 12b. Layer 1/2 blocked -> 423 Locked with JSON reason and zero JPEG bytes
-        *state.test_vd_frame_hook.write().unwrap() = Some(
-            crate::state::TestVdFrameBehavior::Blocked("BLOCKED_SENSITIVE_CONTEXT: FLAG_SECURE".into()),
-        );
-        let f423 = sender
-            .send_request(
-                Request::builder()
-                    .method("GET")
-                    .uri("https://cas.phone-mcp.internal/internal/vd/active/frame")
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            )
+        // 12b. Human-priority 5s yield on VD 3 blocks tap & destroy on VD 3 with HUMAN_ACTIVE_YIELD
+        assert!(state.record_human_input(3).unwrap());
+        let yield_tap_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 120,
+            "method": "tools/call",
+            "params": {
+                "name": "tap",
+                "arguments": { "display_id": 3, "x": 100, "y": 100 }
+            }
+        })
+        .to_string();
+        let yield_tap_resp = sender
+            .send_request(sign_http_req(
+                "POST",
+                act_uri,
+                &sid,
+                now_ts(),
+                &generate_act_nonce().unwrap(),
+                &cli_exporter,
+                yield_tap_body.as_bytes(),
+                &act_key_pem,
+            ))
             .await
             .unwrap();
-        assert_eq!(f423.status(), StatusCode::LOCKED);
-        assert_eq!(f423.headers().get("x-vd-id").unwrap(), "3");
-        assert_eq!(f423.headers().get("x-vd-all-ids").unwrap(), "3,4");
-        let f423_body = String::from_utf8(
-            f423.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        let yield_tap_txt = String::from_utf8(
+            yield_tap_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
         )
         .unwrap();
-        assert!(f423_body.contains("BLOCKED_SENSITIVE_CONTEXT"));
+        assert!(
+            yield_tap_txt.contains("HUMAN_ACTIVE_YIELD")
+                && yield_tap_txt.contains("retry_after_ms=")
+                && yield_tap_txt.contains("get_screen_tree"),
+            "got: {yield_tap_txt}"
+        );
 
-        // 12c. Active & clear -> 200 OK image/jpeg + X-VD-* headers (and targeting specific /internal/vd/4/frame)
-        let mut sample_png = Vec::new();
-        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
-            540,
-            1170,
-            image::Rgba([30, 60, 120, 255]),
-        ))
-        .write_to(&mut std::io::Cursor::new(&mut sample_png), image::ImageFormat::Png)
+        let yield_destroy_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 121,
+            "method": "tools/call",
+            "params": {
+                "name": "manage_virtual_display",
+                "arguments": { "op": "destroy", "display_id": 3 }
+            }
+        })
+        .to_string();
+        let yield_destroy_resp = sender
+            .send_request(sign_http_req(
+                "POST",
+                act_uri,
+                &sid,
+                now_ts(),
+                &generate_act_nonce().unwrap(),
+                &cli_exporter,
+                yield_destroy_body.as_bytes(),
+                &act_key_pem,
+            ))
+            .await
+            .unwrap();
+        let yield_destroy_txt = String::from_utf8(
+            yield_destroy_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
         .unwrap();
-        *state.test_vd_frame_hook.write().unwrap() = Some(crate::state::TestVdFrameBehavior::Png {
-            foreground_pkg: "tv.danmaku.bili".into(),
-            png_bytes: sample_png,
-        });
-        let f200 = sender
-            .send_request(
-                Request::builder()
-                    .method("GET")
-                    .uri("https://cas.phone-mcp.internal/internal/vd/4/frame?max_width=320&quality=65")
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(f200.status(), StatusCode::OK);
-        assert_eq!(f200.headers().get(http::header::CONTENT_TYPE).unwrap(), "image/jpeg");
-        assert_eq!(f200.headers().get("x-vd-id").unwrap(), "4");
-        assert_eq!(f200.headers().get("x-vd-name").unwrap(), "bili");
-        assert_eq!(f200.headers().get("x-vd-package").unwrap(), "tv.danmaku.bili");
-        assert_eq!(f200.headers().get("x-vd-all-ids").unwrap(), "3,4");
-        let jpeg_bytes = f200.into_body().collect().await.unwrap().to_bytes();
-        assert!(jpeg_bytes.len() > 200 && jpeg_bytes[0] == 0xFF && jpeg_bytes[1] == 0xD8);
-        assert!(state.snapshots.latest().is_none(), "preview polling must not mutate SnapshotCache");
-        *state.test_vd_frame_hook.write().unwrap() = None;
+        assert!(yield_destroy_txt.contains("HUMAN_ACTIVE_YIELD"), "got: {yield_destroy_txt}");
 
-        // 12d. POST /internal/vd/pause without valid ML-DSA-87 signature -> 401 Unauthorized
-        let bad_pause = sender
-            .send_request(
-                Request::builder()
-                    .method("POST")
-                    .uri("https://cas.phone-mcp.internal/internal/vd/pause")
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            )
+        // 12c. Release yield + lock VD 3 -> blocks VD 3 with VD_HUMAN_LOCKED while sibling VD 4 remains unblocked
+        assert!(state.release_human_yield(3).unwrap());
+        assert!(state.set_vd_human_lock(3, true).unwrap());
+        let lock_tap_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 122,
+            "method": "tools/call",
+            "params": {
+                "name": "tap",
+                "arguments": { "display_id": 3, "x": 100, "y": 100 }
+            }
+        })
+        .to_string();
+        let lock_tap_resp = sender
+            .send_request(sign_http_req(
+                "POST",
+                act_uri,
+                &sid,
+                now_ts(),
+                &generate_act_nonce().unwrap(),
+                &cli_exporter,
+                lock_tap_body.as_bytes(),
+                &act_key_pem,
+            ))
             .await
             .unwrap();
-        assert_eq!(bad_pause.status(), StatusCode::UNAUTHORIZED);
+        let lock_tap_txt = String::from_utf8(
+            lock_tap_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(lock_tap_txt.contains("VD_HUMAN_LOCKED"), "got: {lock_tap_txt}");
+
+        // manage_virtual_display(op=destroy, display_id=4) succeeds while VD 3 is locked!
+        let destroy_vd4_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 123,
+            "method": "tools/call",
+            "params": {
+                "name": "manage_virtual_display",
+                "arguments": { "op": "destroy", "display_id": 4 }
+            }
+        })
+        .to_string();
+        let destroy_vd4_resp = sender
+            .send_request(sign_http_req(
+                "POST",
+                act_uri,
+                &sid,
+                now_ts(),
+                &generate_act_nonce().unwrap(),
+                &cli_exporter,
+                destroy_vd4_body.as_bytes(),
+                &act_key_pem,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(destroy_vd4_resp.status(), StatusCode::OK);
+        let destroy_vd4_txt = String::from_utf8(
+            destroy_vd4_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(destroy_vd4_txt.contains("\\\"changed\\\": true"), "got: {destroy_vd4_txt}");
+        assert_eq!(state.active_vd_ids(), vec![3]);
+
+        // Re-seed VD 4 so pause tears down 2 VDs even when VD 3 is human_locked!
+        state
+            .insert_vd_entry(crate::state::ManagedVdEntry {
+                display_id: 4,
+                name: "bili".into(),
+                width: 1080,
+                height: 2340,
+                dpi: 440,
+                allow_lockscreen_vd: false,
+                foreground_pkg: Some("tv.danmaku.bili".into()),
+                app_label: Some("哔哩哔哩".into()),
+                icon_sha256: None,
+                icon_png_b64: None,
+                human_yield_until_ms: 0,
+                human_locked: false,
+                last_used_ms: now_epoch_ms(),
+                worker_gen: wgen,
+                created_seq: 0,
+            })
+            .unwrap();
+
+        // 12d. POST /internal/vd/pause and /internal/vd/resume without valid ML-DSA-87 signature -> 401
+        for ep in [
+            "https://cas.phone-mcp.internal/internal/vd/pause",
+            "https://cas.phone-mcp.internal/internal/vd/resume",
+        ] {
+            let bad = sender
+                .send_request(
+                    Request::builder()
+                        .method("POST")
+                        .uri(ep)
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+        }
         assert!(!state.kill_switch().act_paused);
         assert_eq!(state.active_vd_ids().len(), 2);
 
@@ -1925,10 +2057,56 @@ mod tests {
         assert!(state.kill_switch().act_paused);
         assert!(state.active_vd_ids().is_empty());
 
+        // 12f. POST /internal/vd/resume MUST succeed while act_paused=true -> 200 OK, sets act_paused=false!
+        let resume_uri = "https://cas.phone-mcp.internal/internal/vd/resume";
+        let ok_resume_req = sign_http_req(
+            "POST",
+            resume_uri,
+            "",
+            now_ts(),
+            &generate_act_nonce().unwrap(),
+            &cli_exporter,
+            b"",
+            &act_key_pem,
+        );
+        let ok_resume_resp = sender.send_request(ok_resume_req).await.unwrap();
+        assert_eq!(ok_resume_resp.status(), StatusCode::OK);
+        let ok_resume_txt = String::from_utf8(
+            ok_resume_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        let resume_json: serde_json::Value = serde_json::from_str(&ok_resume_txt).unwrap();
+        assert_eq!(resume_json["ok"], true);
+        assert_eq!(resume_json["act_paused"], false);
+        assert!(!state.kill_switch().act_paused);
+
         drop(sender);
         drv_h.abort();
         srv.abort();
         cancel.cancel();
         state.store.shutdown();
+    }
+
+    #[test]
+    fn decodes_noroot_secret_in_hex_and_base64() {
+        let key = [0xABu8; 32];
+        let hex_str = hex_encode(&key);
+        assert_eq!(*decode_noroot_secret_bytes(&hex_str).unwrap(), key);
+
+        let b64_std = base64::engine::general_purpose::STANDARD.encode(key);
+        assert_eq!(*decode_noroot_secret_bytes(&b64_std).unwrap(), key);
+
+        let b64_nopad = base64::engine::general_purpose::STANDARD_NO_PAD.encode(key);
+        assert_eq!(*decode_noroot_secret_bytes(&b64_nopad).unwrap(), key);
+
+        assert!(decode_noroot_secret_bytes("").is_err());
+        assert!(decode_noroot_secret_bytes("deadbeef").is_err());
+        assert!(decode_noroot_secret_bytes("not-valid-secret!!!").is_err());
     }
 }

@@ -236,6 +236,7 @@ impl ReadonlyMcpServer {
             "unread_buffer_count": stats.unread_events,
             "latest_event_id": stats.latest_id,
             "bridge_connected": health.bridge_connected,
+            "vdhost_connected": health.vdhost_connected,
             "bridge_flavor": health.bridge_flavor,
             "capture_paused": health.capture_paused,
             "act_paused": health.act_paused,

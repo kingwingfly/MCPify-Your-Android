@@ -5,6 +5,8 @@ import java.io.File;
 public class Context {
     public static final String NOTIFICATION_SERVICE = "notification";
     public static final String SHORTCUT_SERVICE = "shortcut";
+    public static final String POWER_SERVICE = "power";
+    public static final String CLIPBOARD_SERVICE = "clipboard";
     public File getFilesDir() { return null; }
     public AssetManager getAssets() { return null; }
     public PackageManager getPackageManager() { return null; }

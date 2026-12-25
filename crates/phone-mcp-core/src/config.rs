@@ -4,16 +4,43 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::pqc::{hex_encode, write_secret_file};
-use crate::types::{CaptureRule, ClientRole, RuntimeMode};
+use crate::types::{CaptureRule, ClientRole, PeerRole, RuntimeMode};
 
 pub const DEFAULT_ROOT_DATA_DIR: &str = "/data/adb/phone_mcpd";
 pub const DEFAULT_SHELL_DATA_DIR: &str = "/data/local/tmp/phone_mcpd";
 pub const DEFAULT_BRIDGE_PACKAGE: &str = "io.local.phonebridge";
+pub const DEFAULT_VDHOST_PACKAGE: &str = "io.local.vdhost";
+pub const DEFAULT_BRIDGE_ROOT_SOCK: &str = "/data/user/0/io.local.phonebridge/files/bridge.sock";
+pub const DEFAULT_VDHOST_ROOT_SOCK: &str = "/data/user/0/io.local.vdhost/files/vdhost.sock";
 pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8765";
 pub const DEFAULT_NOROOT_BRIDGE_ADDR: &str = "127.0.0.1:18765";
+pub const DEFAULT_NOROOT_VDHOST_ADDR: &str = "127.0.0.1:18766";
 pub const DEFAULT_SERVER_NAME: &str = "cas.phone-mcp.internal";
 pub const DEFAULT_RETENTION_DAYS: u32 = 7;
 pub const DEFAULT_MAX_EVENTS: u64 = 50_000;
+
+impl PeerRole {
+    pub const fn default_package(self) -> &'static str {
+        match self {
+            Self::Bridge => DEFAULT_BRIDGE_PACKAGE,
+            Self::VdHost => DEFAULT_VDHOST_PACKAGE,
+        }
+    }
+
+    pub const fn default_root_sock(self) -> &'static str {
+        match self {
+            Self::Bridge => DEFAULT_BRIDGE_ROOT_SOCK,
+            Self::VdHost => DEFAULT_VDHOST_ROOT_SOCK,
+        }
+    }
+
+    pub const fn default_noroot_addr(self) -> &'static str {
+        match self {
+            Self::Bridge => DEFAULT_NOROOT_BRIDGE_ADDR,
+            Self::VdHost => DEFAULT_NOROOT_VDHOST_ADDR,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ModePaths {
@@ -32,6 +59,8 @@ pub struct ModePaths {
     pub rules_path: PathBuf,
     pub health_path: PathBuf,
     pub noroot_secret_path: PathBuf,
+    pub noroot_vdhost_secret_path: PathBuf,
+    pub shell_helper_dex_path: PathBuf,
     pub db_path: PathBuf,
 }
 
@@ -59,6 +88,8 @@ impl ModePaths {
             rules_path: data_dir.join("rules.toml"),
             health_path: run_dir.join("health.json"),
             noroot_secret_path: data_dir.join("noroot_ipc.secret"),
+            noroot_vdhost_secret_path: data_dir.join("noroot_vdhost_ipc.secret"),
+            shell_helper_dex_path: bin_dir.join("shell_helper.dex"),
             db_path: db_dir.join("events.db"),
             data_dir,
             bin_dir,
@@ -66,6 +97,13 @@ impl ModePaths {
             db_dir,
             tmp_dir,
             run_dir,
+        }
+    }
+
+    pub fn noroot_secret_for(&self, role: PeerRole) -> &Path {
+        match role {
+            PeerRole::Bridge => &self.noroot_secret_path,
+            PeerRole::VdHost => &self.noroot_vdhost_secret_path,
         }
     }
 
@@ -192,8 +230,12 @@ pub struct DaemonConfig {
     pub allowed_hosts: Vec<String>,
     #[serde(default = "default_bridge_package")]
     pub bridge_package: String,
+    #[serde(default = "default_vdhost_package")]
+    pub vdhost_package: String,
     #[serde(default = "default_noroot_bridge_addr")]
     pub noroot_bridge_addr: String,
+    #[serde(default = "default_noroot_vdhost_addr")]
+    pub noroot_vdhost_addr: String,
     #[serde(default = "default_retention_days")]
     pub retention_days: u32,
     #[serde(default = "default_max_events")]
@@ -216,8 +258,14 @@ fn default_allowed_hosts() -> Vec<String> {
 fn default_bridge_package() -> String {
     DEFAULT_BRIDGE_PACKAGE.to_string()
 }
+fn default_vdhost_package() -> String {
+    DEFAULT_VDHOST_PACKAGE.to_string()
+}
 fn default_noroot_bridge_addr() -> String {
     DEFAULT_NOROOT_BRIDGE_ADDR.to_string()
+}
+fn default_noroot_vdhost_addr() -> String {
+    DEFAULT_NOROOT_VDHOST_ADDR.to_string()
 }
 fn default_retention_days() -> u32 {
     DEFAULT_RETENTION_DAYS
@@ -233,7 +281,9 @@ impl Default for DaemonConfig {
             server_name: default_server_name(),
             allowed_hosts: default_allowed_hosts(),
             bridge_package: default_bridge_package(),
+            vdhost_package: default_vdhost_package(),
             noroot_bridge_addr: default_noroot_bridge_addr(),
+            noroot_vdhost_addr: default_noroot_vdhost_addr(),
             retention_days: default_retention_days(),
             max_events: default_max_events(),
         }

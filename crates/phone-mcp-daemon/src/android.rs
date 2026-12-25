@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,13 +11,17 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
+use phone_mcp_core::config::DEFAULT_VDHOST_PACKAGE;
 use phone_mcp_core::safety;
-use phone_mcp_core::types::UiElement;
+use phone_mcp_core::types::{UiElement, VdTouchAction};
 
 use crate::screen_tree::{PruneOptions, RawShellNode, parse_uiautomator_xml, prune_shell_nodes};
+use crate::sys_unix;
 
-pub const BRIDGE_PACKAGE: &str = "io.local.phonebridge";
-const SHELL_HELPER_CLASS: &str = "io.local.phonebridge.ShellHelper";
+pub const VDHOST_PACKAGE: &str = DEFAULT_VDHOST_PACKAGE;
+const SHELL_HELPER_CLASS: &str = "io.local.vdhost.ShellHelper";
+const SHELL_HELPER_DEX_FILENAME: &str = "shell_helper.dex";
+const VDHOST_WAKE_SERVICE_SUFFIX: &str = "/.VdHostService";
 const SU_CANDIDATES: &[&str] = &[
     "/debug_ramdisk/su",
     "/product/bin/su",
@@ -161,12 +165,63 @@ struct ShellVdGrabResponse {
     #[allow(dead_code)]
     pub height: Option<u32>,
     #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default)]
+    pub frame_hash: Option<String>,
+    #[serde(default)]
+    pub jpeg_base64: Option<String>,
+    #[serde(default)]
     pub png_base64: Option<String>,
     #[serde(default)]
     #[allow(dead_code)]
     pub ms: Option<u64>,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ShellSimpleOkResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ShellAppIconResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub package: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub icon_sha256: String,
+    #[serde(default)]
+    pub icon_png_b64: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppIconData {
+    pub package: String,
+    pub label: String,
+    pub icon_sha256: String,
+    pub icon_png_b64: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum ShellVdGrabPreview {
+    Unchanged {
+        frame_hash: String,
+    },
+    Jpeg {
+        jpeg_base64: String,
+        frame_hash: Option<String>,
+    },
+    Png {
+        png_bytes: Vec<u8>,
+        frame_hash: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -279,9 +334,36 @@ impl WorkerProcess {
     }
 }
 
+/// Fail-closed validation for headless fallback `shell_helper.dex`:
+/// MUST be a non-empty regular file (not a symlink), MUST NOT be group- or world-writable
+/// (`(mode & 0o022) == 0`), and when `expected_uid` is `Some(uid)`, owner UID MUST match.
+pub fn validate_readonly_dex_path(path: &Path, expected_uid: Option<u32>) -> Result<()> {
+    sys_unix::validate_readonly_dex_file(path, expected_uid)
+}
+
+/// Resolve the read-only headless fallback `shell_helper.dex` from candidate paths.
+/// If a candidate path exists on disk with unsafe permissions or wrong owner, fails closed immediately.
+pub fn resolve_fallback_dex_from_candidates(
+    candidates: &[PathBuf],
+    expected_uid: Option<u32>,
+) -> Result<PathBuf> {
+    for cand in candidates {
+        if std::fs::symlink_metadata(cand).is_ok() {
+            validate_readonly_dex_path(cand, expected_uid)?;
+            return Ok(cand.clone());
+        }
+    }
+    bail!(
+        "headless shell_helper.dex fallback not found in {:?}",
+        candidates
+    )
+}
+
 #[derive(Clone)]
 pub struct AndroidBridge {
     is_root: bool,
+    vdhost_package: String,
+    shell_helper_dex_fallback: PathBuf,
     worker: Arc<Mutex<Option<WorkerProcess>>>,
     worker_gen: Arc<AtomicU64>,
     /// Global clipboard paste lock so concurrent VirtualDisplays never clobber
@@ -290,9 +372,24 @@ pub struct AndroidBridge {
 }
 
 impl AndroidBridge {
+    #[allow(dead_code)]
     pub fn new(is_root: bool) -> Self {
+        let fallback = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join(SHELL_HELPER_DEX_FILENAME)))
+            .unwrap_or_else(|| PathBuf::from(SHELL_HELPER_DEX_FILENAME));
+        Self::with_paths(is_root, VDHOST_PACKAGE.to_string(), fallback)
+    }
+
+    pub fn with_paths(
+        is_root: bool,
+        vdhost_package: String,
+        shell_helper_dex_fallback: PathBuf,
+    ) -> Self {
         Self {
             is_root,
+            vdhost_package,
+            shell_helper_dex_fallback,
             worker: Arc::new(Mutex::new(None)),
             worker_gen: Arc::new(AtomicU64::new(0)),
             clip_mutex: Arc::new(Mutex::new(())),
@@ -317,12 +414,12 @@ impl AndroidBridge {
         false
     }
 
-    /// Resolve installed `io.local.phonebridge` APK path via `/system/bin/pm path`.
-    pub async fn resolve_bridge_apk_path() -> Result<String> {
+    /// Resolve installed `io.local.vdhost` APK path via `/system/bin/pm path`.
+    pub async fn resolve_vdhost_apk_path(vdhost_package: &str) -> Result<String> {
         let out = tokio::time::timeout(
             Duration::from_secs(3),
             Command::new("/system/bin/pm")
-                .args(["path", BRIDGE_PACKAGE])
+                .args(["path", vdhost_package])
                 .output(),
         )
         .await
@@ -331,7 +428,7 @@ impl AndroidBridge {
 
         if !out.status.success() {
             bail!(
-                "pm path {BRIDGE_PACKAGE} failed ({}): {}",
+                "pm path {vdhost_package} failed ({}): {}",
                 out.status,
                 String::from_utf8_lossy(&out.stderr).trim()
             );
@@ -344,25 +441,102 @@ impl AndroidBridge {
                 return Ok(path.to_string());
             }
         }
-        bail!("package {BRIDGE_PACKAGE} not installed (pm path returned empty)");
+        bail!("package {vdhost_package} not installed (pm path returned empty)");
+    }
+
+    /// Headless dual-tier `ShellHelper` classpath resolution (zero dependency on `io.local.phonebridge`):
+    /// 1. Installed `io.local.vdhost` read-only `base.apk` via `/system/bin/pm path` (zero `/data/local/tmp` DEX files).
+    /// 2. Sibling read-only `<daemon_bin_dir>/shell_helper.dex` (verified regular file, `(mode & 0o022) == 0`,
+    ///    and `uid == 0` in root mode). In `--mode=root`, atomically stages a `0444 root:root` `shell_data_file`
+    ///    mirror at `/data/local/tmp/phone_mcpd_ro/shell_helper.dex` so UID 2000 (`u:r:shell:s0`) can load it
+    ///    without traversing `/data/adb` (`0700 root:root`).
+    pub async fn resolve_shell_helper_classpath(&self) -> Result<String> {
+        let mirror_dir = Path::new(sys_unix::HEADLESS_ROOT_DEX_MIRROR_DIR);
+        if let Ok(apk_path) = Self::resolve_vdhost_apk_path(&self.vdhost_package).await {
+            if self.is_root {
+                sys_unix::cleanup_readonly_dex_mirror(mirror_dir);
+            }
+            return Ok(apk_path);
+        }
+        let mut candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(parent) = exe.parent()
+        {
+            candidates.push(parent.join(SHELL_HELPER_DEX_FILENAME));
+        }
+        if !candidates.iter().any(|p| p == &self.shell_helper_dex_fallback) {
+            candidates.push(self.shell_helper_dex_fallback.clone());
+        }
+        let expected_uid = self.is_root.then_some(0u32);
+        let dex = resolve_fallback_dex_from_candidates(&candidates, expected_uid).with_context(
+            || {
+                format!(
+                    "neither {} APK nor valid read-only {} is available",
+                    self.vdhost_package, SHELL_HELPER_DEX_FILENAME
+                )
+            },
+        )?;
+        let load_path = if self.is_root {
+            sys_unix::stage_readonly_dex_mirror(&dex, mirror_dir, expected_uid).with_context(
+                || {
+                    format!(
+                        "stage UID-2000 readable headless DEX mirror from {}",
+                        dex.display()
+                    )
+                },
+            )?
+        } else {
+            dex
+        };
+        tracing::info!(
+            dex = %load_path.display(),
+            is_root = self.is_root,
+            "using headless read-only shell_helper.dex fallback"
+        );
+        Ok(load_path.to_string_lossy().into_owned())
+    }
+
+    /// Best-effort wakeup for headless `io.local.vdhost/.VdHostService` (no launcher icon / no FGS).
+    pub async fn wake_vdhost_service(&self) -> Result<()> {
+        if !is_safe_android_identifier(&self.vdhost_package) || self.vdhost_package.contains('/') {
+            bail!("invalid vdhost package '{}'", self.vdhost_package);
+        }
+        let component = format!("{}{}", self.vdhost_package, VDHOST_WAKE_SERVICE_SUFFIX);
+        let out = tokio::time::timeout(
+            Duration::from_secs(3),
+            Command::new("/system/bin/am")
+                .args(["start-service", "-n", &component])
+                .output(),
+        )
+        .await
+        .context("am start-service vdhost timeout")?
+        .context("exec /system/bin/am start-service vdhost")?;
+        if !out.status.success() {
+            bail!(
+                "am start-service {component} failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
     }
 
     async fn spawn_worker(&self) -> Result<WorkerProcess> {
-        let apk_path = Self::resolve_bridge_apk_path().await?;
+        let classpath = self.resolve_shell_helper_classpath().await?;
         let mut cmd = if self.is_root {
             // Verified in Phase 0 Spike 3 (#26) & Phase 3A Spike (#83):
             // mandatory downgrade to UID 2000 + u:r:shell:s0 with dropped caps via Magisk/KSU/APatch su.
             let su_bin = resolve_su_binary();
             let mut c = Command::new(su_bin);
-            let quoted_apk = sh_single_quote(&apk_path);
+            let quoted_cp = sh_single_quote(&classpath);
             let shell_cmd = format!(
-                "CLASSPATH={quoted_apk} /system/bin/app_process64 /system/bin {SHELL_HELPER_CLASS} worker"
+                "CLASSPATH={quoted_cp} /system/bin/app_process64 /system/bin {SHELL_HELPER_CLASS} worker"
             );
             c.args(["-Z", "u:r:shell:s0", "-d", "2000", "-c", &shell_cmd]);
             c
         } else {
             let mut c = Command::new("/system/bin/app_process64");
-            c.env("CLASSPATH", &apk_path);
+            c.env("CLASSPATH", &classpath);
             c.args(["/system/bin", SHELL_HELPER_CLASS, "worker"]);
             c
         };
@@ -529,11 +703,13 @@ impl AndroidBridge {
             .unwrap_or(usize::from(resp.destroyed)))
     }
 
-    /// Capture raw PNG bytes directly from the target VirtualDisplay's `ImageReader` via `ShellHelper`.
+    /// Capture raw PNG bytes directly from the target VirtualDisplay's `ImageReader` via `ShellHelper`
+    /// (preserves full-resolution `get_screen_image` + SoM).
     pub async fn vd_grab_png(&self, display_id: u32) -> Result<Vec<u8>> {
         let req = serde_json::json!({
             "cmd": "vd-grab",
             "display_id": display_id,
+            "format": "png",
         })
         .to_string();
         let line = self.send_worker_line(&req).await?;
@@ -564,6 +740,166 @@ impl AndroidBridge {
             bail!("ShellHelper vd-grab returned invalid PNG payload ({} bytes)", png.len());
         }
         Ok(png)
+    }
+
+    /// Grab a preview frame from the target VirtualDisplay via `ShellHelper` with fast in-worker
+    /// RGBA frame-hash dedup (`if_none_match_hash` -> `unchanged: true`) and direct JPEG output.
+    pub async fn vd_grab_preview(
+        &self,
+        display_id: u32,
+        quality: u8,
+        max_width: u32,
+        if_none_match_hash: Option<&str>,
+    ) -> Result<ShellVdGrabPreview> {
+        let mut obj = serde_json::json!({
+            "cmd": "vd-grab",
+            "display_id": display_id,
+            "format": "jpeg",
+            "quality": quality.clamp(30, 85),
+            "max_width": max_width.clamp(160, 720),
+        });
+        if let Some(h) = if_none_match_hash.map(str::trim).filter(|s| !s.is_empty()) {
+            obj["if_none_match_hash"] = serde_json::Value::String(h.to_string());
+        }
+        let line = self.send_worker_line(&obj.to_string()).await?;
+        let resp: ShellVdGrabResponse = serde_json::from_str(line.trim())
+            .with_context(|| format!("parse ShellHelper vd-grab preview JSON: {}", line.trim()))?;
+        if !resp.ok {
+            bail!(
+                "ShellHelper vd-grab preview failed: {}",
+                resp.error.unwrap_or_else(|| "unknown".into())
+            );
+        }
+        if let Some(actual_id) = resp.display_id
+            && actual_id != display_id
+        {
+            bail!(
+                "ShellHelper vd-grab returned display_id={actual_id}, expected {display_id}"
+            );
+        }
+        let frame_hash = resp.frame_hash.filter(|s| !s.trim().is_empty());
+        if resp.unchanged {
+            return Ok(ShellVdGrabPreview::Unchanged {
+                frame_hash: frame_hash
+                    .or_else(|| if_none_match_hash.map(ToOwned::to_owned))
+                    .unwrap_or_default(),
+            });
+        }
+        if let Some(jpeg_b64) = resp.jpeg_base64.filter(|s| !s.is_empty()) {
+            return Ok(ShellVdGrabPreview::Jpeg {
+                jpeg_base64: jpeg_b64,
+                frame_hash,
+            });
+        }
+        if let Some(png_b64) = resp.png_base64.filter(|s| !s.is_empty()) {
+            let png_bytes = base64::engine::general_purpose::STANDARD
+                .decode(&png_b64)
+                .context("decode vd-grab fallback png_base64")?;
+            return Ok(ShellVdGrabPreview::Png {
+                png_bytes,
+                frame_hash,
+            });
+        }
+        bail!("ShellHelper vd-grab preview returned neither unchanged nor image payload")
+    }
+
+    /// 0.2ms direct `InputManagerGlobal.injectInputEvent` touch injection on `display_id`.
+    pub async fn inject_touch(
+        &self,
+        display_id: u32,
+        action: VdTouchAction,
+        x: f32,
+        y: f32,
+    ) -> Result<()> {
+        if !x.is_finite() || !y.is_finite() {
+            bail!("inject_touch received non-finite coordinates ({x}, {y})");
+        }
+        let action_str = match action {
+            VdTouchAction::Down => "down",
+            VdTouchAction::Move => "move",
+            VdTouchAction::Up => "up",
+            VdTouchAction::Cancel => "cancel",
+        };
+        let req = serde_json::json!({
+            "cmd": "inject-touch",
+            "display_id": display_id,
+            "action": action_str,
+            "x": x,
+            "y": y,
+        })
+        .to_string();
+        let line = self.send_worker_line(&req).await?;
+        let resp: ShellSimpleOkResponse = serde_json::from_str(line.trim())
+            .with_context(|| format!("parse ShellHelper inject-touch JSON: {}", line.trim()))?;
+        if !resp.ok {
+            bail!(
+                "ShellHelper inject-touch failed: {}",
+                resp.error.unwrap_or_else(|| "unknown".into())
+            );
+        }
+        Ok(())
+    }
+
+    /// 0.2ms direct `InputManagerGlobal.injectInputEvent` key injection on `display_id`.
+    pub async fn inject_key(&self, display_id: u32, keycode: i32) -> Result<()> {
+        if keycode <= 0 {
+            bail!("inject_key received invalid keycode {keycode}");
+        }
+        let req = serde_json::json!({
+            "cmd": "inject-key",
+            "display_id": display_id,
+            "keycode": keycode,
+        })
+        .to_string();
+        let line = self.send_worker_line(&req).await?;
+        let resp: ShellSimpleOkResponse = serde_json::from_str(line.trim())
+            .with_context(|| format!("parse ShellHelper inject-key JSON: {}", line.trim()))?;
+        if !resp.ok {
+            bail!(
+                "ShellHelper inject-key failed: {}",
+                resp.error.unwrap_or_else(|| "unknown".into())
+            );
+        }
+        Ok(())
+    }
+
+    /// Fetch target app localized label + uncropped adaptive icon PNG via `ShellHelper` (`app-icon`).
+    pub async fn fetch_app_icon(&self, package: &str) -> Result<AppIconData> {
+        let pkg = package.trim();
+        if !is_safe_android_identifier(pkg) || pkg.contains('/') {
+            bail!("invalid package name for app-icon '{pkg}'");
+        }
+        let req = serde_json::json!({
+            "cmd": "app-icon",
+            "package": pkg,
+        })
+        .to_string();
+        let line = self.send_worker_line(&req).await?;
+        let resp: ShellAppIconResponse = serde_json::from_str(line.trim())
+            .with_context(|| format!("parse ShellHelper app-icon JSON: {}", line.trim()))?;
+        if !resp.ok {
+            bail!(
+                "ShellHelper app-icon failed for '{pkg}': {}",
+                resp.error.unwrap_or_else(|| "unknown".into())
+            );
+        }
+        if resp.icon_sha256.trim().is_empty() || resp.icon_png_b64.trim().is_empty() {
+            bail!("ShellHelper app-icon returned empty icon payload for '{pkg}'");
+        }
+        Ok(AppIconData {
+            package: if resp.package.trim().is_empty() {
+                pkg.to_string()
+            } else {
+                resp.package
+            },
+            label: if resp.label.trim().is_empty() {
+                pkg.to_string()
+            } else {
+                resp.label
+            },
+            icon_sha256: resp.icon_sha256.trim().to_ascii_lowercase(),
+            icon_png_b64: resp.icon_png_b64,
+        })
     }
 
     /// Capture pruned UI tree using warm ShellHelper (`dump`).
@@ -636,11 +972,56 @@ impl AndroidBridge {
     }
 
     /// Read clipboard via warm ShellHelper `clip-get` (UID 2000 `com.android.shell`).
+    /// Never requests `EXTRA_IS_SENSITIVE` clipboard contents for MCP endpoints.
     pub async fn read_clipboard(&self) -> Result<ClipboardSnapshot> {
-        let line = self.send_worker_line("clip-get").await?;
+        self.read_clipboard_raw(false).await
+    }
+
+    /// Read clipboard via warm ShellHelper `clip-get`, optionally allowing sensitive entries
+    /// (strictly for local CLI `import-noroot-key --from-clipboard` pairing, NEVER exposed to MCP).
+    pub async fn read_clipboard_raw(&self, include_sensitive: bool) -> Result<ClipboardSnapshot> {
+        let req = if include_sensitive {
+            serde_json::json!({
+                "cmd": "clip-get",
+                "include_sensitive": true,
+            })
+            .to_string()
+        } else {
+            "clip-get".to_string()
+        };
+        let line = self.send_worker_line(&req).await?;
         let snap: ClipboardSnapshot = serde_json::from_str(line.trim())
             .with_context(|| format!("parse ShellHelper clip-get JSON: {}", line.trim()))?;
         Ok(snap)
+    }
+
+    /// Clear Android primary clipboard via warm ShellHelper (`clip-clear`, with `clip-set ""` fallback).
+    pub async fn clear_clipboard(&self) -> Result<()> {
+        let _clip_guard = self.clip_mutex.lock().await;
+        let line = self
+            .send_worker_line(&serde_json::json!({ "cmd": "clip-clear" }).to_string())
+            .await?;
+        if let Ok(resp) = serde_json::from_str::<ShellSimpleOkResponse>(line.trim())
+            && resp.ok
+        {
+            return Ok(());
+        }
+        // Fallback for older ShellHelper without clip-clear
+        let line2 = self
+            .send_worker_line(
+                &serde_json::json!({ "cmd": "clip-set", "text": "", "sensitive": false })
+                    .to_string(),
+            )
+            .await?;
+        let resp2: ShellSimpleOkResponse = serde_json::from_str(line2.trim())
+            .with_context(|| format!("parse ShellHelper clip-set fallback JSON: {}", line2.trim()))?;
+        if !resp2.ok {
+            bail!(
+                "ShellHelper clear_clipboard failed: {}",
+                resp2.error.unwrap_or_else(|| "unknown".into())
+            );
+        }
+        Ok(())
     }
 
     /// Atomically paste UTF-8/CJK text via warm ShellHelper `clip-paste`
@@ -1031,11 +1412,55 @@ mod tests {
         );
         assert_eq!(parse_wm_density("Physical density: 440\n"), Some(440));
         assert_eq!(
-            sh_single_quote("/data/app/~~abc/io.local.phonebridge/base.apk"),
-            "'/data/app/~~abc/io.local.phonebridge/base.apk'"
+            sh_single_quote("/data/app/~~abc/io.local.vdhost/base.apk"),
+            "'/data/app/~~abc/io.local.vdhost/base.apk'"
         );
         assert_eq!(sh_single_quote("a'b"), "'a'\\''b'");
         assert!(!resolve_su_binary().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validates_headless_shell_helper_dex_permissions_fail_closed() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let dex_path = dir.path().join("shell_helper.dex");
+
+        // Missing file -> error
+        assert!(resolve_fallback_dex_from_candidates(&[dex_path.clone()], None).is_err());
+
+        // Empty file -> rejected
+        std::fs::write(&dex_path, b"").unwrap();
+        std::fs::set_permissions(&dex_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(validate_readonly_dex_path(&dex_path, None).is_err());
+
+        // World-writable (0o666) -> rejected fail-closed
+        std::fs::set_permissions(&dex_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(&dex_path, b"dex\n039\0").unwrap();
+        std::fs::set_permissions(&dex_path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let err_world = validate_readonly_dex_path(&dex_path, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err_world.contains("SECURITY_REJECTED"), "got: {err_world}");
+
+        // Group-writable (0o664) -> rejected fail-closed
+        std::fs::set_permissions(&dex_path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(validate_readonly_dex_path(&dex_path, None).is_err());
+
+        // Symlink -> rejected fail-closed
+        let link_path = dir.path().join("link.dex");
+        std::os::unix::fs::symlink(&dex_path, &link_path).unwrap();
+        assert!(validate_readonly_dex_path(&link_path, None).is_err());
+
+        // Read-only 0o444 -> accepted when owner matches, rejected when expected_uid mismatches!
+        std::fs::set_permissions(&dex_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let cur_uid = std::fs::symlink_metadata(&dex_path).unwrap().uid();
+        assert!(validate_readonly_dex_path(&dex_path, Some(cur_uid)).is_ok());
+        assert!(validate_readonly_dex_path(&dex_path, Some(cur_uid.wrapping_add(1))).is_err());
+        assert_eq!(
+            resolve_fallback_dex_from_candidates(&[dex_path.clone()], Some(cur_uid)).unwrap(),
+            dex_path
+        );
     }
 
     #[test]

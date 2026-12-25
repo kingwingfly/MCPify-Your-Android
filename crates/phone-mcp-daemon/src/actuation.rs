@@ -153,6 +153,7 @@ pub async fn preflight_act_on_display(
                 "INVALID_DISPLAY_ID: display_id {display_id} is not an active managed VirtualDisplay (active={active_ids:?})"
             );
         }
+        state.check_vd_human_control(display_id)?;
         state.touch_vd(display_id);
     }
     let win_state = gate::probe_display_window_state(display_id).await?;
@@ -354,13 +355,17 @@ where
     let mut stopped_reason = "max_pages".to_string();
 
     for page_idx in 0..max_pages {
-        // Re-check Layer 2 per-display gate & foreground package before every capture
+        // Re-check Layer 2 per-display gate, human-priority yield/lock & foreground package before every capture
         match preflight_act_on_display(state, display_id, false, Some(&locked_pkg)).await {
             Ok(_) => {}
             Err(e) => {
                 let msg = e.to_string();
                 stopped_reason = if msg.contains("TOCTOU_PACKAGE_MISMATCH") {
                     "package_changed".to_string()
+                } else if msg.contains("HUMAN_ACTIVE_YIELD") {
+                    "human_active_yield".to_string()
+                } else if msg.contains("VD_HUMAN_LOCKED") {
+                    "vd_human_locked".to_string()
                 } else {
                     "blocked".to_string()
                 };
@@ -432,10 +437,15 @@ where
             break;
         }
 
-        // Mandatory Layer 2 per-display gate + package check immediately BEFORE injecting swipe!
+        // Mandatory Layer 2 per-display gate, human-priority yield/lock & package check immediately BEFORE injecting swipe!
         if let Err(e) = preflight_act_on_display(state, display_id, false, Some(&locked_pkg)).await {
-            stopped_reason = if e.to_string().contains("TOCTOU_PACKAGE_MISMATCH") {
+            let msg = e.to_string();
+            stopped_reason = if msg.contains("TOCTOU_PACKAGE_MISMATCH") {
                 "package_changed".to_string()
+            } else if msg.contains("HUMAN_ACTIVE_YIELD") {
+                "human_active_yield".to_string()
+            } else if msg.contains("VD_HUMAN_LOCKED") {
+                "vd_human_locked".to_string()
             } else {
                 "blocked".to_string()
             };

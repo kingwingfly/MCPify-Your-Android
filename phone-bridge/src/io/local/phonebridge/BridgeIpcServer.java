@@ -81,7 +81,6 @@ public final class BridgeIpcServer {
             "upsert_rule",
             "delete_rule",
             "submit_inbox_note",
-            "get_vd_frame",
             "destroy_vd"
     )));
 
@@ -116,13 +115,7 @@ public final class BridgeIpcServer {
         void onNotifDecision(String key, String action);
     }
 
-    public interface VdStateListener {
-        void onVdStateEvent(Map<String, Object> msg);
-        void onDaemonDisconnected();
-    }
-
     private volatile DecisionHandler mDecisionHandler;
-    private volatile VdStateListener mVdStateListener;
 
     public BridgeIpcServer(Context context) {
         mContext = context;
@@ -134,10 +127,6 @@ public final class BridgeIpcServer {
 
     public void setDecisionHandler(DecisionHandler handler) {
         mDecisionHandler = handler;
-    }
-
-    public void setVdStateListener(VdStateListener listener) {
-        mVdStateListener = listener;
     }
 
     public boolean isConnected() {
@@ -683,15 +672,6 @@ public final class BridgeIpcServer {
                 close();
                 if (mActiveSession == this) {
                     mActiveSession = null;
-                    final VdStateListener vl = mVdStateListener;
-                    if (vl != null) {
-                        mBgExec.execute(new Runnable() {
-                            @Override
-                            public void run() {
-                                vl.onDaemonDisconnected();
-                            }
-                        });
-                    }
                 }
             }
         }
@@ -714,16 +694,6 @@ public final class BridgeIpcServer {
                     DecisionHandler h = mDecisionHandler;
                     if (h != null && key != null && action != null) {
                         h.onNotifDecision(key, action);
-                    }
-                } else if ("vd_state_event".equals(type)) {
-                    final VdStateListener vl = mVdStateListener;
-                    if (vl != null) {
-                        mBgExec.execute(new Runnable() {
-                            @Override
-                            public void run() {
-                                vl.onVdStateEvent(obj);
-                            }
-                        });
                     }
                 }
             } catch (Throwable t) {

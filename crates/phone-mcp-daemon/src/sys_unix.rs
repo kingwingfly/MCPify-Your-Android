@@ -1,18 +1,18 @@
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 #[cfg(target_os = "linux")]
 use std::ffi::CString;
 #[cfg(target_os = "linux")]
-use std::fs::OpenOptions;
-#[cfg(target_os = "linux")]
-use std::io::Write;
-#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
+use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-#[cfg(target_os = "linux")]
-use anyhow::bail;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 
 /// Harden process against ptrace and core dumps on Linux/Android.
 pub fn disable_core_dumps() -> Result<()> {
@@ -27,6 +27,277 @@ pub fn disable_core_dumps() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Default root-mode read-only mirror directory for headless `shell_helper.dex` fallback.
+/// Used ONLY when `io.local.vdhost` is not installed, so UID 2000 (`u:r:shell:s0`) can load the
+/// root-owned `0444` DEX without needing traversal access into `/data/adb` (`0700 root:root`).
+pub const HEADLESS_ROOT_DEX_MIRROR_DIR: &str = "/data/local/tmp/phone_mcpd_ro";
+const HEADLESS_DEX_NAME: &str = "shell_helper.dex";
+
+/// Fail-closed validation for headless fallback `shell_helper.dex`:
+/// - MUST be a non-empty regular file (never a symlink)
+/// - MUST NOT be group- or world-writable (`(mode & 0o022) == 0`)
+/// - When `expected_uid` is `Some(uid)`, owner UID MUST equal `uid` (e.g. `Some(0)` in root mode).
+pub fn validate_readonly_dex_file(path: &Path, expected_uid: Option<u32>) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("stat shell_helper.dex fallback {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "SECURITY_REJECTED: shell_helper.dex fallback {} is not a regular file",
+            path.display()
+        );
+    }
+    if meta.len() == 0 {
+        bail!(
+            "SECURITY_REJECTED: shell_helper.dex fallback {} is empty",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o022) != 0 {
+            bail!(
+                "SECURITY_REJECTED: shell_helper.dex fallback {} has unsafe permissions 0o{:03o} (must not be group/world-writable)",
+                path.display(),
+                mode
+            );
+        }
+        if let Some(uid) = expected_uid
+            && meta.uid() != uid
+        {
+            bail!(
+                "SECURITY_REJECTED: shell_helper.dex fallback {} owned by uid {} (expected uid {uid})",
+                path.display(),
+                meta.uid()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Atomically mirror a validated `shell_helper.dex` into a read-only staging directory
+/// (e.g. `/data/local/tmp/phone_mcpd_ro/shell_helper.dex`, dir `0755 root:root`, file `0444 root:root`,
+/// `u:object_r:shell_data_file:s0` on Linux/Android) with fail-closed symlink & ownership checks.
+pub fn stage_readonly_dex_mirror(
+    src_dex: &Path,
+    mirror_dir: &Path,
+    expected_uid: Option<u32>,
+) -> Result<PathBuf> {
+    validate_readonly_dex_file(src_dex, expected_uid)?;
+
+    // Ensure mirror_dir is a real directory (NEVER follow a pre-planted symlink in /data/local/tmp!)
+    match std::fs::symlink_metadata(mirror_dir) {
+        Ok(meta) => {
+            if !meta.file_type().is_dir() {
+                bail!(
+                    "SECURITY_REJECTED: mirror dir {} exists but is not a real directory",
+                    mirror_dir.display()
+                );
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if let Some(uid) = expected_uid
+                    && meta.uid() != uid
+                {
+                    bail!(
+                        "SECURITY_REJECTED: mirror dir {} owned by uid {} (expected uid {uid})",
+                        mirror_dir.display(),
+                        meta.uid()
+                    );
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(mirror_dir)
+                .with_context(|| format!("create mirror dir {}", mirror_dir.display()))?;
+            let meta = std::fs::symlink_metadata(mirror_dir)?;
+            if !meta.file_type().is_dir() {
+                bail!(
+                    "SECURITY_REJECTED: mirror dir {} is not a directory after creation",
+                    mirror_dir.display()
+                );
+            }
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("stat mirror dir {}", mirror_dir.display()));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        std::fs::set_permissions(mirror_dir, std::fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("chmod 0755 {}", mirror_dir.display()))?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let c_dir = CString::new(mirror_dir.as_os_str().as_bytes())?;
+        if expected_uid == Some(0) {
+            let rc = unsafe { libc::lchown(c_dir.as_ptr(), 0, 0) };
+            if rc != 0 {
+                bail!(
+                    "lchown({}, 0, 0) failed: {}",
+                    mirror_dir.display(),
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
+        set_selinux_shell_data_file_path(&c_dir);
+    }
+
+    let dest_path = mirror_dir.join(HEADLESS_DEX_NAME);
+    if let Ok(dest_meta) = std::fs::symlink_metadata(&dest_path)
+        && !dest_meta.file_type().is_file()
+    {
+        bail!(
+            "SECURITY_REJECTED: mirror target {} exists and is not a regular file",
+            dest_path.display()
+        );
+    }
+
+    let bytes = std::fs::read(src_dex)
+        .with_context(|| format!("read validated source dex {}", src_dex.display()))?;
+    if bytes.is_empty() {
+        bail!("SECURITY_REJECTED: source dex {} is empty", src_dex.display());
+    }
+
+    let tmp_name = format!(
+        ".{HEADLESS_DEX_NAME}.tmp.{}.{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp_path = mirror_dir.join(tmp_name);
+
+    #[cfg(unix)]
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW);
+        let mut f = opts
+            .open(&tmp_path)
+            .with_context(|| format!("create staging dex {}", tmp_path.display()))?;
+        if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e).with_context(|| format!("write staging dex {}", tmp_path.display()));
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = f.as_raw_fd();
+            if expected_uid == Some(0) {
+                let rc = unsafe { libc::fchown(fd, 0, 0) };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    drop(f);
+                    let _ = std::fs::remove_file(&tmp_path);
+                    bail!("fchown({}, 0, 0) failed: {err}", tmp_path.display());
+                }
+            }
+            let rc_chmod = unsafe { libc::fchmod(fd, 0o444) };
+            if rc_chmod != 0 {
+                let err = std::io::Error::last_os_error();
+                drop(f);
+                let _ = std::fs::remove_file(&tmp_path);
+                bail!("fchmod({}, 0444) failed: {err}", tmp_path.display());
+            }
+            set_selinux_shell_data_file_fd(fd);
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            if let Err(e) = f.set_permissions(std::fs::Permissions::from_mode(0o444)) {
+                drop(f);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e).with_context(|| format!("chmod 0444 {}", tmp_path.display()));
+            }
+        }
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, &dest_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| {
+            format!(
+                "atomic rename {} -> {}",
+                tmp_path.display(),
+                dest_path.display()
+            )
+        });
+    }
+
+    validate_readonly_dex_file(&dest_path, expected_uid)?;
+    Ok(dest_path)
+}
+
+/// Best-effort cleanup of stale headless DEX mirror when `io.local.vdhost` APK is installed,
+/// ensuring zero `/data/local/tmp` DEX files exist whenever `io.local.vdhost` is present.
+pub fn cleanup_readonly_dex_mirror(mirror_dir: &Path) {
+    let dest = mirror_dir.join(HEADLESS_DEX_NAME);
+    if let Ok(meta) = std::fs::symlink_metadata(&dest)
+        && meta.file_type().is_file()
+    {
+        let _ = std::fs::remove_file(&dest);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_selinux_shell_data_file_path(c_path: &CString) {
+    let Ok(c_attr) = CString::new("security.selinux") else {
+        return;
+    };
+    let Ok(c_val) = CString::new("u:object_r:shell_data_file:s0") else {
+        return;
+    };
+    let bytes = c_val.as_bytes_with_nul();
+    let rc = unsafe {
+        libc::lsetxattr(
+            c_path.as_ptr(),
+            c_attr.as_ptr(),
+            bytes.as_ptr() as *const libc::c_void,
+            bytes.len(),
+            0,
+        )
+    };
+    if rc != 0 {
+        tracing::debug!(
+            err = %std::io::Error::last_os_error(),
+            "lsetxattr(security.selinux=shell_data_file) skipped/failed"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_selinux_shell_data_file_fd(fd: std::os::fd::RawFd) {
+    let Ok(c_attr) = CString::new("security.selinux") else {
+        return;
+    };
+    let Ok(c_val) = CString::new("u:object_r:shell_data_file:s0") else {
+        return;
+    };
+    let bytes = c_val.as_bytes_with_nul();
+    let rc = unsafe {
+        libc::fsetxattr(
+            fd,
+            c_attr.as_ptr(),
+            bytes.as_ptr() as *const libc::c_void,
+            bytes.len(),
+            0,
+        )
+    };
+    if rc != 0 {
+        tracing::debug!(
+            err = %std::io::Error::last_os_error(),
+            "fsetxattr(security.selinux=shell_data_file) skipped/failed"
+        );
+    }
 }
 
 /// Ensure a directory exists with strict `0700` permissions.
@@ -268,5 +539,61 @@ io.local.phonebridge 10220 0 /data/user/0/io.local.phonebridge default:targetSdk
         assert!(matches_expected_cmdline("io.local.phonebridge:remote", "io.local.phonebridge"));
         assert!(!matches_expected_cmdline("io.local.phonebridge.evil", "io.local.phonebridge"));
         assert!(!matches_expected_cmdline("", "io.local.phonebridge"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stages_readonly_dex_mirror_and_rejects_symlinks_and_wrong_owner() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("shell_helper.dex");
+        std::fs::write(&src, b"dex\n039\0payload").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let cur_uid = std::fs::symlink_metadata(&src).unwrap().uid();
+
+        // Wrong owner UID rejected fail-closed
+        let bogus_uid = cur_uid.wrapping_add(1);
+        let err_uid = validate_readonly_dex_file(&src, Some(bogus_uid))
+            .unwrap_err()
+            .to_string();
+        assert!(err_uid.contains("SECURITY_REJECTED"), "got: {err_uid}");
+
+        // Staging into a symlink mirror dir MUST fail closed
+        let real_target = dir.path().join("real_target");
+        std::fs::create_dir(&real_target).unwrap();
+        let sym_dir = dir.path().join("sym_mirror");
+        std::os::unix::fs::symlink(&real_target, &sym_dir).unwrap();
+        let err_sym = stage_readonly_dex_mirror(&src, &sym_dir, Some(cur_uid))
+            .unwrap_err()
+            .to_string();
+        assert!(err_sym.contains("SECURITY_REJECTED"), "got: {err_sym}");
+
+        // Staging into a clean directory creates dir 0755 + file 0444 with exact bytes
+        let mirror_dir = dir.path().join("phone_mcpd_ro");
+        let staged = stage_readonly_dex_mirror(&src, &mirror_dir, Some(cur_uid)).unwrap();
+        assert_eq!(staged, mirror_dir.join("shell_helper.dex"));
+        assert_eq!(std::fs::read(&staged).unwrap(), b"dex\n039\0payload");
+        assert_eq!(
+            std::fs::symlink_metadata(&mirror_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&staged)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o444
+        );
+
+        // Cleanup removes the mirrored DEX cleanly
+        cleanup_readonly_dex_mirror(&mirror_dir);
+        assert!(!staged.exists());
     }
 }

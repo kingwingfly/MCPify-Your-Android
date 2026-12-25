@@ -2,11 +2,15 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use base64::Engine as _;
-use phone_mcp_core::ipc::{IpcCodec, IpcMessage, UiRpcCmd};
+use phone_mcp_core::ipc::{
+    GetVdFramePayload, IpcCodec, IpcMessage, SetVdHumanLockPayload, UiRpcCmd,
+    VdFrameRespData, VdHumanReleasePayload, VdInputPayload,
+};
 use phone_mcp_core::pqc::{hex_decode, hex_encode, random_bytes};
 use phone_mcp_core::safety::{is_hard_denied_package, pseudonymize_sender, redact_sensitive_text};
-use phone_mcp_core::types::{CaptureRule, EventSource, KillSwitch, RuleAction, RuntimeMode};
+use phone_mcp_core::types::{
+    CaptureRule, EventSource, KillSwitch, PeerRole, RuleAction, RuntimeMode, VdInputEvent,
+};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, UnixStream};
@@ -14,14 +18,22 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use crate::state::{BridgeConnInfo, DAEMON_VERSION, DaemonState, VdFrameOutcome, now_epoch_ms};
+use crate::state::{
+    BridgeConnInfo, DAEMON_VERSION, DaemonState, HUMAN_YIELD_DURATION_MS, VdFrameOutcome,
+    now_epoch_ms,
+};
 use crate::storage::{InsertOutcome, NewEvent};
 use crate::sys_unix;
 
 const PACKAGES_LIST_PATH: &str = "/data/system/packages.list";
 
-/// Spawn the dual-mode Bridge IPC supervisor loop.
-pub fn spawn_bridge_supervisor(state: DaemonState, cancel: CancellationToken) {
+/// Spawn BOTH independent dual-mode IPC supervisors (`PeerRole::Bridge` and `PeerRole::VdHost`).
+pub fn spawn_peer_supervisors(state: DaemonState, cancel: CancellationToken) {
+    spawn_peer_supervisor(state.clone(), PeerRole::Bridge, cancel.clone());
+    spawn_peer_supervisor(state, PeerRole::VdHost, cancel);
+}
+
+fn spawn_peer_supervisor(state: DaemonState, role: PeerRole, cancel: CancellationToken) {
     tokio::spawn(async move {
         let mut backoff_ms = 1_000u64;
         loop {
@@ -29,25 +41,37 @@ pub fn spawn_bridge_supervisor(state: DaemonState, cancel: CancellationToken) {
                 break;
             }
             let res = match state.mode {
-                RuntimeMode::Root => connect_root_uds(&state, &cancel).await,
-                RuntimeMode::Shell => connect_shell_loopback(&state, &cancel).await,
+                RuntimeMode::Root => connect_root_uds(&state, role, &cancel).await,
+                RuntimeMode::Shell => connect_shell_loopback(&state, role, &cancel).await,
             };
 
-            state.set_bridge_connected(BridgeConnInfo::default());
+            state.set_peer_connected(role, BridgeConnInfo::default());
             let _ = state.write_health_file().await;
 
             match res {
                 Ok(()) => {
                     backoff_ms = 1_000;
-                    tracing::info!("bridge IPC session ended cleanly; reconnecting");
+                    tracing::info!(peer = %role, "peer IPC session ended cleanly; reconnecting");
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, backoff_ms, "bridge IPC disconnected");
+                    tracing::debug!(peer = %role, error = %e, backoff_ms, "peer IPC disconnected");
                 }
             }
 
+            let wake_fut = async {
+                if role == PeerRole::VdHost {
+                    state.vdhost_wake_notify.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+
             tokio::select! {
                 _ = cancel.cancelled() => break,
+                _ = wake_fut => {
+                    backoff_ms = 1_000;
+                    tracing::debug!("vdhost IPC supervisor woken immediately on VD creation");
+                }
                 _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
                     backoff_ms = (backoff_ms * 2).min(10_000);
                 }
@@ -56,44 +80,102 @@ pub fn spawn_bridge_supervisor(state: DaemonState, cancel: CancellationToken) {
     });
 }
 
-async fn connect_root_uds(state: &DaemonState, cancel: &CancellationToken) -> Result<()> {
-    let pkg = &state.config.bridge_package;
-    let bridge_uid = sys_unix::resolve_package_uid_from_file(PathBuf::from(PACKAGES_LIST_PATH).as_path(), pkg)?;
+async fn connect_root_uds(
+    state: &DaemonState,
+    role: PeerRole,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let (pkg, sock_name) = match role {
+        PeerRole::Bridge => (&state.config.bridge_package, "bridge.sock"),
+        PeerRole::VdHost => (&state.config.vdhost_package, "vdhost.sock"),
+    };
+    let peer_uid =
+        sys_unix::resolve_package_uid_from_file(PathBuf::from(PACKAGES_LIST_PATH).as_path(), pkg)?;
 
     let app_files = PathBuf::from(format!("/data/user/0/{pkg}/files"));
     let secret_path = app_files.join("ipc.secret");
-    let sock_path = app_files.join("bridge.sock");
+    let sock_path = app_files.join(sock_name);
 
     let secret = random_bytes::<32>()?;
     let secret_hex = Zeroizing::new(hex_encode(secret.as_ref()));
-    sys_unix::provision_bridge_secret_root(&app_files, &secret_path, &secret_hex, bridge_uid)
-        .context("provision bridge ipc.secret")?;
+    sys_unix::provision_bridge_secret_root(&app_files, &secret_path, &secret_hex, peer_uid)
+        .with_context(|| format!("provision {role} ipc.secret"))?;
 
-    let stream = tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(&sock_path))
+    let stream = match tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(&sock_path))
         .await
-        .context("UDS connect timeout")?
-        .with_context(|| format!("connect to bridge UDS {}", sock_path.display()))?;
+    {
+        Ok(Ok(s)) => s,
+        first_err if role == PeerRole::VdHost => {
+            // Best-effort auto-wake headless io.local.vdhost/.VdHostService and retry once
+            let _ = state.android.wake_vdhost_service().await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            match tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(&sock_path))
+                .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    return Err(e)
+                        .with_context(|| format!("connect to {role} UDS {}", sock_path.display()));
+                }
+                Err(_) => {
+                    let _ = first_err;
+                    bail!("{role} UDS connect timeout after wake");
+                }
+            }
+        }
+        Ok(Err(e)) => {
+            return Err(e).with_context(|| format!("connect to {role} UDS {}", sock_path.display()));
+        }
+        Err(_) => bail!("{role} UDS connect timeout"),
+    };
 
-    let peer = sys_unix::verify_uds_peer(&stream, bridge_uid, pkg)?;
+    let peer = sys_unix::verify_uds_peer(&stream, peer_uid, pkg)?;
     tracing::info!(
+        peer = %role,
         pid = peer.pid,
         uid = peer.uid,
         selinux = ?peer.selinux_ctx,
-        "verified bridge UDS peer"
+        "verified UDS peer"
     );
 
-    run_ipc_session(stream, *secret, state, cancel).await
+    run_peer_ipc_session(stream, *secret, role, state, cancel).await
 }
 
-async fn connect_shell_loopback(state: &DaemonState, cancel: &CancellationToken) -> Result<()> {
-    let secret = load_hex_secret(&state.paths.noroot_secret_path)?;
-    let addr = &state.config.noroot_bridge_addr;
-    let stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
-        .await
-        .context("loopback bridge TCP connect timeout")?
-        .with_context(|| format!("connect to noroot bridge at {addr}"))?;
+async fn connect_shell_loopback(
+    state: &DaemonState,
+    role: PeerRole,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let secret = load_hex_secret(state.paths.noroot_secret_for(role))?;
+    let addr = match role {
+        PeerRole::Bridge => &state.config.noroot_bridge_addr,
+        PeerRole::VdHost => &state.config.noroot_vdhost_addr,
+    };
+    let stream = match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await
+    {
+        Ok(Ok(s)) => s,
+        first_err if role == PeerRole::VdHost => {
+            let _ = state.android.wake_vdhost_service().await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    return Err(e)
+                        .with_context(|| format!("connect to noroot {role} at {addr}"));
+                }
+                Err(_) => {
+                    let _ = first_err;
+                    bail!("loopback {role} TCP connect timeout after wake");
+                }
+            }
+        }
+        Ok(Err(e)) => {
+            return Err(e).with_context(|| format!("connect to noroot {role} at {addr}"));
+        }
+        Err(_) => bail!("loopback {role} TCP connect timeout"),
+    };
     let _ = stream.set_nodelay(true);
-    run_ipc_session(stream, *secret, state, cancel).await
+    run_peer_ipc_session(stream, *secret, role, state, cancel).await
 }
 
 pub fn load_hex_secret(path: &std::path::Path) -> Result<Zeroizing<[u8; 32]>> {
@@ -103,27 +185,36 @@ pub fn load_hex_secret(path: &std::path::Path) -> Result<Zeroizing<[u8; 32]>> {
     );
     let bytes = Zeroizing::new(hex_decode(raw.trim())?);
     if bytes.len() != 32 {
-        bail!("secret file {} must decode to 32 bytes (got {})", path.display(), bytes.len());
+        bail!(
+            "secret file {} must decode to 32 bytes (got {})",
+            path.display(),
+            bytes.len()
+        );
     }
     let mut arr = Zeroizing::new([0u8; 32]);
     arr.copy_from_slice(&bytes);
     Ok(arr)
 }
 
-struct BridgePushGuard<'a>(&'a DaemonState);
+struct PeerPushGuard<'a> {
+    state: &'a DaemonState,
+    role: PeerRole,
+}
 
-impl Drop for BridgePushGuard<'_> {
+impl Drop for PeerPushGuard<'_> {
     fn drop(&mut self) {
-        self.0.set_bridge_push_tx(None);
+        self.state.set_peer_push_tx(self.role, None);
     }
 }
 
-/// Core encrypted Wire Protocol v1 session driver (generic for unit testing via `tokio::io::duplex`).
+/// Core encrypted Wire Protocol v1 session driver for BOTH `PeerRole::Bridge` and `PeerRole::VdHost`
+/// (generic for unit testing via `tokio::io::duplex`).
 /// Splits `stream` into dedicated reader and writer halves with independent `IpcCodec` instances
 /// so `read_message()` (`read_exact`) is NEVER cancelled by concurrent outbound `VdStateEvent` pushes.
-pub async fn run_ipc_session<S>(
+pub async fn run_peer_ipc_session<S>(
     stream: S,
     secret: [u8; 32],
+    role: PeerRole,
     state: &DaemonState,
     cancel: &CancellationToken,
 ) -> Result<()>
@@ -134,7 +225,7 @@ where
     let mut tx_codec = IpcCodec::new_daemon(secret);
     let mut rx_codec = IpcCodec::new_daemon(secret);
 
-    // 1. Handshake: Daemon -> Hello, Bridge -> HelloAck
+    // 1. Handshake: Daemon -> Hello, Peer -> HelloAck
     tx_codec
         .write_message(
             &mut write_half,
@@ -156,31 +247,34 @@ where
             flavor,
             bridge_uid,
         } => {
-            tracing::info!(%app_ver, %flavor, bridge_uid, "bridge IPC handshake complete");
-            state.set_bridge_connected(BridgeConnInfo {
-                connected: true,
-                flavor: Some(flavor),
-                bridge_uid: Some(bridge_uid),
-                app_ver: Some(app_ver),
-            });
+            tracing::info!(peer = %role, %app_ver, %flavor, peer_uid = bridge_uid, "peer IPC handshake complete");
+            state.set_peer_connected(
+                role,
+                BridgeConnInfo {
+                    connected: true,
+                    flavor: Some(flavor),
+                    bridge_uid: Some(bridge_uid),
+                    app_ver: Some(app_ver),
+                },
+            );
             let _ = state.write_health_file().await;
         }
-        other => bail!("expected hello_ack from bridge, got {other:?}"),
+        other => bail!("expected hello_ack from {role}, got {other:?}"),
     }
 
     // Single serialized outbound channel for BOTH proactive VdStateEvent pushes AND request replies
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<IpcMessage>();
-    state.set_bridge_push_tx(Some(out_tx.clone()));
-    let _push_guard = BridgePushGuard(state);
+    state.set_peer_push_tx(role, Some(out_tx.clone()));
+    let _push_guard = PeerPushGuard { state, role };
 
-    let initial_vd_ev = state.build_vd_state_event().await;
-    let _ = out_tx.send(initial_vd_ev);
+    // Immediately push initial VdStateEvent tailored to this peer (with full icons for VdHost, none for Bridge)
+    state.send_vd_state_to_peer(role).await;
 
     let reader_tx = out_tx.clone();
     let reader_fut = async move {
         loop {
             let msg = rx_codec.read_message(&mut read_half).await?;
-            if let Some(reply) = handle_bridge_message(state, msg).await
+            if let Some(reply) = handle_peer_message(state, role, msg).await
                 && reader_tx.send(reply).is_err()
             {
                 break;
@@ -204,7 +298,11 @@ where
     }
 }
 
-pub async fn handle_bridge_message(state: &DaemonState, msg: IpcMessage) -> Option<IpcMessage> {
+pub async fn handle_peer_message(
+    state: &DaemonState,
+    role: PeerRole,
+    msg: IpcMessage,
+) -> Option<IpcMessage> {
     match msg {
         IpcMessage::NotifPosted {
             req_id,
@@ -220,6 +318,14 @@ pub async fn handle_bridge_message(state: &DaemonState, msg: IpcMessage) -> Opti
             posted_at_ms,
             messages,
         } => {
+            if role != PeerRole::Bridge {
+                tracing::warn!(%role, "rejected NotifPosted from non-Bridge peer");
+                return Some(IpcMessage::NotifDecision {
+                    req_id,
+                    key,
+                    action: RuleAction::Ignore,
+                });
+            }
             // Build combined body for regex evaluation
             let body_for_match = if messages.is_empty() {
                 text.clone()
@@ -316,6 +422,14 @@ pub async fn handle_bridge_message(state: &DaemonState, msg: IpcMessage) -> Opti
             url,
             shared_at_ms,
         } => {
+            if role != PeerRole::Bridge {
+                tracing::warn!(%role, "rejected ShareIngested from non-Bridge peer");
+                return Some(IpcMessage::ShareAck {
+                    req_id,
+                    ok: false,
+                    event_id: None,
+                });
+            }
             if is_hard_denied_package(&source_pkg) {
                 return Some(IpcMessage::ShareAck {
                     req_id,
@@ -378,10 +492,23 @@ pub async fn handle_bridge_message(state: &DaemonState, msg: IpcMessage) -> Opti
             req_id,
             cmd,
             payload,
-        } => Some(handle_ui_rpc(state, req_id, cmd, payload).await),
+        } => {
+            if !cmd.allowed_for(role) {
+                tracing::warn!(peer = %role, ?cmd, "rejected forbidden UiRpcCmd for peer role");
+                return Some(IpcMessage::UiRpcResp {
+                    req_id,
+                    ok: false,
+                    data: None,
+                    error: Some(format!(
+                        "IPC_CMD_FORBIDDEN: cmd '{cmd:?}' is not allowed on peer role '{role}'"
+                    )),
+                });
+            }
+            Some(handle_ui_rpc(state, req_id, cmd, payload).await)
+        }
 
         other => {
-            tracing::warn!(?other, "unexpected IPC message from bridge");
+            tracing::warn!(peer = %role, ?other, "unexpected IPC message from peer");
             None
         }
     }
@@ -432,21 +559,11 @@ struct SetKillSwitchPayload {
     vd_bubble_enabled: Option<bool>,
 }
 
-#[derive(Debug, Deserialize)]
-struct GetVdFramePayload {
-    #[serde(default)]
-    display_id: Option<u32>,
-    #[serde(default = "default_preview_width")]
-    max_width: u32,
-    #[serde(default = "default_preview_quality")]
-    quality: u8,
-}
-
 fn default_preview_width() -> u32 {
-    420
+    480
 }
 fn default_preview_quality() -> u8 {
-    60
+    68
 }
 
 #[derive(Debug, Deserialize)]
@@ -512,59 +629,215 @@ async fn handle_ui_rpc(
             }
             UiRpcCmd::GetVdFrame => {
                 let p: GetVdFramePayload = if payload.is_null() {
-                    GetVdFramePayload {
-                        display_id: None,
-                        max_width: default_preview_width(),
-                        quality: default_preview_quality(),
-                    }
+                    GetVdFramePayload::default()
                 } else {
                     serde_json::from_value(payload).context("invalid get_vd_frame payload")?
                 };
-                match state
-                    .capture_guarded_vd_frame(p.display_id, true, p.max_width, p.quality)
+                let max_width = p.max_width.unwrap_or_else(default_preview_width).clamp(160, 720);
+                let quality = p.quality.unwrap_or_else(default_preview_quality).clamp(30, 85);
+                let resp = match state
+                    .capture_guarded_vd_frame(
+                        p.display_id,
+                        true,
+                        max_width,
+                        quality,
+                        p.if_none_match_hash.as_deref(),
+                    )
                     .await?
                 {
-                    VdFrameOutcome::NoActiveVd => Ok(serde_json::json!({
-                        "active": false,
-                        "displays": [],
-                    })),
+                    VdFrameOutcome::NoActiveVd => VdFrameRespData {
+                        active: false,
+                        display_id: None,
+                        name: None,
+                        foreground_pkg: None,
+                        app_label: None,
+                        blocked: false,
+                        reason: None,
+                        unchanged: false,
+                        frame_hash: None,
+                        jpeg_base64: None,
+                        human_locked: false,
+                        human_yield_remaining_ms: 0,
+                        displays: Vec::new(),
+                    },
                     VdFrameOutcome::Blocked {
                         display_id,
                         name,
+                        app_label,
                         reason,
+                        human_locked,
+                        human_yield_remaining_ms,
                         displays,
-                    } => Ok(serde_json::json!({
-                        "active": true,
-                        "display_id": display_id,
-                        "name": name,
-                        "blocked": true,
-                        "reason": reason,
-                        "jpeg_base64": serde_json::Value::Null,
-                        "displays": displays,
-                    })),
+                    } => VdFrameRespData {
+                        active: true,
+                        display_id: Some(display_id),
+                        name: Some(name),
+                        foreground_pkg: None,
+                        app_label,
+                        blocked: true,
+                        reason: Some(reason),
+                        unchanged: false,
+                        frame_hash: None,
+                        jpeg_base64: None,
+                        human_locked,
+                        human_yield_remaining_ms,
+                        displays,
+                    },
+                    VdFrameOutcome::Unchanged {
+                        display_id,
+                        name,
+                        foreground_pkg,
+                        app_label,
+                        frame_hash,
+                        human_locked,
+                        human_yield_remaining_ms,
+                        displays,
+                    } => VdFrameRespData {
+                        active: true,
+                        display_id: Some(display_id),
+                        name: Some(name),
+                        foreground_pkg: Some(foreground_pkg),
+                        app_label,
+                        blocked: false,
+                        reason: None,
+                        unchanged: true,
+                        frame_hash: Some(frame_hash),
+                        jpeg_base64: None,
+                        human_locked,
+                        human_yield_remaining_ms,
+                        displays,
+                    },
                     VdFrameOutcome::Frame {
                         display_id,
                         name,
                         foreground_pkg,
-                        jpeg_bytes,
-                        width,
-                        height,
+                        app_label,
+                        frame_hash,
+                        jpeg_base64,
+                        human_locked,
+                        human_yield_remaining_ms,
                         displays,
-                    } => {
-                        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
-                        Ok(serde_json::json!({
-                            "active": true,
-                            "display_id": display_id,
-                            "name": name,
-                            "foreground_pkg": foreground_pkg,
-                            "blocked": false,
-                            "width": width,
-                            "height": height,
-                            "jpeg_base64": b64,
-                            "displays": displays,
-                        }))
+                    } => VdFrameRespData {
+                        active: true,
+                        display_id: Some(display_id),
+                        name: Some(name),
+                        foreground_pkg: Some(foreground_pkg),
+                        app_label,
+                        blocked: false,
+                        reason: None,
+                        unchanged: false,
+                        frame_hash,
+                        jpeg_base64: Some(jpeg_base64),
+                        human_locked,
+                        human_yield_remaining_ms,
+                        displays,
+                    },
+                };
+                Ok(serde_json::to_value(resp)?)
+            }
+            UiRpcCmd::VdInput => {
+                let p: VdInputPayload =
+                    serde_json::from_value(payload).context("invalid vd_input payload")?;
+                if p.display_id == 0 {
+                    bail!("INVALID_DISPLAY_ID: vd_input requires display_id > 0");
+                }
+                match &p.event {
+                    VdInputEvent::Touch { x, y, .. } if !x.is_finite() || !y.is_finite() => {
+                        bail!("vd_input touch coordinates must be finite");
+                    }
+                    VdInputEvent::Key { keycode } if *keycode <= 0 => {
+                        bail!("vd_input keycode must be > 0");
+                    }
+                    VdInputEvent::TextPaste { text }
+                        if text.is_empty() || text.len() > 8_192 =>
+                    {
+                        bail!("vd_input text_paste requires 1..=8192 UTF-8 bytes");
+                    }
+                    _ => {}
+                }
+
+                // Refresh 5s HUMAN_ACTIVE_YIELD window & invalidate this VD's SnapshotCache BEFORE injection
+                let newly_yielding = state.record_human_input(p.display_id)?;
+
+                let handled_by_test = {
+                    #[cfg(test)]
+                    {
+                        let mut guard = state
+                            .test_vd_input_log
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some(ref mut log) = *guard {
+                            let tag = match &p.event {
+                                VdInputEvent::Touch { action, x, y } => {
+                                    format!("touch:{action:?}:{x:.1},{y:.1}")
+                                }
+                                VdInputEvent::Key { keycode } => format!("key:{keycode}"),
+                                VdInputEvent::TextPaste { text } => {
+                                    format!("paste:len={}", text.len())
+                                }
+                            };
+                            log.push((p.display_id, tag));
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    #[cfg(not(test))]
+                    {
+                        false
+                    }
+                };
+
+                if !handled_by_test {
+                    match p.event {
+                        VdInputEvent::Touch { action, x, y } => {
+                            state.android.inject_touch(p.display_id, action, x, y).await?;
+                        }
+                        VdInputEvent::Key { keycode } => {
+                            state.android.inject_key(p.display_id, keycode).await?;
+                        }
+                        VdInputEvent::TextPaste { text } => {
+                            state.android.clip_paste(&text, p.display_id).await?;
+                        }
                     }
                 }
+
+                // Emit VdStateEvent ONLY on transition into human yield (avoid IPC flood on ACTION_MOVE)
+                if newly_yielding {
+                    state.notify_vd_state_changed().await;
+                }
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "display_id": p.display_id,
+                    "human_yield_remaining_ms": HUMAN_YIELD_DURATION_MS,
+                }))
+            }
+            UiRpcCmd::SetVdHumanLock => {
+                let p: SetVdHumanLockPayload = serde_json::from_value(payload)
+                    .context("invalid set_vd_human_lock payload")?;
+                let changed = state.set_vd_human_lock(p.display_id, p.locked)?;
+                if changed {
+                    let _ = state.write_health_file().await;
+                    state.notify_vd_state_changed().await;
+                }
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "display_id": p.display_id,
+                    "human_locked": p.locked,
+                }))
+            }
+            UiRpcCmd::VdHumanRelease => {
+                let p: VdHumanReleasePayload = serde_json::from_value(payload)
+                    .context("invalid vd_human_release payload")?;
+                let released = state.release_human_yield(p.display_id)?;
+                if released {
+                    state.notify_vd_state_changed().await;
+                }
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "display_id": p.display_id,
+                    "released": released,
+                }))
             }
             UiRpcCmd::DestroyVd => {
                 let p: DestroyVdPayload = if payload.is_null() {
@@ -678,10 +951,51 @@ async fn handle_ui_rpc(
 mod tests {
     use super::*;
     use phone_mcp_core::config::{DaemonConfig, ModePaths};
+    use phone_mcp_core::types::VdTouchAction;
     use tempfile::tempdir;
 
+    fn sample_vd(
+        display_id: u32,
+        name: &str,
+        wgen: u64,
+        allow_lockscreen_vd: bool,
+    ) -> crate::state::ManagedVdEntry {
+        crate::state::ManagedVdEntry {
+            display_id,
+            name: name.into(),
+            width: 1080,
+            height: 2340,
+            dpi: 440,
+            allow_lockscreen_vd,
+            foreground_pkg: None,
+            app_label: None,
+            icon_sha256: None,
+            icon_png_b64: None,
+            human_yield_until_ms: 0,
+            human_locked: false,
+            last_used_ms: now_epoch_ms(),
+            worker_gen: wgen,
+            created_seq: 0,
+        }
+    }
+
+    async fn read_rpc_resp<S: AsyncRead + Unpin>(
+        codec: &mut IpcCodec,
+        io: &mut S,
+    ) -> (IpcMessage, Vec<IpcMessage>) {
+        let mut events = Vec::new();
+        loop {
+            let m = codec.read_message(io).await.unwrap();
+            if matches!(m, IpcMessage::VdStateEvent { .. }) {
+                events.push(m);
+            } else {
+                return (m, events);
+            }
+        }
+    }
+
     #[tokio::test]
-    async fn full_ipc_v1_session_roundtrip() {
+    async fn full_bridge_ipc_v1_session_roundtrip_and_allowlist() {
         let dir = tempdir().unwrap();
         let paths = ModePaths::for_mode(RuntimeMode::Shell, Some(dir.path()));
         paths.ensure_dirs().unwrap();
@@ -701,7 +1015,9 @@ mod tests {
         let srv_state = state.clone();
         let srv_cancel = cancel.clone();
         let srv_task = tokio::spawn(async move {
-            let _ = run_ipc_session(daemon_io, secret, &srv_state, &srv_cancel).await;
+            let _ =
+                run_peer_ipc_session(daemon_io, secret, PeerRole::Bridge, &srv_state, &srv_cancel)
+                    .await;
         });
 
         let mut bridge = IpcCodec::new_bridge(secret);
@@ -719,7 +1035,7 @@ mod tests {
             .await
             .unwrap();
 
-        // Daemon immediately pushes initial VdStateEvent right after HelloAck
+        // Daemon immediately pushes initial VdStateEvent right after HelloAck (NEVER contains icons on Bridge)
         let init_vd = bridge.read_message(&mut bridge_io).await.unwrap();
         assert!(matches!(
             init_vd,
@@ -727,23 +1043,9 @@ mod tests {
                 ref active_displays,
                 vd_bubble_enabled: true,
                 act_paused: false,
-            } if active_displays.is_empty()
+                ref icons,
+            } if active_displays.is_empty() && icons.is_empty()
         ));
-
-        async fn read_rpc_resp<S: AsyncRead + Unpin>(
-            bridge: &mut IpcCodec,
-            io: &mut S,
-        ) -> (IpcMessage, Vec<IpcMessage>) {
-            let mut events = Vec::new();
-            loop {
-                let m = bridge.read_message(io).await.unwrap();
-                if matches!(m, IpcMessage::VdStateEvent { .. }) {
-                    events.push(m);
-                } else {
-                    return (m, events);
-                }
-            }
-        }
 
         // 1. Add WeChat rule via UiRpc
         bridge
@@ -783,6 +1085,53 @@ mod tests {
             .unwrap();
         let r2 = bridge.read_message(&mut bridge_io).await.unwrap();
         assert!(matches!(r2, IpcMessage::UiRpcResp { ok: false, .. }));
+
+        // 2b. Bridge peer MUST fail-closed with IPC_CMD_FORBIDDEN on VdHost-only commands!
+        for (idx, (cmd, payload)) in [
+            (
+                UiRpcCmd::GetVdFrame,
+                serde_json::json!({ "display_id": 3 }),
+            ),
+            (
+                UiRpcCmd::VdInput,
+                serde_json::json!({ "display_id": 3, "event": { "kind": "key", "keycode": 4 } }),
+            ),
+            (
+                UiRpcCmd::SetVdHumanLock,
+                serde_json::json!({ "display_id": 3, "locked": true }),
+            ),
+            (
+                UiRpcCmd::VdHumanRelease,
+                serde_json::json!({ "display_id": 3 }),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            bridge
+                .write_message(
+                    &mut bridge_io,
+                    &IpcMessage::UiRpc {
+                        req_id: format!("forb_{idx}"),
+                        cmd,
+                        payload,
+                    },
+                )
+                .await
+                .unwrap();
+            let (resp, _) = read_rpc_resp(&mut bridge, &mut bridge_io).await;
+            match resp {
+                IpcMessage::UiRpcResp {
+                    ok: false,
+                    error: Some(err),
+                    ..
+                } => assert!(
+                    err.contains("IPC_CMD_FORBIDDEN"),
+                    "expected IPC_CMD_FORBIDDEN for Bridge {cmd:?}, got: {err}"
+                ),
+                other => panic!("expected forbidden resp for Bridge {cmd:?}, got: {other:?}"),
+            }
+        }
 
         // 3. Post notification matching rule -> CaptureAndDismiss + pseudonymized + OTP redacted
         bridge
@@ -826,82 +1175,28 @@ mod tests {
         assert_eq!(q.items.len(), 1);
         assert!(q.items[0].sender.starts_with("User_"));
 
-        // 4. GetVdFrame (blocked + jpeg), DestroyVd (pushes VdStateEvent), and act_paused teardown
-        state
-            .insert_vd_entry(crate::state::ManagedVdEntry {
-                display_id: 3,
-                name: "default".into(),
-                width: 1080,
-                height: 2340,
-                dpi: 440,
-                allow_lockscreen_vd: false,
-                last_used_ms: now_epoch_ms(),
-                worker_gen: state.android.worker_generation(),
-                created_seq: 0,
-            })
-            .unwrap();
-        assert!(state.is_active_vd(3));
-
-        // 4a. GetVdFrame returns blocked=true when Layer 1/2 blocks
-        *state.test_vd_frame_hook.write().unwrap() = Some(
-            crate::state::TestVdFrameBehavior::Blocked("BLOCKED_SENSITIVE_CONTEXT".into()),
-        );
-        bridge
-            .write_message(
-                &mut bridge_io,
-                &IpcMessage::UiRpc {
-                    req_id: "f1".into(),
-                    cmd: UiRpcCmd::GetVdFrame,
-                    payload: serde_json::json!({ "display_id": 3, "max_width": 320, "quality": 60 }),
-                },
-            )
-            .await
-            .unwrap();
-        let (rf1, _) = read_rpc_resp(&mut bridge, &mut bridge_io).await;
-        match rf1 {
-            IpcMessage::UiRpcResp { ok: true, data: Some(d), .. } => {
-                assert_eq!(d["active"], true);
-                assert_eq!(d["blocked"], true);
-                assert!(d["jpeg_base64"].is_null());
+        // 4. Bridge receives VdStateEvent WITHOUT icons even when VD carries icon_png_b64
+        let wgen = state.android.worker_generation();
+        let mut vd3 = sample_vd(3, "bili", wgen, false);
+        vd3.foreground_pkg = Some("tv.danmaku.bili".into());
+        vd3.app_label = Some("哔哩哔哩".into());
+        vd3.icon_sha256 = Some("sha_bili_01".into());
+        vd3.icon_png_b64 = Some("iVBORw0KGgo=".into());
+        state.insert_vd_entry(vd3).unwrap();
+        state.notify_vd_state_changed().await;
+        let bridge_ev = bridge.read_message(&mut bridge_io).await.unwrap();
+        match bridge_ev {
+            IpcMessage::VdStateEvent {
+                active_displays,
+                icons,
+                ..
+            } => {
+                assert_eq!(active_displays.len(), 1);
+                assert_eq!(active_displays[0].app_label.as_deref(), Some("哔哩哔哩"));
+                assert!(icons.is_empty(), "Bridge must NEVER receive icon PNG payloads");
             }
-            other => panic!("unexpected get_vd_frame blocked resp: {other:?}"),
+            other => panic!("expected VdStateEvent on Bridge, got: {other:?}"),
         }
-
-        // 4b. GetVdFrame returns base64 JPEG when clear
-        let mut png_bytes = Vec::new();
-        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
-            320,
-            640,
-            image::Rgba([20, 40, 80, 255]),
-        ))
-        .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
-        .unwrap();
-        *state.test_vd_frame_hook.write().unwrap() = Some(crate::state::TestVdFrameBehavior::Png {
-            foreground_pkg: "com.android.settings".into(),
-            png_bytes,
-        });
-        bridge
-            .write_message(
-                &mut bridge_io,
-                &IpcMessage::UiRpc {
-                    req_id: "f2".into(),
-                    cmd: UiRpcCmd::GetVdFrame,
-                    payload: serde_json::json!({ "display_id": 3, "max_width": 240, "quality": 60 }),
-                },
-            )
-            .await
-            .unwrap();
-        let (rf2, _) = read_rpc_resp(&mut bridge, &mut bridge_io).await;
-        match rf2 {
-            IpcMessage::UiRpcResp { ok: true, data: Some(d), .. } => {
-                assert_eq!(d["active"], true);
-                assert_eq!(d["blocked"], false);
-                assert_eq!(d["foreground_pkg"], "com.android.settings");
-                assert!(d["jpeg_base64"].as_str().is_some_and(|s| s.len() > 20));
-            }
-            other => panic!("unexpected get_vd_frame ok resp: {other:?}"),
-        }
-        *state.test_vd_frame_hook.write().unwrap() = None;
 
         // 4c. DestroyVd removes VD and pushes VdStateEvent
         bridge
@@ -927,19 +1222,7 @@ mod tests {
         assert!(saw_vd_ev);
 
         // 4d. act_paused=true tears down active VD
-        state
-            .insert_vd_entry(crate::state::ManagedVdEntry {
-                display_id: 3,
-                name: "default".into(),
-                width: 1080,
-                height: 2340,
-                dpi: 440,
-                allow_lockscreen_vd: false,
-                last_used_ms: now_epoch_ms(),
-                worker_gen: state.android.worker_generation(),
-                created_seq: 0,
-            })
-            .unwrap();
+        state.insert_vd_entry(sample_vd(3, "default", wgen, false)).unwrap();
         bridge
             .write_message(
                 &mut bridge_io,
@@ -965,19 +1248,7 @@ mod tests {
             allow_lockscreen_vd: false,
             vd_bubble_enabled: true,
         });
-        state
-            .insert_vd_entry(crate::state::ManagedVdEntry {
-                display_id: 3,
-                name: "default".into(),
-                width: 1080,
-                height: 2340,
-                dpi: 440,
-                allow_lockscreen_vd: false,
-                last_used_ms: now_epoch_ms(),
-                worker_gen: state.android.worker_generation(),
-                created_seq: 0,
-            })
-            .unwrap();
+        state.insert_vd_entry(sample_vd(3, "default", wgen, false)).unwrap();
         bridge
             .write_message(
                 &mut bridge_io,
@@ -1018,19 +1289,7 @@ mod tests {
         assert!(state.kill_switch().allow_lockscreen_vd);
         assert!(state.kill_switch().vd_bubble_enabled);
 
-        state
-            .insert_vd_entry(crate::state::ManagedVdEntry {
-                display_id: 4,
-                name: "locked".into(),
-                width: 1080,
-                height: 2340,
-                dpi: 440,
-                allow_lockscreen_vd: true,
-                last_used_ms: now_epoch_ms(),
-                worker_gen: state.android.worker_generation(),
-                created_seq: 0,
-            })
-            .unwrap();
+        state.insert_vd_entry(sample_vd(4, "locked", wgen, true)).unwrap();
         assert!(state.is_active_vd(4));
 
         // Transitioning allow_lockscreen_vd true -> false tears down VD immediately
@@ -1064,6 +1323,522 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vdhost_peer_allowlist_icon_dedup_frame_hash_and_human_priority_control() {
+        let dir = tempdir().unwrap();
+        let paths = ModePaths::for_mode(RuntimeMode::Shell, Some(dir.path()));
+        paths.ensure_dirs().unwrap();
+        let state = DaemonState::new(
+            RuntimeMode::Shell,
+            paths,
+            DaemonConfig::default(),
+            Zeroizing::new([0x56u8; 32]),
+            vec![],
+        )
+        .unwrap();
+        *state.test_vd_input_log.lock().unwrap() = Some(Vec::new());
+
+        let wgen = state.android.worker_generation();
+        let mut vd3 = sample_vd(3, "bili", wgen, false);
+        vd3.foreground_pkg = Some("tv.danmaku.bili".into());
+        vd3.app_label = Some("哔哩哔哩".into());
+        vd3.icon_sha256 = Some("sha_bili_abc".into());
+        vd3.icon_png_b64 = Some("iVBORw0KGgoBILI=".into());
+        state.insert_vd_entry(vd3).unwrap();
+        state.insert_vd_entry(sample_vd(4, "settings", wgen, false)).unwrap();
+
+        let secret = [0x77u8; 32];
+        let (daemon_io, mut vdhost_io) = tokio::io::duplex(64 * 1024);
+        let cancel = CancellationToken::new();
+
+        let srv_state = state.clone();
+        let srv_cancel = cancel.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ =
+                run_peer_ipc_session(daemon_io, secret, PeerRole::VdHost, &srv_state, &srv_cancel)
+                    .await;
+        });
+
+        let mut vh = IpcCodec::new_bridge(secret);
+        let hello = vh.read_message(&mut vdhost_io).await.unwrap();
+        assert!(matches!(hello, IpcMessage::Hello { .. }));
+        vh.write_message(
+            &mut vdhost_io,
+            &IpcMessage::HelloAck {
+                app_ver: "0.1.0".into(),
+                flavor: "root".into(),
+                bridge_uid: 10231,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 1. Initial VdStateEvent on VdHost carries icon PNG ONCE
+        let init_ev = vh.read_message(&mut vdhost_io).await.unwrap();
+        match init_ev {
+            IpcMessage::VdStateEvent {
+                active_displays,
+                icons,
+                ..
+            } => {
+                assert_eq!(active_displays.len(), 2);
+                assert_eq!(icons.get("sha_bili_abc").map(String::as_str), Some("iVBORw0KGgoBILI="));
+            }
+            other => panic!("expected initial VdStateEvent on VdHost, got: {other:?}"),
+        }
+        assert!(state.health_status().await.vdhost_connected);
+
+        // 1b. Second VdStateEvent on SAME VdHost connection deduplicates already-sent icon!
+        state.notify_vd_state_changed().await;
+        let second_ev = vh.read_message(&mut vdhost_io).await.unwrap();
+        match second_ev {
+            IpcMessage::VdStateEvent { icons, .. } => {
+                assert!(icons.is_empty(), "expected icon dedup on same VdHost connection, got {icons:?}");
+            }
+            other => panic!("expected second VdStateEvent, got: {other:?}"),
+        }
+
+        // 2. Strict fail-closed allowlist on VdHost: rejects Bridge-only commands + NotifPosted + ShareIngested
+        for (idx, (cmd, payload)) in [
+            (
+                UiRpcCmd::SetKillSwitch,
+                serde_json::json!({ "act_paused": true }),
+            ),
+            (UiRpcCmd::ListRules, serde_json::json!({})),
+            (
+                UiRpcCmd::UpsertRule,
+                serde_json::json!({ "package": "com.tencent.mm", "action": "capture_only" }),
+            ),
+            (
+                UiRpcCmd::DeleteRule,
+                serde_json::json!({ "id": "r1" }),
+            ),
+            (
+                UiRpcCmd::SubmitInboxNote,
+                serde_json::json!({ "text": "spoof" }),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            vh.write_message(
+                &mut vdhost_io,
+                &IpcMessage::UiRpc {
+                    req_id: format!("vh_forb_{idx}"),
+                    cmd,
+                    payload,
+                },
+            )
+            .await
+            .unwrap();
+            let (resp, _) = read_rpc_resp(&mut vh, &mut vdhost_io).await;
+            match resp {
+                IpcMessage::UiRpcResp {
+                    ok: false,
+                    error: Some(err),
+                    ..
+                } => assert!(
+                    err.contains("IPC_CMD_FORBIDDEN"),
+                    "expected IPC_CMD_FORBIDDEN for VdHost {cmd:?}, got: {err}"
+                ),
+                other => panic!("expected forbidden resp for VdHost {cmd:?}, got: {other:?}"),
+            }
+        }
+
+        vh.write_message(
+            &mut vdhost_io,
+            &IpcMessage::NotifPosted {
+                req_id: "bad_n".into(),
+                key: "k".into(),
+                package: "com.tencent.mm".into(),
+                app_label: "WeChat".into(),
+                conv_key: "c".into(),
+                title: "t".into(),
+                sender: "s".into(),
+                text: "body".into(),
+                category: None,
+                is_group: false,
+                posted_at_ms: 1,
+                messages: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        let (ndec, _) = read_rpc_resp(&mut vh, &mut vdhost_io).await;
+        assert!(matches!(
+            ndec,
+            IpcMessage::NotifDecision {
+                action: RuleAction::Ignore,
+                ..
+            }
+        ));
+
+        vh.write_message(
+            &mut vdhost_io,
+            &IpcMessage::ShareIngested {
+                req_id: "bad_s".into(),
+                source_pkg: "com.example".into(),
+                title: None,
+                text: "spoof".into(),
+                url: None,
+                shared_at_ms: 1,
+            },
+        )
+        .await
+        .unwrap();
+        let (sack, _) = read_rpc_resp(&mut vh, &mut vdhost_io).await;
+        assert!(matches!(sack, IpcMessage::ShareAck { ok: false, .. }));
+
+        // 3. GetVdFrame: Blocked -> Frame (with frame_hash) -> if_none_match_hash -> unchanged: true!
+        *state.test_vd_frame_hook.write().unwrap() = Some(
+            crate::state::TestVdFrameBehavior::Blocked("BLOCKED_SENSITIVE_CONTEXT".into()),
+        );
+        vh.write_message(
+            &mut vdhost_io,
+            &IpcMessage::UiRpc {
+                req_id: "f1".into(),
+                cmd: UiRpcCmd::GetVdFrame,
+                payload: serde_json::json!({ "display_id": 3, "max_width": 320, "quality": 65 }),
+            },
+        )
+        .await
+        .unwrap();
+        let (rf1, _) = read_rpc_resp(&mut vh, &mut vdhost_io).await;
+        match rf1 {
+            IpcMessage::UiRpcResp { ok: true, data: Some(d), .. } => {
+                assert_eq!(d["active"], true);
+                assert_eq!(d["blocked"], true);
+                assert!(d.get("jpeg_base64").is_none() || d["jpeg_base64"].is_null());
+            }
+            other => panic!("unexpected blocked get_vd_frame resp: {other:?}"),
+        }
+
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            320,
+            640,
+            image::Rgba([20, 40, 80, 255]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .unwrap();
+        *state.test_vd_frame_hook.write().unwrap() = Some(crate::state::TestVdFrameBehavior::Png {
+            foreground_pkg: "tv.danmaku.bili".into(),
+            png_bytes,
+            frame_hash: Some("deadbeef00112233".into()),
+        });
+        vh.write_message(
+            &mut vdhost_io,
+            &IpcMessage::UiRpc {
+                req_id: "f2".into(),
+                cmd: UiRpcCmd::GetVdFrame,
+                payload: serde_json::json!({ "display_id": 3, "max_width": 240, "quality": 65 }),
+            },
+        )
+        .await
+        .unwrap();
+        let (rf2, _) = read_rpc_resp(&mut vh, &mut vdhost_io).await;
+        match rf2 {
+            IpcMessage::UiRpcResp { ok: true, data: Some(d), .. } => {
+                assert_eq!(d["active"], true);
+                assert_eq!(d["blocked"], false);
+                assert_eq!(d["unchanged"], false);
+                assert_eq!(d["frame_hash"], "deadbeef00112233");
+                assert!(d["jpeg_base64"].as_str().is_some_and(|s| s.len() > 20));
+            }
+            other => panic!("unexpected ok get_vd_frame resp: {other:?}"),
+        }
+
+        // Same if_none_match_hash -> unchanged=true and jpeg_base64 omitted!
+        vh.write_message(
+            &mut vdhost_io,
+            &IpcMessage::UiRpc {
+                req_id: "f3".into(),
+                cmd: UiRpcCmd::GetVdFrame,
+                payload: serde_json::json!({
+                    "display_id": 3,
+                    "max_width": 240,
+                    "quality": 65,
+                    "if_none_match_hash": "deadbeef00112233"
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        let (rf3, _) = read_rpc_resp(&mut vh, &mut vdhost_io).await;
+        match rf3 {
+            IpcMessage::UiRpcResp { ok: true, data: Some(d), .. } => {
+                assert_eq!(d["active"], true);
+                assert_eq!(d["blocked"], false);
+                assert_eq!(d["unchanged"], true);
+                assert_eq!(d["frame_hash"], "deadbeef00112233");
+                assert!(d.get("jpeg_base64").is_none() || d["jpeg_base64"].is_null());
+            }
+            other => panic!("unexpected unchanged get_vd_frame resp: {other:?}"),
+        }
+        // 3b. Navigating to a different app on VD 3 during GetVdFrame immediately refreshes
+        //     label/icon and proactively pushes VdStateEvent with the new icon to VdHost!
+        state.seed_icon_cache(
+            "com.android.settings",
+            crate::state::CachedAppIcon {
+                label: "设置".into(),
+                icon_sha256: "sha_settings_99".into(),
+                icon_png_b64: "iVBORw0KGgoSETTINGS=".into(),
+            },
+        );
+        let mut png_bytes2 = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            320,
+            640,
+            image::Rgba([80, 40, 20, 255]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut png_bytes2), image::ImageFormat::Png)
+        .unwrap();
+        *state.test_vd_frame_hook.write().unwrap() = Some(crate::state::TestVdFrameBehavior::Png {
+            foreground_pkg: "com.android.settings".into(),
+            png_bytes: png_bytes2,
+            frame_hash: Some("cafebabe44556677".into()),
+        });
+        vh.write_message(
+            &mut vdhost_io,
+            &IpcMessage::UiRpc {
+                req_id: "f4".into(),
+                cmd: UiRpcCmd::GetVdFrame,
+                payload: serde_json::json!({ "display_id": 3, "max_width": 240, "quality": 65 }),
+            },
+        )
+        .await
+        .unwrap();
+        let (rf4, mut evs_f4) = read_rpc_resp(&mut vh, &mut vdhost_io).await;
+        match rf4 {
+            IpcMessage::UiRpcResp { ok: true, data: Some(d), .. } => {
+                assert_eq!(d["foreground_pkg"], "com.android.settings");
+                assert_eq!(d["app_label"], "设置");
+            }
+            other => panic!("unexpected app-switch get_vd_frame resp: {other:?}"),
+        }
+        if evs_f4.is_empty() {
+            evs_f4.push(vh.read_message(&mut vdhost_io).await.unwrap());
+        }
+        match &evs_f4[0] {
+            IpcMessage::VdStateEvent { icons, active_displays, .. } => {
+                assert_eq!(
+                    icons.get("sha_settings_99").map(String::as_str),
+                    Some("iVBORw0KGgoSETTINGS="),
+                    "expected immediate VdStateEvent with new app icon on foreground switch"
+                );
+                assert_eq!(active_displays[0].app_label.as_deref(), Some("设置"));
+            }
+            other => panic!("expected VdStateEvent on app switch, got: {other:?}"),
+        }
+        *state.test_vd_frame_hook.write().unwrap() = None;
+
+        // 4. VdInput (Touch Down/Move, Key, TextPaste) + SnapshotCache invalidation + VdHumanRelease
+        state.snapshots.insert(crate::screen_tree::make_snapshot(
+            "s_vd3".into(),
+            1000,
+            3,
+            "tv.danmaku.bili".into(),
+            1080,
+            2340,
+            vec![],
+        ));
+        state.snapshots.insert(crate::screen_tree::make_snapshot(
+            "s_vd4".into(),
+            1000,
+            4,
+            "com.android.settings".into(),
+            1080,
+            2340,
+            vec![],
+        ));
+
+        vh.write_message(
+            &mut vdhost_io,
+            &IpcMessage::UiRpc {
+                req_id: "in1".into(),
+                cmd: UiRpcCmd::VdInput,
+                payload: serde_json::to_value(VdInputPayload {
+                    display_id: 3,
+                    event: VdInputEvent::Touch {
+                        action: VdTouchAction::Down,
+                        x: 120.0,
+                        y: 340.5,
+                    },
+                })
+                .unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        let (rin1, mut evs_in1) = read_rpc_resp(&mut vh, &mut vdhost_io).await;
+        assert!(matches!(rin1, IpcMessage::UiRpcResp { ok: true, .. }));
+        if evs_in1.is_empty() {
+            evs_in1.push(vh.read_message(&mut vdhost_io).await.unwrap());
+        }
+        assert!(matches!(evs_in1[0], IpcMessage::VdStateEvent { .. }));
+        // Snapshot for VD 3 cleared, sibling VD 4 preserved!
+        assert!(state.snapshots.latest_for_display(3).is_none());
+        assert!(state.snapshots.latest_for_display(4).is_some());
+        assert!(
+            state
+                .check_vd_human_control(3)
+                .unwrap_err()
+                .to_string()
+                .contains("HUMAN_ACTIVE_YIELD")
+        );
+        assert!(state.check_vd_human_control(4).is_ok());
+
+        // Subsequent Touch Move must NOT emit another VdStateEvent (no IPC flood!)
+        vh.write_message(
+            &mut vdhost_io,
+            &IpcMessage::UiRpc {
+                req_id: "in2".into(),
+                cmd: UiRpcCmd::VdInput,
+                payload: serde_json::to_value(VdInputPayload {
+                    display_id: 3,
+                    event: VdInputEvent::Touch {
+                        action: VdTouchAction::Move,
+                        x: 125.0,
+                        y: 360.0,
+                    },
+                })
+                .unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        let (rin2, evs_in2) = read_rpc_resp(&mut vh, &mut vdhost_io).await;
+        assert!(matches!(rin2, IpcMessage::UiRpcResp { ok: true, .. }));
+        assert!(evs_in2.is_empty(), "ACTION_MOVE must not flood VdStateEvent");
+
+        // Key + TextPaste work through VdInput
+        vh.write_message(
+            &mut vdhost_io,
+            &IpcMessage::UiRpc {
+                req_id: "in3".into(),
+                cmd: UiRpcCmd::VdInput,
+                payload: serde_json::to_value(VdInputPayload {
+                    display_id: 3,
+                    event: VdInputEvent::Key { keycode: 4 },
+                })
+                .unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        let (rin3, _) = read_rpc_resp(&mut vh, &mut vdhost_io).await;
+        assert!(matches!(rin3, IpcMessage::UiRpcResp { ok: true, .. }));
+
+        vh.write_message(
+            &mut vdhost_io,
+            &IpcMessage::UiRpc {
+                req_id: "in4".into(),
+                cmd: UiRpcCmd::VdInput,
+                payload: serde_json::to_value(VdInputPayload {
+                    display_id: 3,
+                    event: VdInputEvent::TextPaste {
+                        text: "测试中文输入".into(),
+                    },
+                })
+                .unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        let (rin4, _) = read_rpc_resp(&mut vh, &mut vdhost_io).await;
+        assert!(matches!(rin4, IpcMessage::UiRpcResp { ok: true, .. }));
+
+        let recorded = state.test_vd_input_log.lock().unwrap().clone().unwrap();
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(recorded[0].0, 3);
+        assert!(recorded[2].1.contains("key:4"));
+        assert!(recorded[3].1.contains("paste:"));
+
+        // VdHumanRelease immediately clears yield window
+        vh.write_message(
+            &mut vdhost_io,
+            &IpcMessage::UiRpc {
+                req_id: "rel1".into(),
+                cmd: UiRpcCmd::VdHumanRelease,
+                payload: serde_json::json!({ "display_id": 3 }),
+            },
+        )
+        .await
+        .unwrap();
+        let (rrel, _) = read_rpc_resp(&mut vh, &mut vdhost_io).await;
+        assert!(matches!(rrel, IpcMessage::UiRpcResp { ok: true, .. }));
+        assert!(state.check_vd_human_control(3).is_ok());
+
+        // 5. SetVdHumanLock locks ONLY VD 3
+        vh.write_message(
+            &mut vdhost_io,
+            &IpcMessage::UiRpc {
+                req_id: "lk1".into(),
+                cmd: UiRpcCmd::SetVdHumanLock,
+                payload: serde_json::json!({ "display_id": 3, "locked": true }),
+            },
+        )
+        .await
+        .unwrap();
+        let (rlk1, _) = read_rpc_resp(&mut vh, &mut vdhost_io).await;
+        assert!(matches!(rlk1, IpcMessage::UiRpcResp { ok: true, .. }));
+        assert!(
+            state
+                .check_vd_human_control(3)
+                .unwrap_err()
+                .to_string()
+                .contains("VD_HUMAN_LOCKED")
+        );
+        assert!(state.check_vd_human_control(4).is_ok());
+
+        // 6. Reconnect fresh VdHost session -> icon_sha256 is resent immediately on fresh connect!
+        cancel.cancel();
+        drop(vdhost_io);
+        let _ = srv_task.await;
+
+        let cancel2 = CancellationToken::new();
+        let (daemon_io2, mut vdhost_io2) = tokio::io::duplex(64 * 1024);
+        let srv_state2 = state.clone();
+        let srv_cancel2 = cancel2.clone();
+        let srv_task2 = tokio::spawn(async move {
+            let _ = run_peer_ipc_session(
+                daemon_io2,
+                secret,
+                PeerRole::VdHost,
+                &srv_state2,
+                &srv_cancel2,
+            )
+            .await;
+        });
+        let mut vh2 = IpcCodec::new_bridge(secret);
+        let _ = vh2.read_message(&mut vdhost_io2).await.unwrap();
+        vh2.write_message(
+            &mut vdhost_io2,
+            &IpcMessage::HelloAck {
+                app_ver: "0.1.0".into(),
+                flavor: "root".into(),
+                bridge_uid: 10231,
+            },
+        )
+        .await
+        .unwrap();
+        let reconn_ev = vh2.read_message(&mut vdhost_io2).await.unwrap();
+        match reconn_ev {
+            IpcMessage::VdStateEvent { icons, .. } => {
+                assert_eq!(
+                    icons.get("sha_settings_99").map(String::as_str),
+                    Some("iVBORw0KGgoSETTINGS="),
+                    "fresh VdHost reconnect must resend active VD icons"
+                );
+            }
+            other => panic!("expected reconnect VdStateEvent, got: {other:?}"),
+        }
+
+        cancel2.cancel();
+        let _ = srv_task2.await;
+        state.store.shutdown();
+    }
+
+    #[tokio::test]
     async fn concurrent_vd_state_pushes_and_ui_rpc_never_corrupt_framing() {
         let dir = tempdir().unwrap();
         let paths = ModePaths::for_mode(RuntimeMode::Shell, Some(dir.path()));
@@ -1086,7 +1861,8 @@ mod tests {
         let srv_state = state.clone();
         let srv_cancel = cancel.clone();
         let srv_task = tokio::spawn(async move {
-            run_ipc_session(daemon_io, secret, &srv_state, &srv_cancel).await
+            run_peer_ipc_session(daemon_io, secret, PeerRole::Bridge, &srv_state, &srv_cancel)
+                .await
         });
 
         let (mut b_read, mut b_write) = tokio::io::split(bridge_io);
