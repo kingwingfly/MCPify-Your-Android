@@ -9,7 +9,7 @@ use phone_mcp_core::types::{McpReadScrollFeedResponse, ScrollDirection, ScrollFe
 use regex::Regex;
 
 use crate::gate::{self, DeviceWindowState, GateDecision};
-use crate::screen_tree::PruneOptions;
+use crate::screen_tree::{CachedSnapshot, PruneOptions};
 use crate::state::DaemonState;
 
 const SCROLL_MAX_PAGES_HARD: u32 = 8;
@@ -67,10 +67,12 @@ pub fn tap_requires_elicitation(
     }
 }
 
-/// Pure check enforcing `KillSwitch.act_paused` + Layer 2 window gate + optional `expected_package`.
-pub fn check_act_gate_with_state(
+/// Pure check enforcing `KillSwitch.act_paused` + Layer 2 per-display window gate + optional `expected_package`.
+pub fn check_act_gate_with_state_for_display(
     act_paused: bool,
     win_state: &DeviceWindowState,
+    active_vd: Option<u32>,
+    allow_lockscreen_vd: bool,
     allow_screen_off: bool,
     expected_package: Option<&str>,
 ) -> Result<()> {
@@ -78,8 +80,9 @@ pub fn check_act_gate_with_state(
         bail!("ACT_PAUSED_BY_USER: actuation is paused via kill-switch");
     }
 
-    if allow_screen_off {
-        // Only AndroidKey::Wake may bypass screen-OFF / Keyguard lock, but still enforce FLAG_SECURE & Layer 1
+    if allow_screen_off && win_state.display_id == 0 {
+        // Only AndroidKey::Wake on display 0 may bypass screen-OFF / Keyguard lock,
+        // while still enforcing FLAG_SECURE & Layer 1
         if win_state.flag_secure {
             bail!("BLOCKED_SENSITIVE_CONTEXT: FLAG_SECURE window is on screen");
         }
@@ -91,8 +94,10 @@ pub fn check_act_gate_with_state(
                 win_state.foreground_pkg
             );
         }
-    } else if let GateDecision::Block { reason } = gate::evaluate_gate(
+    } else if let GateDecision::Block { reason } = gate::evaluate_display_gate(
         win_state,
+        active_vd,
+        allow_lockscreen_vd,
         safety::is_hard_denied_package,
         safety::is_sensitive_activity,
     ) {
@@ -103,59 +108,133 @@ pub fn check_act_gate_with_state(
         && win_state.foreground_pkg != exp
     {
         bail!(
-            "TOCTOU_PACKAGE_MISMATCH: expected foreground '{}', actual '{}'",
+            "TOCTOU_PACKAGE_MISMATCH: expected foreground '{}' on display {}, actual '{}'",
             exp,
+            win_state.display_id,
             win_state.foreground_pkg
         );
     }
     Ok(())
 }
 
-/// Live pre-flight barrier before any actuation step.
-pub async fn preflight_act(
+#[allow(dead_code)]
+pub fn check_act_gate_with_state(
+    act_paused: bool,
+    win_state: &DeviceWindowState,
+    allow_screen_off: bool,
+    expected_package: Option<&str>,
+) -> Result<()> {
+    check_act_gate_with_state_for_display(
+        act_paused,
+        win_state,
+        None,
+        false,
+        allow_screen_off,
+        expected_package,
+    )
+}
+
+/// Live pre-flight barrier before any actuation step on `display_id`.
+pub async fn preflight_act_on_display(
     state: &DaemonState,
+    display_id: u32,
     allow_screen_off: bool,
     expected_package: Option<&str>,
 ) -> Result<DeviceWindowState> {
-    if state.kill_switch().act_paused {
+    let ks = state.kill_switch();
+    if ks.act_paused {
         bail!("ACT_PAUSED_BY_USER: actuation is paused via kill-switch");
     }
-    let win_state = gate::probe_window_state().await?;
-    check_act_gate_with_state(
-        state.kill_switch().act_paused,
+    let active_vd = state.active_vd_id();
+    if display_id > 0 {
+        if active_vd != Some(display_id) {
+            bail!(
+                "INVALID_DISPLAY_ID: display_id {display_id} is not the active managed VirtualDisplay (active={active_vd:?})"
+            );
+        }
+        state.touch_vd(display_id);
+    }
+    let win_state = gate::probe_display_window_state(display_id).await?;
+    let ks_now = state.kill_switch();
+    let effective_lockscreen = state.effective_vd_allow_lockscreen(display_id);
+    check_act_gate_with_state_for_display(
+        ks_now.act_paused,
         &win_state,
+        active_vd,
+        effective_lockscreen,
         allow_screen_off,
         expected_package,
     )?;
     Ok(win_state)
 }
 
-/// Resolve an element ID from the 30s `SnapshotCache` with TOCTOU foreground verification.
-pub fn resolve_eid_checked(
+/// Resolve cached snapshot and validate `display_id` consistency before tapping/pasting by `eid`.
+/// - If `snapshot_id` is given: targets that snapshot's `display_id`, rejecting any contradicting `explicit_display_id`.
+/// - If `snapshot_id` is omitted and `explicit_display_id` is given: uses latest snapshot for that display.
+/// - If both are omitted: uses latest cached snapshot and inherits its `display_id`.
+pub fn resolve_snapshot_for_action(
     state: &DaemonState,
     snapshot_id: Option<&str>,
+    explicit_display_id: Option<u32>,
+) -> Result<(CachedSnapshot, u32)> {
+    match snapshot_id {
+        Some(sid) => {
+            let snap = state.snapshots.get(sid).ok_or_else(|| {
+                anyhow::anyhow!("SNAPSHOT_EXPIRED_OR_NOT_FOUND: snapshot_id '{sid}' not in cache")
+            })?;
+            if let Some(d) = explicit_display_id
+                && d != snap.display_id
+            {
+                bail!(
+                    "DISPLAY_ID_MISMATCH: snapshot '{sid}' belongs to display {}, but request specified display {d}",
+                    snap.display_id
+                );
+            }
+            let did = snap.display_id;
+            Ok((snap, did))
+        }
+        None => {
+            if let Some(d) = explicit_display_id {
+                if let Some(snap) = state.snapshots.latest_for_display(d) {
+                    return Ok((snap, d));
+                }
+                if let Some(other) = state.snapshots.latest() {
+                    bail!(
+                        "DISPLAY_ID_MISMATCH: no cached snapshot for display {d} (latest snapshot '{}' is for display {})",
+                        other.snapshot_id,
+                        other.display_id
+                    );
+                }
+                bail!("SNAPSHOT_EXPIRED_OR_NOT_FOUND: call get_screen_tree first");
+            }
+            let snap = state.snapshots.latest().ok_or_else(|| {
+                anyhow::anyhow!("SNAPSHOT_EXPIRED_OR_NOT_FOUND: call get_screen_tree first")
+            })?;
+            let did = snap.display_id;
+            Ok((snap, did))
+        }
+    }
+}
+
+/// Resolve `eid` from a resolved `CachedSnapshot` with TOCTOU foreground verification.
+pub fn resolve_eid_from_snapshot(
+    snap: &CachedSnapshot,
     eid: u32,
     live_foreground_pkg: &str,
 ) -> Result<UiElement> {
-    let snap = match snapshot_id {
-        Some(sid) => state.snapshots.get(sid).ok_or_else(|| {
-            anyhow::anyhow!("SNAPSHOT_EXPIRED_OR_NOT_FOUND: snapshot_id '{sid}' not in cache")
-        })?,
-        None => state.snapshots.latest().ok_or_else(|| {
-            anyhow::anyhow!("SNAPSHOT_EXPIRED_OR_NOT_FOUND: call get_screen_tree first")
-        })?,
-    };
     if !snap.foreground_pkg.is_empty() && snap.foreground_pkg != live_foreground_pkg {
         bail!(
-            "TOCTOU_SNAPSHOT_STALE: snapshot '{}' belonged to '{}', live foreground is '{}'",
+            "TOCTOU_SNAPSHOT_STALE: snapshot '{}' (display {}) belonged to '{}', live foreground is '{}'",
             snap.snapshot_id,
+            snap.display_id,
             snap.foreground_pkg,
             live_foreground_pkg
         );
     }
     snap.elements
-        .into_iter()
+        .iter()
         .find(|el| el.eid == eid)
+        .cloned()
         .ok_or_else(|| {
             anyhow::anyhow!("EID_NOT_FOUND: eid {eid} not in snapshot '{}'", snap.snapshot_id)
         })
@@ -227,11 +306,24 @@ pub fn humanize_swipe(
 
 #[derive(Debug, Clone)]
 pub struct ScrollFeedParamsInternal {
+    pub display_id: u32,
     pub max_pages: u32,
     pub direction: ScrollDirection,
     pub settle_ms: u32,
     pub stop_on_duplicate_ratio: f32,
     pub expected_package: Option<String>,
+}
+
+/// Resolve display `(width_px, height_px)` for swipe bounds (VD dimensions when `display_id > 0`).
+pub async fn resolve_display_dimensions(state: &DaemonState, display_id: u32) -> (u32, u32) {
+    if display_id > 0
+        && let Some(vd) = state.active_vd_state()
+        && vd.display_id == display_id
+    {
+        return (vd.width, vd.height);
+    }
+    let m = state.android.read_display_metrics().await;
+    (m.width_px, m.height_px)
 }
 
 /// Multi-page guarded feed reader with per-swipe Layer 2 gate, deduplication, 25s budget, and progress callback.
@@ -244,14 +336,17 @@ where
     F: FnMut(u32, u32, usize) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
+    let display_id = params.display_id;
     let max_pages = params.max_pages.clamp(1, SCROLL_MAX_PAGES_HARD);
     let settle_ms = params.settle_ms.clamp(150, 2_000);
     let dup_threshold = params.stop_on_duplicate_ratio.clamp(0.5, 1.0);
     let deadline = Instant::now() + SCROLL_BUDGET;
 
-    let initial_win = preflight_act(state, false, params.expected_package.as_deref()).await?;
+    let initial_win =
+        preflight_act_on_display(state, display_id, false, params.expected_package.as_deref())
+            .await?;
     let locked_pkg = initial_win.foreground_pkg.clone();
-    let display = state.android.read_display_metrics().await;
+    let (disp_w, disp_h) = resolve_display_dimensions(state, display_id).await;
 
     let mut seen: HashSet<(String, Option<String>)> = HashSet::new();
     let mut collected: Vec<ScrollFeedItem> = Vec::new();
@@ -259,8 +354,8 @@ where
     let mut stopped_reason = "max_pages".to_string();
 
     for page_idx in 0..max_pages {
-        // Re-check Layer 2 gate & foreground package before every capture
-        match preflight_act(state, false, Some(&locked_pkg)).await {
+        // Re-check Layer 2 per-display gate & foreground package before every capture
+        match preflight_act_on_display(state, display_id, false, Some(&locked_pkg)).await {
             Ok(_) => {}
             Err(e) => {
                 let msg = e.to_string();
@@ -275,12 +370,15 @@ where
 
         let dump = state
             .android
-            .dump_screen_tree(PruneOptions {
-                max_depth: None,
-                interactive_only: false,
-                include_invisible: false,
-                max_nodes: 300,
-            })
+            .dump_screen_tree(
+                display_id,
+                PruneOptions {
+                    max_depth: None,
+                    interactive_only: false,
+                    include_invisible: false,
+                    max_nodes: 300,
+                },
+            )
             .await?;
 
         if !dump.package.is_empty() && dump.package != locked_pkg {
@@ -334,8 +432,8 @@ where
             break;
         }
 
-        // Mandatory Layer 2 gate + package check immediately BEFORE injecting swipe!
-        if let Err(e) = preflight_act(state, false, Some(&locked_pkg)).await {
+        // Mandatory Layer 2 per-display gate + package check immediately BEFORE injecting swipe!
+        if let Err(e) = preflight_act_on_display(state, display_id, false, Some(&locked_pkg)).await {
             stopped_reason = if e.to_string().contains("TOCTOU_PACKAGE_MISMATCH") {
                 "package_changed".to_string()
             } else {
@@ -344,14 +442,16 @@ where
             break;
         }
 
-        let cx = display.width_px / 2;
+        let cx = disp_w / 2;
         let (sy1, sy2) = match params.direction {
-            ScrollDirection::Down => ((display.height_px * 3) / 4, display.height_px / 4),
-            ScrollDirection::Up => (display.height_px / 4, (display.height_px * 3) / 4),
+            ScrollDirection::Down => ((disp_h * 3) / 4, disp_h / 4),
+            ScrollDirection::Up => (disp_h / 4, (disp_h * 3) / 4),
         };
-        let (x1, y1, x2, y2, dur) =
-            humanize_swipe(cx, sy1, cx, sy2, 340, display.width_px, display.height_px);
-        state.android.input_swipe(x1, y1, x2, y2, dur).await?;
+        let (x1, y1, x2, y2, dur) = humanize_swipe(cx, sy1, cx, sy2, 340, disp_w, disp_h);
+        state
+            .android
+            .input_swipe(display_id, x1, y1, x2, y2, dur)
+            .await?;
         tokio::time::sleep(Duration::from_millis(u64::from(settle_ms))).await;
     }
 
@@ -367,6 +467,11 @@ where
 mod tests {
     use super::*;
     use crate::gate::VisibleWindow;
+    use crate::screen_tree::make_snapshot;
+    use phone_mcp_core::config::{DaemonConfig, ModePaths};
+    use phone_mcp_core::types::RuntimeMode;
+    use tempfile::tempdir;
+    use zeroize::Zeroizing;
 
     fn sample_el(eid: u32, text: Option<&str>, desc: Option<&str>, res_id: Option<&str>) -> UiElement {
         UiElement {
@@ -416,11 +521,14 @@ mod tests {
     #[test]
     fn act_paused_and_layer1_layer2_block_actuation() {
         let clean = DeviceWindowState {
+            display_id: 0,
             screen_on: true,
             locked: false,
+            ce_unlocked: true,
             foreground_pkg: "com.android.launcher3".into(),
             foreground_activity: "com.android.launcher3/.QuickstepLauncher".into(),
             visible_windows: vec![VisibleWindow {
+                display_id: 0,
                 title: "com.android.launcher3/.QuickstepLauncher".into(),
                 package: "com.android.launcher3".into(),
                 is_on_screen: true,
@@ -440,6 +548,61 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("TOCTOU_PACKAGE_MISMATCH")
+        );
+
+        // VirtualDisplay with locked main display: blocked by default (allow_lockscreen_vd=false),
+        // allowed when allow_lockscreen_vd=true + CE unlocked, and still blocks act_paused / bad ID.
+        let vd_clean = DeviceWindowState {
+            display_id: 3,
+            screen_on: false,
+            locked: true,
+            ce_unlocked: true,
+            foreground_pkg: "tv.danmaku.bili".into(),
+            foreground_activity: "tv.danmaku.bili/.MainActivityV2".into(),
+            visible_windows: vec![VisibleWindow {
+                display_id: 3,
+                title: "tv.danmaku.bili/.MainActivityV2".into(),
+                package: "tv.danmaku.bili".into(),
+                is_on_screen: true,
+                flag_secure: false,
+            }],
+            flag_secure: false,
+        };
+        assert!(
+            check_act_gate_with_state_for_display(
+                false,
+                &vd_clean,
+                Some(3),
+                false,
+                false,
+                Some("tv.danmaku.bili")
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("LOCKSCREEN_VD_DISABLED")
+        );
+        assert!(
+            check_act_gate_with_state_for_display(
+                false,
+                &vd_clean,
+                Some(3),
+                true,
+                false,
+                Some("tv.danmaku.bili")
+            )
+            .is_ok()
+        );
+        assert!(
+            check_act_gate_with_state_for_display(true, &vd_clean, Some(3), true, false, None)
+                .unwrap_err()
+                .to_string()
+                .contains("ACT_PAUSED_BY_USER")
+        );
+        assert!(
+            check_act_gate_with_state_for_display(false, &vd_clean, Some(4), true, false, None)
+                .unwrap_err()
+                .to_string()
+                .contains("INVALID_DISPLAY_ID")
         );
 
         // Bank app launch blocked (direct & cross-package spoofing)
@@ -481,5 +644,63 @@ mod tests {
             .is_ok()
         );
         assert!(validate_launch_target(false, "com.android.settings", None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn snapshot_cache_enforces_display_id_consistency() {
+        let dir = tempdir().unwrap();
+        let paths = ModePaths::for_mode(RuntimeMode::Shell, Some(dir.path()));
+        paths.ensure_dirs().unwrap();
+        let state = DaemonState::new(
+            RuntimeMode::Shell,
+            paths,
+            DaemonConfig::default(),
+            Zeroizing::new([0x44u8; 32]),
+            vec![],
+        )
+        .unwrap();
+
+        state.snapshots.insert(make_snapshot(
+            "snap_d0".into(),
+            1000,
+            0,
+            "com.android.launcher3".into(),
+            1080,
+            2340,
+            vec![sample_el(1, Some("Settings"), None, None)],
+        ));
+        state.snapshots.insert(make_snapshot(
+            "snap_vd3".into(),
+            2000,
+            3,
+            "com.android.settings".into(),
+            1080,
+            2340,
+            vec![sample_el(1, Some("Apps"), None, None)],
+        ));
+
+        // Explicit snapshot_id without display_id inherits snapshot's display_id
+        let (snap, did) = resolve_snapshot_for_action(&state, Some("snap_vd3"), None).unwrap();
+        assert_eq!(did, 3);
+        assert_eq!(snap.foreground_pkg, "com.android.settings");
+
+        // Contradicting explicit display_id rejected
+        let err = resolve_snapshot_for_action(&state, Some("snap_vd3"), Some(0))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("DISPLAY_ID_MISMATCH"));
+
+        // Omitting snapshot_id with explicit display_id picks that display's latest snapshot
+        let (snap0, did0) = resolve_snapshot_for_action(&state, None, Some(0)).unwrap();
+        assert_eq!(did0, 0);
+        assert_eq!(snap0.snapshot_id, "snap_d0");
+
+        // Non-existent display_id with no snapshot rejected with DISPLAY_ID_MISMATCH
+        let err2 = resolve_snapshot_for_action(&state, None, Some(5))
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("DISPLAY_ID_MISMATCH"));
+
+        state.store.shutdown();
     }
 }

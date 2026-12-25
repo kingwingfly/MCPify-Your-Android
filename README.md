@@ -1,8 +1,8 @@
 # MCPify-Your-Phone
 
-A standalone, post-quantum secured **Model Context Protocol (MCP)** server for Android devices, built in Rust with an ultra-thin offline dual-flavor Android companion app (**Local Bridge** / `io.local.phonebridge`).
+A standalone, post-quantum secured **Model Context Protocol (MCP)** server for Android devices, built in Rust with an ultra-thin offline dual-flavor Android companion app (**棱镜 / Prism**, package `io.local.phonebridge`, `v0.1.0`).
 
-Designed for **zero Xposed / LSPosed**, **zero persistent Accessibility Service**, **zero Android SDK / NDK / Gradle bloat** on the host, and **CNSA 2.0 post-quantum cryptography** from end to end.
+Designed for **zero Xposed / LSPosed**, **zero persistent Accessibility Service**, **zero Android SDK / NDK / Gradle bloat** on the host, **CNSA 2.0 post-quantum cryptography**, and a **managed off-screen VirtualDisplay** for non-intrusive background automation.
 
 ---
 
@@ -14,16 +14,18 @@ Designed for **zero Xposed / LSPosed**, **zero persistent Accessibility Service*
 |                                  |          RFC 9881 ML-DSA-87 Client/Server Certs      |                                       |
 |  MCP Host (Claude / agy / etc.)  |  + Channel-Bound Detached ML-DSA-87 Sig (/mcp/act)   |  phone-mcpd (static aarch64 musl)     |
 |          |  stdio / local HTTP   |                                                      |    ├── /mcp/readonly (5 tools, 4 res) |
-|          v                       |        ADB forward / LAN / Tailscale (untrusted)     |    ├── /mcp/act      (8 tools + gate) |
+|          v                       |        ADB forward / LAN / Tailscale (untrusted)     |    ├── /mcp/act      (9 tools + gate) |
 |  phone-mcp-proxy                 | ===================================================> |    ├── SQLite AES-256-GCM + RAM FTS5  |
 |    ├── Touch ID 10m TTL (/act)   |                                                      |    └── Warm ShellHelper (UID 2000)    |
-|    └── Server SHA-384 pin        |                                                      |                ^                      |
-|                                  |                                                      |   Wire v1 AES-256-GCM (monotonic seq) |
-|  phone-mcp-ctl                   |        Offline ML-DSA-87 Root CA & ADB Pairing       |                v                      |
-|    └── ML-KEM-1024 key backup    | ---------------------------------------------------> |  Local Bridge (io.local.phonebridge)  |
-+----------------------------------+                                                      |    ├── NotificationListener (Route A) |
+|    └── Server SHA-384 pin        |                                                      |         ├── Managed VirtualDisplay    |
+|                                  |                                                      |         └── Transient UiAutomation    |
+|  phone-mcp-ctl                   |        Offline ML-DSA-87 Root CA & ADB Pairing       |                ^                      |
+|    └── ML-KEM-1024 key backup    | ---------------------------------------------------> |   Wire v1 AES-256-GCM (monotonic seq) |
++----------------------------------+                                                      |                v                      |
+                                                                                          |  棱镜 / Prism (io.local.phonebridge) |
+                                                                                          |    ├── NotificationListener         |
                                                                                           |    ├── ShareReceiverActivity        |
-                                                                                          |    ├── Offline dark WebView UI      |
+                                                                                          |    ├── Obsidian 3-tab WebView UI    |
                                                                                           |    └── Bundled ShellHelper DEX      |
                                                                                           +---------------------------------------+
 ```
@@ -32,11 +34,11 @@ Designed for **zero Xposed / LSPosed**, **zero persistent Accessibility Service*
 
 | Component | Path | Purpose |
 | :--- | :--- | :--- |
-| **`phone-mcp-core`** | `crates/phone-mcp-core/` | CNSA 2.0 `rustls` provider, RFC 9881 `ML-DSA-87` PKI/CSR & detached request signing, `ML-KEM-1024` master-key backup, Wire Protocol v1 AES-256-GCM framing, Layer 1 immutable deny-list, CJK-safe PII/OTP redactor & keyed HMAC-SHA384 pseudonymizer. |
-| **`phone-mcp-daemon`** (`phone-mcpd`) | `crates/phone-mcp-daemon/` | Static `aarch64-unknown-linux-musl` daemon (`--mode=root\|shell`), dual isolated `rmcp 3.17` Streamable HTTP servers (`/mcp/readonly` & `/mcp/act`), encrypted SQLite + `:memory:` FTS5 `trigram`, Layer 2 `FLAG_SECURE`/Keyguard gate, warm `ShellHelper` UI/clipboard worker, NEON screenshot resize & bitmap Set-of-Mark overlays. |
+| **`phone-mcp-core`** | `crates/phone-mcp-core/` | CNSA 2.0 `rustls` provider, RFC 9881 `ML-DSA-87` PKI/CSR & detached request signing, `ML-KEM-1024` master-key backup, Wire Protocol v1 AES-256-GCM framing, Layer 1 immutable deny-list, CJK-safe PII/OTP redactor, keyed HMAC-SHA384 pseudonymizer, and shared VirtualDisplay/MCP DTOs. |
+| **`phone-mcp-daemon`** (`phone-mcpd`) | `crates/phone-mcp-daemon/` | Static `aarch64-unknown-linux-musl` daemon (`--mode=root\|shell`), dual isolated `rmcp 3.17` Streamable HTTP servers (`/mcp/readonly` & `/mcp/act`), encrypted SQLite + `:memory:` FTS5 `trigram`, per-display Layer 2 `FLAG_SECURE`/Keyguard gate, foreground anti-steal guard, managed VirtualDisplay + 10-min idle reaper, warm `ShellHelper` worker, NEON screenshot resize & bitmap Set-of-Mark overlays. |
 | **`phone-mcp-proxy`** | `crates/phone-mcp-proxy/` | Host MCP `stdio` and local loopback HTTP reverse proxy over direct `tokio-rustls` + multiplexed `hyper` `h2`, channel-bound `/mcp/act` detached signing, non-blocking bidirectional SSE + MCP Elicitation, and native macOS `LocalAuthentication.framework` (Touch ID / password) 10-minute session unlock. |
-| **`phone-mcp-ctl`** | `crates/phone-mcp-ctl/` | Offline `ML-DSA-87` Root CA management, on-device CSR signing & USB/wireless ADB pairing, certificate rotation/revocation, `ML-KEM-1024` backup verification, status inspection, and `print-mcp-config`. |
-| **`phone-bridge`** (`io.local.phonebridge`) | `phone-bridge/` | Standalone offline dual-flavor APK (~70 KB): `NotificationListenerService`, translucent `ShareReceiverActivity` with offline JSONL spill queue, hardened offline dark-mode `WebView` control panel, and bundled `ShellHelper` (transient `UiAutomation` ~90–140 ms + SDK 37 `IClipboard` CJK `clip-paste`). |
+| **`phone-mcp-ctl`** | `crates/phone-mcp-ctl/` | Offline `ML-DSA-87` Root CA management, on-device CSR signing & USB/wireless ADB pairing, certificate rotation/revocation, `ML-KEM-1024` backup verification, status inspection (including VirtualDisplay state), and `print-mcp-config`. |
+| **`phone-bridge`** (**棱镜 / Prism**, `io.local.phonebridge`) | `phone-bridge/` | Standalone offline dual-flavor APK (`v0.1.0`, Adaptive Icon): `NotificationListenerService` (Silent Capture Rules), translucent `ShareReceiverActivity` (`存入棱镜`) with offline JSONL spill queue, hardened obsidian dark-glass 3-tab `WebView` UI (**总览 / 随手记 / 捕获规则**), and bundled `ShellHelper` (multi-display transient `UiAutomation` ~90–140 ms, `ImageReader` VirtualDisplay frame grab, SDK 37 `IClipboard` CJK `clip-paste`). |
 | **Scripts** | `scripts/` | `build-android.sh` (static musl cross-build), `build-mac.sh` (native macOS build), `90-phone-mcpd.sh` (universal `/data/adb/service.d/` boot script). |
 
 ---
@@ -57,8 +59,22 @@ All transport, authentication, backup, and storage layers eliminate RSA-2048, Ed
 - **At-Rest Encryption & Backup**:
   - SQLite (`rusqlite 0.44` / SQLite `3.55.0`, `WAL`, `temp_store=MEMORY`, `secure_delete=ON`) encrypts every row with **`HKDF-SHA384`** + **`AES-256-GCM`** (`AAD = events:{id}:v1`) and keyed **`HMAC-SHA384`** dedup keys — zero plaintext notification text/title/sender ever hits flash.
   - Full-text CJK search runs exclusively in a RAM-only `:memory:` SQLite **FTS5 `trigram`** index hydrated on startup with 7-day automatic TTL purge.
-  - `master.key` offline backup uses **FIPS 203 `ML-KEM-1024`** + `HKDF-SHA384` + `AES-256-GCM` (`phone-mcp-ctl backup-master-key`).
+  - Device `master.key` (`0600`, FBE-protected at rest) supports offline backup wrapped with **FIPS 203 `ML-KEM-1024`** + `HKDF-SHA384` + `AES-256-GCM` (`phone-mcp-ctl backup-master-key`).
   - Daemon hardens process memory with `prctl(PR_SET_DUMPABLE, 0)` and `zeroize` (`Zeroizing<T>`).
+
+---
+
+## Managed Off-Screen VirtualDisplay (Phase 3A)
+
+`phone-mcpd` and `ShellHelper` manage a single isolated off-screen Android VirtualDisplay (`1080×2340 @ 440dpi` default) so the agent can read muted group chats or browse feeds without disturbing the physical screen:
+
+- **Lockscreen Policy — Disabled by Default (`allow_lockscreen_vd = false`)**:
+  - By default, `allow_lockscreen_vd` is **`false`** and VirtualDisplays are created with flag mask `0x0001EDCB` (explicitly **omitting** `VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED = 0x1000` at the Android OS level).
+  - If the phone is locked while `allow_lockscreen_vd = false`, `phone-mcpd` hard-blocks VirtualDisplay operations with **`LOCKSCREEN_VD_DISABLED`** and self-explanatory instructions guiding the agent to ask the user to unlock the phone or explicitly enable **「允许锁屏后台副屏」** in **棱镜 → 总览**.
+  - Only when the user manually enables **「允许锁屏后台副屏」** on the phone (surfaced read-only in `phone://status` as `allow_lockscreen_vd: true`) does `ShellHelper` include `ALWAYS_UNLOCKED` (`0x0001FDCB`, still requiring post-first-unlock FBE `sys.user.0.ce_available=true`). Switching it back OFF immediately destroys any active VirtualDisplay.
+- **`FLAG_SECURE` Preserved**: Intentionally **omits** `VIRTUAL_DISPLAY_FLAG_SECURE (0x4)` so Android blacks out any `FLAG_SECURE` content on the VD, reinforced by per-display Layer 2 window inspection.
+- **Foreground Anti-Steal Guard**: Before launching an app onto the VD (`launch_app(..., display_id > 0)`), `phone-mcpd` checks `display 0` — if `display 0` is awake, unlocked, and currently showing that package in the foreground, it hard-rejects with `FOREGROUND_CONFLICT` so single-task apps (e.g., QQ/WeChat) are never yanked out of your hands.
+- **Automatic Lifecycle Hygiene**: Idle auto-reaper destroys the VD after **600s (10 min)** of inactivity; toggling `act_paused=true`, switching `allow_lockscreen_vd=false`, or stopping `phone-mcpd` tears down the VD immediately (backed by JVM shutdown hooks in `ShellHelper`).
 
 ---
 
@@ -69,7 +85,7 @@ All transport, authentication, backup, and storage layers eliminate RSA-2048, Ed
 | **Daemon Data Dir** | `/data/adb/phone_mcpd/` (`0700 root:root`) | `/data/local/tmp/phone_mcpd/` |
 | **Companion APK** | `phone-bridge-root.apk` (**zero permissions / zero `INTERNET`**) | `phone-bridge-noroot.apk` (`INTERNET` for `127.0.0.1:18765` only) |
 | **Bridge IPC** | Reverse filesystem Unix Domain Socket (`files/bridge.sock` `0600`, zero `sepolicy.rule`), `SO_PEERCRED` + `/proc` + `security.selinux` MLS xattr `ipc.secret`, AES-256-GCM Wire v1 | Loopback TCP `127.0.0.1:18765` with app-generated `SecureRandom` 32B secret imported via stdin (`phone-mcpd --mode=shell import-noroot-key`), AES-256-GCM Wire v1 |
-| **`ShellHelper` Execution** | Downgraded via `su -Z u:r:shell:s0 -d 2000` (required for Android `IClipboard` reads) | Direct `app_process64` as UID 2000 (`u:r:shell:s0`) |
+| **`ShellHelper` Execution** | Downgraded via `su -Z u:r:shell:s0 -d 2000` (required for Android `IClipboard` reads & VirtualDisplay) | Direct `app_process64` as UID 2000 (`u:r:shell:s0`) |
 | **Boot Persistence** | Universal `/data/adb/service.d/90-phone-mcpd.sh` (Magisk / KernelSU / APatch) | Manual start via ADB shell / Shizuku |
 
 ---
@@ -81,7 +97,7 @@ No Android Studio, no Android SDK, no Android NDK, no Gradle, and no host JDK ar
 ### Prerequisites (macOS arm64 / Linux)
 - Rust toolchain (`rustup target add aarch64-unknown-linux-musl`)
 - `zig` + `cargo-zigbuild` (for compiling bundled `aws-lc-sys` and `libsqlite3-sys` C code)
-- `podman` (ephemeral `eclipse-temurin:21-jdk-alpine` container via tar-over-stdio) + `python3` + `openssl` (only for building `phone-bridge` APKs)
+- `podman` (ephemeral `eclipse-temurin:21-jdk-alpine` container via tar-over-stdio) + `python3` + `openssl` + `rsvg-convert`/`magick` (only for building **棱镜** APKs & Adaptive Icons)
 - `adb` (Android Platform-Tools)
 
 ### Build Commands
@@ -98,7 +114,7 @@ cargo test --workspace
 ./scripts/build-mac.sh
 # Output: target/release/phone-mcp-proxy, target/release/phone-mcp-ctl
 
-# 4. Build both dual-flavor offline APKs (~70 KB each, zero host JDK/SDK)
+# 4. Build both dual-flavor offline APKs (棱镜 / Prism v0.1.0, zero host JDK/SDK)
 # Requires standalone r8.jar cached at .cache/r8.jar
 python3 phone-bridge/build.py
 # Output:
@@ -110,7 +126,7 @@ python3 phone-bridge/build.py
 
 ## Quickstart (`--mode=root`)
 
-### 1. Install `phone-bridge` & Deploy `phone-mcpd` on Device
+### 1. Install 棱镜 (Prism) & Deploy `phone-mcpd` on Device
 
 ```bash
 # Install zero-INTERNET root flavor APK and enable Notification Listener
@@ -125,7 +141,7 @@ adb push scripts/90-phone-mcpd.sh /data/local/tmp/90-phone-mcpd.sh
 adb shell "su -c 'mkdir -p /data/adb/phone_mcpd/bin /data/adb/phone_mcpd/pki /data/adb/phone_mcpd/db /data/adb/phone_mcpd/tmp /data/adb/phone_mcpd/run && chmod 700 /data/adb/phone_mcpd /data/adb/phone_mcpd/bin /data/adb/phone_mcpd/pki /data/adb/phone_mcpd/db /data/adb/phone_mcpd/tmp /data/adb/phone_mcpd/run && mv /data/local/tmp/phone-mcpd /data/adb/phone_mcpd/bin/phone-mcpd && chown 0:0 /data/adb/phone_mcpd/bin/phone-mcpd && chmod 700 /data/adb/phone_mcpd/bin/phone-mcpd && mv /data/local/tmp/90-phone-mcpd.sh /data/adb/service.d/90-phone-mcpd.sh && chown 0:0 /data/adb/service.d/90-phone-mcpd.sh && chmod 755 /data/adb/service.d/90-phone-mcpd.sh'"
 ```
 
-*(For `--mode=shell`, install `phone-bridge-noroot.apk`, push `phone-mcpd` to `/data/local/tmp/phone_mcpd/bin/phone-mcpd`, open **Local Bridge** to copy the generated 64-hex IPC secret, and pipe it into `adb shell /data/local/tmp/phone_mcpd/bin/phone-mcpd --mode=shell import-noroot-key`.)*
+*(For `--mode=shell`, install `phone-bridge-noroot.apk`, push `phone-mcpd` to `/data/local/tmp/phone_mcpd/bin/phone-mcpd`, open **棱镜** to copy the generated 64-hex IPC secret, and pipe it into `adb shell /data/local/tmp/phone_mcpd/bin/phone-mcpd --mode=shell import-noroot-key`.)*
 
 ### 2. Initialize Offline `ML-DSA-87` CA & Pair Device
 
@@ -166,36 +182,37 @@ Paste the generated `mcpServers` block (`phone-readonly` and `phone-act`) into y
 
 ### `/mcp/readonly` (Strictly Read-Only)
 - **Resources**:
-  - `phone://status` — Daemon health, battery, display, bridge state, active PQC profile
+  - `phone://status` — Daemon health, battery, display, bridge state, active PQC profile, and VirtualDisplay state
   - `phone://clipboard` — Live clipboard (reports `locked: true` on Keyguard; redacts `EXTRA_IS_SENSITIVE` & Layer 2 sensitive contexts)
-  - `phone://rules` — Active Route A notification capture whitelist
+  - `phone://rules` — Active Silent Capture Rules whitelist
   - `phone://conversations/{conv_key}` — Recent encrypted-at-rest events for a conversation
 - **Tools**:
   - `list_conversations`
   - `query_notifications` (monotonic `after_id` cursor + RAM-only `:memory:` FTS5 `trigram` CJK search)
   - `list_capture_rules`
-  - `get_screen_tree` (warm transient `ShellHelper` ~90–140 ms + 30s `snapshot_id` cache + `uiautomator` fallback)
-  - `get_screen_image` (NEON downscale + JPEG/PNG + optional Set-of-Mark `eid` badges)
+  - `get_screen_tree` (optional `display_id`, warm transient `ShellHelper` ~90–140 ms + 30s `snapshot_id` cache + `uiautomator` fallback on display `0`)
+  - `get_screen_image` (optional `display_id`, `screencap` on display `0` or `ImageReader` `vd-grab` on VD, NEON downscale + JPEG/PNG + optional Set-of-Mark `eid` badges)
 
 ### `/mcp/act` (Channel-Bound `ML-DSA-87` + Touch ID + Fail-Closed Elicitation)
 - **Tools**:
+  - `manage_virtual_display` (`op: create | status | destroy`, optional `width`/`height`/`dpi`)
   - `consume_inbox` (`mark_read`, `archive`, `delete`)
   - `manage_capture_rules` (`list`, `upsert`, `delete`; hard-rejects Layer 1 packages)
-  - `read_scroll_feed` (bounded pages & 25s budget, SSE `notifications/progress`, per-swipe Layer 2 gate)
-  - `tap` (by `eid`+`snapshot_id` or raw coordinates with TOCTOU foreground verification)
-  - `swipe`
-  - `input_text` (UTF-8/CJK via atomic `ShellHelper` `clip-paste` preserving sensitive original clipboards)
-  - `press_key` (`back`, `home`, `recents`, `enter`, `delete`, `volume_up`, `volume_down`, `wake`)
-  - `launch_app` (strictly blocks Layer 1 and cross-package activity targets)
+  - `read_scroll_feed` (optional `display_id`, bounded pages & 25s budget, SSE `notifications/progress`, per-swipe Layer 2 gate)
+  - `tap` (optional `display_id`, by `eid`+`snapshot_id` or raw coordinates with TOCTOU foreground & display verification)
+  - `swipe` (optional `display_id`)
+  - `input_text` (optional `display_id`, UTF-8/CJK via atomic `ShellHelper` `clip-paste` preserving sensitive original clipboards)
+  - `press_key` (optional `display_id`, `back | home | recents | enter | delete | volume_up | volume_down | wake`)
+  - `launch_app` (optional `display_id`, strictly blocks Layer 1, cross-package activities, and `display 0` foreground conflicts)
 
 ---
 
 ## 4-Layer Safety & Privacy Guardrails
 
 1. **Layer 1 — Immutable Sensitive Deny-List**: Hard-coded in both Rust (`phone-mcp-core::safety`) and Java (`HardDenyList.java`) covering banking, payment, securities, password managers, 2FA authenticators, Magisk, and payment/auth/biometric/keyguard sub-activities. Cannot be overridden by rules or cross-package `launch_app`.
-2. **Layer 2 — Pre-Flight Window & `FLAG_SECURE` Gate**: Every screen perception, clipboard, and UI actuation call checks live `dumpsys` display/window state and hard-aborts (`BLOCKED_SENSITIVE_CONTEXT`) if the screen is OFF, Keyguard/biometric is active, foreground matches Layer 1, or any on-screen window sets `FLAG_SECURE` — re-checked after Elicitation approval to eliminate TOCTOU races.
-3. **Layer 3 — Notification & PII Protection**: Default-Deny notification capture whitelist; preserves Android OS OTP redaction; applies secondary CJK-safe regex redaction (OTP, CN mobile, CN ID, Luhn bank cards) and default-on keyed `HMAC-SHA384` sender pseudonymization (`User_<8 hex>`).
-4. **Layer 4 — Fail-Closed MCP Elicitation & Kill-Switches**: High-risk `/mcp/act` calls (`input_text`, high-risk keyword/raw-XY `tap`, `consume_inbox(delete)`, `manage_capture_rules(delete | capture_and_dismiss)`) require interactive MCP Elicitation confirmation and fail closed if unsupported, declined, cancelled, or timed out. One-tap `capture_paused` / `act_paused` kill-switches live in the offline **Local Bridge** app UI.
+2. **Layer 2 — Per-Display Pre-Flight Window & `FLAG_SECURE` Gate**: Every screen perception, clipboard, and UI actuation call inspects live `dumpsys` display/window state scoped to the target `display_id` and hard-aborts (`BLOCKED_SENSITIVE_CONTEXT`) if the target display shows any Layer 1 app/activity or `FLAG_SECURE` window (plus screen-OFF/Keyguard on `display 0`, and `LOCKSCREEN_VD_DISABLED` when locked with default `allow_lockscreen_vd=false`, post-FBE check, and foreground anti-steal guard on VirtualDisplay) — re-checked after Elicitation approval to defeat TOCTOU races.
+3. **Layer 3 — Silent Capture & PII Protection**: Default-Deny Silent Capture Rules whitelist (managed in **棱镜 / Prism** with one-tap QQ/WeChat/Xiaohongshu/WeRead presets); preserves Android OS OTP redaction; applies secondary CJK-safe regex redaction (OTP, CN mobile, CN ID, Luhn bank cards) and default-on keyed `HMAC-SHA384` sender pseudonymization (`User_<8 hex>`).
+4. **Layer 4 — Fail-Closed MCP Elicitation & Kill-Switches**: High-risk `/mcp/act` calls (`input_text`, high-risk keyword/raw-XY `tap`, `consume_inbox(delete)`, `manage_capture_rules(delete | capture_and_dismiss)`) require interactive MCP Elicitation confirmation and fail closed if unsupported, declined, cancelled, or timed out. One-tap **暂停静默捕获** (`capture_paused`) and **暂停远程操控** (`act_paused`, which also tears down any active VirtualDisplay immediately) live in the offline **棱镜** UI.
 
 ---
 

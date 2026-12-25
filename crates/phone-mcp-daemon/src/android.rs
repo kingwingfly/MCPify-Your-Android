@@ -1,14 +1,17 @@
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
+use phone_mcp_core::safety;
 use phone_mcp_core::types::UiElement;
 
 use crate::screen_tree::{PruneOptions, RawShellNode, parse_uiautomator_xml, prune_shell_nodes};
@@ -25,7 +28,7 @@ const SU_CANDIDATES: &[&str] = &[
     "/system/xbin/su",
 ];
 const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(6);
-const WORKER_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+const WORKER_CMD_TIMEOUT: Duration = Duration::from_secs(8);
 const UIAUTOMATOR_FALLBACK_TIMEOUT: Duration = Duration::from_secs(10);
 const SCREENCAP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -43,6 +46,9 @@ struct ShellDumpResponse {
     ok: bool,
     #[serde(default)]
     pkg: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    display_id: Option<u32>,
     #[serde(default)]
     nodes: Vec<RawShellNode>,
     #[serde(default)]
@@ -75,6 +81,75 @@ struct ShellClipPasteResponse {
     restored: bool,
     #[serde(default)]
     error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ShellVdCreateResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub display_id: Option<u32>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub dpi: Option<u32>,
+    #[serde(default)]
+    pub allow_lockscreen: bool,
+    #[serde(default)]
+    pub created: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ShellVdInfoResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub display_id: Option<u32>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub dpi: Option<u32>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub allow_lockscreen: bool,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ShellVdDestroyResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub destroyed: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ShellVdGrabResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub display_id: Option<u32>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub png_base64: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub ms: Option<u64>,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -111,6 +186,66 @@ fn sh_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+pub fn build_input_args(display_id: u32, subargs: &[&str]) -> Vec<String> {
+    let mut args = Vec::with_capacity(subargs.len() + 2);
+    if display_id > 0 {
+        args.push("-d".to_string());
+        args.push(display_id.to_string());
+    }
+    for s in subargs {
+        args.push((*s).to_string());
+    }
+    args
+}
+
+/// Parse `/system/bin/cmd package resolve-activity --brief <package>` stdout and verify
+/// cross-package & Layer 1 safety invariants.
+pub fn parse_resolved_launcher_component(stdout: &str, expected_package: &str) -> Result<String> {
+    let expected = expected_package.trim();
+    if expected.is_empty() || expected.contains('/') || !is_safe_android_identifier(expected) {
+        bail!("invalid Android package name '{expected}'");
+    }
+    if safety::is_hard_denied_package(expected) {
+        bail!("BLOCKED_SENSITIVE_CONTEXT: cannot resolve deny-listed package '{expected}'");
+    }
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with("priority=")
+            || line.starts_with("No activity found")
+        {
+            continue;
+        }
+        if let Some((comp_pkg, comp_cls)) = line.split_once('/') {
+            if !is_safe_android_identifier(line)
+                || comp_cls.is_empty()
+                || comp_cls.contains('/')
+            {
+                bail!("invalid resolved activity component '{line}'");
+            }
+            if safety::is_hard_denied_package(comp_pkg) {
+                bail!(
+                    "BLOCKED_SENSITIVE_CONTEXT: resolved activity '{line}' targets deny-listed package '{comp_pkg}'"
+                );
+            }
+            if comp_pkg != expected {
+                bail!(
+                    "BLOCKED_SENSITIVE_CONTEXT: resolved activity '{line}' does not match requested package '{expected}'"
+                );
+            }
+            let component = format!("{expected}/{comp_cls}");
+            if safety::is_sensitive_activity(&component) {
+                bail!(
+                    "BLOCKED_SENSITIVE_CONTEXT: resolved launcher activity '{component}' matches sensitive guard"
+                );
+            }
+            return Ok(component);
+        }
+    }
+    bail!("no launchable activity resolved for package '{expected}'");
+}
+
 struct WorkerProcess {
     child: Child,
     stdin: ChildStdin,
@@ -121,7 +256,7 @@ impl WorkerProcess {
     async fn kill_quietly(&mut self) {
         let _ = self.stdin.write_all(b"quit\n").await;
         let _ = self.stdin.flush().await;
-        let _ = tokio::time::timeout(Duration::from_millis(300), self.child.wait()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(400), self.child.wait()).await;
         let _ = self.child.start_kill();
         let _ = self.child.wait().await;
     }
@@ -131,6 +266,7 @@ impl WorkerProcess {
 pub struct AndroidBridge {
     is_root: bool,
     worker: Arc<Mutex<Option<WorkerProcess>>>,
+    worker_gen: Arc<AtomicU64>,
 }
 
 impl AndroidBridge {
@@ -138,7 +274,26 @@ impl AndroidBridge {
         Self {
             is_root,
             worker: Arc::new(Mutex::new(None)),
+            worker_gen: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn worker_generation(&self) -> u64 {
+        self.worker_gen.load(Ordering::Acquire)
+    }
+
+    pub async fn is_worker_running(&self) -> bool {
+        let mut guard = self.worker.lock().await;
+        if let Some(proc) = guard.as_mut() {
+            match proc.child.try_wait() {
+                Ok(None) => return true,
+                _ => {
+                    *guard = None;
+                    return false;
+                }
+            }
+        }
+        false
     }
 
     /// Resolve installed `io.local.phonebridge` APK path via `/system/bin/pm path`.
@@ -174,7 +329,7 @@ impl AndroidBridge {
     async fn spawn_worker(&self) -> Result<WorkerProcess> {
         let apk_path = Self::resolve_bridge_apk_path().await?;
         let mut cmd = if self.is_root {
-            // Verified in Phase 0 Spike 3 (#26): direct UID 0 fails IClipboard.getPrimaryClip();
+            // Verified in Phase 0 Spike 3 (#26) & Phase 3A Spike (#83):
             // mandatory downgrade to UID 2000 + u:r:shell:s0 with dropped caps via Magisk/KSU/APatch su.
             let su_bin = resolve_su_binary();
             let mut c = Command::new(su_bin);
@@ -216,6 +371,7 @@ impl AndroidBridge {
             bail!("ShellHelper reported ready=false");
         }
 
+        self.worker_gen.fetch_add(1, Ordering::Release);
         Ok(WorkerProcess {
             child,
             stdin,
@@ -261,10 +417,118 @@ impl AndroidBridge {
         unreachable!()
     }
 
-    /// Capture pruned UI tree using warm ShellHelper (`dump --compressed`), falling back
-    /// to 10s-timeout `/system/bin/uiautomator dump --compressed /dev/stdout` validating `<?xml`.
-    pub async fn dump_screen_tree(&self, opts: PruneOptions) -> Result<ScreenDumpResult> {
-        match self.send_worker_line("dump --compressed").await {
+    /// Create or reuse singleton managed VirtualDisplay via warm `ShellHelper`.
+    /// Passes `allow_lockscreen` explicitly so Android omits `VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED (0x1000)`
+    /// unless the user explicitly enabled lockscreen VD on the phone.
+    pub async fn vd_create(
+        &self,
+        width: u32,
+        height: u32,
+        dpi: u32,
+        name: &str,
+        allow_lockscreen: bool,
+    ) -> Result<ShellVdCreateResponse> {
+        let req = serde_json::json!({
+            "cmd": "vd-create",
+            "width": width,
+            "height": height,
+            "dpi": dpi,
+            "name": name,
+            "allow_lockscreen": allow_lockscreen,
+        })
+        .to_string();
+        let line = self.send_worker_line(&req).await?;
+        let resp: ShellVdCreateResponse = serde_json::from_str(line.trim())
+            .with_context(|| format!("parse ShellHelper vd-create JSON: {}", line.trim()))?;
+        if !resp.ok {
+            bail!(
+                "ShellHelper vd-create failed: {}",
+                resp.error.unwrap_or_else(|| "unknown".into())
+            );
+        }
+        Ok(resp)
+    }
+
+    /// Query VirtualDisplay status from the currently running `ShellHelper` worker.
+    /// Does not spawn a new worker if none is running.
+    pub async fn vd_info_if_running(&self) -> Result<Option<ShellVdInfoResponse>> {
+        if !self.is_worker_running().await {
+            return Ok(None);
+        }
+        let req = serde_json::json!({ "cmd": "vd-info" }).to_string();
+        let line = self.send_worker_line(&req).await?;
+        let resp: ShellVdInfoResponse = serde_json::from_str(line.trim())
+            .with_context(|| format!("parse ShellHelper vd-info JSON: {}", line.trim()))?;
+        Ok(Some(resp))
+    }
+
+    /// Destroy active VirtualDisplay inside `ShellHelper` (no-op if worker is not running).
+    pub async fn vd_destroy(&self) -> Result<bool> {
+        if !self.is_worker_running().await {
+            return Ok(false);
+        }
+        let req = serde_json::json!({ "cmd": "vd-destroy" }).to_string();
+        let line = self.send_worker_line(&req).await?;
+        let resp: ShellVdDestroyResponse = serde_json::from_str(line.trim())
+            .with_context(|| format!("parse ShellHelper vd-destroy JSON: {}", line.trim()))?;
+        if !resp.ok {
+            bail!(
+                "ShellHelper vd-destroy failed: {}",
+                resp.error.unwrap_or_else(|| "unknown".into())
+            );
+        }
+        Ok(resp.destroyed)
+    }
+
+    /// Capture raw PNG bytes directly from the managed VirtualDisplay's `ImageReader` via `ShellHelper`.
+    pub async fn vd_grab_png(&self, expected_display_id: u32) -> Result<Vec<u8>> {
+        let req = serde_json::json!({ "cmd": "vd-grab" }).to_string();
+        let line = self.send_worker_line(&req).await?;
+        let resp: ShellVdGrabResponse = serde_json::from_str(line.trim())
+            .with_context(|| format!("parse ShellHelper vd-grab JSON: {}", line.trim()))?;
+        if !resp.ok {
+            bail!(
+                "ShellHelper vd-grab failed: {}",
+                resp.error.unwrap_or_else(|| "unknown".into())
+            );
+        }
+        if let Some(actual_id) = resp.display_id
+            && actual_id != expected_display_id
+        {
+            bail!(
+                "ShellHelper vd-grab returned display_id={actual_id}, expected {expected_display_id}"
+            );
+        }
+        let b64 = resp
+            .png_base64
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("ShellHelper vd-grab returned empty png_base64"))?;
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .context("decode vd-grab png_base64")?;
+        if png.len() < 24 || &png[..8] != b"\x89PNG\r\n\x1a\n" {
+            bail!("ShellHelper vd-grab returned invalid PNG payload ({} bytes)", png.len());
+        }
+        Ok(png)
+    }
+
+    /// Capture pruned UI tree using warm ShellHelper (`dump`).
+    /// For `display_id == 0`, retains the 10s-timeout `/system/bin/uiautomator` XML fallback.
+    /// For `display_id > 0`, never falls back to stock `uiautomator` (which ignores virtual displays).
+    pub async fn dump_screen_tree(
+        &self,
+        display_id: u32,
+        opts: PruneOptions,
+    ) -> Result<ScreenDumpResult> {
+        let req = serde_json::json!({
+            "cmd": "dump",
+            "compressed": true,
+            "display_id": display_id,
+        })
+        .to_string();
+
+        match self.send_worker_line(&req).await {
             Ok(line) => {
                 let resp: ShellDumpResponse = serde_json::from_str(line.trim())
                     .with_context(|| format!("parse ShellHelper dump JSON: {}", line.trim()))?;
@@ -276,12 +540,21 @@ impl AndroidBridge {
                         elements,
                     });
                 }
+                let err_msg = resp.error.unwrap_or_else(|| "unknown".into());
+                if display_id > 0 {
+                    bail!("ShellHelper dump on virtual display {display_id} failed: {err_msg}");
+                }
                 tracing::warn!(
-                    error = ?resp.error,
+                    error = %err_msg,
                     "ShellHelper dump returned ok=false; falling back to uiautomator"
                 );
             }
             Err(e) => {
+                if display_id > 0 {
+                    return Err(e.context(format!(
+                        "ShellHelper dump on virtual display {display_id} failed"
+                    )));
+                }
                 tracing::warn!(error = %e, "ShellHelper unavailable; falling back to uiautomator");
             }
         }
@@ -318,11 +591,12 @@ impl AndroidBridge {
     }
 
     /// Atomically paste UTF-8/CJK text via warm ShellHelper `clip-paste`
-    /// (saves original clipboard, sets clip, sends KEYCODE_PASTE, waits settle, restores/clears).
-    pub async fn clip_paste(&self, text: &str) -> Result<()> {
+    /// targeting `display_id` (0 = primary display, >0 = managed VirtualDisplay).
+    pub async fn clip_paste(&self, text: &str, display_id: u32) -> Result<()> {
         let req = serde_json::json!({
             "cmd": "clip-paste",
             "text": text,
+            "display_id": display_id,
         })
         .to_string();
         let line = self.send_worker_line(&req).await?;
@@ -338,17 +612,22 @@ impl AndroidBridge {
         Ok(())
     }
 
-    pub async fn input_tap(&self, x: u32, y: u32, long_press_ms: Option<u32>) -> Result<()> {
+    pub async fn input_tap(
+        &self,
+        display_id: u32,
+        x: u32,
+        y: u32,
+        long_press_ms: Option<u32>,
+    ) -> Result<()> {
         let out = match long_press_ms {
             Some(dur) if dur > 0 => {
                 let d = dur.clamp(250, 5_000).to_string();
                 let xs = x.to_string();
                 let ys = y.to_string();
+                let args = build_input_args(display_id, &["swipe", &xs, &ys, &xs, &ys, &d]);
                 tokio::time::timeout(
                     Duration::from_secs(8),
-                    Command::new("/system/bin/input")
-                        .args(["swipe", &xs, &ys, &xs, &ys, &d])
-                        .output(),
+                    Command::new("/system/bin/input").args(&args).output(),
                 )
                 .await
                 .context("input long-press timeout")?
@@ -357,11 +636,10 @@ impl AndroidBridge {
             _ => {
                 let xs = x.to_string();
                 let ys = y.to_string();
+                let args = build_input_args(display_id, &["tap", &xs, &ys]);
                 tokio::time::timeout(
                     Duration::from_secs(5),
-                    Command::new("/system/bin/input")
-                        .args(["tap", &xs, &ys])
-                        .output(),
+                    Command::new("/system/bin/input").args(&args).output(),
                 )
                 .await
                 .context("input tap timeout")?
@@ -370,7 +648,7 @@ impl AndroidBridge {
         };
         if !out.status.success() {
             bail!(
-                "input tap failed ({}): {}",
+                "input tap on display {display_id} failed ({}): {}",
                 out.status,
                 String::from_utf8_lossy(&out.stderr).trim()
             );
@@ -380,32 +658,29 @@ impl AndroidBridge {
 
     pub async fn input_swipe(
         &self,
+        display_id: u32,
         x1: u32,
         y1: u32,
         x2: u32,
         y2: u32,
         duration_ms: u32,
     ) -> Result<()> {
-        let d = duration_ms.clamp(50, 5_000);
+        let d = duration_ms.clamp(50, 5_000).to_string();
+        let x1s = x1.to_string();
+        let y1s = y1.to_string();
+        let x2s = x2.to_string();
+        let y2s = y2.to_string();
+        let args = build_input_args(display_id, &["swipe", &x1s, &y1s, &x2s, &y2s, &d]);
         let out = tokio::time::timeout(
             Duration::from_secs(8),
-            Command::new("/system/bin/input")
-                .args([
-                    "swipe",
-                    &x1.to_string(),
-                    &y1.to_string(),
-                    &x2.to_string(),
-                    &y2.to_string(),
-                    &d.to_string(),
-                ])
-                .output(),
+            Command::new("/system/bin/input").args(&args).output(),
         )
         .await
         .context("input swipe timeout")?
         .context("exec /system/bin/input swipe")?;
         if !out.status.success() {
             bail!(
-                "input swipe failed ({}): {}",
+                "input swipe on display {display_id} failed ({}): {}",
                 out.status,
                 String::from_utf8_lossy(&out.stderr).trim()
             );
@@ -413,19 +688,19 @@ impl AndroidBridge {
         Ok(())
     }
 
-    pub async fn input_keyevent(&self, keycode: u32) -> Result<()> {
+    pub async fn input_keyevent(&self, display_id: u32, keycode: u32) -> Result<()> {
+        let kc = keycode.to_string();
+        let args = build_input_args(display_id, &["keyevent", &kc]);
         let out = tokio::time::timeout(
             Duration::from_secs(5),
-            Command::new("/system/bin/input")
-                .args(["keyevent", &keycode.to_string()])
-                .output(),
+            Command::new("/system/bin/input").args(&args).output(),
         )
         .await
         .context("input keyevent timeout")?
         .context("exec /system/bin/input keyevent")?;
         if !out.status.success() {
             bail!(
-                "input keyevent {keycode} failed ({}): {}",
+                "input keyevent {keycode} on display {display_id} failed ({}): {}",
                 out.status,
                 String::from_utf8_lossy(&out.stderr).trim()
             );
@@ -433,15 +708,44 @@ impl AndroidBridge {
         Ok(())
     }
 
-    pub async fn launch_app(&self, package: &str, activity: Option<&str>) -> Result<()> {
+    /// Resolve a package's default LAUNCHER component via `/system/bin/cmd package resolve-activity --brief`.
+    pub async fn resolve_launcher_component(&self, package: &str) -> Result<String> {
+        let out = tokio::time::timeout(
+            Duration::from_secs(5),
+            Command::new("/system/bin/cmd")
+                .args(["package", "resolve-activity", "--brief", package])
+                .output(),
+        )
+        .await
+        .context("cmd package resolve-activity timeout")?
+        .context("exec /system/bin/cmd package resolve-activity")?;
+        if !out.status.success() {
+            bail!(
+                "cmd package resolve-activity '{package}' failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        parse_resolved_launcher_component(&stdout, package)
+    }
+
+    pub async fn launch_app(
+        &self,
+        package: &str,
+        activity: Option<&str>,
+        display_id: u32,
+    ) -> Result<String> {
         let package = package.trim();
         if !is_safe_android_identifier(package) || package.contains('/') {
             bail!("invalid Android package name '{package}'");
         }
-        if phone_mcp_core::safety::is_hard_denied_package(package) {
+        if safety::is_hard_denied_package(package) {
             bail!("BLOCKED_SENSITIVE_CONTEXT: cannot launch deny-listed package '{package}'");
         }
-        let out = if let Some(act) = activity.map(str::trim).filter(|s| !s.is_empty()) {
+
+        let explicit_component = if let Some(act) = activity.map(str::trim).filter(|s| !s.is_empty())
+        {
             if !is_safe_android_identifier(act) {
                 bail!("invalid Android activity name '{act}'");
             }
@@ -449,7 +753,7 @@ impl AndroidBridge {
                 if comp_cls.is_empty() || comp_cls.contains('/') {
                     bail!("invalid Android activity component '{act}'");
                 }
-                if phone_mcp_core::safety::is_hard_denied_package(comp_pkg) || comp_pkg != package {
+                if safety::is_hard_denied_package(comp_pkg) || comp_pkg != package {
                     bail!(
                         "BLOCKED_SENSITIVE_CONTEXT: cross-package activity '{act}' rejected for package '{package}'"
                     );
@@ -458,17 +762,35 @@ impl AndroidBridge {
             } else {
                 format!("{package}/{act}")
             };
-            tokio::time::timeout(
+            if safety::is_sensitive_activity(&component) {
+                bail!("BLOCKED_SENSITIVE_CONTEXT: cannot launch sensitive activity '{component}'");
+            }
+            Some(component)
+        } else if display_id > 0 {
+            // /system/bin/monkey does not support --display; resolve main launcher component and use am start --display <vid>
+            Some(self.resolve_launcher_component(package).await?)
+        } else {
+            None
+        };
+
+        let (out, launched_label) = if let Some(component) = explicit_component {
+            let mut args = vec!["start".to_string()];
+            if display_id > 0 {
+                args.push("--display".to_string());
+                args.push(display_id.to_string());
+            }
+            args.push("-n".to_string());
+            args.push(component.clone());
+            let out = tokio::time::timeout(
                 Duration::from_secs(8),
-                Command::new("/system/bin/am")
-                    .args(["start", "-n", &component])
-                    .output(),
+                Command::new("/system/bin/am").args(&args).output(),
             )
             .await
             .context("am start timeout")?
-            .context("exec /system/bin/am start")?
+            .context("exec /system/bin/am start")?;
+            (out, component)
         } else {
-            tokio::time::timeout(
+            let out = tokio::time::timeout(
                 Duration::from_secs(8),
                 Command::new("/system/bin/monkey")
                     .args(["-p", package, "-c", "android.intent.category.LAUNCHER", "1"])
@@ -476,20 +798,28 @@ impl AndroidBridge {
             )
             .await
             .context("monkey launch timeout")?
-            .context("exec /system/bin/monkey")?
+            .context("exec /system/bin/monkey")?;
+            (out, package.to_string())
         };
-        if !out.status.success() {
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() || stderr.contains("Error:") {
             bail!(
-                "launch_app '{package}' failed ({}): {}",
+                "launch_app '{launched_label}' on display {display_id} failed ({}): {}",
                 out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
+                stderr.trim()
             );
         }
-        Ok(())
+        Ok(launched_label)
     }
 
-    /// Capture raw PNG bytes via `/system/bin/screencap -p`.
-    pub async fn capture_screenshot_png(&self) -> Result<Vec<u8>> {
+    /// Capture raw PNG bytes:
+    /// - `display_id == 0`: `/system/bin/screencap -p`
+    /// - `display_id > 0`: `ShellHelper` `vd-grab` (ImageReader / UiAutomation.takeScreenshot(vid))
+    pub async fn capture_screenshot_png(&self, display_id: u32) -> Result<Vec<u8>> {
+        if display_id > 0 {
+            return self.vd_grab_png(display_id).await;
+        }
         let out = tokio::time::timeout(
             SCREENCAP_TIMEOUT,
             Command::new("/system/bin/screencap").arg("-p").output(),
@@ -651,5 +981,73 @@ mod tests {
         );
         assert_eq!(sh_single_quote("a'b"), "'a'\\''b'");
         assert!(!resolve_su_binary().is_empty());
+    }
+
+    #[test]
+    fn builds_display_aware_input_args() {
+        assert_eq!(
+            build_input_args(0, &["tap", "100", "200"]),
+            vec!["tap", "100", "200"]
+        );
+        assert_eq!(
+            build_input_args(3, &["tap", "100", "200"]),
+            vec!["-d", "3", "tap", "100", "200"]
+        );
+        assert_eq!(
+            build_input_args(4, &["keyevent", "4"]),
+            vec!["-d", "4", "keyevent", "4"]
+        );
+    }
+
+    #[test]
+    fn parses_resolved_launcher_component_and_enforces_safety() {
+        let bili_out = "priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false\ntv.danmaku.bili/.MainActivityV2\n";
+        assert_eq!(
+            parse_resolved_launcher_component(bili_out, "tv.danmaku.bili").unwrap(),
+            "tv.danmaku.bili/.MainActivityV2"
+        );
+
+        let qq_out = "priority=0 preferredOrder=0 match=0x108000\ncom.tencent.mobileqq/.activity.SplashActivity\n";
+        assert_eq!(
+            parse_resolved_launcher_component(qq_out, "com.tencent.mobileqq").unwrap(),
+            "com.tencent.mobileqq/.activity.SplashActivity"
+        );
+
+        // Cross-package spoofing rejected
+        let spoof = "priority=0\ncom.chinamworld.bocmbci/.MainActivity\n";
+        assert!(
+            parse_resolved_launcher_component(spoof, "com.android.settings")
+                .unwrap_err()
+                .to_string()
+                .contains("BLOCKED_SENSITIVE_CONTEXT")
+        );
+
+        let mismatch = "priority=0\ncom.other.app/.MainActivity\n";
+        assert!(
+            parse_resolved_launcher_component(mismatch, "com.android.settings")
+                .unwrap_err()
+                .to_string()
+                .contains("BLOCKED_SENSITIVE_CONTEXT")
+        );
+
+        // Hard-denied package rejected directly
+        assert!(
+            parse_resolved_launcher_component(spoof, "com.chinamworld.bocmbci")
+                .unwrap_err()
+                .to_string()
+                .contains("BLOCKED_SENSITIVE_CONTEXT")
+        );
+
+        // Sensitive activity component rejected
+        let pay_out = "priority=0\ncom.tencent.mm/.plugin.wallet.ui.PayUI\n";
+        assert!(
+            parse_resolved_launcher_component(pay_out, "com.tencent.mm")
+                .unwrap_err()
+                .to_string()
+                .contains("BLOCKED_SENSITIVE_CONTEXT")
+        );
+
+        // Empty / not found
+        assert!(parse_resolved_launcher_component("No activity found\n", "com.example.none").is_err());
     }
 }

@@ -45,7 +45,7 @@ use zeroize::Zeroizing;
 use crate::act_auth::ActAuthGuard;
 use crate::mcp_act::ActMcpServer;
 use crate::mcp_readonly::ReadonlyMcpServer;
-use crate::state::{DaemonState, now_epoch_ms};
+use crate::state::{DaemonState, VD_IDLE_TIMEOUT_SECS, now_epoch_ms};
 
 #[derive(Debug, Parser)]
 #[command(name = "phone-mcpd", about = "Standalone PQC-secured Android Phone MCP Daemon")]
@@ -320,6 +320,17 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                 tokio::select! {
                     _ = bg_cancel.cancelled() => break,
                     _ = health_tick.tick() => {
+                        if let Some(vd) = bg_state.active_vd_state() {
+                            let idle_ms = now_epoch_ms().saturating_sub(vd.last_used_ms);
+                            if idle_ms >= (VD_IDLE_TIMEOUT_SECS as i64) * 1_000 {
+                                tracing::info!(
+                                    display_id = vd.display_id,
+                                    idle_secs = idle_ms / 1_000,
+                                    "VirtualDisplay idle timeout reached; destroying"
+                                );
+                                let _ = bg_state.destroy_vd().await;
+                            }
+                        }
                         let _ = bg_state.write_health_file().await;
                     }
                     _ = ttl_tick.tick() => {
@@ -435,6 +446,7 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
     }
 
     cancel.cancel();
+    let _ = state.destroy_vd().await;
     state.android.shutdown().await;
     state.store.shutdown();
     let _ = state.write_health_file().await;
@@ -1115,6 +1127,7 @@ mod tests {
         for tool_name in [
             "consume_inbox",
             "manage_capture_rules",
+            "manage_virtual_display",
             "read_scroll_feed",
             "tap",
             "swipe",
@@ -1124,6 +1137,125 @@ mod tests {
         ] {
             assert!(list_text.contains(tool_name), "missing /mcp/act tool {tool_name}");
         }
+        assert!(list_text.contains("display_id"), "missing display_id in /mcp/act tool schemas");
+
+        // 6b. manage_virtual_display(op=status) returns inactive VD info cleanly
+        let vd_status_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "manage_virtual_display",
+                "arguments": { "op": "status" }
+            }
+        })
+        .to_string();
+        let vd_status_resp = sender
+            .send_request(sign_http_req(
+                "POST",
+                act_uri,
+                &sid,
+                now_ts(),
+                &generate_act_nonce().unwrap(),
+                &cli_exporter,
+                vd_status_body.as_bytes(),
+                &act_key_pem,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(vd_status_resp.status(), StatusCode::OK);
+        let vd_status_txt = String::from_utf8(
+            vd_status_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(vd_status_txt.contains("idle_timeout_secs"), "got: {vd_status_txt}");
+        assert!(vd_status_txt.contains("600"), "got: {vd_status_txt}");
+        assert!(vd_status_txt.contains("allow_lockscreen_vd"), "got: {vd_status_txt}");
+        assert!(vd_status_txt.contains("false"), "got: {vd_status_txt}");
+
+        // 6b2. manage_virtual_display(op=create) on non-Android host (fail-closed keyguard locked + default allow_lockscreen_vd=false)
+        // MUST return LOCKSCREEN_VD_DISABLED with clear user instructions!
+        let vd_create_locked_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 211,
+            "method": "tools/call",
+            "params": {
+                "name": "manage_virtual_display",
+                "arguments": { "op": "create" }
+            }
+        })
+        .to_string();
+        let vd_create_locked_resp = sender
+            .send_request(sign_http_req(
+                "POST",
+                act_uri,
+                &sid,
+                now_ts(),
+                &generate_act_nonce().unwrap(),
+                &cli_exporter,
+                vd_create_locked_body.as_bytes(),
+                &act_key_pem,
+            ))
+            .await
+            .unwrap();
+        let vd_create_locked_txt = String::from_utf8(
+            vd_create_locked_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            vd_create_locked_txt.contains("LOCKSCREEN_VD_DISABLED")
+                && vd_create_locked_txt.contains("棱镜")
+                && vd_create_locked_txt.contains("允许锁屏后台副屏"),
+            "got: {vd_create_locked_txt}"
+        );
+
+        // 6c. tap with invalid virtual display_id MUST fail with INVALID_DISPLAY_ID
+        let bad_vd_tap_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "tap",
+                "arguments": { "display_id": 9, "x": 100, "y": 100 }
+            }
+        })
+        .to_string();
+        let bad_vd_tap_resp = sender
+            .send_request(sign_http_req(
+                "POST",
+                act_uri,
+                &sid,
+                now_ts(),
+                &generate_act_nonce().unwrap(),
+                &cli_exporter,
+                bad_vd_tap_body.as_bytes(),
+                &act_key_pem,
+            ))
+            .await
+            .unwrap();
+        let bad_vd_tap_txt = String::from_utf8(
+            bad_vd_tap_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(bad_vd_tap_txt.contains("INVALID_DISPLAY_ID"), "got: {bad_vd_tap_txt}");
 
         // 7. consume_inbox(action=delete) MUST fail closed (ELICITATION_UNSUPPORTED) and NOT delete event
         let del_body = serde_json::json!({
@@ -1332,6 +1464,7 @@ mod tests {
         state.set_kill_switch(KillSwitch {
             capture_paused: false,
             act_paused: true,
+            allow_lockscreen_vd: false,
         });
         let paused_body = serde_json::json!({
             "jsonrpc": "2.0",
@@ -1359,6 +1492,42 @@ mod tests {
         )
         .unwrap();
         assert!(paused_text.contains("ACT_PAUSED_BY_USER"), "got: {paused_text}");
+
+        // 11. Kill-switch act_paused also blocks manage_virtual_display
+        let paused_vd_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "manage_virtual_display",
+                "arguments": { "op": "create", "width": 1080, "height": 2340, "dpi": 440 }
+            }
+        })
+        .to_string();
+        let paused_vd_resp = sender
+            .send_request(sign_http_req(
+                "POST",
+                act_uri,
+                &sid,
+                now_ts(),
+                &generate_act_nonce().unwrap(),
+                &cli_exporter,
+                paused_vd_body.as_bytes(),
+                &act_key_pem,
+            ))
+            .await
+            .unwrap();
+        let paused_vd_txt = String::from_utf8(
+            paused_vd_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(paused_vd_txt.contains("ACT_PAUSED_BY_USER"), "got: {paused_vd_txt}");
 
         drop(sender);
         drv_h.abort();

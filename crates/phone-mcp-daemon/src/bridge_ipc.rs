@@ -383,6 +383,16 @@ struct SubmitNotePayload {
     text: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct SetKillSwitchPayload {
+    #[serde(default)]
+    capture_paused: Option<bool>,
+    #[serde(default)]
+    act_paused: Option<bool>,
+    #[serde(default)]
+    allow_lockscreen_vd: Option<bool>,
+}
+
 /// Strictly restricted 6-command WebView UI RPC surface: NEVER returns historical DB rows.
 async fn handle_ui_rpc(
     state: &DaemonState,
@@ -397,13 +407,33 @@ async fn handle_ui_rpc(
                 Ok(serde_json::to_value(health)?)
             }
             UiRpcCmd::SetKillSwitch => {
-                let ks: KillSwitch = serde_json::from_value(payload)
+                let p: SetKillSwitchPayload = serde_json::from_value(payload)
                     .context("invalid set_kill_switch payload")?;
+                let prev = state.kill_switch();
+                let ks = KillSwitch {
+                    capture_paused: p.capture_paused.unwrap_or(prev.capture_paused),
+                    act_paused: p.act_paused.unwrap_or(prev.act_paused),
+                    allow_lockscreen_vd: p.allow_lockscreen_vd.unwrap_or(prev.allow_lockscreen_vd),
+                };
                 state.set_kill_switch(ks);
+                // VirtualDisplay OS flags (0x0001EDCB vs 0x0001FDCB) are immutable after creation:
+                // tear down any active VD whenever act_paused is engaged OR allow_lockscreen_vd changes in either direction.
+                let lockscreen_changed = prev.allow_lockscreen_vd != ks.allow_lockscreen_vd;
+                if (ks.act_paused || lockscreen_changed)
+                    && let Err(e) = state.destroy_vd().await
+                {
+                    tracing::warn!(
+                        error = %e,
+                        act_paused = ks.act_paused,
+                        lockscreen_changed,
+                        "failed to destroy VirtualDisplay on kill-switch / lockscreen policy change"
+                    );
+                }
                 let _ = state.write_health_file().await;
                 Ok(serde_json::json!({
                     "capture_paused": ks.capture_paused,
                     "act_paused": ks.act_paused,
+                    "allow_lockscreen_vd": ks.allow_lockscreen_vd,
                 }))
             }
             UiRpcCmd::ListRules => {
@@ -615,6 +645,123 @@ mod tests {
             .unwrap();
         assert_eq!(q.items.len(), 1);
         assert!(q.items[0].sender.starts_with("User_"));
+
+        // 4. Setting act_paused=true via UiRpc immediately tears down any active VirtualDisplay state
+        state.set_vd_state(Some(crate::state::ManagedVdState {
+            display_id: 3,
+            width: 1080,
+            height: 2340,
+            dpi: 440,
+            allow_lockscreen_vd: false,
+            last_used_ms: now_epoch_ms(),
+            worker_gen: state.android.worker_generation(),
+        }));
+        assert_eq!(state.active_vd_id(), Some(3));
+        bridge
+            .write_message(
+                &mut bridge_io,
+                &IpcMessage::UiRpc {
+                    req_id: "u3".into(),
+                    cmd: UiRpcCmd::SetKillSwitch,
+                    payload: serde_json::json!({
+                        "capture_paused": false,
+                        "act_paused": true
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let r3 = bridge.read_message(&mut bridge_io).await.unwrap();
+        assert!(matches!(r3, IpcMessage::UiRpcResp { ok: true, .. }));
+        assert!(state.active_vd_id().is_none());
+
+        // 5. Transitioning allow_lockscreen_vd false -> true while a non-lockscreen VD is active
+        // MUST also tear down the VD immediately so OS flags (0x0001EDCB vs 0x0001FDCB) never desync.
+        state.set_kill_switch(KillSwitch {
+            capture_paused: false,
+            act_paused: false,
+            allow_lockscreen_vd: false,
+        });
+        state.set_vd_state(Some(crate::state::ManagedVdState {
+            display_id: 3,
+            width: 1080,
+            height: 2340,
+            dpi: 440,
+            allow_lockscreen_vd: false,
+            last_used_ms: now_epoch_ms(),
+            worker_gen: state.android.worker_generation(),
+        }));
+        assert_eq!(state.active_vd_id(), Some(3));
+        bridge
+            .write_message(
+                &mut bridge_io,
+                &IpcMessage::UiRpc {
+                    req_id: "u4".into(),
+                    cmd: UiRpcCmd::SetKillSwitch,
+                    payload: serde_json::json!({
+                        "capture_paused": false,
+                        "act_paused": false,
+                        "allow_lockscreen_vd": true
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let r4 = bridge.read_message(&mut bridge_io).await.unwrap();
+        assert!(matches!(r4, IpcMessage::UiRpcResp { ok: true, .. }));
+        assert!(state.kill_switch().allow_lockscreen_vd);
+        assert!(state.active_vd_id().is_none());
+
+        // Omitting allow_lockscreen_vd preserves true
+        bridge
+            .write_message(
+                &mut bridge_io,
+                &IpcMessage::UiRpc {
+                    req_id: "u4b".into(),
+                    cmd: UiRpcCmd::SetKillSwitch,
+                    payload: serde_json::json!({
+                        "capture_paused": true,
+                        "act_paused": false
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let r4b = bridge.read_message(&mut bridge_io).await.unwrap();
+        assert!(matches!(r4b, IpcMessage::UiRpcResp { ok: true, .. }));
+        assert!(state.kill_switch().allow_lockscreen_vd);
+
+        state.set_vd_state(Some(crate::state::ManagedVdState {
+            display_id: 4,
+            width: 1080,
+            height: 2340,
+            dpi: 440,
+            allow_lockscreen_vd: true,
+            last_used_ms: now_epoch_ms(),
+            worker_gen: state.android.worker_generation(),
+        }));
+        assert_eq!(state.active_vd_id(), Some(4));
+
+        // Transitioning allow_lockscreen_vd true -> false tears down VD immediately
+        bridge
+            .write_message(
+                &mut bridge_io,
+                &IpcMessage::UiRpc {
+                    req_id: "u5".into(),
+                    cmd: UiRpcCmd::SetKillSwitch,
+                    payload: serde_json::json!({
+                        "capture_paused": false,
+                        "act_paused": false,
+                        "allow_lockscreen_vd": false
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let r5 = bridge.read_message(&mut bridge_io).await.unwrap();
+        assert!(matches!(r5, IpcMessage::UiRpcResp { ok: true, .. }));
+        assert!(!state.kill_switch().allow_lockscreen_vd);
+        assert!(state.active_vd_id().is_none());
         assert!(!q.items[0].text.contains("889900"));
         assert!(q.items[0].text.contains("[REDACTED_OTP]"));
 

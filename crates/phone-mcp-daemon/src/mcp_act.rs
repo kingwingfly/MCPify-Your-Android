@@ -2,7 +2,8 @@ use std::time::Duration;
 
 use phone_mcp_core::types::{
     AndroidKey, CaptureRule, ConsumeInboxAction, ManageRuleOp, McpActExecResponse,
-    McpManageRulesResponse, RuleAction, ScrollDirection,
+    McpManageRulesResponse, McpManageVirtualDisplayResponse, RuleAction, ScrollDirection,
+    VirtualDisplayOp,
 };
 use rmcp::{
     ErrorData as McpError, ServerHandler, elicit_safe,
@@ -18,9 +19,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::actuation::{
-    self, ScrollFeedParamsInternal, preflight_act, resolve_eid_checked, run_read_scroll_feed,
+    self, ScrollFeedParamsInternal, preflight_act_on_display, resolve_display_dimensions,
+    resolve_eid_from_snapshot, resolve_snapshot_for_action, run_read_scroll_feed,
     tap_requires_elicitation, validate_launch_target,
 };
+use crate::gate;
 use crate::state::DaemonState;
 use crate::storage::ConsumeInboxRequest;
 
@@ -81,7 +84,25 @@ pub struct ManageCaptureRulesParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ManageVirtualDisplayParams {
+    /// Operation: "create", "status", or "destroy".
+    pub op: VirtualDisplayOp,
+    /// Virtual display width in pixels for op="create" (default 1080, range 360..=2160).
+    #[serde(default = "default_vd_width")]
+    pub width: u32,
+    /// Virtual display height in pixels for op="create" (default 2340, range 360..=4096).
+    #[serde(default = "default_vd_height")]
+    pub height: u32,
+    /// Virtual display density in DPI for op="create" (default 440, range 120..=640).
+    #[serde(default = "default_vd_dpi")]
+    pub dpi: u32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ReadScrollFeedParams {
+    /// Target Android display ID (default 0 = primary display; >0 = active managed VirtualDisplay).
+    #[serde(default)]
+    pub display_id: Option<u32>,
     /// Maximum pages to read (default 3, hard max 8).
     #[serde(default = "default_3")]
     pub max_pages: u32,
@@ -101,6 +122,9 @@ pub struct ReadScrollFeedParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct TapParams {
+    /// Target Android display ID (default 0, or automatically inherited from `snapshot_id` when using `eid`).
+    #[serde(default)]
+    pub display_id: Option<u32>,
     /// Element ID from a recent get_screen_tree snapshot.
     #[serde(default)]
     pub eid: Option<u32>,
@@ -123,6 +147,9 @@ pub struct TapParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SwipeParams {
+    /// Target Android display ID (default 0 = primary display; >0 = active managed VirtualDisplay).
+    #[serde(default)]
+    pub display_id: Option<u32>,
     pub x1: u32,
     pub y1: u32,
     pub x2: u32,
@@ -137,6 +164,9 @@ pub struct SwipeParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct InputTextParams {
+    /// Target Android display ID (default 0, or automatically inherited from `snapshot_id` when using `eid`).
+    #[serde(default)]
+    pub display_id: Option<u32>,
     /// UTF-8 / CJK text to input into the focused field via atomic clip-paste.
     pub text: String,
     /// Optional element ID to tap first for focus.
@@ -155,12 +185,18 @@ pub struct InputTextParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PressKeyParams {
+    /// Target Android display ID (default 0 = primary display; >0 = active managed VirtualDisplay).
+    #[serde(default)]
+    pub display_id: Option<u32>,
     /// Strictly allowlisted Android key.
     pub key: AndroidKey,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct LaunchAppParams {
+    /// Target Android display ID (default 0 = primary display; >0 = active managed VirtualDisplay with foreground anti-steal guard).
+    #[serde(default)]
+    pub display_id: Option<u32>,
     /// Target Android package name (Layer 1 bank/sensitive packages are hard-blocked).
     pub package: String,
     /// Optional activity component name.
@@ -173,6 +209,15 @@ fn default_mark_read() -> ConsumeInboxAction {
 }
 fn default_true() -> bool {
     true
+}
+fn default_vd_width() -> u32 {
+    1080
+}
+fn default_vd_height() -> u32 {
+    2340
+}
+fn default_vd_dpi() -> u32 {
+    440
 }
 fn default_3() -> u32 {
     3
@@ -292,9 +337,9 @@ impl ActMcpServer {
 
     #[tool(
         name = "manage_capture_rules",
-        description = "List, upsert, or delete Route A notification capture whitelist rules. Hard-blocks Layer 1 sensitive packages; Delete and capture_and_dismiss require mandatory MCP Elicitation.",
+        description = "List, upsert, or delete Silent Capture notification whitelist rules. Hard-blocks Layer 1 sensitive packages; Delete and capture_and_dismiss require mandatory MCP Elicitation.",
         annotations(
-            title = "Manage Route A Capture Rules",
+            title = "Manage Silent Capture Rules",
             read_only_hint = false,
             destructive_hint = true,
             idempotent_hint = true,
@@ -373,8 +418,70 @@ impl ActMcpServer {
     }
 
     #[tool(
+        name = "manage_virtual_display",
+        description = "Create, query status of, or destroy the singleton off-screen managed VirtualDisplay (600s idle auto-reaper, immediate teardown on act_paused or disabling allow_lockscreen_vd; lockscreen operation disabled by default until enabled in 棱镜 -> 总览). Blocked when act_paused=true.",
+        annotations(
+            title = "Manage Off-Screen VirtualDisplay",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn manage_virtual_display(
+        &self,
+        Parameters(p): Parameters<ManageVirtualDisplayParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let ks = self.state.kill_switch();
+        if ks.act_paused {
+            return Err(McpError::invalid_request(
+                "ACT_PAUSED_BY_USER: actuation is paused via kill-switch",
+                None,
+            ));
+        }
+
+        let (virtual_display, changed) = match p.op {
+            VirtualDisplayOp::Create => {
+                if gate::probe_keyguard_locked().await && !ks.allow_lockscreen_vd {
+                    return Err(McpError::invalid_request(
+                        gate::LOCKSCREEN_VD_DISABLED_MSG,
+                        None,
+                    ));
+                }
+                if !gate::probe_ce_unlocked().await {
+                    return Err(McpError::invalid_request(
+                        "BLOCKED_SENSITIVE_CONTEXT: device is pre-first-unlock (FBE CE locked)",
+                        None,
+                    ));
+                }
+                self.state
+                    .create_or_get_vd(p.width, p.height, p.dpi)
+                    .await
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?
+            }
+            VirtualDisplayOp::Status => (self.state.sync_vd_status().await, false),
+            VirtualDisplayOp::Destroy => {
+                let destroyed = self
+                    .state
+                    .destroy_vd()
+                    .await
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                (self.state.virtual_display_info(None), destroyed)
+            }
+        };
+
+        let resp = McpManageVirtualDisplayResponse {
+            virtual_display,
+            changed,
+        };
+        let json = serde_json::to_string_pretty(&resp)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+    }
+
+    #[tool(
         name = "read_scroll_feed",
-        description = "Scroll and read deduplicated text items across up to 8 pages (25s budget) with per-swipe Layer 2 sensitive-screen checks and MCP progress notifications.",
+        description = "Scroll and read deduplicated text items across up to 8 pages (25s budget) on primary display 0 or the active managed VirtualDisplay with per-swipe Layer 2 sensitive-screen checks and MCP progress notifications.",
         annotations(
             title = "Read Scrollable Feed",
             read_only_hint = false,
@@ -394,6 +501,7 @@ impl ActMcpServer {
         let resp = run_read_scroll_feed(
             &self.state,
             ScrollFeedParamsInternal {
+                display_id: p.display_id.unwrap_or(0),
                 max_pages: p.max_pages,
                 direction: p.direction,
                 settle_ms: p.settle_ms,
@@ -425,7 +533,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "tap",
-        description = "Tap an element by (eid, snapshot_id) or raw (x, y) coordinates. Protected by kill-switch, Layer 2 gate, TOCTOU foreground check, and mandatory MCP Elicitation on high-risk actions.",
+        description = "Tap an element by (eid, snapshot_id) or raw (x, y) coordinates on primary display 0 or the active managed VirtualDisplay. Protected by kill-switch, per-display Layer 2 gate, TOCTOU foreground check, and mandatory MCP Elicitation on high-risk actions.",
         annotations(
             title = "Tap Screen Element",
             read_only_hint = false,
@@ -439,18 +547,24 @@ impl ActMcpServer {
         Parameters(p): Parameters<TapParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let win_state = preflight_act(&self.state, false, p.expected_package.as_deref())
-            .await
-            .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        let (resolved_snap, display_id) = if p.eid.is_some() {
+            let (snap, did) =
+                resolve_snapshot_for_action(&self.state, p.snapshot_id.as_deref(), p.display_id)
+                    .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+            (Some(snap), did)
+        } else {
+            (None, p.display_id.unwrap_or(0))
+        };
+
+        let win_state =
+            preflight_act_on_display(&self.state, display_id, false, p.expected_package.as_deref())
+                .await
+                .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
         let (resolved_el, rx, ry) = if let Some(eid) = p.eid {
-            let el = resolve_eid_checked(
-                &self.state,
-                p.snapshot_id.as_deref(),
-                eid,
-                &win_state.foreground_pkg,
-            )
-            .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+            let snap = resolved_snap.as_ref().expect("resolved above");
+            let el = resolve_eid_from_snapshot(snap, eid, &win_state.foreground_pkg)
+                .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
             let x = el.center[0].max(0) as u32;
             let y = el.center[1].max(0) as u32;
             (Some(el), x, y)
@@ -466,24 +580,30 @@ impl ActMcpServer {
         if let Some(reason) = tap_requires_elicitation(resolved_el.as_ref(), &win_state.foreground_pkg)
         {
             let prompt = format!(
-                "Confirm high-risk TAP in '{}' at ({rx}, {ry}): {reason}",
+                "Confirm high-risk TAP on display {display_id} in '{}' at ({rx}, {ry}): {reason}",
                 win_state.foreground_pkg
             );
             Self::require_elicitation(&ctx, prompt).await?;
-            // Re-verify gate after waiting for user confirmation (prevents TOCTOU window switch!)
-            preflight_act(&self.state, false, Some(&win_state.foreground_pkg))
-                .await
-                .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+            // Re-verify per-display gate after waiting for user confirmation (prevents TOCTOU window switch!)
+            preflight_act_on_display(
+                &self.state,
+                display_id,
+                false,
+                Some(&win_state.foreground_pkg),
+            )
+            .await
+            .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
         }
 
         self.state
             .android
-            .input_tap(rx, ry, p.long_press_ms)
+            .input_tap(display_id, rx, ry, p.long_press_ms)
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
         let resp = McpActExecResponse {
             executed: true,
+            display_id,
             action: if p.long_press_ms.is_some() {
                 "long_press".into()
             } else {
@@ -500,7 +620,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "swipe",
-        description = "Perform a guarded touch swipe gesture with subtle duration/endpoint humanization.",
+        description = "Perform a guarded touch swipe gesture with subtle duration/endpoint humanization on primary display 0 or the active managed VirtualDisplay.",
         annotations(
             title = "Swipe Gesture",
             read_only_hint = false,
@@ -513,27 +633,23 @@ impl ActMcpServer {
         &self,
         Parameters(p): Parameters<SwipeParams>,
     ) -> Result<CallToolResult, McpError> {
-        let win_state = preflight_act(&self.state, false, p.expected_package.as_deref())
-            .await
-            .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
-        let display = self.state.android.read_display_metrics().await;
-        let (x1, y1, x2, y2, dur) = actuation::humanize_swipe(
-            p.x1,
-            p.y1,
-            p.x2,
-            p.y2,
-            p.duration_ms,
-            display.width_px,
-            display.height_px,
-        );
+        let display_id = p.display_id.unwrap_or(0);
+        let win_state =
+            preflight_act_on_display(&self.state, display_id, false, p.expected_package.as_deref())
+                .await
+                .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        let (disp_w, disp_h) = resolve_display_dimensions(&self.state, display_id).await;
+        let (x1, y1, x2, y2, dur) =
+            actuation::humanize_swipe(p.x1, p.y1, p.x2, p.y2, p.duration_ms, disp_w, disp_h);
         self.state
             .android
-            .input_swipe(x1, y1, x2, y2, dur)
+            .input_swipe(display_id, x1, y1, x2, y2, dur)
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
         let resp = McpActExecResponse {
             executed: true,
+            display_id,
             action: "swipe".into(),
             foreground_pkg: win_state.foreground_pkg,
             resolved_xy: Some([x2 as i32, y2 as i32]),
@@ -546,7 +662,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "input_text",
-        description = "Input UTF-8/CJK text via atomic ShellHelper clip-paste (optional eid tap-to-focus and submit). ALWAYS requires mandatory MCP Elicitation confirmation.",
+        description = "Input UTF-8/CJK text via atomic ShellHelper clip-paste (optional eid tap-to-focus and submit) on primary display 0 or the active managed VirtualDisplay. ALWAYS requires mandatory MCP Elicitation confirmation.",
         annotations(
             title = "Input Text (Elicitation Required)",
             read_only_hint = false,
@@ -566,19 +682,25 @@ impl ActMcpServer {
                 None,
             ));
         }
-        let win_state = preflight_act(&self.state, false, p.expected_package.as_deref())
-            .await
-            .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        let (resolved_snap, display_id) = if p.eid.is_some() {
+            let (snap, did) =
+                resolve_snapshot_for_action(&self.state, p.snapshot_id.as_deref(), p.display_id)
+                    .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+            (Some(snap), did)
+        } else {
+            (None, p.display_id.unwrap_or(0))
+        };
+
+        let win_state =
+            preflight_act_on_display(&self.state, display_id, false, p.expected_package.as_deref())
+                .await
+                .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
         let focus_el = if let Some(eid) = p.eid {
+            let snap = resolved_snap.as_ref().expect("resolved above");
             Some(
-                resolve_eid_checked(
-                    &self.state,
-                    p.snapshot_id.as_deref(),
-                    eid,
-                    &win_state.foreground_pkg,
-                )
-                .map_err(|e| McpError::invalid_params(e.to_string(), None))?,
+                resolve_eid_from_snapshot(snap, eid, &win_state.foreground_pkg)
+                    .map_err(|e| McpError::invalid_params(e.to_string(), None))?,
             )
         } else {
             None
@@ -586,15 +708,20 @@ impl ActMcpServer {
 
         let preview: String = p.text.chars().take(80).collect();
         let prompt = format!(
-            "Confirm INPUT_TEXT into '{}' (submit={}): \"{}\"",
+            "Confirm INPUT_TEXT on display {display_id} into '{}' (submit={}): \"{}\"",
             win_state.foreground_pkg, p.submit, preview
         );
         Self::require_elicitation(&ctx, prompt).await?;
 
-        // Re-check Layer 2 gate & foreground package after user confirmation
-        preflight_act(&self.state, false, Some(&win_state.foreground_pkg))
-            .await
-            .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        // Re-check per-display Layer 2 gate & foreground package after user confirmation
+        preflight_act_on_display(
+            &self.state,
+            display_id,
+            false,
+            Some(&win_state.foreground_pkg),
+        )
+        .await
+        .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
         let mut resolved_xy = None;
         if let Some(el) = focus_el {
@@ -603,7 +730,7 @@ impl ActMcpServer {
             resolved_xy = Some([x as i32, y as i32]);
             self.state
                 .android
-                .input_tap(x, y, None)
+                .input_tap(display_id, x, y, None)
                 .await
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -611,7 +738,7 @@ impl ActMcpServer {
 
         self.state
             .android
-            .clip_paste(&p.text)
+            .clip_paste(&p.text, display_id)
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
@@ -619,13 +746,14 @@ impl ActMcpServer {
             tokio::time::sleep(Duration::from_millis(120)).await;
             self.state
                 .android
-                .input_keyevent(AndroidKey::Enter.keycode())
+                .input_keyevent(display_id, AndroidKey::Enter.keycode())
                 .await
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         }
 
         let resp = McpActExecResponse {
             executed: true,
+            display_id,
             action: "input_text".into(),
             foreground_pkg: win_state.foreground_pkg,
             resolved_xy,
@@ -638,7 +766,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "press_key",
-        description = "Send an allowlisted Android navigation/hardware key event (back, home, recents, enter, delete, volume_up, volume_down, wake).",
+        description = "Send an allowlisted Android navigation/hardware key event (back, home, recents, enter, delete, volume_up, volume_down, wake) on primary display 0 or the active managed VirtualDisplay.",
         annotations(
             title = "Press Allowlisted Android Key",
             read_only_hint = false,
@@ -651,19 +779,21 @@ impl ActMcpServer {
         &self,
         Parameters(p): Parameters<PressKeyParams>,
     ) -> Result<CallToolResult, McpError> {
-        let allow_screen_off = p.key == AndroidKey::Wake;
-        let win_state = preflight_act(&self.state, allow_screen_off, None)
+        let display_id = p.display_id.unwrap_or(0);
+        let allow_screen_off = p.key == AndroidKey::Wake && display_id == 0;
+        let win_state = preflight_act_on_display(&self.state, display_id, allow_screen_off, None)
             .await
             .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
         self.state
             .android
-            .input_keyevent(p.key.keycode())
+            .input_keyevent(display_id, p.key.keycode())
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
         let resp = McpActExecResponse {
             executed: true,
+            display_id,
             action: "press_key".into(),
             foreground_pkg: win_state.foreground_pkg,
             resolved_xy: None,
@@ -676,7 +806,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "launch_app",
-        description = "Launch a non-sensitive Android application by package name (and optional activity). Hard-blocks Layer 1 financial/bank/password/Magisk packages.",
+        description = "Launch a non-sensitive Android application by package name (and optional activity) on primary display 0 or the active managed VirtualDisplay. Hard-blocks Layer 1 financial/bank/password/Magisk packages and enforces foreground anti-steal guard when targeting VirtualDisplay.",
         annotations(
             title = "Launch Non-Sensitive App",
             read_only_hint = false,
@@ -689,6 +819,7 @@ impl ActMcpServer {
         &self,
         Parameters(p): Parameters<LaunchAppParams>,
     ) -> Result<CallToolResult, McpError> {
+        let display_id = p.display_id.unwrap_or(0);
         validate_launch_target(
             self.state.kill_switch().act_paused,
             &p.package,
@@ -696,22 +827,30 @@ impl ActMcpServer {
         )
         .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
-        let win_state = preflight_act(&self.state, false, None)
+        let win_state = preflight_act_on_display(&self.state, display_id, false, None)
             .await
             .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
-        self.state
+        if display_id > 0 {
+            gate::probe_and_check_foreground_conflict(&p.package)
+                .await
+                .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        }
+
+        let launched = self
+            .state
             .android
-            .launch_app(&p.package, p.activity.as_deref())
+            .launch_app(&p.package, p.activity.as_deref(), display_id)
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
         let resp = McpActExecResponse {
             executed: true,
+            display_id,
             action: "launch_app".into(),
             foreground_pkg: win_state.foreground_pkg,
             resolved_xy: None,
-            detail: Some(format!("launched={}", p.package)),
+            detail: Some(format!("launched={launched}")),
         };
         let json = serde_json::to_string_pretty(&resp)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
@@ -723,7 +862,7 @@ impl ActMcpServer {
 impl ServerHandler for ActMcpServer {
     fn get_info(&self) -> McpServerConfig {
         McpServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "phone-mcpd Phase 2 gated actuation endpoint (/mcp/act). Enforces ML-DSA-87 channel-bound request signatures, kill-switch, Layer 1/2 sensitive-app blocking, TOCTOU guards, and fail-closed MCP Elicitation for high-risk actions.",
+            "phone-mcpd gated actuation endpoint (/mcp/act). Enforces ML-DSA-87 channel-bound request signatures, kill-switch, per-display Layer 1/2 sensitive-app blocking, managed VirtualDisplay lifecycle, foreground anti-steal guard, TOCTOU guards, and fail-closed MCP Elicitation for high-risk actions.",
         )
     }
 }

@@ -10,8 +10,8 @@ use rmcp::{
     model::{
         CallToolResult, ContentBlock, ListResourceTemplatesResult, ListResourcesResult,
         PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
-        ReadResourceResult, Resource, ResourceContents, ResourceTemplate,
-        ServerCapabilities, ServerConfig as McpServerConfig,
+        ReadResourceResult, Resource, ResourceContents, ResourceTemplate, ServerCapabilities,
+        ServerConfig as McpServerConfig,
     },
     service::{RequestContext, RoleServer},
     tool, tool_handler, tool_router,
@@ -76,6 +76,9 @@ pub struct QueryNotificationsParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GetScreenTreeParams {
+    /// Target Android display ID (default 0 = primary physical display; >0 = active managed VirtualDisplay).
+    #[serde(default)]
+    pub display_id: Option<u32>,
     /// Optional maximum UI tree depth to retain.
     #[serde(default)]
     pub max_depth: Option<u32>,
@@ -92,6 +95,9 @@ pub struct GetScreenTreeParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GetScreenImageParams {
+    /// Target Android display ID (default 0 = primary display, or inherited from `snapshot_id`).
+    #[serde(default)]
+    pub display_id: Option<u32>,
     /// Downscale long edge to at most this many pixels (default 1024, range 256..=1600).
     #[serde(default = "default_1024")]
     pub max_long_edge: u32,
@@ -146,27 +152,47 @@ impl ReadonlyMcpServer {
         }
     }
 
-    async fn check_preflight_gate(&self) -> Result<gate::DeviceWindowState, McpError> {
-        let win_state = gate::probe_window_state()
-            .await
-            .map_err(|e| McpError::internal_error(format!("preflight gate failed: {e}"), None))?;
-        match gate::evaluate_gate(
-            &win_state,
-            safety::is_hard_denied_package,
-            safety::is_sensitive_activity,
-        ) {
-            GateDecision::Allow => Ok(win_state),
-            GateDecision::Block { reason } => Err(McpError::invalid_request(reason, None)),
+    async fn check_preflight_gate_on_display(
+        &self,
+        display_id: u32,
+    ) -> Result<gate::DeviceWindowState, McpError> {
+        let active_vd = self.state.active_vd_id();
+        let allow_lockscreen_vd = self.state.effective_vd_allow_lockscreen(display_id);
+        if display_id > 0 {
+            if active_vd != Some(display_id) {
+                return Err(McpError::invalid_request(
+                    format!(
+                        "INVALID_DISPLAY_ID: display_id {display_id} is not the active managed VirtualDisplay (active={active_vd:?})"
+                    ),
+                    None,
+                ));
+            }
+            self.state.touch_vd(display_id);
         }
+        gate::check_display_context(display_id, active_vd, allow_lockscreen_vd)
+            .await
+            .map_err(|e| McpError::invalid_request(e.to_string(), None))
+    }
+
+    async fn display_dimensions(&self, display_id: u32) -> (u32, u32) {
+        if display_id > 0
+            && let Some(vd) = self.state.active_vd_state()
+            && vd.display_id == display_id
+        {
+            return (vd.width, vd.height);
+        }
+        let m = self.state.android.read_display_metrics().await;
+        (m.width_px, m.height_px)
     }
 
     async fn read_status_resource(&self) -> Result<String, McpError> {
-        let (health, stats, battery, display, win_state) = tokio::join!(
+        let (health, stats, battery, display, win_state, vd_info) = tokio::join!(
             self.state.health_status(),
             self.state.store.stats(),
             self.state.android.read_battery(),
             self.state.android.read_display_metrics(),
             gate::probe_window_state(),
+            self.state.sync_vd_status(),
         );
         let stats = stats.unwrap_or(crate::storage::StorageStats {
             total_events: 0,
@@ -175,8 +201,9 @@ impl ReadonlyMcpServer {
         });
         let (screen_on, locked, fg_pkg, flag_secure, is_sensitive) = match win_state {
             Ok(w) => {
-                let sens = safety::is_sensitive_context(&w.foreground_pkg, Some(&w.foreground_activity))
-                    || w.flag_secure;
+                let sens =
+                    safety::is_sensitive_context(&w.foreground_pkg, Some(&w.foreground_activity))
+                        || w.flag_secure;
                 (w.screen_on, w.locked, w.foreground_pkg, w.flag_secure, sens)
             }
             Err(_) => (false, true, String::new(), false, false),
@@ -199,6 +226,7 @@ impl ReadonlyMcpServer {
                 "density_dpi": display.density_dpi,
                 "rotation": display.rotation,
             },
+            "virtual_display": vd_info,
             "total_buffer_count": stats.total_events,
             "unread_buffer_count": stats.unread_events,
             "latest_event_id": stats.latest_id,
@@ -206,6 +234,7 @@ impl ReadonlyMcpServer {
             "bridge_flavor": health.bridge_flavor,
             "capture_paused": health.capture_paused,
             "act_paused": health.act_paused,
+            "allow_lockscreen_vd": health.allow_lockscreen_vd,
             "uptime_s": uptime_s,
             "server_time_ms": now,
         });
@@ -218,8 +247,10 @@ impl ReadonlyMcpServer {
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
-        let dto = match gate::evaluate_gate(
+        let dto = match gate::evaluate_display_gate(
             &win_state,
+            None,
+            false,
             safety::is_hard_denied_package,
             safety::is_sensitive_activity,
         ) {
@@ -365,7 +396,7 @@ impl ReadonlyMcpServer {
 
     #[tool(
         name = "list_capture_rules",
-        description = "List active Route A notification capture whitelist rules (read-only).",
+        description = "List active Silent Capture notification whitelist rules (read-only).",
         annotations(
             title = "List Capture Rules",
             read_only_hint = true,
@@ -385,7 +416,7 @@ impl ReadonlyMcpServer {
 
     #[tool(
         name = "get_screen_tree",
-        description = "Capture a pruned, read-only UI accessibility tree with stable element IDs (eid) and snapshot_id. Automatically blocked on sensitive/bank/FLAG_SECURE/locked screens.",
+        description = "Capture a pruned, read-only UI accessibility tree with stable element IDs (eid) and snapshot_id on primary display 0 or the active managed VirtualDisplay. Automatically blocked on sensitive/bank/FLAG_SECURE screens.",
         annotations(
             title = "Get Pruned Screen UI Tree",
             read_only_hint = true,
@@ -398,8 +429,9 @@ impl ReadonlyMcpServer {
         &self,
         Parameters(p): Parameters<GetScreenTreeParams>,
     ) -> Result<CallToolResult, McpError> {
-        let win_state = self.check_preflight_gate().await?;
-        let display = self.state.android.read_display_metrics().await;
+        let display_id = p.display_id.unwrap_or(0);
+        let win_state = self.check_preflight_gate_on_display(display_id).await?;
+        let (disp_w, disp_h) = self.display_dimensions(display_id).await;
 
         let opts = PruneOptions {
             max_depth: p.max_depth,
@@ -410,7 +442,7 @@ impl ReadonlyMcpServer {
         let dump = self
             .state
             .android
-            .dump_screen_tree(opts)
+            .dump_screen_tree(display_id, opts)
             .await
             .map_err(|e| McpError::internal_error(format!("screen tree dump failed: {e}"), None))?;
 
@@ -422,7 +454,9 @@ impl ReadonlyMcpServer {
         // Secondary post-dump check in case foreground switched during dump
         if safety::is_hard_denied_package(&fg_pkg) {
             return Err(McpError::invalid_request(
-                format!("BLOCKED_SENSITIVE_CONTEXT: screen switched to deny-listed '{fg_pkg}'"),
+                format!(
+                    "BLOCKED_SENSITIVE_CONTEXT: display {display_id} switched to deny-listed '{fg_pkg}'"
+                ),
                 None,
             ));
         }
@@ -435,17 +469,19 @@ impl ReadonlyMcpServer {
         self.state.snapshots.insert(make_snapshot(
             snapshot_id.clone(),
             captured_at_ms,
+            display_id,
             fg_pkg.clone(),
-            display.width_px,
-            display.height_px,
+            disp_w,
+            disp_h,
             dump.elements.clone(),
         ));
 
         let dto = ScreenTreeDto {
             snapshot_id,
             captured_at_ms,
+            display_id,
             foreground_pkg: fg_pkg,
-            display: [display.width_px, display.height_px],
+            display: [disp_w, disp_h],
             source: dump.source.to_string(),
             elements: dump.elements,
         };
@@ -456,7 +492,7 @@ impl ReadonlyMcpServer {
 
     #[tool(
         name = "get_screen_image",
-        description = "Capture a downscaled screenshot (JPEG/PNG) with optional Set-of-Mark (SoM) numeric overlays synchronized with snapshot_id. Blocked on sensitive/bank/FLAG_SECURE/locked screens.",
+        description = "Capture a downscaled screenshot (JPEG/PNG) with optional Set-of-Mark (SoM) numeric overlays on primary display 0 or the active managed VirtualDisplay. Blocked on sensitive/bank/FLAG_SECURE screens.",
         annotations(
             title = "Get Screen Image (with optional SoM)",
             read_only_hint = true,
@@ -469,7 +505,27 @@ impl ReadonlyMcpServer {
         &self,
         Parameters(p): Parameters<GetScreenImageParams>,
     ) -> Result<CallToolResult, McpError> {
-        let win_state = self.check_preflight_gate().await?;
+        // Resolve display_id consistently with optional snapshot_id
+        let cached_for_sid = p
+            .snapshot_id
+            .as_deref()
+            .and_then(|sid| self.state.snapshots.get(sid));
+        let display_id = match (p.display_id, cached_for_sid.as_ref()) {
+            (Some(d), Some(snap)) if d != snap.display_id => {
+                return Err(McpError::invalid_params(
+                    format!(
+                        "DISPLAY_ID_MISMATCH: snapshot '{}' belongs to display {}, but request specified display {d}",
+                        snap.snapshot_id, snap.display_id
+                    ),
+                    None,
+                ));
+            }
+            (Some(d), _) => d,
+            (None, Some(snap)) => snap.display_id,
+            (None, None) => 0,
+        };
+
+        let win_state = self.check_preflight_gate_on_display(display_id).await?;
         let fmt = match p.format.trim().to_ascii_lowercase().as_str() {
             "png" => OutputImageFormat::Png,
             _ => OutputImageFormat::Jpeg,
@@ -477,20 +533,23 @@ impl ReadonlyMcpServer {
 
         let mut resolved_snapshot_id = p.snapshot_id.clone();
         let som_elements = if p.som_overlay {
-            let cached = match p.snapshot_id.as_deref() {
-                Some(id) => self.state.snapshots.get(id),
-                None => self.state.snapshots.latest(),
+            let cached = match cached_for_sid {
+                Some(snap) => Some(snap),
+                None if p.snapshot_id.is_none() => {
+                    self.state.snapshots.latest_for_display(display_id)
+                }
+                None => None,
             };
             if let Some(snap) = cached {
                 resolved_snapshot_id = Some(snap.snapshot_id);
                 Some(snap.elements)
             } else {
-                // Capture fresh tree atomically so SoM labels always align with a snapshot_id
-                let display = self.state.android.read_display_metrics().await;
+                // Capture fresh tree atomically on target display_id so SoM labels align with snapshot_id
+                let (disp_w, disp_h) = self.display_dimensions(display_id).await;
                 let dump = self
                     .state
                     .android
-                    .dump_screen_tree(PruneOptions::default())
+                    .dump_screen_tree(display_id, PruneOptions::default())
                     .await
                     .map_err(|e| McpError::internal_error(format!("SoM tree dump failed: {e}"), None))?;
                 let fg_pkg = if !dump.package.is_empty() {
@@ -510,9 +569,10 @@ impl ReadonlyMcpServer {
                 self.state.snapshots.insert(make_snapshot(
                     sid.clone(),
                     now_epoch_ms(),
+                    display_id,
                     fg_pkg,
-                    display.width_px,
-                    display.height_px,
+                    disp_w,
+                    disp_h,
                     dump.elements.clone(),
                 ));
                 resolved_snapshot_id = Some(sid);
@@ -522,12 +582,12 @@ impl ReadonlyMcpServer {
             None
         };
 
-        // Re-check gate right before screencap
-        let _ = self.check_preflight_gate().await?;
+        // Re-check per-display gate right before capture
+        let _ = self.check_preflight_gate_on_display(display_id).await?;
         let raw_png = self
             .state
             .android
-            .capture_screenshot_png()
+            .capture_screenshot_png(display_id)
             .await
             .map_err(|e| McpError::internal_error(format!("screencap failed: {e}"), None))?;
 
@@ -541,6 +601,7 @@ impl ReadonlyMcpServer {
         .map_err(|e| McpError::internal_error(format!("image processing failed: {e}"), None))?;
 
         let meta = serde_json::json!({
+            "display_id": display_id,
             "foreground_pkg": win_state.foreground_pkg,
             "snapshot_id": resolved_snapshot_id,
             "orig_size": [processed.orig_w, processed.orig_h],
@@ -572,7 +633,7 @@ impl ServerHandler for ReadonlyMcpServer {
                 .build(),
         )
         .with_instructions(
-            "phone-mcpd Phase 1 strictly read-only MCP endpoint (/mcp/readonly). Provides passive context resources, buffered notification search, and gated read-only screen perception.",
+            "phone-mcpd strictly read-only MCP endpoint (/mcp/readonly). Provides passive context resources, buffered notification search, and gated read-only screen perception across primary display 0 and managed VirtualDisplay.",
         )
     }
 
@@ -583,13 +644,13 @@ impl ServerHandler for ReadonlyMcpServer {
     ) -> Result<ListResourcesResult, McpError> {
         let resources = vec![
             Resource::new("phone://status", "Device & Daemon Status")
-                .with_description("Battery, screen/lock state, foreground package, display metrics, and buffer statistics.")
+                .with_description("Battery, screen/lock state, foreground package, display & VirtualDisplay metrics, and buffer statistics.")
                 .with_mime_type("application/json"),
             Resource::new("phone://clipboard", "Clipboard Snapshot")
                 .with_description("Read-only clipboard snapshot (auto-redacted on Keyguard lock, EXTRA_IS_SENSITIVE, or sensitive apps).")
                 .with_mime_type("application/json"),
             Resource::new("phone://rules", "Active Capture Rules")
-                .with_description("Active Route A notification capture whitelist rules.")
+                .with_description("Active Silent Capture notification whitelist rules.")
                 .with_mime_type("application/json"),
         ];
         Ok(ListResourcesResult::with_all_items(resources))

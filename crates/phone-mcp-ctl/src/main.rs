@@ -680,8 +680,19 @@ fn cmd_status(
     match health_raw {
         Ok(raw) => match extract_json_object(&raw).and_then(|j| Ok(serde_json::from_str::<HealthStatus>(j)?)) {
             Ok(h) => {
+                let vd_str = match &h.virtual_display {
+                    Some(vd) if vd.active => format!(
+                        " vd=active(id={:?},{}x{}@{},pkg={})",
+                        vd.display_id.unwrap_or(0),
+                        vd.width.unwrap_or(0),
+                        vd.height.unwrap_or(0),
+                        vd.dpi.unwrap_or(0),
+                        vd.foreground_pkg.as_deref().unwrap_or("-")
+                    ),
+                    _ => String::new(),
+                };
                 println!(
-                    "Device ({mode}): UP daemon={} uid={} bridge_connected={} events={} rules={} capture_paused={} act_paused={} pqc={}/{}",
+                    "Device ({mode}): UP daemon={} uid={} bridge_connected={} events={} rules={} capture_paused={} act_paused={} lockscreen_vd={} pqc={}/{}{}",
                     h.daemon_ver,
                     h.uid,
                     h.bridge_connected,
@@ -689,8 +700,10 @@ fn cmd_status(
                     h.rule_count,
                     h.capture_paused,
                     h.act_paused,
+                    h.allow_lockscreen_vd,
                     h.pqc_kex,
-                    h.pqc_sig
+                    h.pqc_sig,
+                    vd_str
                 );
             }
             Err(_) => println!("Device ({mode}): raw health.json: {}", raw.trim()),

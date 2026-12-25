@@ -67,6 +67,7 @@ impl Default for PruneOptions {
 pub struct CachedSnapshot {
     pub snapshot_id: String,
     pub captured_at_ms: i64,
+    pub display_id: u32,
     pub foreground_pkg: String,
     pub display_w: u32,
     pub display_h: u32,
@@ -103,11 +104,24 @@ impl SnapshotCache {
         guard.retain(|s| now.duration_since(s.created_at) <= SNAPSHOT_TTL);
         guard.back().cloned()
     }
+
+    pub fn latest_for_display(&self, display_id: u32) -> Option<CachedSnapshot> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        guard.retain(|s| now.duration_since(s.created_at) <= SNAPSHOT_TTL);
+        guard.iter().rev().find(|s| s.display_id == display_id).cloned()
+    }
+
+    pub fn clear_display(&self, display_id: u32) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|s| s.display_id != display_id);
+    }
 }
 
 pub fn make_snapshot(
     snapshot_id: String,
     captured_at_ms: i64,
+    display_id: u32,
     foreground_pkg: String,
     display_w: u32,
     display_h: u32,
@@ -116,6 +130,7 @@ pub fn make_snapshot(
     CachedSnapshot {
         snapshot_id,
         captured_at_ms,
+        display_id,
         foreground_pkg,
         display_w,
         display_h,

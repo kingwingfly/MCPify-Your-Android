@@ -61,7 +61,7 @@ public final class ShareReceiverActivity extends Activity {
 
         // Never capture shares originating from hard-blocked sensitive packages
         if (!sourcePkg.isEmpty() && HardDenyList.isBlocked(sourcePkg)) {
-            Toast.makeText(this, "Blocked sensitive source", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "敏感来源已拦截", Toast.LENGTH_SHORT).show();
             finish();
             return;
         }
@@ -80,7 +80,7 @@ public final class ShareReceiverActivity extends Activity {
             }
         }, "ShareIngestWorker").start();
 
-        Toast.makeText(this, "Saved to Inbox", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "已存入棱镜", Toast.LENGTH_SHORT).show();
         finish();
     }
 

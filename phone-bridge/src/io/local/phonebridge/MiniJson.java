@@ -124,6 +124,12 @@ public final class MiniJson {
         return v instanceof Boolean ? (Boolean) v : def;
     }
 
+    public static int getInt(Map<String, Object> obj, String key, int def) {
+        if (obj == null) return def;
+        Object v = obj.get(key);
+        return v instanceof Number ? ((Number) v).intValue() : def;
+    }
+
     private static final class Parser {
         final String s;
         final int len;

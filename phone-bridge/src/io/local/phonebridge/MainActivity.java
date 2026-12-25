@@ -8,6 +8,9 @@ import android.os.Bundle;
 import android.os.Process;
 import android.provider.Settings;
 import android.util.Log;
+import android.view.View;
+import android.view.Window;
+import android.view.WindowInsetsController;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -33,6 +36,7 @@ import java.util.concurrent.Executors;
 public final class MainActivity extends Activity {
     private static final String TAG = "LocalBridgeUi";
     private static final String BASE_ORIGIN = "https://bridge.local/";
+    private static final int OBSIDIAN_BG = 0xFF090D16;
 
     private WebView mWebView;
     private final ExecutorService mRpcExec = Executors.newSingleThreadExecutor();
@@ -40,8 +44,30 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        configureObsidianWindow();
         BridgeApp.ensureIpc(this);
         setupWebView();
+    }
+
+    private void configureObsidianWindow() {
+        try {
+            Window w = getWindow();
+            if (w != null) {
+                w.setStatusBarColor(OBSIDIAN_BG);
+                w.setNavigationBarColor(OBSIDIAN_BG);
+                View decor = w.getDecorView();
+                if (decor != null) {
+                    decor.setBackgroundColor(OBSIDIAN_BG);
+                    WindowInsetsController wic = decor.getWindowInsetsController();
+                    if (wic != null) {
+                        wic.setSystemBarsAppearance(
+                                0,
+                                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
     }
 
     @Override
@@ -66,6 +92,7 @@ public final class MainActivity extends Activity {
         try {
             String html = readAssetUtf8("ui.html");
             WebView wv = new WebView(this);
+            wv.setBackgroundColor(OBSIDIAN_BG);
             WebSettings s = wv.getSettings();
             s.setJavaScriptEnabled(true);
             s.setAllowFileAccess(false);

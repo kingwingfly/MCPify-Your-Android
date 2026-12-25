@@ -2,209 +2,821 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>Local Bridge</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>棱镜</title>
 <style>
   html {
-    --bg: #0b1020;
-    --card: #141b2d;
-    --card2: #1b253d;
-    --border: #273452;
-    --text: #eef2ff;
+    --bg: #090d16;
+    --bg2: #0f1627;
+    --glass: rgba(19, 27, 46, 0.84);
+    --glass-hi: rgba(28, 39, 66, 0.88);
+    --border: rgba(148, 163, 184, 0.14);
+    --border-hi: rgba(129, 140, 248, 0.36);
+    --text: #f1f5f9;
     --muted: #94a3b8;
+    --cyan: #38bdf8;
+    --indigo: #818cf8;
+    --violet: #c084fc;
     --ok: #34d399;
     --warn: #fbbf24;
     --danger: #f87171;
-    --accent: #60a5fa;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0;
-    padding: max(44px, env(safe-area-inset-top)) 14px max(36px, env(safe-area-inset-bottom));
     background: var(--bg);
     color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background:
+      radial-gradient(120% 55% at 88% -8%, rgba(56, 189, 248, 0.12), transparent 55%),
+      radial-gradient(110% 50% at 12% -5%, rgba(192, 132, 252, 0.10), transparent 55%),
+      var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Segoe UI", Roboto, sans-serif;
     font-size: 14px;
-    line-height: 1.45;
+    line-height: 1.5;
+    padding-top: calc(max(36px, env(safe-area-inset-top)) + 64px);
+    padding-bottom: calc(max(20px, env(safe-area-inset-bottom)) + 86px);
   }
-  header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
-  h1 { margin: 0; font-size: 19px; font-weight: 650; letter-spacing: 0.2px; }
-  h2 { margin: 0 0 10px; font-size: 15px; font-weight: 600; color: #dbeafe; }
-  .badge {
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 600;
-    background: var(--card2); border: 1px solid var(--border);
+
+  /* Top Frosted Header */
+  .topbar {
+    position: fixed;
+    top: 0; left: 0; right: 0;
+    z-index: 40;
+    padding: max(36px, env(safe-area-inset-top)) 16px 12px;
+    background: rgba(9, 13, 22, 0.86);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
   }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
-  .dot.ok { background: var(--ok); }
-  .dot.warn { background: var(--warn); }
-  .dot.danger { background: var(--danger); }
-  .card {
-    background: var(--card); border: 1px solid var(--border);
-    border-radius: 14px; padding: 14px; margin-bottom: 12px;
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
   }
-  .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 8px 0; }
-  .meta-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  .kv { background: var(--card2); border-radius: 10px; padding: 8px 10px; }
-  .kv .k { font-size: 11px; color: var(--muted); }
-  .kv .v { font-size: 13px; font-weight: 600; margin-top: 2px; word-break: break-all; }
-  button {
-    border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px;
-    background: var(--card2); color: var(--text); font-size: 13px; font-weight: 600;
+  .brand-logo {
+    width: 30px;
+    height: 30px;
+    flex-shrink: 0;
+    filter: drop-shadow(0 0 8px rgba(56, 189, 248, 0.32));
+  }
+  .brand-title {
+    display: flex;
+    flex-direction: column;
+    line-height: 1.15;
+  }
+  .brand-name {
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    background: linear-gradient(110deg, #f8fafc 20%, #7dd3fc 68%, #c084fc 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .brand-sub {
+    font-size: 10px;
+    letter-spacing: 1.8px;
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .header-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: var(--glass);
+    border: 1px solid var(--border);
+    color: var(--text);
+  }
+  .pulse-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--muted);
+    position: relative;
+  }
+  .pulse-dot.ok {
+    background: var(--ok);
+    box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.55);
+    animation: pulse 2.2s infinite;
+  }
+  .pulse-dot.warn { background: var(--warn); }
+  .pulse-dot.danger { background: var(--danger); }
+  @keyframes pulse {
+    0%   { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.55); }
+    70%  { box-shadow: 0 0 0 7px rgba(52, 211, 153, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0); }
+  }
+  .icon-btn {
+    width: 32px;
+    height: 32px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--glass);
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
     cursor: pointer;
   }
-  button.primary { background: #2563eb; border-color: #3b82f6; }
-  button.danger { background: #7f1d1d; border-color: #ef4444; color: #fee2e2; }
-  button.small { padding: 5px 9px; font-size: 12px; }
-  button:disabled { opacity: 0.45; }
-  .toggle-btn { min-width: 112px; text-align: center; }
-  .toggle-btn.paused { background: #7f1d1d; border-color: #f87171; color: #fecaca; }
-  .toggle-btn.active { background: #064e3b; border-color: #34d399; color: #a7f3d0; }
-  input, textarea, select {
-    width: 100%; background: var(--bg); color: var(--text);
-    border: 1px solid var(--border); border-radius: 9px;
-    padding: 8px 10px; font-size: 13px; margin-bottom: 8px;
+  .icon-btn:active { transform: scale(0.94); color: var(--text); }
+
+  /* Main Container */
+  main {
+    padding: 12px 15px 0;
+    max-width: 560px;
+    margin: 0 auto;
   }
-  textarea { min-height: 70px; resize: vertical; }
-  .rule-item {
-    background: var(--card2); border: 1px solid var(--border);
-    border-radius: 10px; padding: 10px; margin-bottom: 8px;
+  .tab-panel { display: none; animation: fadeIn 0.18s ease-out; }
+  .tab-panel.active { display: block; }
+  @keyframes fadeIn {
+    from { opacity: 0; transform: translateY(4px); }
+    to   { opacity: 1; transform: translateY(0); }
   }
-  .rule-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-  .rule-pkg { font-weight: 650; font-size: 13px; word-break: break-all; }
-  .rule-meta { font-size: 11px; color: var(--muted); margin-top: 4px; }
-  .mono { font-family: ui-monospace, Menlo, monospace; font-size: 12px; word-break: break-all; }
+
+  /* Glass Cards */
+  .card {
+    background: var(--glass);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 15px;
+    margin-bottom: 13px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  }
+  .card-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin: 0 0 12px;
+    font-size: 14px;
+    font-weight: 650;
+    color: #e2e8f0;
+    letter-spacing: 0.2px;
+  }
+  .mode-chip {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: rgba(56, 189, 248, 0.12);
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    color: #7dd3fc;
+    letter-spacing: 0.4px;
+  }
+
+  /* Metrics Grid */
+  .metric-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+  .metric {
+    background: rgba(9, 13, 22, 0.56);
+    border: 1px solid var(--border);
+    border-radius: 13px;
+    padding: 11px 12px;
+  }
+  .metric-label {
+    font-size: 11px;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  .metric-val {
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .metric-sub {
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+
+  /* Permission Banner */
+  .alert-banner {
+    margin-top: 12px;
+    padding: 11px 12px;
+    border-radius: 13px;
+    background: rgba(251, 191, 36, 0.10);
+    border: 1px solid rgba(251, 191, 36, 0.30);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .alert-banner-text { font-size: 12px; color: #fde68a; }
+  .vd-banner {
+    margin-top: 11px;
+    padding: 9px 12px;
+    border-radius: 12px;
+    background: linear-gradient(125deg, rgba(56, 189, 248, 0.12), rgba(192, 132, 252, 0.12));
+    border: 1px solid rgba(56, 189, 248, 0.34);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    color: #e0f2fe;
+  }
+  .vd-banner-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: 600;
+  }
+  .vd-banner-meta {
+    font-size: 11px;
+    color: #bae6fd;
+  }
+  .subtle-link-row {
+    margin-top: 10px;
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  /* Tactile Pill Switch Rows */
+  .switch-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 0;
+  }
+  .switch-row + .switch-row {
+    border-top: 1px solid var(--border);
+  }
+  .switch-title { font-size: 14px; font-weight: 600; color: var(--text); }
+  .switch-desc { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+  .pill-switch {
+    position: relative;
+    width: 50px;
+    height: 28px;
+    border-radius: 999px;
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    background: rgba(30, 41, 59, 0.9);
+    cursor: pointer;
+    flex-shrink: 0;
+    padding: 0;
+    transition: background 0.2s, border-color 0.2s;
+  }
+  .pill-switch::after {
+    content: "";
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: #e2e8f0;
+    transition: transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1), background 0.2s;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+  }
+  .pill-switch.on {
+    background: linear-gradient(135deg, #38bdf8, #818cf8);
+    border-color: rgba(129, 140, 248, 0.6);
+  }
+  .pill-switch.on::after { transform: translateX(22px); background: #ffffff; }
+  .pill-switch.danger-on {
+    background: linear-gradient(135deg, #ef4444, #f97316);
+    border-color: rgba(248, 113, 113, 0.7);
+  }
+  .pill-switch.danger-on::after { transform: translateX(22px); background: #ffffff; }
+
+  /* Chips */
+  .chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 11px;
+  }
+  .chip {
+    padding: 6px 11px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: rgba(15, 23, 42, 0.8);
+    border: 1px solid var(--border);
+    color: #cbd5e1;
+    cursor: pointer;
+    transition: all 0.16s;
+  }
+  .chip.active {
+    background: rgba(56, 189, 248, 0.16);
+    border-color: rgba(56, 189, 248, 0.55);
+    color: #e0f2fe;
+    box-shadow: 0 0 12px rgba(56, 189, 248, 0.18);
+  }
+  .chip:active { transform: scale(0.95); }
+
+  /* Form Controls */
+  .field-label {
+    display: block;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--muted);
+    margin: 8px 0 5px;
+  }
+  input[type="text"], textarea, select {
+    width: 100%;
+    background: rgba(9, 13, 22, 0.78);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 10px 12px;
+    font-size: 13.5px;
+    font-family: inherit;
+    outline: none;
+    transition: border-color 0.18s;
+  }
+  input[type="text"]:focus, textarea:focus, select:focus {
+    border-color: var(--cyan);
+  }
+  textarea {
+    min-height: 128px;
+    resize: vertical;
+    line-height: 1.55;
+  }
+
+  /* Buttons */
+  .btn {
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 10px 14px;
+    background: var(--glass-hi);
+    color: var(--text);
+    font-size: 13.5px;
+    font-weight: 650;
+    cursor: pointer;
+    transition: transform 0.12s, opacity 0.15s;
+  }
+  .btn:active { transform: scale(0.97); }
+  .btn-primary {
+    background: linear-gradient(125deg, #0284c7 0%, #4f46e5 55%, #7c3aed 100%);
+    border-color: rgba(129, 140, 248, 0.45);
+    color: #ffffff;
+    box-shadow: 0 6px 18px rgba(79, 70, 229, 0.30);
+  }
+  .btn-ghost {
+    background: transparent;
+    border-color: var(--border);
+    color: var(--muted);
+  }
+  .btn-danger {
+    background: rgba(127, 29, 29, 0.48);
+    border-color: rgba(248, 113, 113, 0.42);
+    color: #fecaca;
+  }
+  .btn-sm { padding: 6px 10px; font-size: 12px; border-radius: 9px; }
+  .btn-full { width: 100%; }
+  .btn-row { display: flex; gap: 8px; margin-top: 10px; }
+
+  /* Rule List Items */
+  .rule-card {
+    background: rgba(9, 13, 22, 0.62);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 12px;
+    margin-bottom: 10px;
+  }
+  .rule-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .rule-app-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .app-tag {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: rgba(129, 140, 248, 0.18);
+    color: #c7d2fe;
+  }
+  .rule-pkg {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    color: #e2e8f0;
+    word-break: break-all;
+  }
+  .rule-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .mini-pill {
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(30, 41, 59, 0.85);
+    border: 1px solid var(--border);
+    color: #cbd5e1;
+  }
+  .mini-pill.silent {
+    background: rgba(56, 189, 248, 0.14);
+    border-color: rgba(56, 189, 248, 0.35);
+    color: #bae6fd;
+  }
+  .mini-pill.dismiss {
+    background: rgba(192, 132, 252, 0.15);
+    border-color: rgba(192, 132, 252, 0.38);
+    color: #e9d5ff;
+  }
+  .mini-pill.off {
+    color: var(--muted);
+    opacity: 0.7;
+  }
+  .rule-regex {
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-top: 6px;
+    word-break: break-all;
+  }
+  .rule-actions {
+    display: flex;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .empty-state {
+    text-align: center;
+    padding: 18px 10px;
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+
+  /* Pairing Secret */
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   .secret-box {
-    background: #090d18; border: 1px dashed var(--accent); border-radius: 10px;
-    padding: 10px; margin: 8px 0; user-select: all;
+    background: rgba(5, 8, 15, 0.85);
+    border: 1px dashed rgba(56, 189, 248, 0.45);
+    border-radius: 12px;
+    padding: 11px;
+    margin: 10px 0;
+    font-size: 12px;
+    word-break: break-all;
+    user-select: all;
+    color: #bae6fd;
   }
-  .checkbox-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 13px; }
-  .checkbox-row input { width: auto; margin: 0; }
+
+  /* Bottom Frosted 3-Tab Nav */
+  .bottom-nav {
+    position: fixed;
+    left: 0; right: 0; bottom: 0;
+    z-index: 40;
+    padding: 8px 12px max(20px, env(safe-area-inset-bottom));
+    background: rgba(9, 13, 22, 0.88);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    border-top: 1px solid var(--border);
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+  }
+  .nav-btn {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    padding: 6px 4px;
+    border-radius: 12px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.16s;
+  }
+  .nav-btn svg { width: 20px; height: 20px; stroke-width: 1.9; }
+  .nav-btn.active {
+    color: #e0f2fe;
+    background: rgba(56, 189, 248, 0.12);
+  }
+  .nav-btn.active svg { stroke: var(--cyan); }
+
+  /* Toast */
   .toast {
-    position: fixed; left: 14px; right: 14px; bottom: 14px;
-    background: #1e293b; border: 1px solid var(--accent); color: var(--text);
-    padding: 10px 12px; border-radius: 10px; font-size: 13px; display: none;
-    z-index: 99;
+    position: fixed;
+    left: 16px;
+    right: 16px;
+    bottom: calc(max(18px, env(safe-area-inset-bottom)) + 74px);
+    z-index: 90;
+    background: rgba(15, 23, 42, 0.96);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    color: var(--text);
+    padding: 11px 14px;
+    border-radius: 13px;
+    font-size: 13px;
+    text-align: center;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(8px);
+    transition: opacity 0.2s, transform 0.2s;
   }
+  .toast.show { opacity: 1; transform: translateY(0); }
   .hidden { display: none !important; }
+  .note-hint { font-size: 11.5px; color: var(--muted); margin: 0 0 10px; }
 </style>
 </head>
 <body>
-  <header>
-    <h1>Local Bridge</h1>
-    <div style="display:flex;gap:6px;align-items:center;">
-      <span class="badge" id="flavorBadge">--</span>
-      <button class="small" onclick="refreshAll()">刷新</button>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-logo" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="pBeam" x1="34" y1="31" x2="60" y2="39" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#38BDF8"/>
+            <stop offset="52%" stop-color="#818CF8"/>
+            <stop offset="100%" stop-color="#C084FC"/>
+          </linearGradient>
+          <linearGradient id="pGlass" x1="16" y1="12" x2="46" y2="50" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#E2E8F0" stop-opacity="0.34"/>
+            <stop offset="55%" stop-color="#1E293B" stop-opacity="0.72"/>
+            <stop offset="100%" stop-color="#0F172A" stop-opacity="0.92"/>
+          </linearGradient>
+          <linearGradient id="pRim" x1="14" y1="10" x2="50" y2="52" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#F8FAFC"/>
+            <stop offset="50%" stop-color="#38BDF8"/>
+            <stop offset="100%" stop-color="#C084FC"/>
+          </linearGradient>
+        </defs>
+        <line x1="4" y1="38" x2="23" y2="31" stroke="#F8FAFC" stroke-width="2.6" stroke-linecap="round"/>
+        <polygon points="39,28 60,21 60,27 41,31" fill="#38BDF8" fill-opacity="0.78"/>
+        <polygon points="41,31 60,29 60,35 43,35" fill="#818CF8" fill-opacity="0.82"/>
+        <polygon points="43,35 60,37 60,44 45,39" fill="#C084FC" fill-opacity="0.78"/>
+        <polygon points="31,11 13,49 49,49" fill="url(#pGlass)" stroke="url(#pRim)" stroke-width="2.2" stroke-linejoin="round"/>
+        <polygon points="31,15 19,44 27,44" fill="#FFFFFF" fill-opacity="0.14"/>
+      </svg>
+      <div class="brand-title">
+        <span class="brand-name">棱镜</span>
+        <span class="brand-sub">PRISM</span>
+      </div>
+    </div>
+    <div class="header-right">
+      <span class="status-pill">
+        <span class="pulse-dot" id="headerDot"></span>
+        <span id="headerState">检查中</span>
+      </span>
+      <button class="icon-btn" onclick="refreshAll()" aria-label="刷新">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
+        </svg>
+      </button>
     </div>
   </header>
 
-  <section class="card">
-    <h2>运行状态</h2>
-    <div class="meta-grid">
-      <div class="kv">
-        <div class="k">守护进程 IPC</div>
-        <div class="v"><span class="dot" id="ipcDot"></span> <span id="ipcText">--</span></div>
-      </div>
-      <div class="kv">
-        <div class="k">通知监听服务</div>
-        <div class="v"><span class="dot" id="notifDot"></span> <span id="notifText">--</span></div>
-      </div>
-      <div class="kv">
-        <div class="k">已缓存事件 / 离线队列</div>
-        <div class="v" id="countsText">--</div>
-      </div>
-      <div class="kv">
-        <div class="k">模式 / 版本</div>
-        <div class="v" id="modeText">--</div>
-      </div>
-    </div>
-    <div class="row" id="notifGrantRow" style="margin-top:10px;">
-      <span style="font-size:12px;color:var(--warn);">尚未授予通知读取权限（Route A 需要）</span>
-      <button class="small primary" onclick="openListenerSettings()">前往授权</button>
-    </div>
-  </section>
+  <main>
+    <!-- TAB 1: 总览 -->
+    <section id="tab-overview" class="tab-panel active">
+      <div class="card">
+        <div class="card-title">
+          <span>运行总览</span>
+          <span class="mode-chip" id="modeBadge">--</span>
+        </div>
+        <div class="metric-grid">
+          <div class="metric">
+            <div class="metric-label">守护进程通道</div>
+            <div class="metric-val"><span class="pulse-dot" id="ipcDot"></span><span id="ipcText">--</span></div>
+            <div class="metric-sub" id="daemonSub">离线待机</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">通知监听服务</div>
+            <div class="metric-val"><span class="pulse-dot" id="notifDot"></span><span id="notifText">--</span></div>
+            <div class="metric-sub" id="notifSub">系统通知通道</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">已缓冲条目</div>
+            <div class="metric-val" id="eventCount">--</div>
+            <div class="metric-sub" id="queueSub">离线暂存: 0</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">静默捕获规则</div>
+            <div class="metric-val" id="ruleCount">--</div>
+            <div class="metric-sub" id="verSub">v0.1.0</div>
+          </div>
+        </div>
 
-  <section class="card">
-    <h2>一键熔断开关 (Kill Switch)</h2>
-    <div class="row">
-      <div>
-        <div style="font-weight:600;">通知捕获 (Capture)</div>
-        <div style="font-size:11px;color:var(--muted);">暂停后不再收录任何通知或执行静默消除</div>
-      </div>
-      <button id="btnCapture" class="toggle-btn" onclick="toggleKill('capture')">--</button>
-    </div>
-    <div class="row">
-      <div>
-        <div style="font-weight:600;">主动操控 (Act)</div>
-        <div style="font-size:11px;color:var(--muted);">紧急阻断全部操作类指令</div>
-      </div>
-      <button id="btnAct" class="toggle-btn" onclick="toggleKill('act')">--</button>
-    </div>
-  </section>
+        <div class="vd-banner hidden" id="vdActiveBanner">
+          <span class="vd-banner-left">
+            <span class="pulse-dot ok"></span>
+            <span id="vdActiveText">后台副屏运行中</span>
+          </span>
+          <span class="vd-banner-meta mono" id="vdActiveMeta"></span>
+        </div>
 
-  <section class="card">
-    <h2>随手记灵感 / 书摘 (Inbox)</h2>
-    <input id="noteTitle" type="text" placeholder="标题（可选，例如：书摘 / 待办）">
-    <textarea id="noteText" placeholder="输入笔记、链接或摘录，直接送入本机加密收件箱..."></textarea>
-    <button class="primary" style="width:100%;" onclick="submitNote()">保存到收件箱</button>
-  </section>
+        <div class="alert-banner hidden" id="notifGrantBanner">
+          <span class="alert-banner-text">尚未授予通知使用权，静默捕获暂不可用</span>
+          <button class="btn btn-primary btn-sm" onclick="openListenerSettings()">前往授权</button>
+        </div>
+        <div class="subtle-link-row" id="notifSettingsRow">
+          <button class="btn btn-ghost btn-sm" onclick="openListenerSettings()">通知使用权设置</button>
+        </div>
+      </div>
 
-  <section class="card">
-    <h2>Route A 捕获白名单规则</h2>
-    <div style="font-size:11px;color:var(--muted);margin-bottom:8px;">
-      默认拒绝一切通知；金融/银行/密码管理器受硬编码不可覆写保护。
-    </div>
-    <div id="rulesList"></div>
-    <details id="addRuleBox" style="margin-top:8px;">
-      <summary style="cursor:pointer;color:var(--accent);font-weight:600;">+ 新增 / 更新规则</summary>
-      <div style="margin-top:10px;">
-        <input id="rulePkg" type="text" placeholder="包名（例如 com.tencent.mm）">
-        <input id="ruleTitleRe" type="text" placeholder="标题正则（可选，例如 项目群|工作）">
-        <input id="ruleBodyRe" type="text" placeholder="正文正则（可选）">
+      <div class="card">
+        <div class="card-title"><span>安全熔断开关</span></div>
+        <div class="switch-row">
+          <div>
+            <div class="switch-title">暂停静默捕获</div>
+            <div class="switch-desc">开启后暂停收录全部通知与自动清除动作</div>
+          </div>
+          <button id="swCapture" class="pill-switch" onclick="toggleKill('capture')" aria-label="暂停静默捕获"></button>
+        </div>
+        <div class="switch-row">
+          <div>
+            <div class="switch-title">暂停远程操控</div>
+            <div class="switch-desc">开启后立即阻断所有远程交互操作请求</div>
+          </div>
+          <button id="swAct" class="pill-switch" onclick="toggleKill('act')" aria-label="暂停远程操控"></button>
+        </div>
+        <div class="switch-row">
+          <div>
+            <div class="switch-title">允许锁屏后台副屏</div>
+            <div class="switch-desc">默认关闭；仅需锁屏后台操作时手动开启，关闭立即销毁副屏</div>
+          </div>
+          <button id="swLockVd" class="pill-switch" onclick="toggleKill('lock_vd')" aria-label="允许锁屏后台副屏"></button>
+        </div>
+      </div>
+
+      <div class="card hidden" id="pairingCard">
+        <div class="card-title"><span>本地回环配对密钥</span><span class="mode-chip">127.0.0.1:18765</span></div>
+        <p class="note-hint">请通过终端标准输入导入配对密钥（切勿写入命令行参数）。</p>
+        <div class="secret-box mono" id="secretBox">••••••••••••••••••••••••••••••••</div>
+        <div class="btn-row">
+          <button class="btn btn-primary btn-sm" style="flex:1;" onclick="toggleSecret()">显示 / 隐藏</button>
+          <button class="btn btn-danger btn-sm" style="flex:1;" onclick="regenSecret()">重新生成密钥</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: 随手记 -->
+    <section id="tab-inbox" class="tab-panel">
+      <div class="card">
+        <div class="card-title"><span>随手记</span><span class="mode-chip">加密收件箱</span></div>
+        <p class="note-hint">记录书摘、灵感、待调研问题或网页链接；离线时自动加密暂存，重连后自动同步。</p>
+        <div class="chip-row" id="tagChips">
+          <button class="chip" data-tag="#书摘" onclick="toggleNoteTag(this)">#书摘</button>
+          <button class="chip" data-tag="#灵感" onclick="toggleNoteTag(this)">#灵感</button>
+          <button class="chip" data-tag="#待调研" onclick="toggleNoteTag(this)">#待调研</button>
+          <button class="chip" data-tag="#链接" onclick="toggleNoteTag(this)">#链接</button>
+        </div>
+        <label class="field-label" for="noteTitle">标题（可选）</label>
+        <input id="noteTitle" type="text" placeholder="例如：#书摘 光学与信息架构">
+        <label class="field-label" for="noteText">正文内容</label>
+        <textarea id="noteText" placeholder="粘贴摘录、灵感或链接..."></textarea>
+        <div class="btn-row">
+          <button class="btn btn-primary btn-full" onclick="submitNote()">存入棱镜收件箱</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: 捕获规则 -->
+    <section id="tab-rules" class="tab-panel">
+      <div class="card" id="ruleFormCard">
+        <div class="card-title">
+          <span id="formTitle">静默捕获规则</span>
+          <span class="mode-chip">默认拒绝</span>
+        </div>
+        <p class="note-hint">仅捕获下方白名单命中的应用通知；金融、银行与密码管理器受硬编码不可覆写保护。</p>
+
+        <div class="field-label">快捷选择应用</div>
+        <div class="chip-row" id="presetChips">
+          <button class="chip" data-pkg="com.tencent.mobileqq" onclick="selectPreset(this)">QQ</button>
+          <button class="chip" data-pkg="com.tencent.mm" onclick="selectPreset(this)">微信</button>
+          <button class="chip" data-pkg="com.xingin.xhs" onclick="selectPreset(this)">小红书</button>
+          <button class="chip" data-pkg="com.tencent.weread" onclick="selectPreset(this)">微信读书</button>
+          <button class="chip" data-pkg="" onclick="selectPreset(this)">自定义</button>
+        </div>
+
+        <label class="field-label" for="rulePkg">目标应用包名</label>
+        <input id="rulePkg" type="text" class="mono" placeholder="例如 com.tencent.mobileqq" oninput="syncPresetHighlight()">
+
+        <label class="field-label" for="ruleTitleRe">标题匹配正则（可选）</label>
+        <input id="ruleTitleRe" type="text" placeholder="留空表示全部会话，例如：技术交流群|项目组">
+
+        <label class="field-label" for="ruleBodyRe">正文匹配正则（可选）</label>
+        <input id="ruleBodyRe" type="text" placeholder="可选关键词过滤">
+
+        <label class="field-label" for="ruleAction">处理方式</label>
         <select id="ruleAction">
-          <option value="capture_only">capture_only（仅收录，保留通知）</option>
-          <option value="capture_and_dismiss">capture_and_dismiss（Route A 收录并静默消除）</option>
-          <option value="ignore">ignore（忽略）</option>
+          <option value="capture_only">仅静默记录（保留通知栏提示）</option>
+          <option value="capture_and_dismiss">捕获并清除通知（记录后静默消除）</option>
+          <option value="ignore">忽略（明确跳过）</option>
         </select>
-        <label class="checkbox-row">
-          <input id="rulePseudo" type="checkbox" checked>
-          <span>对发送者进行确定性假名化 (HMAC-SHA384)</span>
-        </label>
-        <label class="checkbox-row">
-          <input id="ruleEnabled" type="checkbox" checked>
-          <span>启用此规则</span>
-        </label>
-        <button class="primary" style="width:100%;" onclick="upsertRule()">保存规则</button>
-      </div>
-    </details>
-  </section>
 
-  <section class="card hidden" id="pairingCard">
-    <h2>本地回环配对密钥 (127.0.0.1:18765)</h2>
-    <div style="font-size:12px;color:var(--muted);">
-      请通过终端标准输入导入配对密钥（切勿放在命令行参数中）。
-    </div>
-    <div class="secret-box mono" id="secretBox">••••••••••••••••••••••••••••••••</div>
-    <div class="row">
-      <button class="small primary" onclick="toggleSecret()">显示 / 隐藏</button>
-      <button class="small danger" onclick="regenSecret()">重新生成密钥</button>
-    </div>
-  </section>
+        <div class="switch-row" style="margin-top:6px;">
+          <div>
+            <div class="switch-title" style="font-size:13px;">群友昵称伪匿名化</div>
+            <div class="switch-desc">默认开启，落盘前对发送者昵称执行单向伪匿名映射</div>
+          </div>
+          <button id="swPseudo" class="pill-switch on" onclick="toggleFormBool('pseudo')" aria-label="群友昵称伪匿名化"></button>
+        </div>
+        <div class="switch-row">
+          <div>
+            <div class="switch-title" style="font-size:13px;">启用此规则</div>
+            <div class="switch-desc">关闭后保留配置但暂不生效</div>
+          </div>
+          <button id="swEnabled" class="pill-switch on" onclick="toggleFormBool('enabled')" aria-label="启用此规则"></button>
+        </div>
+
+        <div class="btn-row">
+          <button id="btnCancelEdit" class="btn btn-ghost hidden" onclick="cancelEdit()">取消编辑</button>
+          <button id="btnSaveRule" class="btn btn-primary" style="flex:1;" onclick="upsertRule()">保存捕获规则</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>已配置规则</span>
+          <span class="mode-chip" id="rulesListBadge">0 条</span>
+        </div>
+        <div id="rulesList"></div>
+      </div>
+    </section>
+  </main>
+
+  <nav class="bottom-nav" aria-label="主导航">
+    <button class="nav-btn active" data-tab="overview" onclick="switchTab('overview')">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/>
+        <rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/>
+      </svg>
+      <span>总览</span>
+    </button>
+    <button class="nav-btn" data-tab="inbox" onclick="switchTab('inbox')">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>
+      </svg>
+      <span>随手记</span>
+    </button>
+    <button class="nav-btn" data-tab="rules" onclick="switchTab('rules')">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+        <polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>
+      </svg>
+      <span>捕获规则</span>
+    </button>
+  </nav>
 
   <div class="toast" id="toast"></div>
 
 <script>
+  const APP_LABELS = {
+    'com.tencent.mobileqq': 'QQ',
+    'com.tencent.mm': '微信',
+    'com.xingin.xhs': '小红书',
+    'com.tencent.weread': '微信读书'
+  };
+  const ACTION_LABELS = {
+    'capture_only': '仅静默记录',
+    'capture_and_dismiss': '捕获并清除通知',
+    'ignore': '忽略'
+  };
+
   const pendingRpcs = {};
   let rpcCounter = 1;
-  let currentKill = { capture_paused: false, act_paused: false };
+  let currentKill = { capture_paused: false, act_paused: false, allow_lockscreen_vd: false };
+  let cachedRules = [];
+  let editingRuleId = null;
+  let formPseudo = true;
+  let formEnabled = true;
   let secretVisible = false;
 
   function showToast(msg) {
     const el = document.getElementById('toast');
     el.textContent = msg;
-    el.style.display = 'block';
+    el.classList.add('show');
     clearTimeout(el._t);
-    el._t = setTimeout(() => { el.style.display = 'none'; }, 2600);
+    el._t = setTimeout(() => { el.classList.remove('show'); }, 2400);
+  }
+
+  function switchTab(tab) {
+    document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + tab));
+    document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
   }
 
   window.__bridgeRpcCallback = function(callId, respJson) {
@@ -227,77 +839,199 @@
     });
   }
 
-  function renderKillButtons() {
-    const bc = document.getElementById('btnCapture');
-    bc.textContent = currentKill.capture_paused ? '已暂停' : '运行中';
-    bc.className = 'toggle-btn ' + (currentKill.capture_paused ? 'paused' : 'active');
-    const ba = document.getElementById('btnAct');
-    ba.textContent = currentKill.act_paused ? '已暂停' : '运行中';
-    ba.className = 'toggle-btn ' + (currentKill.act_paused ? 'paused' : 'active');
-  }
-
   function escapeHtml(s) {
     return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   }
 
+  function renderKillSwitches() {
+    const sc = document.getElementById('swCapture');
+    sc.classList.toggle('danger-on', !!currentKill.capture_paused);
+    const sa = document.getElementById('swAct');
+    sa.classList.toggle('danger-on', !!currentKill.act_paused);
+    const sl = document.getElementById('swLockVd');
+    sl.classList.toggle('on', !!currentKill.allow_lockscreen_vd);
+  }
+
+  function renderVdBanner(vd) {
+    const banner = document.getElementById('vdActiveBanner');
+    if (vd && vd.active && vd.display_id != null) {
+      document.getElementById('vdActiveText').textContent = '后台副屏运行中 · ID #' + vd.display_id;
+      const parts = [];
+      if (vd.width && vd.height) parts.push(vd.width + '×' + vd.height);
+      if (vd.foreground_pkg) parts.push(APP_LABELS[vd.foreground_pkg] || vd.foreground_pkg);
+      document.getElementById('vdActiveMeta').textContent = parts.join(' · ');
+      banner.classList.remove('hidden');
+    } else {
+      banner.classList.add('hidden');
+    }
+  }
+
+  function renderFormSwitches() {
+    document.getElementById('swPseudo').classList.toggle('on', !!formPseudo);
+    document.getElementById('swEnabled').classList.toggle('on', !!formEnabled);
+  }
+
+  function toggleFormBool(which) {
+    if (which === 'pseudo') formPseudo = !formPseudo;
+    if (which === 'enabled') formEnabled = !formEnabled;
+    renderFormSwitches();
+  }
+
+  function selectPreset(btn) {
+    const pkg = btn.dataset.pkg || '';
+    const input = document.getElementById('rulePkg');
+    input.value = pkg;
+    syncPresetHighlight();
+    if (!pkg) input.focus();
+  }
+
+  function syncPresetHighlight() {
+    const cur = document.getElementById('rulePkg').value.trim();
+    const isKnown = Object.prototype.hasOwnProperty.call(APP_LABELS, cur);
+    document.querySelectorAll('#presetChips .chip').forEach(btn => {
+      const p = btn.dataset.pkg || '';
+      const active = p ? (p === cur) : (!isKnown && cur.length > 0);
+      btn.classList.toggle('active', active);
+    });
+  }
+
+  function toggleNoteTag(btn) {
+    const tag = btn.dataset.tag || '';
+    const titleEl = document.getElementById('noteTitle');
+    const cur = titleEl.value.trim();
+    if (cur.indexOf(tag) >= 0) {
+      titleEl.value = cur.replace(tag, '').replace(/\s+/g, ' ').trim();
+      btn.classList.remove('active');
+    } else {
+      titleEl.value = cur ? (tag + ' ' + cur) : (tag + ' ');
+      btn.classList.add('active');
+      document.getElementById('noteText').focus();
+    }
+  }
+
   function renderRules(rules) {
+    cachedRules = Array.isArray(rules) ? rules : [];
+    document.getElementById('rulesListBadge').textContent = cachedRules.length + ' 条';
+    document.getElementById('ruleCount').textContent = String(cachedRules.length);
+
     const box = document.getElementById('rulesList');
-    if (!rules || !rules.length) {
-      box.innerHTML = '<div style="color:var(--muted);font-size:12px;">暂无白名单规则（默认拒绝）</div>';
+    if (!cachedRules.length) {
+      box.innerHTML = '<div class="empty-state">尚未配置任何白名单规则（当前处于默认拒绝状态）</div>';
       return;
     }
-    box.innerHTML = rules.map(r => `
-      <div class="rule-item">
-        <div class="rule-head">
-          <span class="rule-pkg mono">${escapeHtml(r.package)}</span>
-          <button class="small danger" data-rule-id="${escapeHtml(r.id)}" onclick="deleteRule(this.dataset.ruleId)">删除</button>
+    box.innerHTML = cachedRules.map(r => {
+      const appTag = APP_LABELS[r.package]
+        ? `<span class="app-tag">${escapeHtml(APP_LABELS[r.package])}</span>` : '';
+      const actLabel = ACTION_LABELS[r.action] || r.action;
+      const actCls = r.action === 'capture_and_dismiss' ? 'dismiss' : (r.action === 'capture_only' ? 'silent' : 'off');
+      const regexBits = [];
+      if (r.title_regex) regexBits.push('标题: ' + escapeHtml(r.title_regex));
+      if (r.body_regex) regexBits.push('正文: ' + escapeHtml(r.body_regex));
+      return `
+        <div class="rule-card">
+          <div class="rule-top">
+            <div class="rule-app-row">
+              ${appTag}
+              <span class="rule-pkg">${escapeHtml(r.package)}</span>
+            </div>
+            <div class="rule-actions">
+              <button class="btn btn-ghost btn-sm" data-rule-id="${escapeHtml(r.id)}" onclick="editRule(this.dataset.ruleId)">编辑</button>
+              <button class="btn btn-danger btn-sm" data-rule-id="${escapeHtml(r.id)}" onclick="deleteRule(this.dataset.ruleId)">删除</button>
+            </div>
+          </div>
+          <div class="rule-badges">
+            <span class="mini-pill ${actCls}">${escapeHtml(actLabel)}</span>
+            <span class="mini-pill">${r.pseudonymize !== false ? '伪匿名化: 开' : '伪匿名化: 关'}</span>
+            <span class="mini-pill ${r.enabled === false ? 'off' : ''}">${r.enabled !== false ? '已启用' : '已停用'}</span>
+          </div>
+          ${regexBits.length ? '<div class="rule-regex">' + regexBits.join(' · ') + '</div>' : ''}
         </div>
-        <div class="rule-meta">
-          动作: <b>${escapeHtml(r.action)}</b> |
-          假名化: ${r.pseudonymize !== false ? '开' : '关'} |
-          状态: ${r.enabled !== false ? '启用' : '停用'}
-          ${r.title_regex ? ' | 标题: ' + escapeHtml(r.title_regex) : ''}
-          ${r.body_regex ? ' | 正文: ' + escapeHtml(r.body_regex) : ''}
-        </div>
-      </div>
-    `).join('');
+      `;
+    }).join('');
+  }
+
+  function editRule(ruleId) {
+    const r = cachedRules.find(item => String(item.id) === String(ruleId));
+    if (!r) return;
+    editingRuleId = r.id;
+    document.getElementById('formTitle').textContent = '编辑捕获规则';
+    document.getElementById('btnSaveRule').textContent = '更新捕获规则';
+    document.getElementById('btnCancelEdit').classList.remove('hidden');
+    document.getElementById('rulePkg').value = r.package || '';
+    document.getElementById('ruleTitleRe').value = r.title_regex || '';
+    document.getElementById('ruleBodyRe').value = r.body_regex || '';
+    document.getElementById('ruleAction').value = r.action || 'capture_only';
+    formPseudo = r.pseudonymize !== false;
+    formEnabled = r.enabled !== false;
+    renderFormSwitches();
+    syncPresetHighlight();
+    document.getElementById('ruleFormCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  function cancelEdit() {
+    editingRuleId = null;
+    document.getElementById('formTitle').textContent = '静默捕获规则';
+    document.getElementById('btnSaveRule').textContent = '保存捕获规则';
+    document.getElementById('btnCancelEdit').classList.add('hidden');
+    document.getElementById('rulePkg').value = '';
+    document.getElementById('ruleTitleRe').value = '';
+    document.getElementById('ruleBodyRe').value = '';
+    document.getElementById('ruleAction').value = 'capture_only';
+    formPseudo = true;
+    formEnabled = true;
+    renderFormSwitches();
+    syncPresetHighlight();
   }
 
   async function refreshAll() {
     if (!window.LocalBridge) return;
     const meta = JSON.parse(window.LocalBridge.getAppMeta());
-    document.getElementById('flavorBadge').textContent = meta.local_uds ? 'LOCAL · ZERO-NET' : 'LOCAL · LOOPBACK';
-    document.getElementById('pairingCard').classList.toggle('hidden', !!meta.local_uds);
+    const localUds = !!meta.local_uds;
+    document.getElementById('modeBadge').textContent = localUds ? '本地 · 零联网' : '回环 · 127.0.0.1';
+    document.getElementById('pairingCard').classList.toggle('hidden', localUds);
+    document.getElementById('verSub').textContent = 'v' + (meta.app_ver || '0.1.0');
+    document.getElementById('queueSub').textContent = '离线暂存: ' + (meta.queued_shares || 0);
 
+    const hDot = document.getElementById('headerDot');
+    const hState = document.getElementById('headerState');
     const ipcDot = document.getElementById('ipcDot');
     const ipcText = document.getElementById('ipcText');
+    const daemonSub = document.getElementById('daemonSub');
+
     if (meta.ipc_connected) {
-      ipcDot.className = 'dot ok';
-      ipcText.textContent = '已连接 (' + (meta.daemon_mode || '?') + ')';
+      hDot.className = 'pulse-dot ok';
+      hState.textContent = '已连接';
+      ipcDot.className = 'pulse-dot ok';
+      ipcText.textContent = '在线';
+      daemonSub.textContent = '本地加密通道活跃';
     } else {
-      ipcDot.className = 'dot danger';
+      hDot.className = 'pulse-dot warn';
+      hState.textContent = '重连中';
+      ipcDot.className = 'pulse-dot danger';
       ipcText.textContent = '未连接';
+      daemonSub.textContent = '等待守护进程握手';
     }
 
-    const notifDot = document.getElementById('notifDot');
-    const notifText = document.getElementById('notifText');
-    const grantRow = document.getElementById('notifGrantRow');
+    const nDot = document.getElementById('notifDot');
+    const nText = document.getElementById('notifText');
+    const nSub = document.getElementById('notifSub');
+    const banner = document.getElementById('notifGrantBanner');
     if (meta.listener_connected) {
-      notifDot.className = 'dot ok';
-      notifText.textContent = '监听中';
-      grantRow.classList.add('hidden');
+      nDot.className = 'pulse-dot ok';
+      nText.textContent = '监听中';
+      nSub.textContent = '系统通知服务已绑定';
+      banner.classList.add('hidden');
     } else if (meta.listener_granted) {
-      notifDot.className = 'dot warn';
-      notifText.textContent = '已授权(待绑定)';
-      grantRow.classList.add('hidden');
+      nDot.className = 'pulse-dot warn';
+      nText.textContent = '待绑定';
+      nSub.textContent = '已授权，等待系统恢复';
+      banner.classList.add('hidden');
     } else {
-      notifDot.className = 'dot danger';
-      notifText.textContent = '未授权';
-      grantRow.classList.remove('hidden');
+      nDot.className = 'pulse-dot danger';
+      nText.textContent = '未授权';
+      nSub.textContent = '需在系统设置中开启';
+      banner.classList.remove('hidden');
     }
-
-    document.getElementById('modeText').textContent = (meta.flavor || '') + ' v' + (meta.app_ver || '');
-    document.getElementById('countsText').textContent = '队列: ' + (meta.queued_shares || 0);
 
     if (meta.ipc_connected) {
       const st = await callRpc('get_status', {});
@@ -305,49 +1039,73 @@
         const ks = st.data.kill_switch || st.data;
         if (ks.capture_paused != null) currentKill.capture_paused = !!ks.capture_paused;
         if (ks.act_paused != null) currentKill.act_paused = !!ks.act_paused;
-        const ev = st.data.event_count != null ? st.data.event_count : '?';
-        document.getElementById('countsText').textContent = '事件: ' + ev + ' / 队列: ' + (meta.queued_shares || 0);
+        if (st.data.allow_lockscreen_vd != null) {
+          currentKill.allow_lockscreen_vd = !!st.data.allow_lockscreen_vd;
+        } else if (ks.allow_lockscreen_vd != null) {
+          currentKill.allow_lockscreen_vd = !!ks.allow_lockscreen_vd;
+        }
+        document.getElementById('eventCount').textContent = st.data.event_count != null ? String(st.data.event_count) : '0';
+        if (st.data.rule_count != null) {
+          document.getElementById('ruleCount').textContent = String(st.data.rule_count);
+        }
+        renderVdBanner(st.data.virtual_display || null);
       }
       const rl = await callRpc('list_rules', {});
       if (rl.ok && rl.data) {
         renderRules(Array.isArray(rl.data) ? rl.data : (rl.data.rules || []));
       }
     } else {
+      document.getElementById('eventCount').textContent = '--';
+      renderVdBanner(null);
       renderRules([]);
     }
-    renderKillButtons();
+    renderKillSwitches();
   }
 
   async function toggleKill(which) {
     const next = {
       capture_paused: which === 'capture' ? !currentKill.capture_paused : currentKill.capture_paused,
       act_paused: which === 'act' ? !currentKill.act_paused : currentKill.act_paused,
+      allow_lockscreen_vd: which === 'lock_vd' ? !currentKill.allow_lockscreen_vd : currentKill.allow_lockscreen_vd
     };
     const res = await callRpc('set_kill_switch', next);
     if (res.ok) {
       currentKill = next;
-      renderKillButtons();
-      showToast('熔断状态已更新');
+      renderKillSwitches();
+      if (which === 'lock_vd') {
+        showToast(next.allow_lockscreen_vd ? '已开启锁屏后台副屏' : '已关闭锁屏后台副屏并销毁副屏');
+        refreshAll();
+      } else {
+        showToast('熔断状态已更新');
+        if (which === 'act' && next.act_paused) refreshAll();
+      }
     } else {
-      showToast('更新失败: ' + (res.error || 'unknown'));
+      showToast('更新失败: ' + (res.error || '守护进程未连接'));
     }
   }
 
   async function submitNote() {
-    const title = document.getElementById('noteTitle').value.trim();
-    const text = document.getElementById('noteText').value.trim();
-    if (!text) { showToast('请输入内容'); return; }
+    const titleEl = document.getElementById('noteTitle');
+    const textEl = document.getElementById('noteText');
+    const title = titleEl.value.trim();
+    const text = textEl.value.trim();
+    if (!text) {
+      showToast('请先输入随手记内容');
+      return;
+    }
     const res = await callRpc('submit_inbox_note', { title, text });
     if (res.ok) {
-      document.getElementById('noteTitle').value = '';
-      document.getElementById('noteText').value = '';
-      showToast('已写入加密收件箱');
+      titleEl.value = '';
+      textEl.value = '';
+      document.querySelectorAll('#tagChips .chip').forEach(c => c.classList.remove('active'));
+      showToast('已写入棱镜加密收件箱');
       refreshAll();
     } else if (window.LocalBridge && window.LocalBridge.queueNoteLocal) {
       window.LocalBridge.queueNoteLocal(title, text);
-      document.getElementById('noteTitle').value = '';
-      document.getElementById('noteText').value = '';
-      showToast('守护进程离线，已暂存本地 0600 队列');
+      titleEl.value = '';
+      textEl.value = '';
+      document.querySelectorAll('#tagChips .chip').forEach(c => c.classList.remove('active'));
+      showToast('守护进程离线，已加密暂存本地队列');
       refreshAll();
     } else {
       showToast('保存失败: ' + (res.error || 'unknown'));
@@ -356,23 +1114,24 @@
 
   async function upsertRule() {
     const pkg = document.getElementById('rulePkg').value.trim();
-    if (!pkg) { showToast('请输入目标包名'); return; }
+    if (!pkg) {
+      showToast('请选择或输入应用包名');
+      return;
+    }
     const payload = {
-      id: 'rule-' + Date.now().toString(36),
+      id: editingRuleId || ('rule-' + Date.now().toString(36)),
       package: pkg,
       title_regex: document.getElementById('ruleTitleRe').value.trim() || null,
       body_regex: document.getElementById('ruleBodyRe').value.trim() || null,
       action: document.getElementById('ruleAction').value,
-      pseudonymize: document.getElementById('rulePseudo').checked,
-      enabled: document.getElementById('ruleEnabled').checked,
+      pseudonymize: !!formPseudo,
+      enabled: !!formEnabled
     };
     const res = await callRpc('upsert_rule', payload);
     if (res.ok) {
-      document.getElementById('rulePkg').value = '';
-      document.getElementById('ruleTitleRe').value = '';
-      document.getElementById('ruleBodyRe').value = '';
-      document.getElementById('addRuleBox').open = false;
-      showToast('规则已保存');
+      const wasEdit = !!editingRuleId;
+      cancelEdit();
+      showToast(wasEdit ? '捕获规则已更新' : '捕获规则已添加');
       refreshAll();
     } else {
       showToast('保存被拒绝: ' + (res.error || 'unknown'));
@@ -382,6 +1141,9 @@
   async function deleteRule(ruleId) {
     const res = await callRpc('delete_rule', { id: ruleId });
     if (res.ok) {
+      if (editingRuleId && String(editingRuleId) === String(ruleId)) {
+        cancelEdit();
+      }
       showToast('规则已删除');
       refreshAll();
     } else {
@@ -406,10 +1168,11 @@
     const hex = window.LocalBridge.regeneratePairingSecret();
     secretVisible = true;
     document.getElementById('secretBox').textContent = hex || '(error)';
-    showToast('已生成新配对密钥，请重新导入到守护进程');
+    showToast('已生成新配对密钥，请重新导入');
   }
 
   window.__bridgeRefresh = refreshAll;
+  renderFormSwitches();
   refreshAll();
 </script>
 </body>
