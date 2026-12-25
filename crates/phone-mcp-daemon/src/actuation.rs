@@ -1,0 +1,485 @@
+use std::collections::HashSet;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use phone_mcp_core::pqc::random_bytes;
+use phone_mcp_core::safety;
+use phone_mcp_core::types::{McpReadScrollFeedResponse, ScrollDirection, ScrollFeedItem, UiElement};
+use regex::Regex;
+
+use crate::gate::{self, DeviceWindowState, GateDecision};
+use crate::screen_tree::PruneOptions;
+use crate::state::DaemonState;
+
+const SCROLL_MAX_PAGES_HARD: u32 = 8;
+const SCROLL_BUDGET: Duration = Duration::from_secs(25);
+
+/// Messaging / commerce packages where blind raw (x, y) tap without an `eid` requires Elicitation.
+pub const SENSITIVE_RAW_TAP_PACKAGES: &[&str] = &[
+    "com.tencent.mm",
+    "com.tencent.mobileqq",
+    "com.taobao.taobao",
+    "com.taobao.idlefish",
+    "com.jingdong.app.mall",
+    "com.sankuai.meituan",
+];
+
+fn high_risk_tap_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(发送|Send|支付|付款|确认支付|转账|下单|购买|删除|清空|卸载|授权|允许|Confirm|Pay|Transfer|Delete|Submit|Buy|Allow)",
+        )
+        .expect("valid high-risk tap regex")
+    })
+}
+
+/// Returns `Some(reason)` if a `tap` requires mandatory MCP Elicitation before execution.
+pub fn tap_requires_elicitation(
+    target_elem: Option<&UiElement>,
+    foreground_pkg: &str,
+) -> Option<String> {
+    if let Some(el) = target_elem {
+        for (field, val) in [
+            ("text", el.text.as_deref()),
+            ("desc", el.desc.as_deref()),
+            ("res_id", el.res_id.as_deref()),
+        ] {
+            if let Some(s) = val
+                && let Some(m) = high_risk_tap_regex().find(s)
+            {
+                return Some(format!(
+                    "target element eid={} {field}='{}' matches high-risk keyword '{}'",
+                    el.eid,
+                    s.chars().take(48).collect::<String>(),
+                    m.as_str()
+                ));
+            }
+        }
+        None
+    } else if SENSITIVE_RAW_TAP_PACKAGES.contains(&foreground_pkg) {
+        Some(format!(
+            "raw coordinate tap (without eid) inside sensitive messaging/commerce app '{foreground_pkg}'"
+        ))
+    } else {
+        None
+    }
+}
+
+/// Pure check enforcing `KillSwitch.act_paused` + Layer 2 window gate + optional `expected_package`.
+pub fn check_act_gate_with_state(
+    act_paused: bool,
+    win_state: &DeviceWindowState,
+    allow_screen_off: bool,
+    expected_package: Option<&str>,
+) -> Result<()> {
+    if act_paused {
+        bail!("ACT_PAUSED_BY_USER: actuation is paused via kill-switch");
+    }
+
+    if allow_screen_off {
+        // Only AndroidKey::Wake may bypass screen-OFF / Keyguard lock, but still enforce FLAG_SECURE & Layer 1
+        if win_state.flag_secure {
+            bail!("BLOCKED_SENSITIVE_CONTEXT: FLAG_SECURE window is on screen");
+        }
+        if safety::is_hard_denied_package(&win_state.foreground_pkg)
+            || safety::is_sensitive_activity(&win_state.foreground_activity)
+        {
+            bail!(
+                "BLOCKED_SENSITIVE_CONTEXT: sensitive foreground '{}'",
+                win_state.foreground_pkg
+            );
+        }
+    } else if let GateDecision::Block { reason } = gate::evaluate_gate(
+        win_state,
+        safety::is_hard_denied_package,
+        safety::is_sensitive_activity,
+    ) {
+        bail!("{reason}");
+    }
+
+    if let Some(exp) = expected_package.map(str::trim).filter(|s| !s.is_empty())
+        && win_state.foreground_pkg != exp
+    {
+        bail!(
+            "TOCTOU_PACKAGE_MISMATCH: expected foreground '{}', actual '{}'",
+            exp,
+            win_state.foreground_pkg
+        );
+    }
+    Ok(())
+}
+
+/// Live pre-flight barrier before any actuation step.
+pub async fn preflight_act(
+    state: &DaemonState,
+    allow_screen_off: bool,
+    expected_package: Option<&str>,
+) -> Result<DeviceWindowState> {
+    if state.kill_switch().act_paused {
+        bail!("ACT_PAUSED_BY_USER: actuation is paused via kill-switch");
+    }
+    let win_state = gate::probe_window_state().await?;
+    check_act_gate_with_state(
+        state.kill_switch().act_paused,
+        &win_state,
+        allow_screen_off,
+        expected_package,
+    )?;
+    Ok(win_state)
+}
+
+/// Resolve an element ID from the 30s `SnapshotCache` with TOCTOU foreground verification.
+pub fn resolve_eid_checked(
+    state: &DaemonState,
+    snapshot_id: Option<&str>,
+    eid: u32,
+    live_foreground_pkg: &str,
+) -> Result<UiElement> {
+    let snap = match snapshot_id {
+        Some(sid) => state.snapshots.get(sid).ok_or_else(|| {
+            anyhow::anyhow!("SNAPSHOT_EXPIRED_OR_NOT_FOUND: snapshot_id '{sid}' not in cache")
+        })?,
+        None => state.snapshots.latest().ok_or_else(|| {
+            anyhow::anyhow!("SNAPSHOT_EXPIRED_OR_NOT_FOUND: call get_screen_tree first")
+        })?,
+    };
+    if !snap.foreground_pkg.is_empty() && snap.foreground_pkg != live_foreground_pkg {
+        bail!(
+            "TOCTOU_SNAPSHOT_STALE: snapshot '{}' belonged to '{}', live foreground is '{}'",
+            snap.snapshot_id,
+            snap.foreground_pkg,
+            live_foreground_pkg
+        );
+    }
+    snap.elements
+        .into_iter()
+        .find(|el| el.eid == eid)
+        .ok_or_else(|| {
+            anyhow::anyhow!("EID_NOT_FOUND: eid {eid} not in snapshot '{}'", snap.snapshot_id)
+        })
+}
+
+/// Validate `launch_app` target against immutable Layer 1 deny-list, cross-package spoofing, and kill-switch.
+pub fn validate_launch_target(act_paused: bool, package: &str, activity: Option<&str>) -> Result<()> {
+    if act_paused {
+        bail!("ACT_PAUSED_BY_USER: actuation is paused via kill-switch");
+    }
+    let pkg = package.trim();
+    if pkg.is_empty() || pkg.contains('/') {
+        bail!("invalid Android package name '{pkg}'");
+    }
+    if safety::is_hard_denied_package(pkg) {
+        bail!("BLOCKED_SENSITIVE_CONTEXT: cannot launch deny-listed package '{pkg}'");
+    }
+    if let Some(act) = activity.map(str::trim).filter(|s| !s.is_empty()) {
+        let comp = if let Some((comp_pkg, comp_cls)) = act.split_once('/') {
+            if comp_cls.is_empty() || comp_cls.contains('/') {
+                bail!("invalid Android activity component '{act}'");
+            }
+            if safety::is_hard_denied_package(comp_pkg) {
+                bail!(
+                    "BLOCKED_SENSITIVE_CONTEXT: cross-package activity '{act}' targets deny-listed package '{comp_pkg}'"
+                );
+            }
+            if comp_pkg != pkg {
+                bail!(
+                    "BLOCKED_SENSITIVE_CONTEXT: cross-package activity '{act}' does not match package '{pkg}'"
+                );
+            }
+            format!("{pkg}/{comp_cls}")
+        } else {
+            format!("{pkg}/{act}")
+        };
+        if safety::is_sensitive_activity(&comp) {
+            bail!("BLOCKED_SENSITIVE_CONTEXT: cannot launch sensitive activity '{comp}'");
+        }
+    }
+    Ok(())
+}
+
+/// Apply subtle safe humanization jitter to swipe endpoints (+-3px) and duration (+-25ms).
+pub fn humanize_swipe(
+    x1: u32,
+    y1: u32,
+    x2: u32,
+    y2: u32,
+    duration_ms: u32,
+    max_w: u32,
+    max_h: u32,
+) -> (u32, u32, u32, u32, u32) {
+    let rnd = random_bytes::<5>().map(|z| *z).unwrap_or([3, 3, 3, 3, 25]);
+    let jitter = |val: u32, byte: u8, limit: u32| -> u32 {
+        let delta = (byte % 7) as i32 - 3; // [-3, +3]
+        (val as i32 + delta).clamp(1, limit.saturating_sub(1).max(1) as i32) as u32
+    };
+    let dur_delta = (rnd[4] % 51) as i32 - 25; // [-25, +25] ms
+    let dur = (duration_ms as i32 + dur_delta).clamp(120, 4_500) as u32;
+    (
+        jitter(x1, rnd[0], max_w),
+        jitter(y1, rnd[1], max_h),
+        jitter(x2, rnd[2], max_w),
+        jitter(y2, rnd[3], max_h),
+        dur,
+    )
+}
+
+#[derive(Debug, Clone)]
+pub struct ScrollFeedParamsInternal {
+    pub max_pages: u32,
+    pub direction: ScrollDirection,
+    pub settle_ms: u32,
+    pub stop_on_duplicate_ratio: f32,
+    pub expected_package: Option<String>,
+}
+
+/// Multi-page guarded feed reader with per-swipe Layer 2 gate, deduplication, 25s budget, and progress callback.
+pub async fn run_read_scroll_feed<F, Fut>(
+    state: &DaemonState,
+    params: ScrollFeedParamsInternal,
+    mut on_progress: F,
+) -> Result<McpReadScrollFeedResponse>
+where
+    F: FnMut(u32, u32, usize) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let max_pages = params.max_pages.clamp(1, SCROLL_MAX_PAGES_HARD);
+    let settle_ms = params.settle_ms.clamp(150, 2_000);
+    let dup_threshold = params.stop_on_duplicate_ratio.clamp(0.5, 1.0);
+    let deadline = Instant::now() + SCROLL_BUDGET;
+
+    let initial_win = preflight_act(state, false, params.expected_package.as_deref()).await?;
+    let locked_pkg = initial_win.foreground_pkg.clone();
+    let display = state.android.read_display_metrics().await;
+
+    let mut seen: HashSet<(String, Option<String>)> = HashSet::new();
+    let mut collected: Vec<ScrollFeedItem> = Vec::new();
+    let mut pages_read = 0u32;
+    let mut stopped_reason = "max_pages".to_string();
+
+    for page_idx in 0..max_pages {
+        // Re-check Layer 2 gate & foreground package before every capture
+        match preflight_act(state, false, Some(&locked_pkg)).await {
+            Ok(_) => {}
+            Err(e) => {
+                let msg = e.to_string();
+                stopped_reason = if msg.contains("TOCTOU_PACKAGE_MISMATCH") {
+                    "package_changed".to_string()
+                } else {
+                    "blocked".to_string()
+                };
+                break;
+            }
+        }
+
+        let dump = state
+            .android
+            .dump_screen_tree(PruneOptions {
+                max_depth: None,
+                interactive_only: false,
+                include_invisible: false,
+                max_nodes: 300,
+            })
+            .await?;
+
+        if !dump.package.is_empty() && dump.package != locked_pkg {
+            stopped_reason = if safety::is_hard_denied_package(&dump.package) {
+                "blocked".to_string()
+            } else {
+                "package_changed".to_string()
+            };
+            break;
+        }
+
+        let mut page_total = 0usize;
+        let mut page_dups = 0usize;
+        for el in dump.elements {
+            let Some(text) = el.text.or_else(|| el.desc.clone()) else {
+                continue;
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            page_total += 1;
+            let key = (text.clone(), el.desc.clone());
+            if seen.insert(key) {
+                collected.push(ScrollFeedItem {
+                    text,
+                    desc: el.desc,
+                    bounds: el.bounds,
+                    page_idx,
+                });
+            } else {
+                page_dups += 1;
+            }
+        }
+
+        pages_read += 1;
+        on_progress(pages_read, max_pages, collected.len()).await;
+
+        if page_idx > 0 && page_total > 0 {
+            let ratio = page_dups as f32 / page_total as f32;
+            if ratio >= dup_threshold {
+                stopped_reason = "end_of_feed".to_string();
+                break;
+            }
+        }
+        if page_idx + 1 >= max_pages {
+            stopped_reason = "max_pages".to_string();
+            break;
+        }
+        if Instant::now() + Duration::from_millis(u64::from(settle_ms) + 1_200) >= deadline {
+            stopped_reason = "budget_exceeded".to_string();
+            break;
+        }
+
+        // Mandatory Layer 2 gate + package check immediately BEFORE injecting swipe!
+        if let Err(e) = preflight_act(state, false, Some(&locked_pkg)).await {
+            stopped_reason = if e.to_string().contains("TOCTOU_PACKAGE_MISMATCH") {
+                "package_changed".to_string()
+            } else {
+                "blocked".to_string()
+            };
+            break;
+        }
+
+        let cx = display.width_px / 2;
+        let (sy1, sy2) = match params.direction {
+            ScrollDirection::Down => ((display.height_px * 3) / 4, display.height_px / 4),
+            ScrollDirection::Up => (display.height_px / 4, (display.height_px * 3) / 4),
+        };
+        let (x1, y1, x2, y2, dur) =
+            humanize_swipe(cx, sy1, cx, sy2, 340, display.width_px, display.height_px);
+        state.android.input_swipe(x1, y1, x2, y2, dur).await?;
+        tokio::time::sleep(Duration::from_millis(u64::from(settle_ms))).await;
+    }
+
+    Ok(McpReadScrollFeedResponse {
+        pages_read,
+        stopped_reason,
+        foreground_pkg: locked_pkg,
+        items: collected,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gate::VisibleWindow;
+
+    fn sample_el(eid: u32, text: Option<&str>, desc: Option<&str>, res_id: Option<&str>) -> UiElement {
+        UiElement {
+            eid,
+            class_short: "Button".into(),
+            text: text.map(Into::into),
+            desc: desc.map(Into::into),
+            res_id: res_id.map(Into::into),
+            bounds: [10, 10, 200, 80],
+            center: [105, 45],
+            clickable: true,
+            scrollable: false,
+            editable: false,
+            checked: None,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn classifies_high_risk_taps_and_raw_xy_in_messaging_apps() {
+        assert!(tap_requires_elicitation(
+            Some(&sample_el(1, Some("发送"), None, None)),
+            "com.tencent.mm"
+        )
+        .is_some());
+        assert!(tap_requires_elicitation(
+            Some(&sample_el(2, Some("确认支付 ¥99"), None, None)),
+            "com.taobao.taobao"
+        )
+        .is_some());
+        assert!(tap_requires_elicitation(
+            Some(&sample_el(3, None, Some("Delete message"), None)),
+            "com.example.mail"
+        )
+        .is_some());
+        assert!(tap_requires_elicitation(
+            Some(&sample_el(4, Some("设置"), None, Some("settings_btn"))),
+            "com.android.launcher3"
+        )
+        .is_none());
+
+        // Raw (x, y) without eid in WeChat requires elicitation, but not in Launcher3
+        assert!(tap_requires_elicitation(None, "com.tencent.mm").is_some());
+        assert!(tap_requires_elicitation(None, "com.android.launcher3").is_none());
+    }
+
+    #[test]
+    fn act_paused_and_layer1_layer2_block_actuation() {
+        let clean = DeviceWindowState {
+            screen_on: true,
+            locked: false,
+            foreground_pkg: "com.android.launcher3".into(),
+            foreground_activity: "com.android.launcher3/.QuickstepLauncher".into(),
+            visible_windows: vec![VisibleWindow {
+                title: "com.android.launcher3/.QuickstepLauncher".into(),
+                package: "com.android.launcher3".into(),
+                is_on_screen: true,
+                flag_secure: false,
+            }],
+            flag_secure: false,
+        };
+        assert!(check_act_gate_with_state(false, &clean, false, Some("com.android.launcher3")).is_ok());
+        assert!(
+            check_act_gate_with_state(true, &clean, false, None)
+                .unwrap_err()
+                .to_string()
+                .contains("ACT_PAUSED_BY_USER")
+        );
+        assert!(
+            check_act_gate_with_state(false, &clean, false, Some("com.tencent.mm"))
+                .unwrap_err()
+                .to_string()
+                .contains("TOCTOU_PACKAGE_MISMATCH")
+        );
+
+        // Bank app launch blocked (direct & cross-package spoofing)
+        assert!(
+            validate_launch_target(false, "com.chinamworld.bocmbci", None)
+                .unwrap_err()
+                .to_string()
+                .contains("BLOCKED_SENSITIVE_CONTEXT")
+        );
+        assert!(
+            validate_launch_target(
+                false,
+                "com.android.settings",
+                Some("com.chinamworld.bocmbci/.MainActivity")
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("BLOCKED_SENSITIVE_CONTEXT")
+        );
+        assert!(
+            validate_launch_target(
+                false,
+                "com.android.settings",
+                Some("com.example.other/.MainActivity")
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("BLOCKED_SENSITIVE_CONTEXT")
+        );
+        assert!(validate_launch_target(false, "com.android.settings/bad", None).is_err());
+        assert!(validate_launch_target(false, "com.tencent.mm", Some(".plugin.wallet.ui.PayUI")).is_err());
+        assert!(validate_launch_target(false, "com.android.settings", Some(".Settings")).is_ok());
+        assert!(
+            validate_launch_target(
+                false,
+                "com.android.settings",
+                Some("com.android.settings/.Settings")
+            )
+            .is_ok()
+        );
+        assert!(validate_launch_target(false, "com.android.settings", None).is_ok());
+    }
+}

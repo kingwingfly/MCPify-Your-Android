@@ -1,0 +1,689 @@
+use phone_mcp_core::pqc::{hex_encode, random_bytes};
+use phone_mcp_core::safety;
+use phone_mcp_core::types::{
+    ClipboardDto, McpListConversationsResponse, McpListRulesResponse,
+    McpQueryNotificationsResponse, ScreenTreeDto,
+};
+use rmcp::{
+    ErrorData as McpError, ServerHandler,
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    model::{
+        CallToolResult, ContentBlock, ListResourceTemplatesResult, ListResourcesResult,
+        PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
+        ReadResourceResult, Resource, ResourceContents, ResourceTemplate,
+        ServerCapabilities, ServerConfig as McpServerConfig,
+    },
+    service::{RequestContext, RoleServer},
+    tool, tool_handler, tool_router,
+};
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+use crate::gate::{self, GateDecision};
+use crate::image_som::{OutputImageFormat, process_screenshot};
+use crate::screen_tree::{PruneOptions, make_snapshot};
+use crate::state::{DaemonState, now_epoch_ms};
+use crate::storage::EventQuery;
+
+const CONVERSATION_URI_PREFIX: &str = "phone://conversations/";
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ListConversationsParams {
+    /// Filter by Android package name (e.g. "com.tencent.mm").
+    #[serde(default)]
+    pub package: Option<String>,
+    /// Include only conversations with unread/unconsumed events (default true).
+    #[serde(default = "default_true")]
+    pub only_unread: bool,
+    /// Only include events posted on or after this UTC epoch millisecond timestamp.
+    #[serde(default)]
+    pub since_ms: Option<i64>,
+    /// Maximum conversations to return (default 30, max 100).
+    #[serde(default = "default_30")]
+    pub limit: u32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct QueryNotificationsParams {
+    /// Monotonic cursor: return events strictly after this event ID.
+    #[serde(default)]
+    pub after_id: Option<i64>,
+    /// Upper bound cursor: return events strictly before this event ID.
+    #[serde(default)]
+    pub before_id: Option<i64>,
+    /// Filter by Android package name.
+    #[serde(default)]
+    pub package: Option<String>,
+    /// Filter by conversation key.
+    #[serde(default)]
+    pub conv_key: Option<String>,
+    /// Full-text search query (CJK/Unicode supported via RAM-only trigram FTS5).
+    #[serde(default)]
+    pub fts_query: Option<String>,
+    /// Include already-consumed events (default false).
+    #[serde(default)]
+    pub include_consumed: bool,
+    /// Filter by minimum posted_at_ms (UTC epoch ms).
+    #[serde(default)]
+    pub since_ms: Option<i64>,
+    /// Filter by maximum posted_at_ms (UTC epoch ms).
+    #[serde(default)]
+    pub until_ms: Option<i64>,
+    /// Maximum events to return (default 50, max 200).
+    #[serde(default = "default_50")]
+    pub limit: u32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetScreenTreeParams {
+    /// Optional maximum UI tree depth to retain.
+    #[serde(default)]
+    pub max_depth: Option<u32>,
+    /// Keep only clickable/scrollable/editable nodes (default false).
+    #[serde(default)]
+    pub interactive_only: bool,
+    /// Include invisible nodes (default false).
+    #[serde(default)]
+    pub include_invisible: bool,
+    /// Maximum pruned elements to return (default 250, max 1000).
+    #[serde(default = "default_250")]
+    pub max_nodes: u32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetScreenImageParams {
+    /// Downscale long edge to at most this many pixels (default 1024, range 256..=1600).
+    #[serde(default = "default_1024")]
+    pub max_long_edge: u32,
+    /// Output format: "jpeg" (default) or "png".
+    #[serde(default = "default_jpeg")]
+    pub format: String,
+    /// JPEG quality (default 78, range 30..=95).
+    #[serde(default = "default_78")]
+    pub quality: u8,
+    /// Draw Set-of-Mark (SoM) bounding boxes and eid badges (default false).
+    #[serde(default)]
+    pub som_overlay: bool,
+    /// Optional snapshot_id returned by a prior get_screen_tree call to synchronize SoM boxes.
+    #[serde(default)]
+    pub snapshot_id: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_30() -> u32 {
+    30
+}
+fn default_50() -> u32 {
+    50
+}
+fn default_250() -> u32 {
+    250
+}
+fn default_1024() -> u32 {
+    1024
+}
+fn default_jpeg() -> String {
+    "jpeg".to_string()
+}
+fn default_78() -> u8 {
+    78
+}
+
+#[derive(Clone)]
+pub struct ReadonlyMcpServer {
+    state: DaemonState,
+    #[allow(dead_code)]
+    tool_router: ToolRouter<Self>,
+}
+
+impl ReadonlyMcpServer {
+    pub fn new(state: DaemonState) -> Self {
+        Self {
+            state,
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    async fn check_preflight_gate(&self) -> Result<gate::DeviceWindowState, McpError> {
+        let win_state = gate::probe_window_state()
+            .await
+            .map_err(|e| McpError::internal_error(format!("preflight gate failed: {e}"), None))?;
+        match gate::evaluate_gate(
+            &win_state,
+            safety::is_hard_denied_package,
+            safety::is_sensitive_activity,
+        ) {
+            GateDecision::Allow => Ok(win_state),
+            GateDecision::Block { reason } => Err(McpError::invalid_request(reason, None)),
+        }
+    }
+
+    async fn read_status_resource(&self) -> Result<String, McpError> {
+        let (health, stats, battery, display, win_state) = tokio::join!(
+            self.state.health_status(),
+            self.state.store.stats(),
+            self.state.android.read_battery(),
+            self.state.android.read_display_metrics(),
+            gate::probe_window_state(),
+        );
+        let stats = stats.unwrap_or(crate::storage::StorageStats {
+            total_events: 0,
+            unread_events: 0,
+            latest_id: 0,
+        });
+        let (screen_on, locked, fg_pkg, flag_secure, is_sensitive) = match win_state {
+            Ok(w) => {
+                let sens = safety::is_sensitive_context(&w.foreground_pkg, Some(&w.foreground_activity))
+                    || w.flag_secure;
+                (w.screen_on, w.locked, w.foreground_pkg, w.flag_secure, sens)
+            }
+            Err(_) => (false, true, String::new(), false, false),
+        };
+        let now = now_epoch_ms();
+        let uptime_s = (now - self.state.started_at_ms).max(0) / 1_000;
+        let payload = serde_json::json!({
+            "daemon_ver": health.daemon_ver,
+            "mode": health.mode,
+            "battery_pct": battery.battery_pct,
+            "charging": battery.charging,
+            "screen_on": screen_on,
+            "locked": locked,
+            "foreground_pkg": fg_pkg,
+            "is_sensitive_app": is_sensitive,
+            "flag_secure": flag_secure,
+            "display": {
+                "width_px": display.width_px,
+                "height_px": display.height_px,
+                "density_dpi": display.density_dpi,
+                "rotation": display.rotation,
+            },
+            "total_buffer_count": stats.total_events,
+            "unread_buffer_count": stats.unread_events,
+            "latest_event_id": stats.latest_id,
+            "bridge_connected": health.bridge_connected,
+            "bridge_flavor": health.bridge_flavor,
+            "capture_paused": health.capture_paused,
+            "act_paused": health.act_paused,
+            "uptime_s": uptime_s,
+            "server_time_ms": now,
+        });
+        serde_json::to_string_pretty(&payload)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))
+    }
+
+    async fn read_clipboard_resource(&self) -> Result<String, McpError> {
+        let win_state = gate::probe_window_state()
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+
+        let dto = match gate::evaluate_gate(
+            &win_state,
+            safety::is_hard_denied_package,
+            safety::is_sensitive_activity,
+        ) {
+            GateDecision::Block { reason } => ClipboardDto {
+                available: false,
+                locked: win_state.locked,
+                sensitive_redacted: true,
+                blocked_reason: Some(reason),
+                source_pkg: None,
+                text: None,
+            },
+            GateDecision::Allow => match self.state.android.read_clipboard().await {
+                Ok(snap) if !snap.ok => ClipboardDto {
+                    available: false,
+                    locked: snap.locked,
+                    sensitive_redacted: false,
+                    blocked_reason: snap.error,
+                    source_pkg: None,
+                    text: None,
+                },
+                Ok(snap) if snap.locked => ClipboardDto {
+                    available: false,
+                    locked: true,
+                    sensitive_redacted: true,
+                    blocked_reason: Some("device_locked".into()),
+                    source_pkg: None,
+                    text: None,
+                },
+                Ok(snap)
+                    if snap.sensitive
+                        || snap
+                            .source
+                            .as_deref()
+                            .is_some_and(safety::is_hard_denied_package) =>
+                {
+                    ClipboardDto {
+                        available: true,
+                        locked: false,
+                        sensitive_redacted: true,
+                        blocked_reason: Some("sensitive_clipboard_redacted".into()),
+                        source_pkg: snap.source,
+                        text: None,
+                    }
+                }
+                Ok(snap) => {
+                    let clean_text = snap.text.map(|t| safety::redact_sensitive_text(&t));
+                    ClipboardDto {
+                        available: snap.has_clip,
+                        locked: false,
+                        sensitive_redacted: false,
+                        blocked_reason: None,
+                        source_pkg: snap.source,
+                        text: clean_text,
+                    }
+                }
+                Err(e) => ClipboardDto {
+                    available: false,
+                    locked: false,
+                    sensitive_redacted: false,
+                    blocked_reason: Some(format!("clipboard_unavailable: {e}")),
+                    source_pkg: None,
+                    text: None,
+                },
+            },
+        };
+
+        serde_json::to_string_pretty(&dto)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))
+    }
+}
+
+#[tool_router]
+impl ReadonlyMcpServer {
+    #[tool(
+        name = "list_conversations",
+        description = "List buffered conversations/threads captured from allowlisted apps and Share Intents.",
+        annotations(
+            title = "List Buffered Conversations",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn list_conversations(
+        &self,
+        Parameters(p): Parameters<ListConversationsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let conversations = self
+            .state
+            .store
+            .list_conversations(p.package, p.only_unread, p.since_ms, p.limit)
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let resp = McpListConversationsResponse { conversations };
+        let json = serde_json::to_string_pretty(&resp)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+    }
+
+    #[tool(
+        name = "query_notifications",
+        description = "Query buffered notifications, shared notes, and manual inbox entries with monotonic after_id cursor pagination and CJK-safe RAM FTS5 search.",
+        annotations(
+            title = "Query Buffered Notifications",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn query_notifications(
+        &self,
+        Parameters(p): Parameters<QueryNotificationsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let res = self
+            .state
+            .store
+            .query_notifications(EventQuery {
+                after_id: p.after_id,
+                before_id: p.before_id,
+                package: p.package,
+                conv_key: p.conv_key,
+                fts_query: p.fts_query,
+                include_consumed: p.include_consumed,
+                since_ms: p.since_ms,
+                until_ms: p.until_ms,
+                limit: p.limit,
+            })
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+
+        let resp = McpQueryNotificationsResponse {
+            items: res.items,
+            next_after_id: res.next_after_id,
+            has_more: res.has_more,
+            latest_id: res.latest_id,
+        };
+        let json = serde_json::to_string_pretty(&resp)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+    }
+
+    #[tool(
+        name = "list_capture_rules",
+        description = "List active Route A notification capture whitelist rules (read-only).",
+        annotations(
+            title = "List Capture Rules",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn list_capture_rules(&self) -> Result<CallToolResult, McpError> {
+        let resp = McpListRulesResponse {
+            rules: self.state.list_rules(),
+        };
+        let json = serde_json::to_string_pretty(&resp)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+    }
+
+    #[tool(
+        name = "get_screen_tree",
+        description = "Capture a pruned, read-only UI accessibility tree with stable element IDs (eid) and snapshot_id. Automatically blocked on sensitive/bank/FLAG_SECURE/locked screens.",
+        annotations(
+            title = "Get Pruned Screen UI Tree",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn get_screen_tree(
+        &self,
+        Parameters(p): Parameters<GetScreenTreeParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let win_state = self.check_preflight_gate().await?;
+        let display = self.state.android.read_display_metrics().await;
+
+        let opts = PruneOptions {
+            max_depth: p.max_depth,
+            interactive_only: p.interactive_only,
+            include_invisible: p.include_invisible,
+            max_nodes: p.max_nodes.clamp(1, 1000) as usize,
+        };
+        let dump = self
+            .state
+            .android
+            .dump_screen_tree(opts)
+            .await
+            .map_err(|e| McpError::internal_error(format!("screen tree dump failed: {e}"), None))?;
+
+        let fg_pkg = if !dump.package.is_empty() {
+            dump.package
+        } else {
+            win_state.foreground_pkg
+        };
+        // Secondary post-dump check in case foreground switched during dump
+        if safety::is_hard_denied_package(&fg_pkg) {
+            return Err(McpError::invalid_request(
+                format!("BLOCKED_SENSITIVE_CONTEXT: screen switched to deny-listed '{fg_pkg}'"),
+                None,
+            ));
+        }
+
+        let rnd = random_bytes::<6>()
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let snapshot_id = format!("snap_{}", hex_encode(rnd.as_ref()));
+        let captured_at_ms = now_epoch_ms();
+
+        self.state.snapshots.insert(make_snapshot(
+            snapshot_id.clone(),
+            captured_at_ms,
+            fg_pkg.clone(),
+            display.width_px,
+            display.height_px,
+            dump.elements.clone(),
+        ));
+
+        let dto = ScreenTreeDto {
+            snapshot_id,
+            captured_at_ms,
+            foreground_pkg: fg_pkg,
+            display: [display.width_px, display.height_px],
+            source: dump.source.to_string(),
+            elements: dump.elements,
+        };
+        let json = serde_json::to_string_pretty(&dto)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+    }
+
+    #[tool(
+        name = "get_screen_image",
+        description = "Capture a downscaled screenshot (JPEG/PNG) with optional Set-of-Mark (SoM) numeric overlays synchronized with snapshot_id. Blocked on sensitive/bank/FLAG_SECURE/locked screens.",
+        annotations(
+            title = "Get Screen Image (with optional SoM)",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn get_screen_image(
+        &self,
+        Parameters(p): Parameters<GetScreenImageParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let win_state = self.check_preflight_gate().await?;
+        let fmt = match p.format.trim().to_ascii_lowercase().as_str() {
+            "png" => OutputImageFormat::Png,
+            _ => OutputImageFormat::Jpeg,
+        };
+
+        let mut resolved_snapshot_id = p.snapshot_id.clone();
+        let som_elements = if p.som_overlay {
+            let cached = match p.snapshot_id.as_deref() {
+                Some(id) => self.state.snapshots.get(id),
+                None => self.state.snapshots.latest(),
+            };
+            if let Some(snap) = cached {
+                resolved_snapshot_id = Some(snap.snapshot_id);
+                Some(snap.elements)
+            } else {
+                // Capture fresh tree atomically so SoM labels always align with a snapshot_id
+                let display = self.state.android.read_display_metrics().await;
+                let dump = self
+                    .state
+                    .android
+                    .dump_screen_tree(PruneOptions::default())
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("SoM tree dump failed: {e}"), None))?;
+                let fg_pkg = if !dump.package.is_empty() {
+                    dump.package
+                } else {
+                    win_state.foreground_pkg.clone()
+                };
+                if safety::is_hard_denied_package(&fg_pkg) {
+                    return Err(McpError::invalid_request(
+                        format!("BLOCKED_SENSITIVE_CONTEXT: '{fg_pkg}'"),
+                        None,
+                    ));
+                }
+                let rnd = random_bytes::<6>()
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                let sid = format!("snap_{}", hex_encode(rnd.as_ref()));
+                self.state.snapshots.insert(make_snapshot(
+                    sid.clone(),
+                    now_epoch_ms(),
+                    fg_pkg,
+                    display.width_px,
+                    display.height_px,
+                    dump.elements.clone(),
+                ));
+                resolved_snapshot_id = Some(sid);
+                Some(dump.elements)
+            }
+        } else {
+            None
+        };
+
+        // Re-check gate right before screencap
+        let _ = self.check_preflight_gate().await?;
+        let raw_png = self
+            .state
+            .android
+            .capture_screenshot_png()
+            .await
+            .map_err(|e| McpError::internal_error(format!("screencap failed: {e}"), None))?;
+
+        let max_edge = p.max_long_edge;
+        let quality = p.quality;
+        let processed = tokio::task::spawn_blocking(move || {
+            process_screenshot(&raw_png, max_edge, fmt, quality, som_elements.as_deref())
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("image worker join error: {e}"), None))?
+        .map_err(|e| McpError::internal_error(format!("image processing failed: {e}"), None))?;
+
+        let meta = serde_json::json!({
+            "foreground_pkg": win_state.foreground_pkg,
+            "snapshot_id": resolved_snapshot_id,
+            "orig_size": [processed.orig_w, processed.orig_h],
+            "out_size": [processed.out_w, processed.out_h],
+            "scale": processed.scale,
+            "mime_type": processed.mime_type,
+            "encoded_bytes": processed.encoded_bytes,
+            "som_overlay": p.som_overlay,
+            "som_count": processed.som_count,
+            "captured_at_ms": now_epoch_ms(),
+        });
+        let meta_str = serde_json::to_string(&meta)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+
+        Ok(CallToolResult::success(vec![
+            ContentBlock::text(meta_str),
+            ContentBlock::image(processed.base64_data, processed.mime_type),
+        ]))
+    }
+}
+
+#[tool_handler]
+impl ServerHandler for ReadonlyMcpServer {
+    fn get_info(&self) -> McpServerConfig {
+        McpServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .build(),
+        )
+        .with_instructions(
+            "phone-mcpd Phase 1 strictly read-only MCP endpoint (/mcp/readonly). Provides passive context resources, buffered notification search, and gated read-only screen perception.",
+        )
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        let resources = vec![
+            Resource::new("phone://status", "Device & Daemon Status")
+                .with_description("Battery, screen/lock state, foreground package, display metrics, and buffer statistics.")
+                .with_mime_type("application/json"),
+            Resource::new("phone://clipboard", "Clipboard Snapshot")
+                .with_description("Read-only clipboard snapshot (auto-redacted on Keyguard lock, EXTRA_IS_SENSITIVE, or sensitive apps).")
+                .with_mime_type("application/json"),
+            Resource::new("phone://rules", "Active Capture Rules")
+                .with_description("Active Route A notification capture whitelist rules.")
+                .with_mime_type("application/json"),
+        ];
+        Ok(ListResourcesResult::with_all_items(resources))
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, McpError> {
+        let templates = vec![
+            ResourceTemplate::new(
+                "phone://conversations/{conv_key}",
+                "Conversation Event History",
+            )
+            .with_description("Recent buffered messages for a specific conversation key.")
+            .with_mime_type("application/json"),
+        ];
+        Ok(ListResourceTemplatesResult::with_all_items(templates))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        let uri = request.uri.as_str();
+        let json = match uri {
+            "phone://status" => self.read_status_resource().await?,
+            "phone://clipboard" => self.read_clipboard_resource().await?,
+            "phone://rules" => {
+                let resp = McpListRulesResponse {
+                    rules: self.state.list_rules(),
+                };
+                serde_json::to_string_pretty(&resp)
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?
+            }
+            other if other.starts_with(CONVERSATION_URI_PREFIX) => {
+                let raw_key = &other[CONVERSATION_URI_PREFIX.len()..];
+                let conv_key = percent_decode(raw_key);
+                if conv_key.is_empty() {
+                    return Err(McpError::invalid_params("empty conv_key in URI", None));
+                }
+                let events = self
+                    .state
+                    .store
+                    .get_conversation(conv_key.clone(), 100)
+                    .await
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "conv_key": conv_key,
+                    "events": events,
+                }))
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?
+            }
+            _ => {
+                return Err(McpError::resource_not_found(
+                    format!("unknown resource URI: {uri}"),
+                    None,
+                ));
+            }
+        };
+
+        Ok(ReadResourceResult::new(vec![
+            ResourceContents::text(json, request.uri).with_mime_type("application/json"),
+        ])
+        .into())
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Ok(hi), Ok(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Result<u8, ()> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(()),
+    }
+}

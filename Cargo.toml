@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/phone-mcp-core",
+    "crates/phone-mcp-daemon",
+    "crates/phone-mcp-proxy",
+    "crates/phone-mcp-ctl",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+aws-lc-rs = "1.20.0"
+axum = "0.8.9"
+base64 = "0.23"
+clap = { version = "4.5", features = ["derive"] }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "client-legacy", "service", "http1", "http2"] }
+jiff = "1.1.1"
+libc = "0.2"
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
+regex = "1.11"
+rmcp = { version = "3.17.0", features = ["server", "macros", "schemars", "transport-streamable-http-server", "elicitation"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+rustls = "0.23.49"
+rustls-pki-types = "1.16.0"
+rustls-webpki = "0.103.17"
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "io-std", "process", "signal", "fs"] }
+tokio-rustls = "0.26.6"
+toml = "1"
+tower = "0.5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zeroize = { version = "1.9", features = ["derive"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = "s"

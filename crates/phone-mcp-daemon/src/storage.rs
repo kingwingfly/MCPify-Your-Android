@@ -1,0 +1,1203 @@
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc as std_mpsc;
+use std::thread;
+
+use anyhow::{Context, Result, anyhow};
+use phone_mcp_core::pqc::{
+    aes256_gcm_open, aes256_gcm_seal, hkdf_sha384_aes256_key, hmac_sha384, random_bytes,
+};
+use phone_mcp_core::types::{
+    ConsumeInboxAction, ConversationSummary, EventSource, McpConsumeInboxResponse, StoredEvent,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
+use zeroize::Zeroizing;
+
+const SCHEMA_VER: u32 = 1;
+const EVENT_HKDF_INFO: &[u8] = b"phone-mcp:v1:events";
+const DEDUP_HKDF_INFO: &[u8] = b"phone-mcp:v1:dedup-hmac";
+
+#[derive(Debug, Clone)]
+pub struct NewEvent {
+    pub source: EventSource,
+    pub package: String,
+    pub app_label: String,
+    pub conv_key: String,
+    pub title: String,
+    pub sender: String,
+    pub text: String,
+    pub category: Option<String>,
+    pub is_group: bool,
+    pub posted_at_ms: i64,
+    pub captured_at_ms: i64,
+    pub silently_dismissed: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EventQuery {
+    pub after_id: Option<i64>,
+    pub before_id: Option<i64>,
+    pub package: Option<String>,
+    pub conv_key: Option<String>,
+    pub fts_query: Option<String>,
+    pub include_consumed: bool,
+    pub since_ms: Option<i64>,
+    pub until_ms: Option<i64>,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct EventQueryResult {
+    pub items: Vec<StoredEvent>,
+    pub next_after_id: Option<i64>,
+    pub has_more: bool,
+    pub latest_id: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConsumeInboxRequest {
+    pub up_to_id: Option<i64>,
+    pub ids: Option<Vec<i64>>,
+    pub package: Option<String>,
+    pub conv_key: Option<String>,
+    pub action: ConsumeInboxAction,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct StorageStats {
+    pub total_events: u64,
+    pub unread_events: u64,
+    pub latest_id: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertOutcome {
+    Inserted(i64),
+    Duplicate(i64),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct EncryptedEventPayload {
+    app_label: String,
+    conv_key: String,
+    title: String,
+    sender: String,
+    text: String,
+    category: Option<String>,
+    is_group: bool,
+}
+
+enum DbCmd {
+    Insert {
+        event: NewEvent,
+        reply: oneshot::Sender<Result<InsertOutcome>>,
+    },
+    Query {
+        query: EventQuery,
+        reply: oneshot::Sender<Result<EventQueryResult>>,
+    },
+    ListConversations {
+        package: Option<String>,
+        only_unread: bool,
+        since_ms: Option<i64>,
+        limit: u32,
+        reply: oneshot::Sender<Result<Vec<ConversationSummary>>>,
+    },
+    GetConversation {
+        conv_key: String,
+        limit: u32,
+        reply: oneshot::Sender<Result<Vec<StoredEvent>>>,
+    },
+    ConsumeInbox {
+        req: ConsumeInboxRequest,
+        reply: oneshot::Sender<Result<McpConsumeInboxResponse>>,
+    },
+    PurgeOlderThan {
+        cutoff_ms: i64,
+        max_events: u64,
+        reply: oneshot::Sender<Result<u64>>,
+    },
+    Stats {
+        reply: oneshot::Sender<Result<StorageStats>>,
+    },
+    Shutdown,
+}
+
+#[derive(Clone)]
+pub struct EventStore {
+    tx: std_mpsc::Sender<DbCmd>,
+}
+
+impl EventStore {
+    pub fn open(
+        db_path: PathBuf,
+        master_key: Zeroizing<[u8; 32]>,
+        initial_cutoff_ms: i64,
+    ) -> Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create db parent dir {}", parent.display()))?;
+        }
+        let (tx, rx) = std_mpsc::channel::<DbCmd>();
+        let (init_tx, init_rx) = std_mpsc::sync_channel::<Result<()>>(1);
+
+        thread::Builder::new()
+            .name("sqlite-actor".into())
+            .spawn(move || {
+                match StorageActor::open(&db_path, master_key, initial_cutoff_ms) {
+                    Ok(mut actor) => {
+                        let _ = init_tx.send(Ok(()));
+                        actor.run(rx);
+                    }
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                    }
+                }
+            })
+            .context("spawn sqlite actor thread")?;
+
+        init_rx
+            .recv()
+            .context("sqlite actor exited during initialization")??;
+
+        Ok(Self { tx })
+    }
+
+    pub async fn insert_event(&self, event: NewEvent) -> Result<InsertOutcome> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::Insert { event, reply })
+            .map_err(|_| anyhow!("sqlite actor closed"))?;
+        rx.await.context("sqlite actor dropped insert reply")?
+    }
+
+    pub async fn query_notifications(&self, query: EventQuery) -> Result<EventQueryResult> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::Query { query, reply })
+            .map_err(|_| anyhow!("sqlite actor closed"))?;
+        rx.await.context("sqlite actor dropped query reply")?
+    }
+
+    pub async fn list_conversations(
+        &self,
+        package: Option<String>,
+        only_unread: bool,
+        since_ms: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<ConversationSummary>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::ListConversations {
+                package,
+                only_unread,
+                since_ms,
+                limit,
+                reply,
+            })
+            .map_err(|_| anyhow!("sqlite actor closed"))?;
+        rx.await
+            .context("sqlite actor dropped list_conversations reply")?
+    }
+
+    pub async fn get_conversation(&self, conv_key: String, limit: u32) -> Result<Vec<StoredEvent>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::GetConversation {
+                conv_key,
+                limit,
+                reply,
+            })
+            .map_err(|_| anyhow!("sqlite actor closed"))?;
+        rx.await
+            .context("sqlite actor dropped get_conversation reply")?
+    }
+
+    pub async fn consume_inbox(
+        &self,
+        req: ConsumeInboxRequest,
+    ) -> Result<McpConsumeInboxResponse> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::ConsumeInbox { req, reply })
+            .map_err(|_| anyhow!("sqlite actor closed"))?;
+        rx.await
+            .context("sqlite actor dropped consume_inbox reply")?
+    }
+
+    pub async fn purge_older_than(&self, cutoff_ms: i64, max_events: u64) -> Result<u64> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::PurgeOlderThan {
+                cutoff_ms,
+                max_events,
+                reply,
+            })
+            .map_err(|_| anyhow!("sqlite actor closed"))?;
+        rx.await.context("sqlite actor dropped purge reply")?
+    }
+
+    pub async fn stats(&self) -> Result<StorageStats> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::Stats { reply })
+            .map_err(|_| anyhow!("sqlite actor closed"))?;
+        rx.await.context("sqlite actor dropped stats reply")?
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.tx.send(DbCmd::Shutdown);
+    }
+}
+
+struct StorageActor {
+    disk: Connection,
+    mem: Connection,
+    master_key: Zeroizing<[u8; 32]>,
+    dedup_key_bytes: Zeroizing<[u8; 32]>,
+    next_id: i64,
+}
+
+impl StorageActor {
+    fn open(
+        db_path: &Path,
+        master_key: Zeroizing<[u8; 32]>,
+        initial_cutoff_ms: i64,
+    ) -> Result<Self> {
+        let disk = Connection::open(db_path)
+            .with_context(|| format!("open disk sqlite {}", db_path.display()))?;
+        disk.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA secure_delete = ON;
+             PRAGMA busy_timeout = 5000;
+             CREATE TABLE IF NOT EXISTS events (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 source TEXT NOT NULL,
+                 package TEXT NOT NULL,
+                 captured_at_ms INTEGER NOT NULL,
+                 posted_at_ms INTEGER NOT NULL,
+                 silently_dismissed INTEGER NOT NULL DEFAULT 0,
+                 consumed INTEGER NOT NULL DEFAULT 0,
+                 archived INTEGER NOT NULL DEFAULT 0,
+                 dedup_key BLOB NOT NULL UNIQUE,
+                 salt BLOB NOT NULL,
+                 nonce BLOB NOT NULL,
+                 ciphertext BLOB NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_events_captured_at ON events(captured_at_ms);
+             CREATE INDEX IF NOT EXISTS idx_events_pkg_id ON events(package, id);",
+        )?;
+
+        // Safe schema migration for Phase 1 databases lacking the `archived` column
+        let has_archived: bool = {
+            let mut stmt = disk.prepare("PRAGMA table_info(events)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            let mut found = false;
+            for c in cols {
+                if c?.eq_ignore_ascii_case("archived") {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_archived {
+            disk.execute_batch(
+                "ALTER TABLE events ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+
+        let mem = Connection::open_in_memory().context("open :memory: sqlite")?;
+        mem.execute_batch(
+            "PRAGMA temp_store = MEMORY;
+             CREATE TABLE mem_events (
+                 id INTEGER PRIMARY KEY,
+                 source TEXT NOT NULL,
+                 package TEXT NOT NULL,
+                 app_label TEXT NOT NULL,
+                 conv_key TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 sender TEXT NOT NULL,
+                 text TEXT NOT NULL,
+                 category TEXT,
+                 is_group INTEGER NOT NULL DEFAULT 0,
+                 posted_at_ms INTEGER NOT NULL,
+                 captured_at_ms INTEGER NOT NULL,
+                 silently_dismissed INTEGER NOT NULL,
+                 consumed INTEGER NOT NULL,
+                 archived INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX idx_mem_conv ON mem_events(conv_key, id);
+             CREATE INDEX idx_mem_pkg ON mem_events(package, id);
+             CREATE VIRTUAL TABLE fts_events USING fts5(
+                 event_id UNINDEXED,
+                 title,
+                 sender,
+                 text,
+                 tokenize='trigram'
+             );",
+        )?;
+
+        let dedup_key_bytes =
+            hkdf_sha384_aes256_key(master_key.as_ref(), b"phone-mcp-dedup-v1", DEDUP_HKDF_INFO)?;
+
+        if initial_cutoff_ms > 0 {
+            let _ = disk.execute(
+                "DELETE FROM events WHERE captured_at_ms < ?1",
+                params![initial_cutoff_ms],
+            );
+        }
+
+        let max_id: i64 = disk
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))
+            .unwrap_or(0);
+        let seq_id: i64 = disk
+            .query_row(
+                "SELECT COALESCE(seq, 0) FROM sqlite_sequence WHERE name = 'events'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let next_id = max_id.max(seq_id) + 1;
+
+        let mut actor = Self {
+            disk,
+            mem,
+            master_key,
+            dedup_key_bytes,
+            next_id,
+        };
+        actor.hydrate_memory()?;
+        Ok(actor)
+    }
+
+    fn hydrate_memory(&mut self) -> Result<()> {
+        let mut stmt = self.disk.prepare(
+            "SELECT id, source, package, captured_at_ms, posted_at_ms, silently_dismissed, consumed, archived, salt, nonce, ciphertext
+             FROM events ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)? != 0,
+                r.get::<_, i64>(6)? != 0,
+                r.get::<_, i64>(7)? != 0,
+                r.get::<_, Vec<u8>>(8)?,
+                r.get::<_, Vec<u8>>(9)?,
+                r.get::<_, Vec<u8>>(10)?,
+            ))
+        })?;
+
+        let master_key = self.master_key.clone();
+        let tx = self.mem.transaction()?;
+        for row in rows {
+            let (
+                id,
+                source_str,
+                package,
+                captured_at_ms,
+                posted_at_ms,
+                silently_dismissed,
+                consumed,
+                archived,
+                salt,
+                nonce,
+                ct,
+            ) = row?;
+            match decrypt_payload_with_key(&master_key, id, &salt, &nonce, &ct) {
+                Ok(payload) => {
+                    insert_mem_row(
+                        &tx,
+                        &StoredEvent {
+                            id,
+                            source: parse_event_source(&source_str),
+                            package,
+                            app_label: payload.app_label,
+                            conv_key: payload.conv_key,
+                            title: payload.title,
+                            sender: payload.sender,
+                            text: payload.text,
+                            category: payload.category,
+                            is_group: payload.is_group,
+                            posted_at_ms,
+                            captured_at_ms,
+                            silently_dismissed,
+                            consumed,
+                        },
+                        archived,
+                    )?;
+                }
+                Err(e) => {
+                    tracing::warn!(event_id = id, error = %e, "skipping undecryptable event row");
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn run(&mut self, rx: std_mpsc::Receiver<DbCmd>) {
+        while let Ok(cmd) = rx.recv() {
+            match cmd {
+                DbCmd::Insert { event, reply } => {
+                    let _ = reply.send(self.handle_insert(event));
+                }
+                DbCmd::Query { query, reply } => {
+                    let _ = reply.send(self.handle_query(query));
+                }
+                DbCmd::ListConversations {
+                    package,
+                    only_unread,
+                    since_ms,
+                    limit,
+                    reply,
+                } => {
+                    let _ = reply.send(self.handle_list_conversations(
+                        package.as_deref(),
+                        only_unread,
+                        since_ms,
+                        limit,
+                    ));
+                }
+                DbCmd::GetConversation {
+                    conv_key,
+                    limit,
+                    reply,
+                } => {
+                    let _ = reply.send(self.handle_get_conversation(&conv_key, limit));
+                }
+                DbCmd::ConsumeInbox { req, reply } => {
+                    let _ = reply.send(self.handle_consume_inbox(req));
+                }
+                DbCmd::PurgeOlderThan {
+                    cutoff_ms,
+                    max_events,
+                    reply,
+                } => {
+                    let _ = reply.send(self.handle_purge(cutoff_ms, max_events));
+                }
+                DbCmd::Stats { reply } => {
+                    let _ = reply.send(self.handle_stats());
+                }
+                DbCmd::Shutdown => break,
+            }
+        }
+    }
+
+    fn compute_dedup_key(&self, e: &NewEvent) -> [u8; 48] {
+        let bucket_5s = (e.posted_at_ms / 5_000).to_be_bytes();
+        hmac_sha384(
+            self.dedup_key_bytes.as_ref(),
+            &[
+                e.source.as_str().as_bytes(),
+                e.package.as_bytes(),
+                e.conv_key.as_bytes(),
+                e.sender.as_bytes(),
+                e.text.as_bytes(),
+                &bucket_5s,
+            ],
+        )
+    }
+
+    fn encrypt_payload(
+        &self,
+        row_id: i64,
+        payload: &EncryptedEventPayload,
+    ) -> Result<([u8; 32], [u8; 12], Vec<u8>)> {
+        let salt = random_bytes::<32>()?;
+        let nonce = random_bytes::<12>()?;
+        let row_key = hkdf_sha384_aes256_key(self.master_key.as_ref(), salt.as_ref(), EVENT_HKDF_INFO)?;
+        let aad = format!("events:{row_id}:v{SCHEMA_VER}");
+        let plain = serde_json::to_vec(payload)?;
+        let ct = aes256_gcm_seal(&row_key, &nonce, aad.as_bytes(), &plain)?;
+        Ok((*salt, *nonce, ct))
+    }
+
+    fn handle_insert(&mut self, event: NewEvent) -> Result<InsertOutcome> {
+        let dedup_key = self.compute_dedup_key(&event);
+        if let Some(existing_id) = self
+            .disk
+            .query_row(
+                "SELECT id FROM events WHERE dedup_key = ?1",
+                params![&dedup_key[..]],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            return Ok(InsertOutcome::Duplicate(existing_id));
+        }
+
+        let id = self.next_id;
+        let payload = EncryptedEventPayload {
+            app_label: event.app_label.clone(),
+            conv_key: event.conv_key.clone(),
+            title: event.title.clone(),
+            sender: event.sender.clone(),
+            text: event.text.clone(),
+            category: event.category.clone(),
+            is_group: event.is_group,
+        };
+        let (salt, nonce, ct) = self.encrypt_payload(id, &payload)?;
+
+        self.disk.execute(
+            "INSERT INTO events (id, source, package, captured_at_ms, posted_at_ms, silently_dismissed, consumed, dedup_key, salt, nonce, ciphertext)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10)",
+            params![
+                id,
+                event.source.as_str(),
+                event.package,
+                event.captured_at_ms,
+                event.posted_at_ms,
+                if event.silently_dismissed { 1i64 } else { 0i64 },
+                &dedup_key[..],
+                &salt[..],
+                &nonce[..],
+                &ct[..],
+            ],
+        )?;
+        self.next_id = id + 1;
+
+        let stored = StoredEvent {
+            id,
+            source: event.source,
+            package: event.package,
+            app_label: event.app_label,
+            conv_key: event.conv_key,
+            title: event.title,
+            sender: event.sender,
+            text: event.text,
+            category: event.category,
+            is_group: event.is_group,
+            posted_at_ms: event.posted_at_ms,
+            captured_at_ms: event.captured_at_ms,
+            silently_dismissed: event.silently_dismissed,
+            consumed: false,
+        };
+        let tx = self.mem.transaction()?;
+        insert_mem_row(&tx, &stored, false)?;
+        tx.commit()?;
+
+        Ok(InsertOutcome::Inserted(id))
+    }
+
+    fn handle_query(&self, q: EventQuery) -> Result<EventQueryResult> {
+        let limit = q.limit.clamp(1, 200) as usize;
+        let fetch_limit = (limit + 1) as i64;
+        let latest_id: i64 = self
+            .mem
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM mem_events", [], |r| r.get(0))?;
+
+        let mut sql = String::from(
+            "SELECT m.id, m.source, m.package, m.app_label, m.conv_key, m.title, m.sender, m.text, m.category, m.is_group, m.posted_at_ms, m.captured_at_ms, m.silently_dismissed, m.consumed
+             FROM mem_events m ",
+        );
+        let mut conds: Vec<String> = Vec::new();
+        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some(ref fts_raw) = q.fts_query {
+            let trimmed = fts_raw.trim();
+            if !trimmed.is_empty() {
+                if trimmed.chars().count() >= 3 {
+                    sql.push_str("INNER JOIN fts_events f ON f.event_id = m.id ");
+                    let escaped = format!("\"{}\"", trimmed.replace('"', "\"\""));
+                    binds.push(rusqlite::types::Value::Text(escaped));
+                    conds.push(format!("fts_events MATCH ?{}", binds.len()));
+                } else {
+                    let like = format!("%{trimmed}%");
+                    binds.push(rusqlite::types::Value::Text(like));
+                    let p = binds.len();
+                    conds.push(format!(
+                        "(m.title LIKE ?{p} OR m.sender LIKE ?{p} OR m.text LIKE ?{p})"
+                    ));
+                }
+            }
+        }
+
+        if let Some(after_id) = q.after_id {
+            binds.push(rusqlite::types::Value::Integer(after_id));
+            conds.push(format!("m.id > ?{}", binds.len()));
+        }
+        if let Some(before_id) = q.before_id {
+            binds.push(rusqlite::types::Value::Integer(before_id));
+            conds.push(format!("m.id < ?{}", binds.len()));
+        }
+        if let Some(ref pkg) = q.package {
+            binds.push(rusqlite::types::Value::Text(pkg.clone()));
+            conds.push(format!("m.package = ?{}", binds.len()));
+        }
+        if let Some(ref ck) = q.conv_key {
+            binds.push(rusqlite::types::Value::Text(ck.clone()));
+            conds.push(format!("m.conv_key = ?{}", binds.len()));
+        }
+        if !q.include_consumed {
+            conds.push("m.consumed = 0 AND m.archived = 0".to_string());
+        }
+        if let Some(since_ms) = q.since_ms {
+            binds.push(rusqlite::types::Value::Integer(since_ms));
+            conds.push(format!("m.posted_at_ms >= ?{}", binds.len()));
+        }
+        if let Some(until_ms) = q.until_ms {
+            binds.push(rusqlite::types::Value::Integer(until_ms));
+            conds.push(format!("m.posted_at_ms <= ?{}", binds.len()));
+        }
+
+        if !conds.is_empty() {
+            sql.push_str("WHERE ");
+            sql.push_str(&conds.join(" AND "));
+            sql.push(' ');
+        }
+        binds.push(rusqlite::types::Value::Integer(fetch_limit));
+        sql.push_str(&format!("ORDER BY m.id ASC LIMIT ?{}", binds.len()));
+
+        let mut stmt = self.mem.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), row_to_stored_event)?;
+        let mut items = Vec::with_capacity(limit + 1);
+        for r in rows {
+            items.push(r?);
+        }
+
+        let has_more = items.len() > limit;
+        if has_more {
+            items.truncate(limit);
+        }
+        let next_after_id = items.last().map(|e| e.id).or(q.after_id);
+
+        Ok(EventQueryResult {
+            items,
+            next_after_id,
+            has_more,
+            latest_id,
+        })
+    }
+
+    fn handle_list_conversations(
+        &self,
+        package: Option<&str>,
+        only_unread: bool,
+        since_ms: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<ConversationSummary>> {
+        let limit = limit.clamp(1, 100) as i64;
+        let mut conds: Vec<String> = Vec::new();
+        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(pkg) = package {
+            binds.push(rusqlite::types::Value::Text(pkg.to_string()));
+            conds.push(format!("package = ?{}", binds.len()));
+        }
+        if only_unread {
+            conds.push("consumed = 0 AND archived = 0".to_string());
+        }
+        if let Some(s) = since_ms {
+            binds.push(rusqlite::types::Value::Integer(s));
+            conds.push(format!("posted_at_ms >= ?{}", binds.len()));
+        }
+
+        let where_clause = if conds.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conds.join(" AND "))
+        };
+        binds.push(rusqlite::types::Value::Integer(limit));
+        let limit_idx = binds.len();
+
+        let sql = format!(
+            "WITH agg AS (
+                 SELECT conv_key,
+                        MAX(id) AS last_event_id,
+                        SUM(CASE WHEN consumed = 0 THEN 1 ELSE 0 END) AS unread_count
+                 FROM mem_events
+                 {where_clause}
+                 GROUP BY conv_key
+             )
+             SELECT a.conv_key, m.package, m.app_label, m.title, m.sender, m.text, a.unread_count, a.last_event_id, m.posted_at_ms
+             FROM agg a
+             INNER JOIN mem_events m ON m.id = a.last_event_id
+             ORDER BY a.last_event_id DESC
+             LIMIT ?{limit_idx}"
+        );
+
+        let mut stmt = self.mem.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |r| {
+            let text: String = r.get(5)?;
+            let preview: String = text.chars().take(120).collect();
+            Ok(ConversationSummary {
+                conv_key: r.get(0)?,
+                package: r.get(1)?,
+                app_label: r.get(2)?,
+                title: r.get(3)?,
+                last_sender: r.get(4)?,
+                last_preview: preview,
+                unread_count: r.get::<_, i64>(6)?.max(0) as u64,
+                last_event_id: r.get(7)?,
+                last_ts_ms: r.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    fn handle_get_conversation(&self, conv_key: &str, limit: u32) -> Result<Vec<StoredEvent>> {
+        let limit = limit.clamp(1, 200) as i64;
+        let mut stmt = self.mem.prepare(
+            "SELECT id, source, package, app_label, conv_key, title, sender, text, category, is_group, posted_at_ms, captured_at_ms, silently_dismissed, consumed
+             FROM mem_events
+             WHERE conv_key = ?1
+             ORDER BY id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![conv_key, limit], row_to_stored_event)?;
+        let mut deque = VecDeque::new();
+        for r in rows {
+            deque.push_front(r?);
+        }
+        Ok(deque.into_iter().collect())
+    }
+
+    fn handle_consume_inbox(
+        &mut self,
+        req: ConsumeInboxRequest,
+    ) -> Result<McpConsumeInboxResponse> {
+        let has_ids = req.ids.as_ref().is_some_and(|v| !v.is_empty());
+        if req.up_to_id.is_none() && !has_ids {
+            anyhow::bail!("consume_inbox requires either up_to_id or a non-empty ids list");
+        }
+
+        // Resolve target IDs against :memory: index so `conv_key` filtering works transparently
+        // even though `conv_key` is encrypted on flash.
+        let mut conds: Vec<String> = Vec::new();
+        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some(up_to) = req.up_to_id {
+            binds.push(rusqlite::types::Value::Integer(up_to));
+            conds.push(format!("id <= ?{}", binds.len()));
+        }
+        if let Some(ref ids) = req.ids
+            && !ids.is_empty()
+        {
+            let mut placeholders = Vec::with_capacity(ids.len());
+            for &id in ids {
+                binds.push(rusqlite::types::Value::Integer(id));
+                placeholders.push(format!("?{}", binds.len()));
+            }
+            conds.push(format!("id IN ({})", placeholders.join(",")));
+        }
+        if let Some(ref pkg) = req.package {
+            binds.push(rusqlite::types::Value::Text(pkg.clone()));
+            conds.push(format!("package = ?{}", binds.len()));
+        }
+        if let Some(ref ck) = req.conv_key {
+            binds.push(rusqlite::types::Value::Text(ck.clone()));
+            conds.push(format!("conv_key = ?{}", binds.len()));
+        }
+
+        match req.action {
+            ConsumeInboxAction::MarkRead => conds.push("consumed = 0".to_string()),
+            ConsumeInboxAction::Archive => {
+                conds.push("(consumed = 0 OR archived = 0)".to_string())
+            }
+            ConsumeInboxAction::Delete => {}
+        }
+
+        let select_sql = format!(
+            "SELECT id FROM mem_events WHERE {} ORDER BY id ASC",
+            conds.join(" AND ")
+        );
+        let target_ids: Vec<i64> = {
+            let mut stmt = self.mem.prepare(&select_sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |r| r.get(0))?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r?);
+            }
+            v
+        };
+
+        if target_ids.is_empty() {
+            return Ok(McpConsumeInboxResponse {
+                affected_count: 0,
+                watermark_id: req.up_to_id,
+                action: req.action,
+            });
+        }
+
+        let max_id = *target_ids.last().unwrap();
+        let mut affected = 0u64;
+
+        {
+            let dtx = self.disk.transaction()?;
+            let mtx = self.mem.transaction()?;
+            match req.action {
+                ConsumeInboxAction::MarkRead => {
+                    for &id in &target_ids {
+                        affected +=
+                            dtx.execute("UPDATE events SET consumed = 1 WHERE id = ?1", params![id])?
+                                as u64;
+                        mtx.execute("UPDATE mem_events SET consumed = 1 WHERE id = ?1", params![id])?;
+                    }
+                }
+                ConsumeInboxAction::Archive => {
+                    for &id in &target_ids {
+                        affected += dtx.execute(
+                            "UPDATE events SET consumed = 1, archived = 1 WHERE id = ?1",
+                            params![id],
+                        )? as u64;
+                        mtx.execute(
+                            "UPDATE mem_events SET consumed = 1, archived = 1 WHERE id = ?1",
+                            params![id],
+                        )?;
+                    }
+                }
+                ConsumeInboxAction::Delete => {
+                    for &id in &target_ids {
+                        affected +=
+                            dtx.execute("DELETE FROM events WHERE id = ?1", params![id])? as u64;
+                        mtx.execute("DELETE FROM fts_events WHERE event_id = ?1", params![id])?;
+                        mtx.execute("DELETE FROM mem_events WHERE id = ?1", params![id])?;
+                    }
+                }
+            }
+            dtx.commit()?;
+            mtx.commit()?;
+        }
+
+        if req.action == ConsumeInboxAction::Delete && affected > 0 {
+            let _ = self.disk.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+
+        Ok(McpConsumeInboxResponse {
+            affected_count: affected,
+            watermark_id: Some(req.up_to_id.map_or(max_id, |u| u.max(max_id))),
+            action: req.action,
+        })
+    }
+
+    fn handle_purge(&mut self, cutoff_ms: i64, max_events: u64) -> Result<u64> {
+        let mut deleted = self.disk.execute(
+            "DELETE FROM events WHERE captured_at_ms < ?1",
+            params![cutoff_ms],
+        )? as u64;
+
+        // Also enforce max_events cap if configured
+        if max_events > 0 {
+            let count: i64 = self
+                .disk
+                .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
+            if count > max_events as i64 {
+                let excess = count - max_events as i64;
+                let extra = self.disk.execute(
+                    "DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY id ASC LIMIT ?1)",
+                    params![excess],
+                )? as u64;
+                deleted += extra;
+            }
+        }
+
+        if deleted > 0 {
+            let _ = self.disk.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            let tx = self.mem.transaction()?;
+            tx.execute("DELETE FROM fts_events", [])?;
+            tx.execute("DELETE FROM mem_events", [])?;
+            tx.commit()?;
+            self.hydrate_memory()?;
+        }
+        Ok(deleted)
+    }
+
+    fn handle_stats(&self) -> Result<StorageStats> {
+        let (total, unread, latest): (i64, i64, i64) = self.mem.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN consumed = 0 AND archived = 0 THEN 1 ELSE 0 END), 0), COALESCE(MAX(id), 0) FROM mem_events",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        Ok(StorageStats {
+            total_events: total.max(0) as u64,
+            unread_events: unread.max(0) as u64,
+            latest_id: latest,
+        })
+    }
+}
+
+fn decrypt_payload_with_key(
+    master_key: &[u8; 32],
+    row_id: i64,
+    salt: &[u8],
+    nonce: &[u8],
+    ciphertext: &[u8],
+) -> Result<EncryptedEventPayload> {
+    let nonce_arr: [u8; 12] = nonce
+        .try_into()
+        .map_err(|_| anyhow!("invalid nonce length"))?;
+    let row_key = hkdf_sha384_aes256_key(master_key, salt, EVENT_HKDF_INFO)?;
+    let aad = format!("events:{row_id}:v{SCHEMA_VER}");
+    let plain = aes256_gcm_open(&row_key, &nonce_arr, aad.as_bytes(), ciphertext)?;
+    let payload: EncryptedEventPayload = serde_json::from_slice(&plain)?;
+    Ok(payload)
+}
+
+fn parse_event_source(s: &str) -> EventSource {
+    match s {
+        "share_intent" => EventSource::ShareIntent,
+        "manual_note" => EventSource::ManualNote,
+        _ => EventSource::Notification,
+    }
+}
+
+fn insert_mem_row(conn: &Connection, e: &StoredEvent, archived: bool) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO mem_events (id, source, package, app_label, conv_key, title, sender, text, category, is_group, posted_at_ms, captured_at_ms, silently_dismissed, consumed, archived)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        params![
+            e.id,
+            e.source.as_str(),
+            e.package,
+            e.app_label,
+            e.conv_key,
+            e.title,
+            e.sender,
+            e.text,
+            e.category,
+            if e.is_group { 1i64 } else { 0i64 },
+            e.posted_at_ms,
+            e.captured_at_ms,
+            if e.silently_dismissed { 1i64 } else { 0i64 },
+            if e.consumed { 1i64 } else { 0i64 },
+            if archived { 1i64 } else { 0i64 },
+        ],
+    )?;
+    conn.execute(
+        "INSERT INTO fts_events (event_id, title, sender, text) VALUES (?1, ?2, ?3, ?4)",
+        params![e.id, e.title, e.sender, e.text],
+    )?;
+    Ok(())
+}
+
+fn row_to_stored_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredEvent> {
+    let source_str: String = r.get(1)?;
+    Ok(StoredEvent {
+        id: r.get(0)?,
+        source: parse_event_source(&source_str),
+        package: r.get(2)?,
+        app_label: r.get(3)?,
+        conv_key: r.get(4)?,
+        title: r.get(5)?,
+        sender: r.get(6)?,
+        text: r.get(7)?,
+        category: r.get(8)?,
+        is_group: r.get::<_, i64>(9)? != 0,
+        posted_at_ms: r.get(10)?,
+        captured_at_ms: r.get(11)?,
+        silently_dismissed: r.get::<_, i64>(12)? != 0,
+        consumed: r.get::<_, i64>(13)? != 0,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn encrypted_sqlite_ram_fts5_cjk_and_dedup() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("events.db");
+        let master = Zeroizing::new([0x42u8; 32]);
+
+        let store = EventStore::open(db_path.clone(), master.clone(), 0).unwrap();
+        let ev1 = NewEvent {
+            source: EventSource::Notification,
+            package: "com.tencent.mm".into(),
+            app_label: "WeChat".into(),
+            conv_key: "com.tencent.mm:tech_group".into(),
+            title: "技术交流群".into(),
+            sender: "User_a1b2c3d4".into(),
+            text: "今天群里讨论了后量子加密方案".into(),
+            category: Some("msg".into()),
+            is_group: true,
+            posted_at_ms: 1_700_000_000_000,
+            captured_at_ms: 1_700_000_000_100,
+            silently_dismissed: true,
+        };
+        assert_eq!(
+            store.insert_event(ev1.clone()).await.unwrap(),
+            InsertOutcome::Inserted(1)
+        );
+        assert_eq!(
+            store.insert_event(ev1).await.unwrap(),
+            InsertOutcome::Duplicate(1)
+        );
+
+        let ev2 = NewEvent {
+            source: EventSource::ShareIntent,
+            package: "com.weread.app".into(),
+            app_label: "WeRead".into(),
+            conv_key: "share:weread".into(),
+            title: "读书笔记".into(),
+            sender: "self".into(),
+            text: "Rust 异步运行时设计要点".into(),
+            category: Some("share".into()),
+            is_group: false,
+            posted_at_ms: 1_700_000_010_000,
+            captured_at_ms: 1_700_000_010_100,
+            silently_dismissed: false,
+        };
+        assert_eq!(
+            store.insert_event(ev2).await.unwrap(),
+            InsertOutcome::Inserted(2)
+        );
+
+        store.shutdown();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let raw = std::fs::read(&db_path).unwrap();
+        assert!(!raw.windows("后量子".len()).any(|w| w == "后量子".as_bytes()));
+        assert!(!raw.windows("技术交流群".len()).any(|w| w == "技术交流群".as_bytes()));
+
+        let store2 = EventStore::open(db_path, master, 0).unwrap();
+        let q3 = store2
+            .query_notifications(EventQuery {
+                fts_query: Some("后量子".into()),
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(q3.items.len(), 1);
+        assert_eq!(q3.items[0].id, 1);
+
+        let q2 = store2
+            .query_notifications(EventQuery {
+                fts_query: Some("读书".into()),
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(q2.items.len(), 1);
+        assert_eq!(q2.items[0].id, 2);
+
+        let page = store2
+            .query_notifications(EventQuery {
+                after_id: Some(1),
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, 2);
+        assert_eq!(page.next_after_id, Some(2));
+        assert_eq!(page.latest_id, 2);
+
+        let convs = store2.list_conversations(None, true, None, 20).await.unwrap();
+        assert_eq!(convs.len(), 2);
+
+        let purged = store2.purge_older_than(1_700_000_005_000, 50_000).await.unwrap();
+        assert_eq!(purged, 1);
+        assert_eq!(store2.stats().await.unwrap().total_events, 1);
+        store2.shutdown();
+    }
+
+    #[tokio::test]
+    async fn consume_inbox_mark_read_archive_and_delete_updates_disk_and_fts() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("consume.db");
+        let master = Zeroizing::new([0x44u8; 32]);
+        let store = EventStore::open(db_path.clone(), master.clone(), 0).unwrap();
+
+        for (idx, txt) in ["消息一号后量子", "消息二号后量子", "消息三号后量子"].iter().enumerate() {
+            store
+                .insert_event(NewEvent {
+                    source: EventSource::Notification,
+                    package: "com.tencent.mm".into(),
+                    app_label: "WeChat".into(),
+                    conv_key: "chat:1".into(),
+                    title: "群".into(),
+                    sender: "User_1".into(),
+                    text: (*txt).into(),
+                    category: None,
+                    is_group: true,
+                    posted_at_ms: 1_700_000_000_000 + (idx as i64) * 10_000,
+                    captured_at_ms: 1_700_000_000_000 + (idx as i64) * 10_000,
+                    silently_dismissed: false,
+                })
+                .await
+                .unwrap();
+        }
+
+        // 1. MarkRead id 1
+        let r1 = store
+            .consume_inbox(ConsumeInboxRequest {
+                up_to_id: Some(1),
+                ids: None,
+                package: None,
+                conv_key: None,
+                action: ConsumeInboxAction::MarkRead,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r1.affected_count, 1);
+        let unread = store
+            .query_notifications(EventQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(unread.items.len(), 2);
+
+        // 2. Archive id 2
+        let r2 = store
+            .consume_inbox(ConsumeInboxRequest {
+                up_to_id: None,
+                ids: Some(vec![2]),
+                package: Some("com.tencent.mm".into()),
+                conv_key: Some("chat:1".into()),
+                action: ConsumeInboxAction::Archive,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r2.affected_count, 1);
+
+        // 3. Delete id 3 -> disappears from both disk SQLite and :memory: FTS5
+        let r3 = store
+            .consume_inbox(ConsumeInboxRequest {
+                up_to_id: None,
+                ids: Some(vec![3]),
+                package: None,
+                conv_key: None,
+                action: ConsumeInboxAction::Delete,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r3.affected_count, 1);
+        let fts_del = store
+            .query_notifications(EventQuery {
+                fts_query: Some("三号后量子".into()),
+                include_consumed: true,
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(fts_del.items.is_empty());
+
+        // Re-open from disk -> id 3 gone, id 1 & 2 persisted as consumed/archived
+        store.shutdown();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let store2 = EventStore::open(db_path, master, 0).unwrap();
+        assert_eq!(store2.stats().await.unwrap().total_events, 2);
+        assert_eq!(store2.stats().await.unwrap().unread_events, 0);
+        store2.shutdown();
+    }
+}

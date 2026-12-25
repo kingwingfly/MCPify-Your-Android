@@ -1,0 +1,19 @@
+package android.content;
+import java.util.ArrayList;
+public class Intent {
+    public static final String ACTION_SEND = "android.intent.action.SEND";
+    public static final String ACTION_SEND_MULTIPLE = "android.intent.action.SEND_MULTIPLE";
+    public static final String EXTRA_TEXT = "android.intent.extra.TEXT";
+    public static final String EXTRA_SUBJECT = "android.intent.extra.SUBJECT";
+    public static final String EXTRA_TITLE = "android.intent.extra.TITLE";
+    public static final int FLAG_ACTIVITY_NEW_TASK = 0x10000000;
+    public Intent() {}
+    public Intent(String action) {}
+    public String getAction() { return null; }
+    public String getType() { return null; }
+    public String getStringExtra(String name) { return null; }
+    public CharSequence getCharSequenceExtra(String name) { return null; }
+    public ArrayList<String> getStringArrayListExtra(String name) { return null; }
+    public ArrayList<CharSequence> getCharSequenceArrayListExtra(String name) { return null; }
+    public Intent addFlags(int flags) { return this; }
+}
