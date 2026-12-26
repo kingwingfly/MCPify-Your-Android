@@ -13,6 +13,8 @@ pub enum ElicitationDecision {
     Accept,
     Decline,
     Cancel,
+    Timeout,
+    Unavailable,
 }
 
 pub type ElicitationVerifyFn =
@@ -149,6 +151,9 @@ fn platform_authenticate(reason: &str) -> Result<()> {
         0 => Ok(()),
         1 => bail!("macOS Touch ID / LocalAuthentication denied: {err_msg}"),
         3 => bail!("macOS Touch ID / LocalAuthentication cancelled: {err_msg}"),
+        4 => bail!(
+            "BIOMETRIC_SESSION_TIMEOUT: macOS Touch ID / password session unlock timed out after 60s (user may not have noticed the Mac prompt)"
+        ),
         2 => {
             warn!(error = %err_msg, "LAContext unavailable; attempting osascript GUI confirmation fallback");
             osascript_confirm_fallback(reason, &err_msg)
@@ -158,27 +163,31 @@ fn platform_authenticate(reason: &str) -> Result<()> {
 }
 
 /// Strictly fail-closed per-elicitation macOS `LocalAuthentication` prompt (55s timeout so the
-/// signed decline reply reaches the daemon before its 60s `ELICITATION_TIMEOUT`).
+/// signed timeout error reaches the daemon before its 60s `ELICITATION_TIMEOUT`).
 /// Never uses `AppKit` and never falls back to `osascript`.
 #[cfg(target_os = "macos")]
 fn platform_authenticate_elicitation(reason: &str) -> Result<ElicitationDecision> {
     let (rc, err_msg) = invoke_macos_la(reason, 55);
     match rc {
         0 => Ok(ElicitationDecision::Accept),
-        3 => {
-            info!(detail = %err_msg, "local biometric elicitation cancelled by user");
-            Ok(ElicitationDecision::Cancel)
-        }
         1 => {
-            warn!(detail = %err_msg, "local biometric elicitation denied or timed out (failing closed)");
+            warn!(detail = %err_msg, "local biometric elicitation denied or auth failed (failing closed)");
             Ok(ElicitationDecision::Decline)
         }
         2 => {
             warn!(
                 detail = %err_msg,
-                "macOS LocalAuthentication policy unavailable for elicitation; failing closed with decline"
+                "macOS LocalAuthentication policy unavailable for elicitation (failing closed)"
             );
-            Ok(ElicitationDecision::Decline)
+            Ok(ElicitationDecision::Unavailable)
+        }
+        3 => {
+            info!(detail = %err_msg, "local biometric elicitation cancelled by user");
+            Ok(ElicitationDecision::Cancel)
+        }
+        4 => {
+            warn!(detail = %err_msg, "local biometric elicitation timed out after 55s (failing closed)");
+            Ok(ElicitationDecision::Timeout)
         }
         other => {
             warn!(status = other, detail = %err_msg, "unexpected LocalAuthentication status; failing closed");
@@ -202,8 +211,12 @@ fn osascript_confirm_fallback(reason: &str, la_err: &str) -> Result<()> {
             let stdout = String::from_utf8_lossy(&o.stdout);
             if stdout.contains("button returned:Authorize") && !stdout.contains("gave up:true") {
                 Ok(())
+            } else if stdout.contains("gave up:true") {
+                bail!(
+                    "BIOMETRIC_SESSION_TIMEOUT: macOS Touch ID / password session unlock timed out after 60s (user may not have noticed the Mac prompt)"
+                )
             } else {
-                bail!("osascript authorization declined or timed out")
+                bail!("osascript authorization declined")
             }
         }
         Ok(o) => bail!(
@@ -223,8 +236,8 @@ fn platform_authenticate(_reason: &str) -> Result<()> {
 
 #[cfg(not(target_os = "macos"))]
 fn platform_authenticate_elicitation(_reason: &str) -> Result<ElicitationDecision> {
-    warn!("local-biometric elicitation requires macOS LocalAuthentication; failing closed with decline");
-    Ok(ElicitationDecision::Decline)
+    warn!("local-biometric elicitation requires macOS LocalAuthentication; failing closed as unavailable");
+    Ok(ElicitationDecision::Unavailable)
 }
 
 #[cfg(test)]
@@ -290,6 +303,10 @@ mod tests {
                     Ok(ElicitationDecision::Cancel)
                 } else if reason.contains("decline") {
                     Ok(ElicitationDecision::Decline)
+                } else if reason.contains("timeout") {
+                    Ok(ElicitationDecision::Timeout)
+                } else if reason.contains("unavailable") {
+                    Ok(ElicitationDecision::Unavailable)
                 } else {
                     assert!(n < 10);
                     Ok(ElicitationDecision::Accept)
@@ -318,7 +335,15 @@ mod tests {
             gate.verify_elicitation("please decline").await.unwrap(),
             ElicitationDecision::Decline
         );
-        assert_eq!(elicit_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            gate.verify_elicitation("please timeout").await.unwrap(),
+            ElicitationDecision::Timeout
+        );
+        assert_eq!(
+            gate.verify_elicitation("please unavailable").await.unwrap(),
+            ElicitationDecision::Unavailable
+        );
+        assert_eq!(elicit_calls.load(Ordering::SeqCst), 6);
         assert_eq!(session_calls.load(Ordering::SeqCst), 1);
 
         // Even with --no-biometric (enabled=false), verify_elicitation MUST still run fresh!

@@ -47,7 +47,7 @@ use crate::act_auth::ActAuthGuard;
 use crate::android::AndroidBridge;
 use crate::mcp_act::ActMcpServer;
 use crate::mcp_readonly::ReadonlyMcpServer;
-use crate::state::{DaemonState, now_epoch_ms};
+use crate::state::{DaemonState, VdCloseReason, now_epoch_ms};
 
 #[derive(Debug, Parser)]
 #[command(name = "phone-mcpd", about = "Standalone PQC-secured Android Phone MCP Daemon")]
@@ -351,7 +351,10 @@ async fn handle_internal_vd_pause(
     let mut ks = state.kill_switch();
     ks.act_paused = true;
     state.set_kill_switch(ks);
-    let destroyed_count = state.destroy_all_vds(true).await.unwrap_or(0);
+    let destroyed_count = state
+        .destroy_all_vds(true, VdCloseReason::ClosedByPause)
+        .await
+        .unwrap_or(0);
     // Ensure VdStateEvent is pushed even when destroyed_count == 0
     if destroyed_count == 0 {
         let _ = state.write_health_file().await;
@@ -624,7 +627,9 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
     }
 
     cancel.cancel();
-    let _ = state.destroy_all_vds(true).await;
+    let _ = state
+        .destroy_all_vds(true, VdCloseReason::ClosedByPause)
+        .await;
     state.android.shutdown().await;
     state.store.shutdown();
     let _ = state.write_health_file().await;
@@ -927,6 +932,69 @@ mod tests {
         .unwrap();
         assert!(res_body.contains("phone://rules"));
 
+        // get_screen_tree & get_screen_image on a recently handed-off VD surface VD_HANDED_OFF_TO_USER
+        let wgen = state.android.worker_generation();
+        state
+            .insert_vd_entry(crate::state::ManagedVdEntry {
+                display_id: 7,
+                name: "bili".into(),
+                width: 1080,
+                height: 2340,
+                dpi: 440,
+                allow_lockscreen_vd: false,
+                foreground_pkg: Some("tv.danmaku.bili".into()),
+                app_label: Some("哔哩哔哩".into()),
+                icon_sha256: None,
+                icon_png_b64: None,
+                human_yield_until_ms: 0,
+                human_locked: false,
+                last_used_ms: now_epoch_ms(),
+                worker_gen: wgen,
+                created_seq: 0,
+            })
+            .unwrap();
+        let _ = state
+            .destroy_vd_by_id(Some(7), false, VdCloseReason::HandedOffToUser)
+            .await
+            .unwrap();
+        for (req_id, tool_name) in [(5, "get_screen_tree"), (6, "get_screen_image")] {
+            let vd_ro_req = Request::builder()
+                .method("POST")
+                .uri("https://cas.phone-mcp.internal/mcp/readonly")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("mcp-session-id", &sid)
+                .body(Full::new(Bytes::from(
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "tools/call",
+                        "params": {
+                            "name": tool_name,
+                            "arguments": { "display_id": 7 }
+                        }
+                    })
+                    .to_string(),
+                )))
+                .unwrap();
+            let vd_ro_resp = sender.send_request(vd_ro_req).await.unwrap();
+            let vd_ro_body = String::from_utf8(
+                vd_ro_resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(
+                vd_ro_body.contains("VD_HANDED_OFF_TO_USER")
+                    && vd_ro_body.contains("tv.danmaku.bili"),
+                "expected VD_HANDED_OFF_TO_USER for {tool_name}, got: {vd_ro_body}"
+            );
+        }
+
         drop(sender);
         driver_task.abort();
         srv_task.abort();
@@ -1061,7 +1129,7 @@ mod tests {
             ],
             &cancel,
         );
-        let act_guard = ActAuthGuard::new(600.0, 40.0);
+        let act_guard = ActAuthGuard::new(600.0, 60.0);
         let acceptor = TlsAcceptor::from(srv_cfg);
 
         // --- A. client-readonly MUST get 403 Forbidden on /mcp/act and /internal/vd/pause,
@@ -1673,6 +1741,48 @@ mod tests {
         .unwrap();
         assert!(safe_rule_txt.contains("capture_only"));
         assert_eq!(state.list_rules().len(), 1);
+        let created_rule_id = state.list_rules()[0].id.clone();
+
+        // 8c. Streamlined L2: manage_capture_rules(op=delete) is a reversible L1 rule edit (NO Elicitation required!)
+        let del_rule_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 44,
+            "method": "tools/call",
+            "params": {
+                "name": "manage_capture_rules",
+                "arguments": {
+                    "op": "delete",
+                    "rule_id": created_rule_id
+                }
+            }
+        })
+        .to_string();
+        let del_rule_resp = sender
+            .send_request(sign_http_req(
+                "POST",
+                act_uri,
+                &sid,
+                now_ts(),
+                &generate_act_nonce().unwrap(),
+                &cli_exporter,
+                del_rule_body.as_bytes(),
+                &act_key_pem,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(del_rule_resp.status(), StatusCode::OK);
+        let del_rule_txt = String::from_utf8(
+            del_rule_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(del_rule_txt.contains("\\\"changed\\\": true"), "got: {del_rule_txt}");
+        assert!(state.list_rules().is_empty());
 
         // 9. launch_app on hard-denied bank package MUST fail with BLOCKED_SENSITIVE_CONTEXT
         let bank_body = serde_json::json!({
@@ -1994,6 +2104,46 @@ mod tests {
         assert!(destroy_vd4_txt.contains("\\\"changed\\\": true"), "got: {destroy_vd4_txt}");
         assert_eq!(state.active_vd_ids(), vec![3]);
 
+        // Re-destroying already-destroyed VD 4 reports ExplicitDestroy tombstone cleanly
+        let redestroy_vd4_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 124,
+            "method": "tools/call",
+            "params": {
+                "name": "manage_virtual_display",
+                "arguments": { "op": "destroy", "display_id": 4 }
+            }
+        })
+        .to_string();
+        let redestroy_vd4_resp = sender
+            .send_request(sign_http_req(
+                "POST",
+                act_uri,
+                &sid,
+                now_ts(),
+                &generate_act_nonce().unwrap(),
+                &cli_exporter,
+                redestroy_vd4_body.as_bytes(),
+                &act_key_pem,
+            ))
+            .await
+            .unwrap();
+        let redestroy_vd4_txt = String::from_utf8(
+            redestroy_vd4_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            redestroy_vd4_txt.contains("INVALID_DISPLAY_ID")
+                && redestroy_vd4_txt.contains("was previously destroyed"),
+            "got: {redestroy_vd4_txt}"
+        );
+
         // Re-seed VD 4 so pause tears down 2 VDs even when VD 3 is human_locked!
         state
             .insert_vd_entry(crate::state::ManagedVdEntry {
@@ -2088,6 +2238,50 @@ mod tests {
         assert_eq!(resume_json["ok"], true);
         assert_eq!(resume_json["act_paused"], false);
         assert!(!state.kill_switch().act_paused);
+
+        // 12g. After emergency pause+resume, targeting VD 3 surfaces VD_CLOSED_BY_PAUSE tombstone
+        //      on BOTH actuation (tap) AND manage_virtual_display(destroy)!
+        for (req_id, tool_name, args) in [
+            (
+                130,
+                "tap",
+                serde_json::json!({ "display_id": 3, "x": 100, "y": 100 }),
+            ),
+            (
+                131,
+                "manage_virtual_display",
+                serde_json::json!({ "op": "destroy", "display_id": 3 }),
+            ),
+        ] {
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": { "name": tool_name, "arguments": args }
+            })
+            .to_string();
+            let resp = sender
+                .send_request(sign_http_req(
+                    "POST",
+                    act_uri,
+                    &sid,
+                    now_ts(),
+                    &generate_act_nonce().unwrap(),
+                    &cli_exporter,
+                    body.as_bytes(),
+                    &act_key_pem,
+                ))
+                .await
+                .unwrap();
+            let txt = String::from_utf8(
+                resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+            )
+            .unwrap();
+            assert!(
+                txt.contains("VD_CLOSED_BY_PAUSE") && txt.contains("'qq'"),
+                "expected VD_CLOSED_BY_PAUSE for {tool_name}, got: {txt}"
+            );
+        }
 
         drop(sender);
         drv_h.abort();

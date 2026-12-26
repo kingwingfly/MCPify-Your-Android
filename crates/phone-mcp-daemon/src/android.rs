@@ -459,6 +459,51 @@ pub fn parse_resolved_launcher_component(stdout: &str, expected_package: &str) -
     bail!("no launchable activity resolved for package '{expected}'");
 }
 
+/// Extract a concise command identifier from a `ShellHelper` stdin line (JSON `{"cmd":"..."}` or plain token).
+pub(crate) fn extract_worker_cmd_name(line: &str) -> String {
+    let trimmed = line.trim();
+    if trimmed.starts_with('{')
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(cmd) = val.get("cmd").and_then(|v| v.as_str()).map(str::trim)
+        && !cmd.is_empty()
+    {
+        return cmd.to_string();
+    }
+    trimmed
+        .split_whitespace()
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+/// Format structured timeout error surfaced to MCP agents when a `ShellHelper` worker command expires.
+pub(crate) fn format_shell_helper_timeout(cmd: &str, timeout: Duration) -> String {
+    format!(
+        "SHELL_HELPER_TIMEOUT: command '{cmd}' timed out after {}s",
+        timeout.as_secs()
+    )
+}
+
+async fn await_worker_reply_with_timeout(
+    cmd_name: &str,
+    timeout: Duration,
+    rx: oneshot::Receiver<Result<String>>,
+    pending_reply: &PendingReplySlot,
+) -> Result<String> {
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(reply_res)) => reply_res,
+        Ok(Err(_)) => bail!("ShellHelper reply channel dropped"),
+        Err(_) => {
+            let _ = pending_reply
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            bail!("{}", format_shell_helper_timeout(cmd_name, timeout))
+        }
+    }
+}
+
 type PendingReplySlot = Arc<StdMutex<Option<oneshot::Sender<Result<String>>>>>;
 
 struct WorkerProcess {
@@ -789,10 +834,13 @@ impl AndroidBridge {
         let mut reader = BufReader::new(stdout);
 
         let mut ready_line = String::new();
-        let n = tokio::time::timeout(WORKER_STARTUP_TIMEOUT, reader.read_line(&mut ready_line))
-            .await
-            .context("ShellHelper startup timeout")?
-            .context("read ShellHelper ready line")?;
+        let n = match tokio::time::timeout(WORKER_STARTUP_TIMEOUT, reader.read_line(&mut ready_line)).await {
+            Ok(res) => res.context("read ShellHelper ready line")?,
+            Err(_) => {
+                let _ = child.start_kill();
+                bail!("{}", format_shell_helper_timeout("startup", WORKER_STARTUP_TIMEOUT));
+            }
+        };
         if n == 0 {
             let _ = child.start_kill();
             bail!("ShellHelper exited before ready handshake");
@@ -832,6 +880,7 @@ impl AndroidBridge {
     }
 
     async fn send_worker_line(&self, line: &str) -> Result<String> {
+        let cmd_name = extract_worker_cmd_name(line);
         let mut guard = self.worker.lock().await;
         for attempt in 0..2 {
             if guard
@@ -869,18 +918,13 @@ impl AndroidBridge {
                         .take();
                     return Err(e.into());
                 }
-                match tokio::time::timeout(WORKER_CMD_TIMEOUT, rx).await {
-                    Ok(Ok(reply_res)) => reply_res,
-                    Ok(Err(_)) => bail!("ShellHelper reply channel dropped"),
-                    Err(_) => {
-                        let _ = proc
-                            .pending_reply
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .take();
-                        bail!("ShellHelper command timeout")
-                    }
-                }
+                await_worker_reply_with_timeout(
+                    &cmd_name,
+                    WORKER_CMD_TIMEOUT,
+                    rx,
+                    &proc.pending_reply,
+                )
+                .await
             }
             .await;
 
@@ -1184,6 +1228,10 @@ impl AndroidBridge {
             }
             Err(e) => {
                 if display_id > 0 {
+                    let msg = e.to_string();
+                    if msg.starts_with("SHELL_HELPER_TIMEOUT:") {
+                        bail!("{msg} (display_id={display_id})");
+                    }
                     return Err(e.context(format!(
                         "ShellHelper dump on virtual display {display_id} failed"
                     )));
@@ -1947,5 +1995,46 @@ mod tests {
                 .unwrap_err()
                 .to_string();
         assert!(generic_err.contains("no_focused_editable"), "got: {generic_err}");
+    }
+
+    #[tokio::test]
+    async fn extracts_worker_cmd_name_and_emits_structured_shell_helper_timeout() {
+        assert_eq!(
+            extract_worker_cmd_name(r#"{"cmd":"vd-grab","display_id":3,"format":"png"}"#),
+            "vd-grab"
+        );
+        assert_eq!(
+            extract_worker_cmd_name(r#"{"cmd":"input-text","text":"你好"}"#),
+            "input-text"
+        );
+        assert_eq!(extract_worker_cmd_name("clip-get"), "clip-get");
+        assert_eq!(extract_worker_cmd_name("   "), "unknown");
+        assert_eq!(
+            format_shell_helper_timeout("dump", WORKER_CMD_TIMEOUT),
+            "SHELL_HELPER_TIMEOUT: command 'dump' timed out after 8s"
+        );
+        assert_eq!(
+            format_shell_helper_timeout("startup", WORKER_STARTUP_TIMEOUT),
+            "SHELL_HELPER_TIMEOUT: command 'startup' timed out after 6s"
+        );
+
+        // Live async timeout clears pending_reply slot and returns exact SHELL_HELPER_TIMEOUT prefix
+        let pending_reply: PendingReplySlot = Arc::new(StdMutex::new(None));
+        let (tx, rx) = oneshot::channel();
+        *pending_reply.lock().unwrap() = Some(tx);
+        let err = await_worker_reply_with_timeout(
+            "dump",
+            Duration::from_millis(20),
+            rx,
+            &pending_reply,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            "SHELL_HELPER_TIMEOUT: command 'dump' timed out after 0s"
+        );
+        assert!(pending_reply.lock().unwrap().is_none());
     }
 }

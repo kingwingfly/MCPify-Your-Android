@@ -160,11 +160,8 @@ impl ReadonlyMcpServer {
         let allow_lockscreen_vd = self.state.effective_vd_allow_lockscreen(display_id);
         if display_id > 0 {
             if active_vd.is_none() {
-                let active_ids = self.state.active_vd_ids();
                 return Err(McpError::invalid_request(
-                    format!(
-                        "INVALID_DISPLAY_ID: display_id {display_id} is not an active managed VirtualDisplay (active={active_ids:?})"
-                    ),
+                    self.state.format_inactive_vd_error(display_id),
                     None,
                 ));
             }
@@ -451,7 +448,14 @@ impl ReadonlyMcpServer {
             .android
             .dump_screen_tree(display_id, opts)
             .await
-            .map_err(|e| McpError::internal_error(format!("screen tree dump failed: {e}"), None))?;
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.starts_with("SHELL_HELPER_TIMEOUT:") {
+                    McpError::internal_error(msg, None)
+                } else {
+                    McpError::internal_error(format!("screen tree dump failed: {msg}"), None)
+                }
+            })?;
 
         let fg_pkg = if !dump.package.is_empty() {
             dump.package
@@ -558,7 +562,14 @@ impl ReadonlyMcpServer {
                     .android
                     .dump_screen_tree(display_id, PruneOptions::default())
                     .await
-                    .map_err(|e| McpError::internal_error(format!("SoM tree dump failed: {e}"), None))?;
+                    .map_err(|e| {
+                        let msg = e.to_string();
+                        if msg.starts_with("SHELL_HELPER_TIMEOUT:") {
+                            McpError::internal_error(msg, None)
+                        } else {
+                            McpError::internal_error(format!("SoM tree dump failed: {msg}"), None)
+                        }
+                    })?;
                 let fg_pkg = if !dump.package.is_empty() {
                     dump.package
                 } else {
@@ -600,6 +611,8 @@ impl ReadonlyMcpServer {
                 let msg = e.to_string();
                 if msg.contains("BLOCKED_SENSITIVE_CONTEXT") || msg.contains("FLAG_SECURE") {
                     McpError::invalid_request(msg, None)
+                } else if msg.starts_with("SHELL_HELPER_TIMEOUT:") {
+                    McpError::internal_error(msg, None)
                 } else {
                     McpError::internal_error(format!("screencap failed: {msg}"), None)
                 }

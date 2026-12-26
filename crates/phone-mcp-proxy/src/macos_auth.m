@@ -17,9 +17,10 @@ static void copy_err_msg(char *err_buf, size_t err_buf_len, const char *msg) {
 
 // Returns:
 //   0 = authenticated (Touch ID / Apple Watch / macOS login password)
-//   1 = authentication denied / failed / timed out
+//   1 = authentication denied / failed
 //   2 = LocalAuthentication policy unavailable (e.g., headless session without Aqua XPC)
 //   3 = authentication cancelled by user / system / app (LAErrorUserCancel/SystemCancel/AppCancel)
+//   4 = authentication timed out waiting for user (dispatch_semaphore_wait expired)
 int phone_mcp_macos_authenticate_with_timeout(
     const char *reason,
     int timeout_secs,
@@ -84,7 +85,7 @@ int phone_mcp_macos_authenticate_with_timeout(
         if (dispatch_semaphore_wait(sem, timeout) != 0) {
             [ctx invalidate];
             copy_err_msg(err_buf, err_buf_len, "LocalAuthentication prompt timed out");
-            return 1;
+            return 4;
         }
 
         if (result != 0 && errMsg) {

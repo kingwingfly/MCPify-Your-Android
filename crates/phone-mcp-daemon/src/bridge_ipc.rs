@@ -19,7 +19,8 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::state::{
-    BridgeConnInfo, DAEMON_VERSION, DaemonState, HUMAN_YIELD_DURATION_MS, now_epoch_ms,
+    BridgeConnInfo, DAEMON_VERSION, DaemonState, HUMAN_YIELD_DURATION_MS, VdCloseReason,
+    now_epoch_ms,
 };
 use crate::storage::{InsertOutcome, NewEvent};
 use crate::sys_unix;
@@ -512,7 +513,7 @@ pub async fn handle_peer_message(
                     )),
                 });
             }
-            Some(handle_ui_rpc(state, req_id, cmd, payload).await)
+            Some(handle_ui_rpc(state, role, req_id, cmd, payload).await)
         }
 
         other => {
@@ -570,6 +571,7 @@ struct SetKillSwitchPayload {
 /// Strictly restricted WebView & Bubble/PiP UI RPC surface: NEVER returns historical DB rows.
 async fn handle_ui_rpc(
     state: &DaemonState,
+    role: PeerRole,
     req_id: String,
     cmd: UiRpcCmd,
     payload: serde_json::Value,
@@ -596,7 +598,10 @@ async fn handle_ui_rpc(
                 let lockscreen_changed = prev.allow_lockscreen_vd != ks.allow_lockscreen_vd;
                 let mut destroyed = 0usize;
                 if ks.act_paused || lockscreen_changed {
-                    match state.destroy_all_vds(true).await {
+                    match state
+                        .destroy_all_vds(true, VdCloseReason::ClosedByPause)
+                        .await
+                    {
                         Ok(n) => destroyed = n,
                         Err(e) => tracing::warn!(
                             error = %e,
@@ -733,8 +738,12 @@ async fn handle_ui_rpc(
                 } else {
                     serde_json::from_value(payload).context("invalid destroy_vd payload")?
                 };
+                let close_reason = match role {
+                    PeerRole::VdHost => VdCloseReason::DismissedByUser,
+                    PeerRole::Bridge => VdCloseReason::ExplicitDestroy,
+                };
                 if p.all {
-                    let count = state.destroy_all_vds(p.remove_task).await?;
+                    let count = state.destroy_all_vds(p.remove_task, close_reason).await?;
                     Ok(serde_json::json!({
                         "destroyed": count > 0,
                         "destroyed_count": count,
@@ -742,8 +751,9 @@ async fn handle_ui_rpc(
                         "displays": [],
                     }))
                 } else {
-                    let (destroyed, displays) =
-                        state.destroy_vd_by_id(p.display_id, p.remove_task).await?;
+                    let (destroyed, displays) = state
+                        .destroy_vd_by_id(p.display_id, p.remove_task, close_reason)
+                        .await?;
                     Ok(serde_json::json!({
                         "destroyed": destroyed,
                         "remove_task": p.remove_task,
@@ -1097,6 +1107,10 @@ mod tests {
         let (rd1, evs_d1) = read_rpc_resp(&mut bridge, &mut bridge_io).await;
         assert!(matches!(rd1, IpcMessage::UiRpcResp { ok: true, .. }));
         assert!(state.active_vd_ids().is_empty());
+        assert_eq!(
+            state.recent_vd_tombstone(3).unwrap().reason,
+            VdCloseReason::ExplicitDestroy
+        );
         let mut saw_vd_ev = !evs_d1.is_empty();
         if !saw_vd_ev {
             let ev = bridge.read_message(&mut bridge_io).await.unwrap();
@@ -1124,6 +1138,10 @@ mod tests {
         let (r3, _) = read_rpc_resp(&mut bridge, &mut bridge_io).await;
         assert!(matches!(r3, IpcMessage::UiRpcResp { ok: true, .. }));
         assert!(state.active_vd_ids().is_empty());
+        assert_eq!(
+            state.recent_vd_tombstone(3).unwrap().reason,
+            VdCloseReason::ClosedByPause
+        );
 
         // 5. Transitioning allow_lockscreen_vd false -> true AND true -> false both tear down VDs
         state.set_kill_switch(KillSwitch {
@@ -1399,6 +1417,16 @@ mod tests {
         assert_eq!(
             *state.test_destroy_log.lock().unwrap(),
             Some(vec![(Some(4), true)])
+        );
+        // VdHost DestroyVd (Bubble dismiss / Disable_Bubble) records DismissedByUser tombstone!
+        assert_eq!(
+            state.recent_vd_tombstone(4).unwrap().reason,
+            VdCloseReason::DismissedByUser
+        );
+        assert!(
+            state
+                .format_inactive_vd_error(4)
+                .starts_with("VD_DISMISSED_BY_USER:")
         );
         // Re-insert VD 4 for remaining sibling isolation checks
         state.insert_vd_entry(sample_vd(4, "settings", wgen, false)).unwrap();

@@ -9,25 +9,27 @@ use rmcp::{
     ErrorData as McpError, ServerHandler, elicit_safe,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
-        CallToolResult, ContentBlock, ProgressNotificationParam, ServerCapabilities,
+        CallToolResult, ContentBlock, ErrorCode, ProgressNotificationParam, ServerCapabilities,
         ServerConfig as McpServerConfig,
     },
-    service::{ElicitationError, RequestContext, RoleServer},
+    service::{ElicitationError, RequestContext, RoleServer, ServiceError},
     tool, tool_handler, tool_router,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::actuation::{
-    self, ScrollFeedParamsInternal, preflight_act_on_display, resolve_display_dimensions,
-    resolve_eid_from_snapshot, resolve_snapshot_for_action, run_read_scroll_feed,
-    tap_requires_elicitation, validate_launch_target,
+    self, ScrollFeedParamsInternal, input_text_requires_elicitation, preflight_act_on_display,
+    resolve_display_dimensions, resolve_eid_from_snapshot, resolve_snapshot_for_action,
+    run_read_scroll_feed, tap_requires_elicitation, validate_launch_target,
 };
 use crate::gate;
-use crate::state::DaemonState;
+use crate::state::{DaemonState, VdCloseReason};
 use crate::storage::ConsumeInboxRequest;
 
 const ELICITATION_TIMEOUT: Duration = Duration::from_secs(60);
+const RPC_ERR_ELICITATION_TIMED_OUT: i32 = -32001;
+const RPC_ERR_ELICITATION_UNAVAILABLE: i32 = -32002;
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct ActConfirmForm {
@@ -270,23 +272,59 @@ impl ActMcpServer {
                 "ELICITATION_DECLINED: empty confirmation payload",
                 None,
             )),
-            Err(ElicitationError::UserDeclined) => Err(McpError::invalid_request(
-                "ELICITATION_DECLINED: user declined high-risk action",
-                None,
-            )),
-            Err(ElicitationError::UserCancelled) => Err(McpError::invalid_request(
-                "ELICITATION_CANCELLED: user cancelled high-risk action",
-                None,
-            )),
-            Err(ElicitationError::CapabilityNotSupported) => Err(McpError::invalid_request(
-                "ELICITATION_UNSUPPORTED: client does not support MCP Elicitation (fail-closed)",
-                None,
-            )),
-            Err(e) => Err(McpError::invalid_request(
-                format!("ELICITATION_FAILED (fail-closed): {e}"),
-                None,
-            )),
+            Err(e) => Err(map_elicitation_error(e)),
         }
+    }
+}
+
+fn map_elicitation_error(err: ElicitationError) -> McpError {
+    match err {
+        ElicitationError::Service(ServiceError::Timeout { .. }) => McpError::invalid_request(
+            "ELICITATION_TIMED_OUT: Touch ID confirmation timed out (user may not have noticed the Mac prompt — notify the user before retrying)",
+            None,
+        ),
+        ElicitationError::Service(ServiceError::McpError(mcp_err)) => {
+            if mcp_err.code == ErrorCode(RPC_ERR_ELICITATION_TIMED_OUT)
+                || mcp_err.message.contains("ELICITATION_TIMED_OUT")
+            {
+                McpError::invalid_request(
+                    "ELICITATION_TIMED_OUT: Touch ID confirmation timed out (user may not have noticed the Mac prompt — notify the user before retrying)",
+                    None,
+                )
+            } else if mcp_err.code == ErrorCode(RPC_ERR_ELICITATION_UNAVAILABLE)
+                || mcp_err.message.contains("ELICITATION_UNAVAILABLE")
+            {
+                McpError::invalid_request(
+                    "ELICITATION_UNAVAILABLE: local biometric confirmation unavailable in current session (fail-closed)",
+                    None,
+                )
+            } else {
+                McpError::invalid_request(
+                    format!("ELICITATION_FAILED (fail-closed): {mcp_err}"),
+                    None,
+                )
+            }
+        }
+        ElicitationError::UserCancelled => McpError::invalid_request(
+            "ELICITATION_CANCELLED: user explicitly cancelled high-risk action — do NOT retry without explicit user instruction",
+            None,
+        ),
+        ElicitationError::UserDeclined => McpError::invalid_request(
+            "ELICITATION_DECLINED: user declined or biometric verification failed",
+            None,
+        ),
+        ElicitationError::NoContent => McpError::invalid_request(
+            "ELICITATION_DECLINED: empty confirmation payload",
+            None,
+        ),
+        ElicitationError::CapabilityNotSupported => McpError::invalid_request(
+            "ELICITATION_UNSUPPORTED: client does not support MCP Elicitation (fail-closed)",
+            None,
+        ),
+        other => McpError::invalid_request(
+            format!("ELICITATION_FAILED (fail-closed): {other}"),
+            None,
+        ),
     }
 }
 
@@ -337,7 +375,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "manage_capture_rules",
-        description = "List, upsert, or delete Silent Capture notification whitelist rules. Hard-blocks Layer 1 sensitive packages; Delete and capture_and_dismiss require mandatory MCP Elicitation.",
+        description = "List, upsert, or delete Silent Capture notification whitelist rules. Hard-blocks Layer 1 sensitive packages; capture_and_dismiss requires mandatory MCP Elicitation (delete is a reversible L1 rule edit).",
         annotations(
             title = "Manage Silent Capture Rules",
             read_only_hint = false,
@@ -397,8 +435,6 @@ impl ActMcpServer {
                     .ok_or_else(|| {
                         McpError::invalid_params("missing 'rule_id' for op=delete", None)
                     })?;
-                let prompt = format!("Confirm DELETING capture rule '{id}'?");
-                Self::require_elicitation(&ctx, prompt).await?;
                 let deleted = self
                     .state
                     .delete_rule(id)
@@ -478,6 +514,20 @@ impl ActMcpServer {
                 (first, list, false)
             }
             VirtualDisplayOp::Destroy => {
+                if p.display_id == Some(0) {
+                    return Err(McpError::invalid_params(
+                        "INVALID_DISPLAY_ID: cannot destroy primary physical display 0",
+                        None,
+                    ));
+                }
+                if let Some(did) = p.display_id
+                    && !self.state.is_active_vd(did)
+                {
+                    return Err(McpError::invalid_request(
+                        self.state.format_inactive_vd_error(did),
+                        None,
+                    ));
+                }
                 let check_id = match p.display_id {
                     Some(id) if id > 0 => Some(id),
                     None => {
@@ -497,7 +547,7 @@ impl ActMcpServer {
                 }
                 let (destroyed, remaining) = self
                     .state
-                    .destroy_vd_by_id(p.display_id, true)
+                    .destroy_vd_by_id(p.display_id, true, VdCloseReason::ExplicitDestroy)
                     .await
                     .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
                 let first = remaining
@@ -514,7 +564,7 @@ impl ActMcpServer {
                 }
                 let count = self
                     .state
-                    .destroy_all_vds(true)
+                    .destroy_all_vds(true, VdCloseReason::ExplicitDestroy)
                     .await
                     .map_err(|e| McpError::internal_error(e.to_string(), None))?;
                 (self.state.inactive_vd_info(), Vec::new(), count > 0)
@@ -585,7 +635,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "tap",
-        description = "Tap an element by (eid, snapshot_id) or raw (x, y) coordinates on primary display 0 or the active managed VirtualDisplay. Protected by kill-switch, per-display Layer 2 gate, TOCTOU foreground check, and mandatory MCP Elicitation on high-risk actions.",
+        description = "Tap an element by (eid, snapshot_id) or raw (x, y) coordinates on primary display 0 or the active managed VirtualDisplay. Protected by kill-switch, per-display Layer 2 gate, TOCTOU foreground check, and mandatory MCP Elicitation on money/destructive/privilege keywords (any app), outbound send/post/comment buttons (messaging/social/commerce apps), or blind raw (x, y) taps without eid in sensitive messaging/commerce apps.",
         annotations(
             title = "Tap Screen Element",
             read_only_hint = false,
@@ -600,6 +650,15 @@ impl ActMcpServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         validate_long_press_ms(p.long_press_ms)?;
+        if let Some(did) = p.display_id
+            && did > 0
+            && !self.state.is_active_vd(did)
+        {
+            return Err(McpError::invalid_request(
+                self.state.format_inactive_vd_error(did),
+                None,
+            ));
+        }
 
         let (resolved_snap, display_id) = if p.eid.is_some() {
             let (snap, did) =
@@ -718,9 +777,9 @@ impl ActMcpServer {
 
     #[tool(
         name = "input_text",
-        description = "Input UTF-8/CJK/Emoji text via unified 3-tier zero-clipboard ShellHelper engine (ASCII key_events -> zero-clipboard ACTION_SET_TEXT -> sensitive-flagged clip_paste_fallback; optional eid tap-to-focus, clear_first, and submit) on primary display 0 or the active managed VirtualDisplay. ALWAYS requires mandatory MCP Elicitation confirmation.",
+        description = "Input UTF-8/CJK/Emoji text via unified 3-tier zero-clipboard ShellHelper engine (ASCII key_events -> zero-clipboard ACTION_SET_TEXT -> sensitive-flagged clip_paste_fallback; optional eid tap-to-focus, clear_first, and submit) on primary display 0 or the active managed VirtualDisplay. Requires mandatory MCP Elicitation ONLY when submit=true inside outbound messaging/commerce apps (typing/searching with submit=false or in non-outbound apps is L1).",
         annotations(
-            title = "Input Text (Elicitation Required)",
+            title = "Input Text",
             read_only_hint = false,
             destructive_hint = true,
             idempotent_hint = false,
@@ -733,6 +792,15 @@ impl ActMcpServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         validate_input_text_args(&p.text, p.clear_first)?;
+        if let Some(did) = p.display_id
+            && did > 0
+            && !self.state.is_active_vd(did)
+        {
+            return Err(McpError::invalid_request(
+                self.state.format_inactive_vd_error(did),
+                None,
+            ));
+        }
         let (resolved_snap, display_id) = if p.eid.is_some() {
             let (snap, did) =
                 resolve_snapshot_for_action(&self.state, p.snapshot_id.as_deref(), p.display_id)
@@ -757,24 +825,26 @@ impl ActMcpServer {
             None
         };
 
-        let preview: String = p.text.chars().take(80).collect();
-        let prompt = format!(
-            "Confirm INPUT_TEXT on display {display_id} into '{}' (clear_first={}, submit={}): \"{}\"",
-            win_state.foreground_pkg, p.clear_first, p.submit, preview
-        );
-        Self::require_elicitation(&ctx, prompt).await?;
+        if let Some(reason) = input_text_requires_elicitation(p.submit, &win_state.foreground_pkg) {
+            let preview: String = p.text.chars().take(80).collect();
+            let prompt = format!(
+                "Confirm high-risk INPUT_TEXT on display {display_id} into '{}' (clear_first={}, submit={}): \"{}\" ({reason})",
+                win_state.foreground_pkg, p.clear_first, p.submit, preview
+            );
+            Self::require_elicitation(&ctx, prompt).await?;
 
-        // Re-check per-display Layer 2 gate & foreground package after user confirmation
-        // (allows locked VD when allow_lockscreen_vd=true so Tier 1/2 zero-clipboard input works;
-        // Tier 3 clip_paste_fallback still fails closed inside ShellHelper with DEVICE_LOCKED_CLIPBOARD_PROTECTED)
-        preflight_act_on_display(
-            &self.state,
-            display_id,
-            false,
-            Some(&win_state.foreground_pkg),
-        )
-        .await
-        .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+            // Re-check per-display Layer 2 gate & foreground package after user confirmation
+            // (allows locked VD when allow_lockscreen_vd=true so Tier 1/2 zero-clipboard input works;
+            // Tier 3 clip_paste_fallback still fails closed inside ShellHelper with DEVICE_LOCKED_CLIPBOARD_PROTECTED)
+            preflight_act_on_display(
+                &self.state,
+                display_id,
+                false,
+                Some(&win_state.foreground_pkg),
+            )
+            .await
+            .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        }
 
         let mut resolved_xy = None;
         if let Some(el) = focus_el {
@@ -1053,5 +1123,86 @@ mod tests {
             assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
             assert!(err.message.contains("out of bounds"), "got: {}", err.message);
         }
+    }
+
+    #[test]
+    fn maps_elicitation_timeout_unavailable_cancel_and_decline_causes() {
+        // Wire -32001 from proxy -> ELICITATION_TIMED_OUT
+        let wire_timeout = map_elicitation_error(ElicitationError::Service(
+            ServiceError::McpError(McpError::new(
+                ErrorCode(RPC_ERR_ELICITATION_TIMED_OUT),
+                "ELICITATION_TIMED_OUT: Touch ID confirmation prompt timed out after 55s",
+                None,
+            )),
+        ));
+        assert_eq!(wire_timeout.code, ErrorCode::INVALID_REQUEST);
+        assert!(
+            wire_timeout.message.starts_with("ELICITATION_TIMED_OUT:")
+                && wire_timeout.message.contains("notify the user before retrying"),
+            "got: {}",
+            wire_timeout.message
+        );
+
+        // rmcp's own 60s server timeout -> ELICITATION_TIMED_OUT
+        let server_timeout = map_elicitation_error(ElicitationError::Service(
+            ServiceError::Timeout {
+                timeout: ELICITATION_TIMEOUT,
+            },
+        ));
+        assert!(
+            server_timeout.message.starts_with("ELICITATION_TIMED_OUT:")
+                && server_timeout.message.contains("notify the user before retrying"),
+            "got: {}",
+            server_timeout.message
+        );
+
+        // Wire -32002 from proxy -> ELICITATION_UNAVAILABLE
+        let wire_unavail = map_elicitation_error(ElicitationError::Service(
+            ServiceError::McpError(McpError::new(
+                ErrorCode(RPC_ERR_ELICITATION_UNAVAILABLE),
+                "ELICITATION_UNAVAILABLE: macOS LocalAuthentication unavailable",
+                None,
+            )),
+        ));
+        assert!(
+            wire_unavail.message.starts_with("ELICITATION_UNAVAILABLE:")
+                && wire_unavail.message.contains("fail-closed"),
+            "got: {}",
+            wire_unavail.message
+        );
+
+        // UserCancelled -> ELICITATION_CANCELLED with do-not-retry guidance
+        let cancelled = map_elicitation_error(ElicitationError::UserCancelled);
+        assert!(
+            cancelled.message.starts_with("ELICITATION_CANCELLED:")
+                && cancelled.message.contains("do NOT retry"),
+            "got: {}",
+            cancelled.message
+        );
+
+        // UserDeclined -> ELICITATION_DECLINED
+        let declined = map_elicitation_error(ElicitationError::UserDeclined);
+        assert!(
+            declined.message.starts_with("ELICITATION_DECLINED:")
+                && declined.message.contains("biometric verification failed"),
+            "got: {}",
+            declined.message
+        );
+
+        // CapabilityNotSupported -> ELICITATION_UNSUPPORTED
+        let unsup = map_elicitation_error(ElicitationError::CapabilityNotSupported);
+        assert!(
+            unsup.message.starts_with("ELICITATION_UNSUPPORTED:"),
+            "got: {}",
+            unsup.message
+        );
+
+        // Unknown service error -> ELICITATION_FAILED (fail-closed)
+        let other = map_elicitation_error(ElicitationError::Service(ServiceError::TransportClosed));
+        assert!(
+            other.message.starts_with("ELICITATION_FAILED (fail-closed):"),
+            "got: {}",
+            other.message
+        );
     }
 }

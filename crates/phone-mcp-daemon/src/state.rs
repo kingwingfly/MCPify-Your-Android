@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -26,12 +26,34 @@ use crate::storage::EventStore;
 
 pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MAX_VIRTUAL_DISPLAYS: usize = 3;
+pub const MAX_VD_TOMBSTONES: usize = 10;
 pub const VD_IDLE_TIMEOUT_SECS: u64 = 600;
 pub const HUMAN_YIELD_DURATION_MS: i64 = 5_000;
 pub const DEFAULT_VD_NAME: &str = "default";
 pub const DEFAULT_VD_WIDTH: u32 = 1080;
 pub const DEFAULT_VD_HEIGHT: u32 = 2340;
 pub const DEFAULT_VD_DPI: u32 = 440;
+
+/// Exact teardown cause recorded in the bounded recent-VD tombstone ring buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VdCloseReason {
+    IdleExpired,
+    HandedOffToUser,
+    DismissedByUser,
+    ClosedByPause,
+    ExplicitDestroy,
+}
+
+/// Tombstone describing why a recently destroyed managed VirtualDisplay is no longer active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VdTombstone {
+    pub display_id: u32,
+    pub name: String,
+    pub foreground_pkg: Option<String>,
+    pub reason: VdCloseReason,
+    #[allow(dead_code)]
+    pub closed_at_ms: i64,
+}
 
 /// Resolve target `(width, height, dpi)` for `create_or_get_vd`:
 /// - For a brand-new VD (`existing == None`), falls back omitted dimensions to `1080x2340@440`.
@@ -109,6 +131,7 @@ pub struct DaemonState {
     pub bridge: Arc<RwLock<BridgeConnInfo>>,
     pub vdhost: Arc<RwLock<BridgeConnInfo>>,
     pub vds: Arc<RwLock<HashMap<u32, ManagedVdEntry>>>,
+    vd_tombstones: Arc<RwLock<VecDeque<VdTombstone>>>,
     icon_cache: Arc<RwLock<HashMap<String, CachedAppIcon>>>,
     vd_seq: Arc<AtomicU64>,
     surface_host_registered_gen: Arc<AtomicU64>,
@@ -187,6 +210,7 @@ impl DaemonState {
             bridge: Arc::new(RwLock::new(BridgeConnInfo::default())),
             vdhost: Arc::new(RwLock::new(BridgeConnInfo::default())),
             vds: Arc::new(RwLock::new(HashMap::new())),
+            vd_tombstones: Arc::new(RwLock::new(VecDeque::with_capacity(MAX_VD_TOMBSTONES))),
             icon_cache: Arc::new(RwLock::new(HashMap::new())),
             vd_seq: Arc::new(AtomicU64::new(1)),
             surface_host_registered_gen: Arc::new(AtomicU64::new(0)),
@@ -325,8 +349,78 @@ impl DaemonState {
             guard.remove(&old_id);
             self.snapshots.clear_display(old_id);
         }
-        guard.insert(entry.display_id, entry);
+        let new_id = entry.display_id;
+        guard.insert(new_id, entry);
+        drop(guard);
+        // Clear any stale tombstone if Android reuses this display_id for a newly created VD.
+        let mut tombs = self
+            .vd_tombstones
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        tombs.retain(|t| t.display_id != new_id);
         Ok(())
+    }
+
+    fn record_vd_tombstone(&self, entry: &ManagedVdEntry, reason: VdCloseReason) {
+        let mut tombs = self
+            .vd_tombstones
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        tombs.retain(|t| t.display_id != entry.display_id);
+        while tombs.len() >= MAX_VD_TOMBSTONES {
+            tombs.pop_front();
+        }
+        tombs.push_back(VdTombstone {
+            display_id: entry.display_id,
+            name: entry.name.clone(),
+            foreground_pkg: entry.foreground_pkg.clone(),
+            reason,
+            closed_at_ms: now_epoch_ms(),
+        });
+    }
+
+    /// Look up the most recent tombstone recorded for `display_id` (bounded to last 10 destroyed VDs).
+    pub fn recent_vd_tombstone(&self, display_id: u32) -> Option<VdTombstone> {
+        let tombs = self
+            .vd_tombstones
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        tombs.iter().rev().find(|t| t.display_id == display_id).cloned()
+    }
+
+    /// Format an actionable error message when a caller references a non-active `display_id > 0`,
+    /// surfacing exact teardown causality from the recent-VD tombstone ring buffer when available.
+    pub fn format_inactive_vd_error(&self, display_id: u32) -> String {
+        let active_ids = self.active_vd_ids();
+        if let Some(t) = self.recent_vd_tombstone(display_id) {
+            match t.reason {
+                VdCloseReason::IdleExpired => format!(
+                    "VD_IDLE_EXPIRED: display_id {display_id} ('{}') expired after {}s inactivity (create a new VD if still needed)",
+                    t.name, VD_IDLE_TIMEOUT_SECS
+                ),
+                VdCloseReason::HandedOffToUser => format!(
+                    "VD_HANDED_OFF_TO_USER: display_id {display_id} ('{}', pkg='{}') was closed because the user opened the app on main display 0 — stop background control",
+                    t.name,
+                    t.foreground_pkg.as_deref().unwrap_or("unknown")
+                ),
+                VdCloseReason::DismissedByUser => format!(
+                    "VD_DISMISSED_BY_USER: display_id {display_id} ('{}') was explicitly dismissed by the user (Bubble dismissed / Disable_Bubble) — do NOT silently reopen without asking",
+                    t.name
+                ),
+                VdCloseReason::ClosedByPause => format!(
+                    "VD_CLOSED_BY_PAUSE: display_id {display_id} ('{}') was closed due to pause/kill-switch or lockscreen policy change",
+                    t.name
+                ),
+                VdCloseReason::ExplicitDestroy => format!(
+                    "INVALID_DISPLAY_ID: display_id {display_id} ('{}') was previously destroyed (active={active_ids:?})",
+                    t.name
+                ),
+            }
+        } else {
+            format!(
+                "INVALID_DISPLAY_ID: display_id {display_id} is not an active managed VirtualDisplay (active={active_ids:?})"
+            )
+        }
     }
 
     /// Effective lockscreen allowance for `display_id`: requires BOTH live KillSwitch opt-in
@@ -912,6 +1006,7 @@ impl DaemonState {
         &self,
         display_id: Option<u32>,
         remove_task: bool,
+        reason: VdCloseReason,
     ) -> Result<(bool, Vec<VirtualDisplayInfo>)> {
         let target_id = match display_id {
             Some(0) => bail!("INVALID_DISPLAY_ID: cannot destroy primary physical display 0"),
@@ -931,10 +1026,14 @@ impl DaemonState {
             }
         };
 
-        let had_local = {
+        let removed_entry = {
             let mut guard = self.vds.write().unwrap_or_else(|e| e.into_inner());
-            guard.remove(&target_id).is_some()
+            guard.remove(&target_id)
         };
+        if let Some(ref entry) = removed_entry {
+            self.record_vd_tombstone(entry, reason);
+        }
+        let had_local = removed_entry.is_some();
         self.snapshots.clear_display(target_id);
 
         #[cfg(test)]
@@ -971,14 +1070,22 @@ impl DaemonState {
         Ok((changed, self.virtual_displays_snapshot(&fg_map)))
     }
 
-    /// Destroy ALL active VirtualDisplays cleanly (idempotent).
-    pub async fn destroy_all_vds(&self, remove_task: bool) -> Result<usize> {
-        let local_count = {
+    /// Destroy ALL active VirtualDisplays cleanly (idempotent), recording `reason` tombstones.
+    pub async fn destroy_all_vds(
+        &self,
+        remove_task: bool,
+        reason: VdCloseReason,
+    ) -> Result<usize> {
+        let removed_entries: Vec<ManagedVdEntry> = {
             let mut guard = self.vds.write().unwrap_or_else(|e| e.into_inner());
-            let n = guard.len();
-            guard.clear();
-            n
+            let mut entries: Vec<ManagedVdEntry> = guard.drain().map(|(_, e)| e).collect();
+            entries.sort_by_key(|e| e.created_seq);
+            entries
         };
+        let local_count = removed_entries.len();
+        for entry in &removed_entries {
+            self.record_vd_tombstone(entry, reason);
+        }
         self.snapshots.clear_non_primary_displays();
 
         #[cfg(test)]
@@ -1034,7 +1141,11 @@ impl DaemonState {
                 idle_secs,
                 "VirtualDisplay idle timeout reached; destroying"
             );
-            if matches!(self.destroy_vd_by_id(Some(did), true).await, Ok((true, _))) {
+            if matches!(
+                self.destroy_vd_by_id(Some(did), true, VdCloseReason::IdleExpired)
+                    .await,
+                Ok((true, _))
+            ) {
                 reaped += 1;
             }
         }
@@ -1122,7 +1233,10 @@ impl DaemonState {
                         new_display_id,
                         "VD task handed off to Display 0; tearing down VD with remove_task=false"
                     );
-                    if let Err(e) = self.destroy_vd_by_id(Some(display_id), false).await {
+                    if let Err(e) = self
+                        .destroy_vd_by_id(Some(display_id), false, VdCloseReason::HandedOffToUser)
+                        .await
+                    {
                         tracing::warn!(
                             display_id,
                             error = %e,
@@ -1525,7 +1639,11 @@ mod tests {
         assert!(err.contains("MAX_VIRTUAL_DISPLAYS_REACHED"), "got: {err}");
 
         // Destroying without display_id when >1 active MUST ask for display_id or destroy_all
-        let err_multi = state.destroy_vd_by_id(None, true).await.unwrap_err().to_string();
+        let err_multi = state
+            .destroy_vd_by_id(None, true, VdCloseReason::ExplicitDestroy)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err_multi.contains("MULTIPLE_VIRTUAL_DISPLAYS_ACTIVE"), "got: {err_multi}");
 
         // Effective lockscreen guard stays false for a non-lockscreen VD even if KillSwitch flips
@@ -1628,7 +1746,13 @@ mod tests {
         );
         state.release_human_yield(5).unwrap();
 
-        // 3. VdTaskHandoff (new_display_id == 0) tears down VD with remove_task=false!
+        // 3. VdTaskHandoff (new_display_id == 0) tears down VD with remove_task=false & records HandedOffToUser tombstone!
+        {
+            let mut guard = state.vds.write().unwrap();
+            if let Some(v4) = guard.get_mut(&4) {
+                v4.foreground_pkg = Some("tv.danmaku.bili".into());
+            }
+        }
         *state.test_destroy_log.lock().unwrap() = Some(Vec::new());
         state
             .handle_shell_event(ShellHelperEvent::VdTaskHandoff {
@@ -1642,6 +1766,13 @@ mod tests {
         assert_eq!(
             *state.test_destroy_log.lock().unwrap(),
             Some(vec![(Some(4), false)])
+        );
+        let handoff_err = state.format_inactive_vd_error(4);
+        assert!(
+            handoff_err.contains("VD_HANDED_OFF_TO_USER")
+                && handoff_err.contains("'bili'")
+                && handoff_err.contains("pkg='tv.danmaku.bili'"),
+            "got: {handoff_err}"
         );
 
         // 4. WorkerStarted while VdHost connected triggers register-surface-host & deduplicates
@@ -1663,7 +1794,8 @@ mod tests {
             .await;
         assert_eq!(state.test_register_surface_calls.lock().unwrap().as_ref().unwrap().len(), 1);
 
-        // 5. Idle reaper destroys expired VD with remove_task=true, then destroy_all(true)
+        // 5. Idle reaper destroys expired VD with remove_task=true & records IdleExpired tombstone,
+        //    then destroy_all(true, ClosedByPause) records ClosedByPause tombstone.
         {
             let mut guard = state.vds.write().unwrap();
             if let Some(v3) = guard.get_mut(&3) {
@@ -1672,12 +1804,158 @@ mod tests {
         }
         assert_eq!(state.reap_idle_vds().await, 1);
         assert_eq!(state.active_vd_ids(), vec![5]);
-        assert_eq!(state.destroy_all_vds(true).await.unwrap(), 1);
+        let idle_err = state.format_inactive_vd_error(3);
+        assert!(
+            idle_err.contains("VD_IDLE_EXPIRED") && idle_err.contains("600s") && idle_err.contains("'qq'"),
+            "got: {idle_err}"
+        );
+        assert_eq!(
+            state
+                .destroy_all_vds(true, VdCloseReason::ClosedByPause)
+                .await
+                .unwrap(),
+            1
+        );
         assert!(state.active_vd_ids().is_empty());
+        let pause_err = state.format_inactive_vd_error(5);
+        assert!(
+            pause_err.contains("VD_CLOSED_BY_PAUSE") && pause_err.contains("'settings'"),
+            "got: {pause_err}"
+        );
         assert_eq!(
             *state.test_destroy_log.lock().unwrap(),
             Some(vec![(Some(4), false), (Some(3), true), (None, true)])
         );
+
+        state.store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn vd_tombstones_cover_all_five_reasons_and_bound_at_ten_entries() {
+        let dir = tempdir().unwrap();
+        let paths = ModePaths::for_mode(RuntimeMode::Shell, Some(dir.path()));
+        paths.ensure_dirs().unwrap();
+        let state = DaemonState::new(
+            RuntimeMode::Shell,
+            paths,
+            DaemonConfig::default(),
+            Zeroizing::new([0x34u8; 32]),
+            vec![],
+        )
+        .unwrap();
+        let wgen = state.android.worker_generation();
+
+        let mk = |did: u32, name: &str, pkg: Option<&str>| ManagedVdEntry {
+            display_id: did,
+            name: name.into(),
+            width: 1080,
+            height: 2340,
+            dpi: 440,
+            allow_lockscreen_vd: false,
+            foreground_pkg: pkg.map(Into::into),
+            app_label: None,
+            icon_sha256: None,
+            icon_png_b64: None,
+            human_yield_until_ms: 0,
+            human_locked: false,
+            last_used_ms: now_epoch_ms(),
+            worker_gen: wgen,
+            created_seq: 0,
+        };
+
+        // 1. Unknown display_id (never existed)
+        let unknown_err = state.format_inactive_vd_error(99);
+        assert!(
+            unknown_err.starts_with("INVALID_DISPLAY_ID:") && !unknown_err.contains("previously destroyed"),
+            "got: {unknown_err}"
+        );
+
+        // 2. All 5 VdCloseReason variants produce exact structured error prefixes
+        let cases = [
+            (10, "idle_vd", None, VdCloseReason::IdleExpired, "VD_IDLE_EXPIRED:"),
+            (
+                11,
+                "handoff_vd",
+                Some("com.tencent.mm"),
+                VdCloseReason::HandedOffToUser,
+                "VD_HANDED_OFF_TO_USER:",
+            ),
+            (
+                12,
+                "bubble_vd",
+                Some("tv.danmaku.bili"),
+                VdCloseReason::DismissedByUser,
+                "VD_DISMISSED_BY_USER:",
+            ),
+            (13, "pause_vd", None, VdCloseReason::ClosedByPause, "VD_CLOSED_BY_PAUSE:"),
+            (
+                14,
+                "explicit_vd",
+                None,
+                VdCloseReason::ExplicitDestroy,
+                "INVALID_DISPLAY_ID:",
+            ),
+        ];
+        for (did, name, pkg, reason, expected_prefix) in cases {
+            state.insert_vd_entry(mk(did, name, pkg)).unwrap();
+            let (destroyed, _) = state.destroy_vd_by_id(Some(did), true, reason).await.unwrap();
+            assert!(destroyed);
+            let tomb = state.recent_vd_tombstone(did).unwrap();
+            assert_eq!(tomb.reason, reason);
+            assert!(tomb.closed_at_ms > 0);
+            let msg = state.format_inactive_vd_error(did);
+            assert!(msg.starts_with(expected_prefix), "expected {expected_prefix}, got: {msg}");
+            assert!(msg.contains(name), "expected name '{name}' in: {msg}");
+        }
+        assert!(
+            state
+                .format_inactive_vd_error(11)
+                .contains("pkg='com.tencent.mm'")
+        );
+        assert!(
+            state
+                .format_inactive_vd_error(12)
+                .contains("do NOT silently reopen without asking")
+        );
+        assert!(
+            state
+                .format_inactive_vd_error(14)
+                .contains("was previously destroyed")
+        );
+
+        // 3. Reusing a display_id clears its stale tombstone
+        state.insert_vd_entry(mk(12, "reused", None)).unwrap();
+        assert!(state.recent_vd_tombstone(12).is_none());
+        let _ = state
+            .destroy_vd_by_id(Some(12), true, VdCloseReason::ExplicitDestroy)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.recent_vd_tombstone(12).unwrap().reason,
+            VdCloseReason::ExplicitDestroy
+        );
+
+        // 4. Bounded ring buffer retains only the last MAX_VD_TOMBSTONES (10) destroyed VDs
+        for did in 100u32..112u32 {
+            state
+                .insert_vd_entry(mk(did, &format!("vd_{did}"), None))
+                .unwrap();
+            let _ = state
+                .destroy_vd_by_id(Some(did), true, VdCloseReason::DismissedByUser)
+                .await
+                .unwrap();
+        }
+        // 100 and 101 were evicted; 102..111 (10 entries) remain
+        assert!(state.recent_vd_tombstone(100).is_none());
+        assert!(state.recent_vd_tombstone(101).is_none());
+        assert!(state.format_inactive_vd_error(100).starts_with("INVALID_DISPLAY_ID:"));
+        for did in 102u32..112u32 {
+            assert_eq!(
+                state.recent_vd_tombstone(did).unwrap().reason,
+                VdCloseReason::DismissedByUser
+            );
+            assert!(state.format_inactive_vd_error(did).starts_with("VD_DISMISSED_BY_USER:"));
+        }
 
         state.store.shutdown();
     }

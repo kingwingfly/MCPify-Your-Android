@@ -23,19 +23,68 @@ pub const SENSITIVE_RAW_TAP_PACKAGES: &[&str] = &[
     "com.taobao.idlefish",
     "com.jingdong.app.mall",
     "com.sankuai.meituan",
+    "com.xunmeng.pinduoduo",
+];
+
+/// Messaging / social / commerce packages where outbound send/post/comment button taps require Elicitation.
+pub const OUTBOUND_TAP_PACKAGES: &[&str] = &[
+    "com.tencent.mm",
+    "com.tencent.mobileqq",
+    "com.alibaba.android.rimet",
+    "com.ss.android.lark",
+    "org.telegram.messenger",
+    "com.android.mms",
+    "com.google.android.apps.messaging",
+    "com.sina.weibo",
+    "com.xingin.xhs",
+    "com.ss.android.ugc.aweme",
+    "tv.danmaku.bili",
+    "com.taobao.taobao",
+    "com.taobao.idlefish",
+    "com.jingdong.app.mall",
+    "com.sankuai.meituan",
+    "com.xunmeng.pinduoduo",
+];
+
+/// Messaging / commerce packages where `input_text(..., submit=true)` requires Elicitation
+/// (because Enter/IME action can directly send a message or submit an order).
+pub const OUTBOUND_SUBMIT_PACKAGES: &[&str] = &[
+    "com.tencent.mm",
+    "com.tencent.mobileqq",
+    "com.alibaba.android.rimet",
+    "com.ss.android.lark",
+    "org.telegram.messenger",
+    "com.android.mms",
+    "com.google.android.apps.messaging",
+    "com.taobao.taobao",
+    "com.taobao.idlefish",
+    "com.jingdong.app.mall",
+    "com.sankuai.meituan",
+    "com.xunmeng.pinduoduo",
 ];
 
 fn high_risk_tap_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(发送|Send|支付|付款|确认支付|转账|下单|购买|删除|清空|卸载|授权|允许|Confirm|Pay|Transfer|Delete|Submit|Buy|Allow)",
+            r"(?i)(支付|付款|确认支付|转账|下单|购买|删除|清空|卸载|授权|允许|Pay|Transfer|Delete|Uninstall|Buy|Allow|Grant)",
         )
         .expect("valid high-risk tap regex")
     })
 }
 
-/// Returns `Some(reason)` if a `tap` requires mandatory MCP Elicitation before execution.
+fn outbound_send_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(发送|Send|发布|发表|回复|评论|Post|Publish|Reply)")
+            .expect("valid outbound send/post regex")
+    })
+}
+
+/// Returns `Some(reason)` if a `tap` requires mandatory L2 MCP Elicitation before execution:
+/// - Trigger 1 (ANY app): money / destructive / privilege keywords (`high_risk_tap_regex`).
+/// - Trigger 2 (outbound apps): send/post/comment keywords (`outbound_send_regex`) inside
+///   `OUTBOUND_TAP_PACKAGES`, OR blind raw `(x, y)` tap without `eid` inside `SENSITIVE_RAW_TAP_PACKAGES`.
 pub fn tap_requires_elicitation(
     target_elem: Option<&UiElement>,
     foreground_pkg: &str,
@@ -57,10 +106,41 @@ pub fn tap_requires_elicitation(
                 ));
             }
         }
+        if OUTBOUND_TAP_PACKAGES.contains(&foreground_pkg) {
+            for (field, val) in [
+                ("text", el.text.as_deref()),
+                ("desc", el.desc.as_deref()),
+                ("res_id", el.res_id.as_deref()),
+            ] {
+                if let Some(s) = val
+                    && let Some(m) = outbound_send_regex().find(s)
+                {
+                    return Some(format!(
+                        "target element eid={} {field}='{}' matches outbound keyword '{}' in '{foreground_pkg}'",
+                        el.eid,
+                        s.chars().take(48).collect::<String>(),
+                        m.as_str()
+                    ));
+                }
+            }
+        }
         None
     } else if SENSITIVE_RAW_TAP_PACKAGES.contains(&foreground_pkg) {
         Some(format!(
             "raw coordinate tap (without eid) inside sensitive messaging/commerce app '{foreground_pkg}'"
+        ))
+    } else {
+        None
+    }
+}
+
+/// Returns `Some(reason)` if `input_text` requires mandatory L2 MCP Elicitation before execution:
+/// ONLY when `submit == true` inside `OUTBOUND_SUBMIT_PACKAGES` (messaging / commerce apps).
+/// Typing/searching with `submit == false`, or searching in non-outbound apps (Settings, Bilibili, Browser), is L1.
+pub fn input_text_requires_elicitation(submit: bool, foreground_pkg: &str) -> Option<String> {
+    if submit && OUTBOUND_SUBMIT_PACKAGES.contains(&foreground_pkg) {
+        Some(format!(
+            "input_text with submit=true inside outbound messaging/commerce app '{foreground_pkg}'"
         ))
     } else {
         None
@@ -148,10 +228,7 @@ pub async fn preflight_act_on_display(
     let active_vd = state.is_active_vd(display_id).then_some(display_id);
     if display_id > 0 {
         if active_vd.is_none() {
-            let active_ids = state.active_vd_ids();
-            bail!(
-                "INVALID_DISPLAY_ID: display_id {display_id} is not an active managed VirtualDisplay (active={active_ids:?})"
-            );
+            bail!("{}", state.format_inactive_vd_error(display_id));
         }
         state.check_vd_human_control(display_id)?;
         state.touch_vd(display_id);
@@ -504,12 +581,8 @@ mod tests {
     }
 
     #[test]
-    fn classifies_high_risk_taps_and_raw_xy_in_messaging_apps() {
-        assert!(tap_requires_elicitation(
-            Some(&sample_el(1, Some("发送"), None, None)),
-            "com.tencent.mm"
-        )
-        .is_some());
+    fn classifies_streamlined_l2_taps_outbound_and_input_text() {
+        // Trigger 1 (ANY app): money / destructive / privilege keywords
         assert!(tap_requires_elicitation(
             Some(&sample_el(2, Some("确认支付 ¥99"), None, None)),
             "com.taobao.taobao"
@@ -521,14 +594,80 @@ mod tests {
         )
         .is_some());
         assert!(tap_requires_elicitation(
-            Some(&sample_el(4, Some("设置"), None, Some("settings_btn"))),
+            Some(&sample_el(4, Some("Uninstall"), None, None)),
+            "com.android.settings"
+        )
+        .is_some());
+        assert!(tap_requires_elicitation(
+            Some(&sample_el(5, Some("Grant permission"), None, None)),
+            "com.android.permissioncontroller"
+        )
+        .is_some());
+
+        // Overly broad non-destructive words ("Confirm", "Submit") no longer trigger L2 globally
+        assert!(tap_requires_elicitation(
+            Some(&sample_el(6, Some("Confirm"), None, None)),
+            "com.android.settings"
+        )
+        .is_none());
+        assert!(tap_requires_elicitation(
+            Some(&sample_el(7, Some("Submit"), None, None)),
+            "tv.danmaku.bili"
+        )
+        .is_none());
+
+        // Trigger 2 (OUTBOUND_TAP_PACKAGES): send/post/comment triggers ONLY inside outbound apps
+        assert!(tap_requires_elicitation(
+            Some(&sample_el(1, Some("发送"), None, None)),
+            "com.tencent.mm"
+        )
+        .is_some());
+        assert!(tap_requires_elicitation(
+            Some(&sample_el(8, Some("发布评论"), None, None)),
+            "tv.danmaku.bili"
+        )
+        .is_some());
+        assert!(tap_requires_elicitation(
+            Some(&sample_el(9, None, Some("Post reply"), None)),
+            "com.xingin.xhs"
+        )
+        .is_some());
+        // Outside OUTBOUND_TAP_PACKAGES, "Send"/"发送"/"Reply" does NOT nag with L2
+        assert!(tap_requires_elicitation(
+            Some(&sample_el(10, Some("Send feedback"), None, None)),
+            "com.android.settings"
+        )
+        .is_none());
+        assert!(tap_requires_elicitation(
+            Some(&sample_el(11, Some("搜索"), None, Some("search_btn"))),
+            "tv.danmaku.bili"
+        )
+        .is_none());
+        assert!(tap_requires_elicitation(
+            Some(&sample_el(12, Some("设置"), None, Some("settings_btn"))),
             "com.android.launcher3"
         )
         .is_none());
 
-        // Raw (x, y) without eid in WeChat requires elicitation, but not in Launcher3
+        // Raw (x, y) without eid requires L2 in SENSITIVE_RAW_TAP_PACKAGES (including PDD), not in Launcher3/Bili
         assert!(tap_requires_elicitation(None, "com.tencent.mm").is_some());
+        assert!(tap_requires_elicitation(None, "com.xunmeng.pinduoduo").is_some());
         assert!(tap_requires_elicitation(None, "com.android.launcher3").is_none());
+        assert!(tap_requires_elicitation(None, "tv.danmaku.bili").is_none());
+
+        // Streamlined input_text L2: ONLY submit=true inside OUTBOUND_SUBMIT_PACKAGES
+        assert!(input_text_requires_elicitation(true, "com.tencent.mm").is_some());
+        assert!(input_text_requires_elicitation(true, "com.taobao.taobao").is_some());
+        assert!(input_text_requires_elicitation(true, "com.xunmeng.pinduoduo").is_some());
+        assert!(input_text_requires_elicitation(true, "org.telegram.messenger").is_some());
+
+        // submit=false in WeChat/Taobao (e.g. filling search box or drafting) is L1
+        assert!(input_text_requires_elicitation(false, "com.tencent.mm").is_none());
+        assert!(input_text_requires_elicitation(false, "com.taobao.taobao").is_none());
+        // submit=true in non-outbound apps (Settings, Bilibili, Chrome) is L1
+        assert!(input_text_requires_elicitation(true, "com.android.settings").is_none());
+        assert!(input_text_requires_elicitation(true, "tv.danmaku.bili").is_none());
+        assert!(input_text_requires_elicitation(true, "com.android.chrome").is_none());
     }
 
     #[test]

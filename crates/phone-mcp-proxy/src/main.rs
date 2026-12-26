@@ -948,6 +948,22 @@ fn build_elicitation_response(
                 "action": "cancel"
             }
         }),
+        ElicitationDecision::Timeout => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32001,
+                "message": "ELICITATION_TIMED_OUT: Touch ID confirmation prompt timed out after 55s (user may not have noticed the Mac prompt)"
+            }
+        }),
+        ElicitationDecision::Unavailable => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32002,
+                "message": "ELICITATION_UNAVAILABLE: macOS LocalAuthentication / Touch ID unavailable in current session"
+            }
+        }),
     }
 }
 
@@ -1442,10 +1458,16 @@ async fn dispatch_stdio_line<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
                     // Only send JSON-RPC error back if the incoming message was a request (has both `id` and `method`)
                     if v.get("method").is_some() {
                         if let Some(id) = v.get("id") {
+                            let err_str = e.to_string();
+                            let (code, message) = if err_str.starts_with("BIOMETRIC_SESSION_TIMEOUT:") {
+                                (-32001, err_str)
+                            } else {
+                                (-32000, format!("PQC upstream error: {err_str}"))
+                            };
                             let err_resp = serde_json::json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
-                                "error": { "code": -32000, "message": format!("PQC upstream error: {e}") }
+                                "error": { "code": code, "message": message }
                             });
                             let _ = emit_stdout_line(&stdout, &err_resp.to_string()).await;
                         }
@@ -3194,20 +3216,31 @@ mod tests {
                                     .await
                                     .expect("elicitation reply timed out")
                                     .unwrap();
-                                let action = reply["action"].as_str().unwrap_or("");
-                                let confirm = reply["content"]["confirm"].as_bool().unwrap_or(false);
-                                let final_msg = if action == "accept" && confirm {
+                                let final_msg = if let Some(err_obj) = reply.get("error") {
+                                    let code = err_obj["code"].as_i64().unwrap_or(-32000);
+                                    let msg = err_obj["message"].as_str().unwrap_or("");
                                     serde_json::json!({
                                         "jsonrpc": "2.0",
                                         "id": call_id,
-                                        "result": { "approved": true, "case": mode_arg }
+                                        "error": { "code": code, "message": format!("ELICIT_ERR:{code}:{msg}") }
                                     })
                                 } else {
-                                    serde_json::json!({
-                                        "jsonrpc": "2.0",
-                                        "id": call_id,
-                                        "error": { "code": -32602, "message": format!("REJECTED:{action}") }
-                                    })
+                                    let res = &reply["result"];
+                                    let action = res["action"].as_str().unwrap_or("");
+                                    let confirm = res["content"]["confirm"].as_bool().unwrap_or(false);
+                                    if action == "accept" && confirm {
+                                        serde_json::json!({
+                                            "jsonrpc": "2.0",
+                                            "id": call_id,
+                                            "result": { "approved": true, "case": mode_arg }
+                                        })
+                                    } else {
+                                        serde_json::json!({
+                                            "jsonrpc": "2.0",
+                                            "id": call_id,
+                                            "error": { "code": -32602, "message": format!("REJECTED:{action}") }
+                                        })
+                                    }
                                 };
                                 let _ = sse_tx
                                     .send(Frame::data(Bytes::from(format!("data: {final_msg}\n\n"))))
@@ -3224,7 +3257,7 @@ mod tests {
                             assert_eq!(sid, "sid-elicit-1");
                             let resp_id = v["id"].as_i64().unwrap();
                             if let Some(tx) = pending_srv.lock().await.remove(&resp_id) {
-                                let _ = tx.send(v["result"].clone());
+                                let _ = tx.send(v.clone());
                             }
                             Ok(Response::builder()
                                 .status(StatusCode::ACCEPTED)
@@ -3273,6 +3306,10 @@ mod tests {
                     Ok(ElicitationDecision::Decline)
                 } else if prompt.contains("case=cancel") {
                     Ok(ElicitationDecision::Cancel)
+                } else if prompt.contains("case=timeout") {
+                    Ok(ElicitationDecision::Timeout)
+                } else if prompt.contains("case=unavailable") {
+                    Ok(ElicitationDecision::Unavailable)
                 } else {
                     Ok(ElicitationDecision::Accept)
                 }
@@ -3321,9 +3358,16 @@ mod tests {
         assert!(init_saw_elicitation_cap.load(Ordering::SeqCst));
         out_buf.lock().await.clear();
 
-        // 2) Accept, Decline, Cancel under LocalBiometric: NONE leak `elicitation/create` to stdout,
-        //    all 3 invoke fresh uncached local verifier, all 3 post channel-bound ML-DSA-87 signed replies!
-        for (id, case_name) in [(10, "accept"), (11, "decline"), (12, "cancel")] {
+        // 2) Accept, Decline, Cancel, Timeout, Unavailable under LocalBiometric: NONE leak
+        //    `elicitation/create` to stdout, all 5 invoke fresh uncached local verifier, and all 5
+        //    post channel-bound ML-DSA-87 signed replies (including -32001/-32002 error codes)!
+        for (id, case_name) in [
+            (10, "accept"),
+            (11, "decline"),
+            (12, "cancel"),
+            (14, "timeout"),
+            (15, "unavailable"),
+        ] {
             dispatch_stdio_line(
                 client.clone(),
                 out_buf.clone(),
@@ -3337,9 +3381,9 @@ mod tests {
             .await;
         }
 
-        assert_eq!(elicit_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(elicit_calls.load(Ordering::SeqCst), 5);
         let prompts = elicit_prompts.lock().unwrap().clone();
-        assert_eq!(prompts.len(), 3);
+        assert_eq!(prompts.len(), 5);
         for p in &prompts {
             assert!(!p.chars().any(|c| c.is_control()), "unsanitized prompt: {p:?}");
         }
@@ -3353,13 +3397,33 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(lines.len(), 3, "unexpected stdout lines: {emitted}");
+        assert_eq!(lines.len(), 5, "unexpected stdout lines: {emitted}");
         assert_eq!(lines[0]["id"], 10);
         assert_eq!(lines[0]["result"]["approved"], true);
         assert_eq!(lines[1]["id"], 11);
         assert_eq!(lines[1]["error"]["message"], "REJECTED:decline");
         assert_eq!(lines[2]["id"], 12);
         assert_eq!(lines[2]["error"]["message"], "REJECTED:cancel");
+        assert_eq!(lines[3]["id"], 14);
+        assert_eq!(lines[3]["error"]["code"], -32001);
+        assert!(
+            lines[3]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("ELICITATION_TIMED_OUT"),
+            "expected ELICITATION_TIMED_OUT, got: {}",
+            lines[3]
+        );
+        assert_eq!(lines[4]["id"], 15);
+        assert_eq!(lines[4]["error"]["code"], -32002);
+        assert!(
+            lines[4]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("ELICITATION_UNAVAILABLE"),
+            "expected ELICITATION_UNAVAILABLE, got: {}",
+            lines[4]
+        );
 
         // 3) Passthrough mode forwards `elicitation/create` verbatim to stdout and never calls local verifier
         out_buf.lock().await.clear();
@@ -3372,9 +3436,86 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"input_text","arguments":{"case":"passthrough"}}}"#.into(),
         )
         .await;
-        assert_eq!(elicit_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(elicit_calls.load(Ordering::SeqCst), 5);
         let pass_out = String::from_utf8(out_buf.lock().await.clone()).unwrap();
         assert!(pass_out.contains("elicitation/create"), "expected passthrough stdout: {pass_out}");
+    }
+
+    #[tokio::test]
+    async fn biometric_session_timeout_propagates_structured_jsonrpc_error() {
+        let ca = generate_root_ca("Bio Timeout CA", 365).unwrap();
+        let (_srv_key, csr) = generate_server_key_and_csr(
+            "cas.phone-mcp.internal",
+            &["cas.phone-mcp.internal".into()],
+        )
+        .unwrap();
+        let (_srv_cert, srv_fp_hex) =
+            verify_and_sign_server_csr(&csr, &ca.ca_key_pem, &ca.ca_meta, 180).unwrap();
+        let (act_cert, act_key, _) =
+            issue_client_cert("client-act", ClientRole::Act, &ca.ca_key_pem, &ca.ca_meta, 30)
+                .unwrap();
+        let cli_cfg = build_client_tls_config(
+            ca.ca_cert_pem.as_bytes(),
+            act_cert.as_bytes(),
+            act_key.as_bytes(),
+            Some(parse_sha384_hex(&srv_fp_hex).unwrap()),
+        )
+        .unwrap();
+
+        let timeout_bio = Arc::new(BiometricGate::with_verifier(
+            true,
+            Duration::from_secs(600),
+            Arc::new(|_| {
+                bail!(
+                    "BIOMETRIC_SESSION_TIMEOUT: macOS Touch ID / password session unlock timed out after 60s (user may not have noticed the Mac prompt)"
+                )
+            }),
+        ));
+
+        let client = Arc::new(PqcMtlsClient {
+            config: ProxyConfig {
+                target_addr: "127.0.0.1:0".into(),
+                server_name: "cas.phone-mcp.internal".into(),
+                server_cert_sha384: srv_fp_hex,
+                ca_cert_path: PathBuf::new(),
+                readonly_cert_path: PathBuf::new(),
+                readonly_key_path: PathBuf::new(),
+                act_cert_path: None,
+                act_key_path: None,
+                adb_serial: None,
+                adb_port: 8765,
+                elicitation: Some(ElicitationMode::LocalBiometric),
+            },
+            role: ClientRole::Act,
+            connector: TlsConnector::from(cli_cfg),
+            act_signer: Some(Arc::new(ActRequestSigner::from_pem(&act_key).unwrap())),
+            biometric: timeout_bio,
+            auto_adb_forward: false,
+            conn: Mutex::new(None),
+        });
+
+        let out_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let st = Arc::new(Mutex::new(StdioSessionState::default()));
+        dispatch_stdio_line(
+            client,
+            out_buf.clone(),
+            st,
+            None,
+            ElicitationMode::LocalBiometric,
+            r#"{"jsonrpc":"2.0","id":88,"method":"tools/call","params":{"name":"tap"}}"#.into(),
+        )
+        .await;
+
+        let emitted = String::from_utf8(out_buf.lock().await.clone()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(emitted.trim()).unwrap();
+        assert_eq!(v["jsonrpc"], "2.0");
+        assert_eq!(v["id"], 88);
+        assert_eq!(v["error"]["code"], -32001);
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.starts_with("BIOMETRIC_SESSION_TIMEOUT:"),
+            "expected BIOMETRIC_SESSION_TIMEOUT prefix, got: {msg}"
+        );
     }
 
     #[tokio::test]
