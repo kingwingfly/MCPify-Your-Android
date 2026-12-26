@@ -1,4 +1,6 @@
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -308,6 +310,53 @@ impl DaemonConfig {
     }
 }
 
+/// Controls how `phone-mcp-proxy stdio` handles server-to-client MCP `elicitation/create` requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ElicitationMode {
+    /// Intercept `elicitation/create` locally in `phone-mcp-proxy` and require a fresh uncached
+    /// macOS Touch ID / Apple Watch / login password confirmation (zero AppKit, fail-closed).
+    LocalBiometric,
+    /// Forward `elicitation/create` directly to the MCP host over stdio unmodified.
+    Passthrough,
+}
+
+impl ElicitationMode {
+    pub const fn platform_default() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::LocalBiometric
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self::Passthrough
+        }
+    }
+}
+
+impl fmt::Display for ElicitationMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LocalBiometric => f.write_str("local-biometric"),
+            Self::Passthrough => f.write_str("passthrough"),
+        }
+    }
+}
+
+impl FromStr for ElicitationMode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "local-biometric" | "local_biometric" => Ok(Self::LocalBiometric),
+            "passthrough" => Ok(Self::Passthrough),
+            other => anyhow::bail!(
+                "invalid elicitation mode '{other}' (expected 'local-biometric' or 'passthrough')"
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyConfig {
     pub target_addr: String,
@@ -324,6 +373,8 @@ pub struct ProxyConfig {
     pub adb_serial: Option<String>,
     #[serde(default = "default_adb_port")]
     pub adb_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elicitation: Option<ElicitationMode>,
 }
 
 fn default_adb_port() -> u16 {
@@ -342,5 +393,32 @@ impl ProxyConfig {
     pub fn save(&self, path: &Path) -> Result<()> {
         let s = toml::to_string_pretty(self)?;
         write_secret_file(path, s.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_config_elicitation_field_is_optional_and_kebab_case() {
+        let legacy_toml = r#"
+target_addr = "127.0.0.1:8765"
+server_name = "cas.phone-mcp.internal"
+server_cert_sha384 = "00"
+ca_cert_path = "/tmp/ca.pem"
+readonly_cert_path = "/tmp/ro.pem"
+readonly_key_path = "/tmp/ro.key"
+"#;
+        let parsed: ProxyConfig = toml::from_str(legacy_toml).unwrap();
+        assert_eq!(parsed.elicitation, None);
+
+        let with_mode = format!("{legacy_toml}elicitation = \"local-biometric\"\n");
+        let parsed2: ProxyConfig = toml::from_str(&with_mode).unwrap();
+        assert_eq!(parsed2.elicitation, Some(ElicitationMode::LocalBiometric));
+
+        let with_pass = format!("{legacy_toml}elicitation = \"passthrough\"\n");
+        let parsed3: ProxyConfig = toml::from_str(&with_pass).unwrap();
+        assert_eq!(parsed3.elicitation, Some(ElicitationMode::Passthrough));
     }
 }

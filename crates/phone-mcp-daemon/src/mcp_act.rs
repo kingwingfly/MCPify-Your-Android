@@ -357,11 +357,11 @@ impl ActMcpServer {
                 let r = p
                     .rule
                     .ok_or_else(|| McpError::invalid_params("missing 'rule' for op=upsert", None))?;
-                // Check Layer 1 deny-list BEFORE prompting user
-                if phone_mcp_core::safety::is_hard_denied_package(&r.package) {
+                // Check Layer 1 & self-package capture deny-list BEFORE prompting user
+                if phone_mcp_core::safety::is_capture_denied_package(&r.package) {
                     return Err(McpError::invalid_request(
                         format!(
-                            "BLOCKED_SENSITIVE_CONTEXT: package '{}' is in immutable Layer 1 deny-list",
+                            "BLOCKED_SENSITIVE_CONTEXT: package '{}' is in immutable capture deny-list",
                             r.package
                         ),
                         None,
@@ -599,6 +599,8 @@ impl ActMcpServer {
         Parameters(p): Parameters<TapParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
+        validate_long_press_ms(p.long_press_ms)?;
+
         let (resolved_snap, display_id) = if p.eid.is_some() {
             let (snap, did) =
                 resolve_snapshot_for_action(&self.state, p.snapshot_id.as_deref(), p.display_id)
@@ -621,6 +623,8 @@ impl ActMcpServer {
             let y = el.center[1].max(0) as u32;
             (Some(el), x, y)
         } else if let (Some(x), Some(y)) = (p.x, p.y) {
+            let (disp_w, disp_h) = resolve_display_dimensions(&self.state, display_id).await;
+            validate_raw_tap_bounds(display_id, x, y, disp_w, disp_h)?;
             (None, x, y)
         } else {
             return Err(McpError::invalid_params(
@@ -935,6 +939,36 @@ impl ServerHandler for ActMcpServer {
     }
 }
 
+fn validate_long_press_ms(long_press_ms: Option<u32>) -> Result<(), McpError> {
+    if let Some(ms) = long_press_ms
+        && !(50..=10_000).contains(&ms)
+    {
+        return Err(McpError::invalid_params(
+            "long_press_ms must be between 50 and 10000 ms",
+            None,
+        ));
+    }
+    Ok(())
+}
+
+fn validate_raw_tap_bounds(
+    display_id: u32,
+    x: u32,
+    y: u32,
+    disp_w: u32,
+    disp_h: u32,
+) -> Result<(), McpError> {
+    if x >= disp_w || y >= disp_h {
+        return Err(McpError::invalid_params(
+            format!(
+                "tap coordinates ({x}, {y}) out of bounds for display {display_id} ({disp_w}x{disp_h})"
+            ),
+            None,
+        ));
+    }
+    Ok(())
+}
+
 fn validate_input_text_args(text: &str, clear_first: bool) -> Result<(), McpError> {
     if text.is_empty() && !clear_first {
         return Err(McpError::invalid_params(
@@ -993,5 +1027,31 @@ mod tests {
 
         let io_err = map_input_text_error(anyhow::anyhow!("ShellHelper EOF"));
         assert_eq!(io_err.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+    }
+
+    #[test]
+    fn tap_validates_long_press_ms_and_raw_xy_bounds() {
+        // long_press_ms bounds: 50..=10_000
+        assert!(validate_long_press_ms(None).is_ok());
+        assert!(validate_long_press_ms(Some(50)).is_ok());
+        assert!(validate_long_press_ms(Some(500)).is_ok());
+        assert!(validate_long_press_ms(Some(10_000)).is_ok());
+
+        for bad in [0, 49, 10_001, 60_000] {
+            let err = validate_long_press_ms(Some(bad)).unwrap_err();
+            assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert!(err.message.contains("between 50 and 10000"), "got: {}", err.message);
+        }
+
+        // Raw (x, y) bounds check against display dimensions
+        assert!(validate_raw_tap_bounds(0, 0, 0, 1080, 2340).is_ok());
+        assert!(validate_raw_tap_bounds(0, 1079, 2339, 1080, 2340).is_ok());
+        assert!(validate_raw_tap_bounds(7, 991, 1747, 992, 1748).is_ok());
+
+        for (x, y) in [(1080, 100), (100, 2340), (1080, 2340), (9999, 9999)] {
+            let err = validate_raw_tap_bounds(0, x, y, 1080, 2340).unwrap_err();
+            assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert!(err.message.contains("out of bounds"), "got: {}", err.message);
+        }
     }
 }

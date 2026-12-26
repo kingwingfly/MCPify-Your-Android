@@ -1300,12 +1300,13 @@ impl AndroidBridge {
     ) -> Result<()> {
         let out = match long_press_ms {
             Some(dur) if dur > 0 => {
-                let d = dur.clamp(250, 5_000).to_string();
+                let d_ms = dur.clamp(50, 10_000);
+                let d = d_ms.to_string();
                 let xs = x.to_string();
                 let ys = y.to_string();
                 let args = build_input_args(display_id, &["swipe", &xs, &ys, &xs, &ys, &d]);
                 tokio::time::timeout(
-                    Duration::from_secs(8),
+                    Duration::from_millis(u64::from(d_ms) + 5_000),
                     Command::new("/system/bin/input").args(&args).output(),
                 )
                 .await
@@ -1419,7 +1420,7 @@ impl AndroidBridge {
         if !is_safe_android_identifier(package) || package.contains('/') {
             bail!("invalid Android package name '{package}'");
         }
-        if safety::is_hard_denied_package(package) {
+        if safety::is_hard_denied_package(package) || package == VDHOST_PACKAGE {
             bail!("BLOCKED_SENSITIVE_CONTEXT: cannot launch deny-listed package '{package}'");
         }
 
@@ -1432,7 +1433,10 @@ impl AndroidBridge {
                 if comp_cls.is_empty() || comp_cls.contains('/') {
                     bail!("invalid Android activity component '{act}'");
                 }
-                if safety::is_hard_denied_package(comp_pkg) || comp_pkg != package {
+                if safety::is_hard_denied_package(comp_pkg)
+                    || comp_pkg == VDHOST_PACKAGE
+                    || comp_pkg != package
+                {
                     bail!(
                         "BLOCKED_SENSITIVE_CONTEXT: cross-package activity '{act}' rejected for package '{package}'"
                     );

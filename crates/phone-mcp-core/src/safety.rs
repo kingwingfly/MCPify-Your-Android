@@ -35,6 +35,11 @@ pub const HARD_DENIED_PACKAGES: &[&str] = &[
     "com.topjohnwu.magisk",
 ];
 
+/// Phone MCP's own helper packages. Never allowed in notification capture rules (to prevent
+/// self-capture loops on Bubble/VD notifications), while intentionally NOT in `HARD_DENIED_PACKAGES`
+/// so opening an `io.local.vdhost` Bubble on Display 0 does not block Display 0 `get_screen_tree`.
+pub const SELF_PACKAGES: &[&str] = &["io.local.vdhost", "io.local.phonebridge"];
+
 /// Immutable Layer 1 package prefixes.
 pub const HARD_DENIED_PREFIXES: &[&str] = &[
     "com.ccb.",
@@ -74,6 +79,21 @@ pub fn is_hard_denied_package(pkg: &str) -> bool {
         return true;
     }
     HARD_DENIED_PREFIXES.iter().any(|&prefix| p.starts_with(prefix))
+}
+
+/// Returns true if `pkg` is one of Phone MCP's own helper packages (`io.local.vdhost`, `io.local.phonebridge`).
+pub fn is_self_package(pkg: &str) -> bool {
+    let p = pkg.trim();
+    if p.is_empty() {
+        return false;
+    }
+    SELF_PACKAGES.iter().any(|&exact| exact == p)
+}
+
+/// Returns true if `pkg` is forbidden in notification capture rules (immutable Layer 1 deny-list
+/// plus Phone MCP's own helper packages).
+pub fn is_capture_denied_package(pkg: &str) -> bool {
+    is_hard_denied_package(pkg) || is_self_package(pkg)
 }
 
 /// Returns true if a component / window name matches sensitive payment, biometric, password, or lockscreen sub-activities.
@@ -204,6 +224,20 @@ mod tests {
         assert!(is_hard_denied_package("com.topjohnwu.magisk"));
         assert!(!is_hard_denied_package("com.tencent.mm"));
         assert!(!is_hard_denied_package("com.android.launcher3"));
+        assert!(!is_hard_denied_package("io.local.vdhost"));
+        assert!(!is_hard_denied_package("io.local.phonebridge"));
+
+        assert!(is_self_package("io.local.vdhost"));
+        assert!(is_self_package(" io.local.phonebridge "));
+        assert!(!is_self_package("com.tencent.mm"));
+        assert!(!is_self_package(""));
+
+        assert!(is_capture_denied_package("io.local.vdhost"));
+        assert!(is_capture_denied_package("io.local.phonebridge"));
+        assert!(is_capture_denied_package("com.chinamworld.bocmbci"));
+        assert!(is_capture_denied_package("com.ccb.something.new"));
+        assert!(!is_capture_denied_package("com.tencent.mm"));
+        assert!(!is_capture_denied_package("com.android.launcher3"));
 
         assert!(is_sensitive_context(
             "com.tencent.mm",

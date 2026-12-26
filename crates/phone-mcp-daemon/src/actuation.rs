@@ -242,7 +242,8 @@ pub fn resolve_eid_from_snapshot(
         })
 }
 
-/// Validate `launch_app` target against immutable Layer 1 deny-list, cross-package spoofing, and kill-switch.
+/// Validate `launch_app` target against immutable Layer 1 deny-list, internal `io.local.vdhost`,
+/// cross-package spoofing, and kill-switch.
 pub fn validate_launch_target(act_paused: bool, package: &str, activity: Option<&str>) -> Result<()> {
     if act_paused {
         bail!("ACT_PAUSED_BY_USER: actuation is paused via kill-switch");
@@ -251,7 +252,7 @@ pub fn validate_launch_target(act_paused: bool, package: &str, activity: Option<
     if pkg.is_empty() || pkg.contains('/') {
         bail!("invalid Android package name '{pkg}'");
     }
-    if safety::is_hard_denied_package(pkg) {
+    if safety::is_hard_denied_package(pkg) || pkg == phone_mcp_core::config::DEFAULT_VDHOST_PACKAGE {
         bail!("BLOCKED_SENSITIVE_CONTEXT: cannot launch deny-listed package '{pkg}'");
     }
     if let Some(act) = activity.map(str::trim).filter(|s| !s.is_empty()) {
@@ -259,7 +260,9 @@ pub fn validate_launch_target(act_paused: bool, package: &str, activity: Option<
             if comp_cls.is_empty() || comp_cls.contains('/') {
                 bail!("invalid Android activity component '{act}'");
             }
-            if safety::is_hard_denied_package(comp_pkg) {
+            if safety::is_hard_denied_package(comp_pkg)
+                || comp_pkg == phone_mcp_core::config::DEFAULT_VDHOST_PACKAGE
+            {
                 bail!(
                     "BLOCKED_SENSITIVE_CONTEXT: cross-package activity '{act}' targets deny-listed package '{comp_pkg}'"
                 );
@@ -637,6 +640,23 @@ mod tests {
                 false,
                 "com.android.settings",
                 Some("com.example.other/.MainActivity")
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("BLOCKED_SENSITIVE_CONTEXT")
+        );
+        // Internal launcherless vdhost package must also be rejected (direct & cross-package)
+        assert!(
+            validate_launch_target(false, "io.local.vdhost", None)
+                .unwrap_err()
+                .to_string()
+                .contains("BLOCKED_SENSITIVE_CONTEXT")
+        );
+        assert!(
+            validate_launch_target(
+                false,
+                "com.android.settings",
+                Some("io.local.vdhost/.DummyMainActivity")
             )
             .unwrap_err()
             .to_string()

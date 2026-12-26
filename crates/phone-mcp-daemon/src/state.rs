@@ -168,10 +168,10 @@ impl DaemonState {
             paths.shell_helper_dex_path.clone(),
         );
 
-        // Strip any rule that violates immutable Layer 1 hard deny-list on load
+        // Strip any rule that violates immutable Layer 1 or self-package capture deny-list on load
         let clean_rules: Vec<CaptureRule> = rules
             .into_iter()
-            .filter(|r| !safety::is_hard_denied_package(&r.package))
+            .filter(|r| !safety::is_capture_denied_package(&r.package))
             .collect();
 
         Ok(Self {
@@ -1197,9 +1197,10 @@ impl DaemonState {
     }
 
     /// Default-Deny notification rule evaluation.
-    /// Layer 1 hard-denied packages and active kill-switch ALWAYS resolve to `Ignore`.
+    /// Layer 1 hard-denied packages, self packages (`io.local.vdhost`/`io.local.phonebridge`),
+    /// and active kill-switch ALWAYS resolve to `Ignore`.
     pub fn evaluate_notification(&self, package: &str, title: &str, body: &str) -> MatchedRule {
-        if self.kill_switch().capture_paused || safety::is_hard_denied_package(package) {
+        if self.kill_switch().capture_paused || safety::is_capture_denied_package(package) {
             return MatchedRule {
                 action: RuleAction::Ignore,
                 pseudonymize: true,
@@ -1244,9 +1245,9 @@ impl DaemonState {
         if rule.package.is_empty() {
             bail!("rule package must not be empty");
         }
-        if safety::is_hard_denied_package(&rule.package) {
+        if safety::is_capture_denied_package(&rule.package) {
             bail!(
-                "package '{}' is in immutable Layer 1 sensitive deny-list and cannot be captured",
+                "BLOCKED_SENSITIVE_CONTEXT: package '{}' is in immutable capture deny-list and cannot be captured",
                 rule.package
             );
         }
@@ -1384,17 +1385,27 @@ mod tests {
             RuleAction::Ignore
         );
 
-        // Hard-denied bank package must be rejected on upsert
-        let bank_rule = CaptureRule {
-            id: "".into(),
-            package: "com.chinamworld.bocmbci".into(),
-            title_regex: None,
-            body_regex: None,
-            action: RuleAction::CaptureOnly,
-            pseudonymize: true,
-            enabled: true,
-        };
-        assert!(state.upsert_rule(bank_rule).is_err());
+        // Hard-denied bank package and self-packages (vdhost / phonebridge) must be rejected on upsert
+        for denied_pkg in [
+            "com.chinamworld.bocmbci",
+            "io.local.vdhost",
+            "io.local.phonebridge",
+        ] {
+            let denied_rule = CaptureRule {
+                id: "".into(),
+                package: denied_pkg.into(),
+                title_regex: None,
+                body_regex: None,
+                action: RuleAction::CaptureOnly,
+                pseudonymize: true,
+                enabled: true,
+            };
+            let err = state.upsert_rule(denied_rule).unwrap_err().to_string();
+            assert!(
+                err.contains("BLOCKED_SENSITIVE_CONTEXT"),
+                "expected BLOCKED_SENSITIVE_CONTEXT for {denied_pkg}, got: {err}"
+            );
+        }
 
         // Valid WeChat group rule matches
         let ok_rule = state

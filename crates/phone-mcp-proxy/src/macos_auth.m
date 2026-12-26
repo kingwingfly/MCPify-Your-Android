@@ -3,30 +3,53 @@
 #include <stddef.h>
 #include <string.h>
 
+static void copy_err_msg(char *err_buf, size_t err_buf_len, const char *msg) {
+    if (!err_buf || err_buf_len == 0) {
+        return;
+    }
+    if (!msg) {
+        err_buf[0] = '\0';
+        return;
+    }
+    strncpy(err_buf, msg, err_buf_len - 1);
+    err_buf[err_buf_len - 1] = '\0';
+}
+
 // Returns:
 //   0 = authenticated (Touch ID / Apple Watch / macOS login password)
-//   1 = authentication denied / cancelled / timed out
+//   1 = authentication denied / failed / timed out
 //   2 = LocalAuthentication policy unavailable (e.g., headless session without Aqua XPC)
-int phone_mcp_macos_authenticate(const char *reason, char *err_buf, size_t err_buf_len) {
+//   3 = authentication cancelled by user / system / app (LAErrorUserCancel/SystemCancel/AppCancel)
+int phone_mcp_macos_authenticate_with_timeout(
+    const char *reason,
+    int timeout_secs,
+    char *err_buf,
+    size_t err_buf_len
+) {
     @autoreleasepool {
         if (err_buf && err_buf_len > 0) {
             err_buf[0] = '\0';
         }
+        if (timeout_secs <= 0) {
+            timeout_secs = 60;
+        }
         LAContext *ctx = [[LAContext alloc] init];
         ctx.localizedFallbackTitle = @"Use Password";
+        // Always require a fresh interactive evaluation; never reuse a prior Touch ID unlock.
+        ctx.touchIDAuthenticationAllowableReuseDuration = 0.0;
 
         NSError *canErr = nil;
         if (![ctx canEvaluatePolicy:LAPolicyDeviceOwnerAuthentication error:&canErr]) {
-            if (err_buf && err_buf_len > 0 && canErr) {
-                strncpy(err_buf, canErr.localizedDescription.UTF8String, err_buf_len - 1);
-                err_buf[err_buf_len - 1] = '\0';
-            }
+            copy_err_msg(err_buf, err_buf_len, canErr ? canErr.localizedDescription.UTF8String : NULL);
             return 2;
         }
 
         NSString *nsReason = reason
             ? [NSString stringWithUTF8String:reason]
             : @"Authorize Phone MCP /mcp/act session";
+        if (!nsReason || nsReason.length == 0) {
+            nsReason = @"Authorize Phone MCP /mcp/act session";
+        }
 
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         __block int result = 1;
@@ -38,7 +61,15 @@ int phone_mcp_macos_authenticate(const char *reason, char *err_buf, size_t err_b
             if (success) {
                 result = 0;
             } else {
-                result = 1;
+                if (error &&
+                    [error.domain isEqualToString:LAErrorDomain] &&
+                    (error.code == LAErrorUserCancel ||
+                     error.code == LAErrorSystemCancel ||
+                     error.code == LAErrorAppCancel)) {
+                    result = 3;
+                } else {
+                    result = 1;
+                }
                 if (error) {
                     errMsg = error.localizedDescription;
                 }
@@ -46,20 +77,23 @@ int phone_mcp_macos_authenticate(const char *reason, char *err_buf, size_t err_b
             dispatch_semaphore_signal(sem);
         }];
 
-        dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC));
+        dispatch_time_t timeout = dispatch_time(
+            DISPATCH_TIME_NOW,
+            (int64_t)((int64_t)timeout_secs * NSEC_PER_SEC)
+        );
         if (dispatch_semaphore_wait(sem, timeout) != 0) {
             [ctx invalidate];
-            if (err_buf && err_buf_len > 0) {
-                strncpy(err_buf, "LocalAuthentication prompt timed out after 60s", err_buf_len - 1);
-                err_buf[err_buf_len - 1] = '\0';
-            }
+            copy_err_msg(err_buf, err_buf_len, "LocalAuthentication prompt timed out");
             return 1;
         }
 
-        if (result != 0 && err_buf && err_buf_len > 0 && errMsg) {
-            strncpy(err_buf, errMsg.UTF8String, err_buf_len - 1);
-            err_buf[err_buf_len - 1] = '\0';
+        if (result != 0 && errMsg) {
+            copy_err_msg(err_buf, err_buf_len, errMsg.UTF8String);
         }
         return result;
     }
+}
+
+int phone_mcp_macos_authenticate(const char *reason, char *err_buf, size_t err_buf_len) {
+    return phone_mcp_macos_authenticate_with_timeout(reason, 60, err_buf, err_buf_len);
 }

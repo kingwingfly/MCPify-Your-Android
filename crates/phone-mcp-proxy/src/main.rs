@@ -19,7 +19,7 @@ use hyper_util::{
     server::conn::auto::Builder as AutoServerBuilder,
 };
 use phone_mcp_core::{
-    config::ProxyConfig,
+    config::{ElicitationMode, ProxyConfig},
     pqc::{
         ACT_MAX_BODY_BYTES, ActRequestSigner, HEADER_ACT_NONCE, HEADER_ACT_SIG, HEADER_ACT_TS,
         build_act_transcript, build_client_tls_config, export_client_keying_material,
@@ -38,8 +38,39 @@ use tokio_rustls::TlsConnector;
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
-use crate::biometric::BiometricGate;
+use crate::biometric::{BiometricGate, ElicitationDecision};
 use crate::scrcpy_preview::{PreviewMode, ScrcpyPreviewManager, is_env_silent_preview};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum CliElicitationMode {
+    #[value(name = "local-biometric")]
+    LocalBiometric,
+    #[value(name = "passthrough")]
+    Passthrough,
+}
+
+impl From<CliElicitationMode> for ElicitationMode {
+    fn from(m: CliElicitationMode) -> Self {
+        match m {
+            CliElicitationMode::LocalBiometric => Self::LocalBiometric,
+            CliElicitationMode::Passthrough => Self::Passthrough,
+        }
+    }
+}
+
+fn resolve_elicitation_mode(
+    endpoint: ClientRole,
+    cli_override: Option<CliElicitationMode>,
+    cfg_override: Option<ElicitationMode>,
+) -> ElicitationMode {
+    if endpoint != ClientRole::Act {
+        return ElicitationMode::Passthrough;
+    }
+    cli_override
+        .map(ElicitationMode::from)
+        .or(cfg_override)
+        .unwrap_or_else(ElicitationMode::platform_default)
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -82,6 +113,9 @@ enum Commands {
         /// Automatically send signed `POST /internal/vd/pause` when the user closes a scrcpy preview window
         #[arg(long, default_value_t = false)]
         pause_on_preview_close: bool,
+        /// How to handle `/mcp/act` MCP `elicitation/create` requests (`local-biometric` default on macOS, `passthrough` elsewhere)
+        #[arg(long, value_enum)]
+        elicitation: Option<CliElicitationMode>,
     },
     /// Run a local loopback HTTP reverse proxy backed by the PQC mTLS h2 client
     Serve {
@@ -169,9 +203,10 @@ struct PqcMtlsClient {
 }
 
 /// Returns `false` ONLY for passive MCP lifecycle/discovery calls (`initialize`, `tools/list`,
-/// `ping`, `GET` SSE) so `/mcp` reload in hosts like `agy` connects instantaneously without
-/// timing out on an unexpected Touch ID modal. Fails closed (`true`) for `tools/call` and every
-/// other mutating, unknown, or non-JSON request.
+/// `ping`, `GET` SSE) and valid JSON-RPC 2.0 responses (no `"method"` field, e.g. passthrough
+/// elicitation replies) so `/mcp` reload and elicitation replies never stall on an unexpected
+/// session unlock modal. Fails closed (`true`) for `tools/call` and every other mutating,
+/// unknown, or non-JSON request.
 fn act_request_requires_biometric(method: &Method, body_bytes: &[u8]) -> bool {
     if *method == Method::GET && body_bytes.is_empty() {
         return false;
@@ -182,6 +217,13 @@ fn act_request_requires_biometric(method: &Method, body_bytes: &[u8]) -> bool {
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(body_bytes) else {
         return true;
     };
+    if v.get("method").is_none()
+        && v.get("jsonrpc").and_then(|j| j.as_str()) == Some("2.0")
+        && v.get("id").is_some_and(|id| !id.is_null())
+        && (v.get("result").is_some() || v.get("error").is_some())
+    {
+        return false;
+    }
     matches!(
         v.get("method").and_then(|m| m.as_str()),
         Some(
@@ -671,6 +713,11 @@ struct StdioSessionState {
     get_sse_started: bool,
     cached_init_request: Option<String>,
     cached_initialized_notif: Option<String>,
+    /// Canonical JSON IDs of non-elicitation server-to-client requests actually forwarded to
+    /// `stdout`. In `local-biometric` mode, inbound `stdin` JSON-RPC responses are ONLY allowed
+    /// upstream if their `id` is present here (one-shot), defeating forged `stdin` responses
+    /// trying to race/spoof intercepted `elicitation/create` IDs.
+    forwarded_server_req_ids: std::collections::HashSet<String>,
     /// Serializes transparent 404 session recovery so concurrent requests hitting an expired
     /// session only replay `initialize` once.
     reinit_lock: Arc<Mutex<()>>,
@@ -684,8 +731,60 @@ impl Default for StdioSessionState {
             get_sse_started: false,
             cached_init_request: None,
             cached_initialized_notif: None,
+            forwarded_server_req_ids: std::collections::HashSet::new(),
             reinit_lock: Arc::new(Mutex::new(())),
         }
+    }
+}
+
+const MAX_FORWARDED_SERVER_REQ_IDS: usize = 1024;
+
+fn canonical_json_id_key(id: &serde_json::Value) -> Option<String> {
+    if id.is_null() {
+        return None;
+    }
+    serde_json::to_string(id).ok()
+}
+
+/// Enforces the `local-biometric` trust boundary on inbound `stdin` lines before signing/forwarding:
+/// - Client requests/notifications (JSON object with string `"method"`) are allowed.
+/// - JSON-RPC responses (no `"method"`, has non-null `"id"` + `"result"`/`"error"`) are allowed
+///   ONLY if `id` matches a non-elicitation server-to-client request previously forwarded to
+///   `stdout` (consumed one-shot). Intercepted `elicitation/create` IDs are never registered, so
+///   forged `stdin` responses cannot bypass Touch ID.
+/// - JSON-RPC batch arrays are allowed ONLY if every element is a JSON object with a string
+///   `"method"` (blocks batch-array smuggling of forged responses).
+/// - All other payloads (malformed JSON, unknown response-like objects) fail closed (`false`).
+fn allow_stdin_line_in_local_biometric(
+    line: &str,
+    forwarded_server_req_ids: &mut std::collections::HashSet<String>,
+) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        return false;
+    };
+    match &v {
+        serde_json::Value::Object(map) => {
+            if map.get("method").and_then(|m| m.as_str()).is_some() {
+                return true;
+            }
+            let has_outcome = map.contains_key("result") || map.contains_key("error");
+            if has_outcome {
+                if let Some(id_key) = map.get("id").and_then(canonical_json_id_key) {
+                    return forwarded_server_req_ids.remove(&id_key);
+                }
+            }
+            false
+        }
+        serde_json::Value::Array(items) => {
+            !items.is_empty()
+                && items.iter().all(|el| {
+                    el.as_object()
+                        .and_then(|m| m.get("method"))
+                        .and_then(|m| m.as_str())
+                        .is_some()
+                })
+        }
+        _ => false,
     }
 }
 
@@ -705,38 +804,338 @@ async fn emit_stdout_line<W: tokio::io::AsyncWrite + Unpin>(
     Ok(())
 }
 
+const MAX_ELICITATION_PROMPT_CHARS: usize = 220;
+const DEFAULT_ELICITATION_PROMPT: &str = "Confirm high-risk Phone MCP action";
+
+/// When `local-biometric` elicitation interception is active, ensures outbound `initialize`
+/// requests advertise `params.capabilities.elicitation = {}` if missing or null so the daemon
+/// always emits `elicitation/create` even for MCP hosts that omit elicitation capability.
+fn maybe_inject_elicitation_capability(line: &str, mode: ElicitationMode) -> String {
+    if mode != ElicitationMode::LocalBiometric {
+        return line.to_string();
+    }
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(line) else {
+        return line.to_string();
+    };
+    if v.get("method").and_then(|m| m.as_str()) != Some("initialize") {
+        return line.to_string();
+    }
+    let Some(root) = v.as_object_mut() else {
+        return line.to_string();
+    };
+    let params = root
+        .entry("params")
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(params_obj) = params.as_object_mut() else {
+        return line.to_string();
+    };
+    let caps = params_obj
+        .entry("capabilities")
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(caps_obj) = caps.as_object_mut() else {
+        return line.to_string();
+    };
+    if !caps_obj.get("elicitation").is_some_and(|e| e.is_object()) {
+        caps_obj.insert("elicitation".to_string(), serde_json::json!({}));
+    }
+    serde_json::to_string(&v).unwrap_or_else(|_| line.to_string())
+}
+
+/// Sanitizes an untrusted `elicitation/create` `params.message` for macOS Touch ID display:
+/// strips all control/BiDi characters, collapses whitespace, trims, and caps at 220 Unicode chars.
+fn sanitize_elicitation_prompt(params: Option<&serde_json::Value>) -> String {
+    let raw = params
+        .and_then(|p| p.get("message"))
+        .and_then(|m| m.as_str())
+        .unwrap_or("");
+    let mut cleaned = String::new();
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        if ch.is_control() || matches!(ch, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') {
+            if !prev_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        cleaned.push(ch);
+        prev_space = false;
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_ELICITATION_PROMPT.to_string();
+    }
+    let truncated: String = trimmed.chars().take(MAX_ELICITATION_PROMPT_CHARS).collect();
+    truncated.trim_end().to_string()
+}
+
+/// Returns `true` if `requestedSchema` is absent/null or compatible with `{ "confirm": boolean }`.
+/// Fails closed (`false`) if an elicitation demands unknown required fields we cannot safely answer.
+fn is_boolean_confirm_schema(params: Option<&serde_json::Value>) -> bool {
+    let Some(schema) = params.and_then(|p| p.get("requestedSchema")) else {
+        return true;
+    };
+    if schema.is_null() {
+        return true;
+    }
+    let Some(obj) = schema.as_object() else {
+        return false;
+    };
+    if let Some(required) = obj.get("required").and_then(|r| r.as_array()) {
+        for item in required {
+            if item.as_str() != Some("confirm") {
+                return false;
+            }
+        }
+    }
+    if let Some(props) = obj.get("properties").and_then(|p| p.as_object()) {
+        if let Some(confirm_prop) = props.get("confirm").and_then(|c| c.as_object()) {
+            if let Some(ty) = confirm_prop.get("type").and_then(|t| t.as_str()) {
+                if ty != "boolean" {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn try_extract_elicitation_request(
+    msg: &str,
+) -> Option<(serde_json::Value, Option<serde_json::Value>)> {
+    let v = serde_json::from_str::<serde_json::Value>(msg).ok()?;
+    if v.get("method").and_then(|m| m.as_str()) != Some("elicitation/create") {
+        return None;
+    }
+    let id = v.get("id")?.clone();
+    if id.is_null() {
+        return None;
+    }
+    Some((id, v.get("params").cloned()))
+}
+
+fn build_elicitation_response(
+    id: &serde_json::Value,
+    decision: ElicitationDecision,
+) -> serde_json::Value {
+    match decision {
+        ElicitationDecision::Accept => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "action": "accept",
+                "content": { "confirm": true }
+            }
+        }),
+        ElicitationDecision::Decline => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "action": "decline"
+            }
+        }),
+        ElicitationDecision::Cancel => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "action": "cancel"
+            }
+        }),
+    }
+}
+
+fn spawn_local_elicitation_handler(
+    client: Arc<PqcMtlsClient>,
+    session_state: Arc<Mutex<StdioSessionState>>,
+    req_id: serde_json::Value,
+    params: Option<serde_json::Value>,
+) {
+    tokio::spawn(async move {
+        let decision = if !is_boolean_confirm_schema(params.as_ref()) {
+            warn!(
+                id = %req_id,
+                "elicitation/create requested unsupported schema; failing closed with decline"
+            );
+            ElicitationDecision::Decline
+        } else {
+            let prompt = sanitize_elicitation_prompt(params.as_ref());
+            info!(
+                id = %req_id,
+                "intercepted elicitation/create; requesting fresh local biometric confirmation"
+            );
+            match client.biometric.verify_elicitation(&prompt).await {
+                Ok(d) => d,
+                Err(e) => {
+                    warn!(
+                        id = %req_id,
+                        error = %e,
+                        "local biometric elicitation failed; failing closed with decline"
+                    );
+                    ElicitationDecision::Decline
+                }
+            }
+        };
+
+        let reply_json = build_elicitation_response(&req_id, decision).to_string();
+        let (sid_opt, pv_opt) = {
+            let st = session_state.lock().await;
+            (st.session_id.clone(), st.protocol_version.clone())
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        headers.insert(
+            http::header::ACCEPT,
+            HeaderValue::from_static("application/json, text/event-stream"),
+        );
+        if let Some(ref sid) = sid_opt {
+            if let Ok(v) = HeaderValue::from_str(sid) {
+                headers.insert("mcp-session-id", v);
+            }
+        }
+        if let Some(ref pv) = pv_opt {
+            if let Ok(v) = HeaderValue::from_str(pv) {
+                headers.insert("mcp-protocol-version", v);
+            }
+        }
+
+        let endpoint = client.endpoint_path();
+        match client
+            .send_raw(
+                Method::POST,
+                endpoint,
+                &headers,
+                Bytes::from(reply_json.into_bytes()),
+                client.act_signer.is_some(),
+            )
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                let body = resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .map(|c| String::from_utf8_lossy(&c.to_bytes()).into_owned())
+                    .unwrap_or_default();
+                if status.is_success() {
+                    info!(
+                        id = %req_id,
+                        ?decision,
+                        status = %status,
+                        "posted signed local elicitation reply"
+                    );
+                } else {
+                    warn!(
+                        id = %req_id,
+                        ?decision,
+                        status = %status,
+                        body = %body.trim(),
+                        "daemon rejected local elicitation reply"
+                    );
+                }
+            }
+            Err(e) => {
+                warn!(
+                    id = %req_id,
+                    ?decision,
+                    error = %e,
+                    "failed to post local elicitation reply to daemon"
+                );
+            }
+        }
+    });
+}
+
+async fn handle_upstream_stdio_message<W: tokio::io::AsyncWrite + Unpin>(
+    msg: &str,
+    client: &Arc<PqcMtlsClient>,
+    stdout: &Arc<Mutex<W>>,
+    session_state: &Arc<Mutex<StdioSessionState>>,
+    preview: &Option<Arc<ScrcpyPreviewManager>>,
+    elicitation_mode: ElicitationMode,
+) -> Result<()> {
+    if elicitation_mode == ElicitationMode::LocalBiometric {
+        if let Some((req_id, params)) = try_extract_elicitation_request(msg) {
+            spawn_local_elicitation_handler(
+                client.clone(),
+                session_state.clone(),
+                req_id,
+                params,
+            );
+            return Ok(());
+        }
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(msg) {
+        if let Some(pv) = v
+            .get("result")
+            .and_then(|r| r.get("protocolVersion"))
+            .and_then(|s| s.as_str())
+        {
+            session_state.lock().await.protocol_version = Some(pv.to_string());
+        }
+        // Record non-elicitation server-to-client request IDs BEFORE writing to stdout so the
+        // host's legitimate response is permitted once in `local-biometric` mode.
+        if v.get("method").and_then(|m| m.as_str()).is_some() {
+            if let Some(id_key) = v.get("id").and_then(canonical_json_id_key) {
+                let mut st = session_state.lock().await;
+                if st.forwarded_server_req_ids.len() >= MAX_FORWARDED_SERVER_REQ_IDS {
+                    st.forwarded_server_req_ids.clear();
+                }
+                st.forwarded_server_req_ids.insert(id_key);
+            }
+        }
+    }
+    if let Some(mgr) = preview {
+        mgr.observe_mcp_json(msg).await;
+    }
+    emit_stdout_line(stdout, msg).await
+}
+
 async fn forward_sse_response_to_stdout<W: tokio::io::AsyncWrite + Unpin>(
     mut body: Incoming,
+    client: Arc<PqcMtlsClient>,
     stdout: Arc<Mutex<W>>,
     session_state: Arc<Mutex<StdioSessionState>>,
     preview: Option<Arc<ScrcpyPreviewManager>>,
+    elicitation_mode: ElicitationMode,
 ) -> Result<()> {
     let mut parser = IncrementalSseParser::default();
     while let Some(frame_res) = body.frame().await {
         let frame = frame_res.context("error reading SSE frame from upstream")?;
         if let Some(data) = frame.data_ref() {
             for msg in parser.push_bytes(data) {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg) {
-                    if let Some(pv) = v
-                        .get("result")
-                        .and_then(|r| r.get("protocolVersion"))
-                        .and_then(|s| s.as_str())
-                    {
-                        session_state.lock().await.protocol_version = Some(pv.to_string());
-                    }
-                }
-                if let Some(ref mgr) = preview {
-                    mgr.observe_mcp_json(&msg).await;
-                }
-                emit_stdout_line(&stdout, &msg).await?;
+                handle_upstream_stdio_message(
+                    &msg,
+                    &client,
+                    &stdout,
+                    &session_state,
+                    &preview,
+                    elicitation_mode,
+                )
+                .await?;
             }
         }
     }
     for msg in parser.finish() {
-        if let Some(ref mgr) = preview {
-            mgr.observe_mcp_json(&msg).await;
-        }
-        emit_stdout_line(&stdout, &msg).await?;
+        handle_upstream_stdio_message(
+            &msg,
+            &client,
+            &stdout,
+            &session_state,
+            &preview,
+            elicitation_mode,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -746,6 +1145,7 @@ async fn spawn_background_get_sse<W: tokio::io::AsyncWrite + Unpin + Send + 'sta
     stdout: Arc<Mutex<W>>,
     session_state: Arc<Mutex<StdioSessionState>>,
     preview: Option<Arc<ScrcpyPreviewManager>>,
+    elicitation_mode: ElicitationMode,
     sid: String,
     pv: Option<String>,
 ) {
@@ -777,9 +1177,11 @@ async fn spawn_background_get_sse<W: tokio::io::AsyncWrite + Unpin + Send + 'sta
                 if ct.to_ascii_lowercase().contains("text/event-stream") {
                     if let Err(e) = forward_sse_response_to_stdout(
                         resp.into_body(),
+                        client.clone(),
                         stdout,
                         session_state,
                         preview,
+                        elicitation_mode,
                     )
                     .await
                     {
@@ -805,6 +1207,7 @@ async fn recover_stdio_session<W: tokio::io::AsyncWrite + Unpin + Send + 'static
     stdout: &Arc<Mutex<W>>,
     session_state: &Arc<Mutex<StdioSessionState>>,
     preview: &Option<Arc<ScrcpyPreviewManager>>,
+    elicitation_mode: ElicitationMode,
     stale_sid: &str,
 ) -> Result<String> {
     let reinit_lock = session_state.lock().await.reinit_lock.clone();
@@ -931,6 +1334,7 @@ async fn recover_stdio_session<W: tokio::io::AsyncWrite + Unpin + Send + 'static
         let mut st = session_state.lock().await;
         st.session_id = Some(new_sid.clone());
         st.protocol_version = negotiated_pv.clone();
+        st.forwarded_server_req_ids.clear();
         st.get_sse_started
     };
     if should_restart_sse {
@@ -939,6 +1343,7 @@ async fn recover_stdio_session<W: tokio::io::AsyncWrite + Unpin + Send + 'static
             stdout.clone(),
             session_state.clone(),
             preview.clone(),
+            elicitation_mode,
             new_sid.clone(),
             negotiated_pv,
         )
@@ -954,9 +1359,23 @@ async fn dispatch_stdio_line<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
     stdout: Arc<Mutex<W>>,
     session_state: Arc<Mutex<StdioSessionState>>,
     preview: Option<Arc<ScrcpyPreviewManager>>,
+    elicitation_mode: ElicitationMode,
     line: String,
 ) {
     let endpoint = client.endpoint_path();
+    if elicitation_mode == ElicitationMode::LocalBiometric {
+        let allowed = {
+            let mut st = session_state.lock().await;
+            allow_stdin_line_in_local_biometric(&line, &mut st.forwarded_server_req_ids)
+        };
+        if !allowed {
+            warn!(
+                "dropped unauthorized stdin JSON-RPC response or batch in local-biometric elicitation mode"
+            );
+            return;
+        }
+    }
+    let line = maybe_inject_elicitation_capability(&line, elicitation_mode);
     let mut is_init_req = false;
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
         match v.get("method").and_then(|m| m.as_str()) {
@@ -1061,8 +1480,15 @@ async fn dispatch_stdio_line<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
 
             if attempt == 0 && !is_init_req && is_session_not_found_404(status, &err_body) {
                 if let Some(ref stale_sid) = sid_opt {
-                    match recover_stdio_session(&client, &stdout, &session_state, &preview, stale_sid)
-                        .await
+                    match recover_stdio_session(
+                        &client,
+                        &stdout,
+                        &session_state,
+                        &preview,
+                        elicitation_mode,
+                        stale_sid,
+                    )
+                    .await
                     {
                         Ok(_) => continue,
                         Err(e) => {
@@ -1089,9 +1515,11 @@ async fn dispatch_stdio_line<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
         if ct.to_ascii_lowercase().contains("text/event-stream") {
             if let Err(e) = forward_sse_response_to_stdout(
                 resp.into_body(),
+                client.clone(),
                 stdout.clone(),
                 session_state.clone(),
                 preview,
+                elicitation_mode,
             )
             .await
             {
@@ -1102,19 +1530,18 @@ async fn dispatch_stdio_line<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
             let text = String::from_utf8_lossy(&bytes);
             let trimmed = text.trim();
             if !trimmed.is_empty() {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                    if let Some(pv) = v
-                        .get("result")
-                        .and_then(|r| r.get("protocolVersion"))
-                        .and_then(|s| s.as_str())
-                    {
-                        session_state.lock().await.protocol_version = Some(pv.to_string());
-                    }
+                if let Err(e) = handle_upstream_stdio_message(
+                    trimmed,
+                    &client,
+                    &stdout,
+                    &session_state,
+                    &preview,
+                    elicitation_mode,
+                )
+                .await
+                {
+                    warn!(error = %e, "stdout write error in stdio bridge");
                 }
-                if let Some(ref mgr) = preview {
-                    mgr.observe_mcp_json(trimmed).await;
-                }
-                let _ = emit_stdout_line(&stdout, trimmed).await;
             }
         }
         return;
@@ -1124,6 +1551,7 @@ async fn dispatch_stdio_line<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
 async fn run_stdio(
     client: Arc<PqcMtlsClient>,
     preview: Option<Arc<ScrcpyPreviewManager>>,
+    elicitation_mode: ElicitationMode,
 ) -> Result<()> {
     let stdin = tokio::io::stdin();
     let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
@@ -1137,14 +1565,15 @@ async fn run_stdio(
             continue;
         }
 
+        let prepared = maybe_inject_elicitation_capability(trimmed, elicitation_mode);
         let mut is_initialize = false;
         let mut is_initialized_notif = false;
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&prepared) {
             match v.get("method").and_then(|m| m.as_str()) {
                 Some("initialize") => {
                     is_initialize = true;
                     let mut st = session_state.lock().await;
-                    st.cached_init_request = Some(trimmed.to_string());
+                    st.cached_init_request = Some(prepared.clone());
                     if let Some(pv) = v
                         .get("params")
                         .and_then(|p| p.get("protocolVersion"))
@@ -1155,7 +1584,7 @@ async fn run_stdio(
                 }
                 Some("notifications/initialized") => {
                     is_initialized_notif = true;
-                    session_state.lock().await.cached_initialized_notif = Some(trimmed.to_string());
+                    session_state.lock().await.cached_initialized_notif = Some(prepared.clone());
                 }
                 _ => {}
             }
@@ -1168,7 +1597,8 @@ async fn run_stdio(
                 stdout.clone(),
                 session_state.clone(),
                 preview.clone(),
-                trimmed.to_string(),
+                elicitation_mode,
+                prepared,
             )
             .await;
         } else {
@@ -1178,9 +1608,9 @@ async fn run_stdio(
             let out = stdout.clone();
             let st = session_state.clone();
             let pv_mgr = preview.clone();
-            let payload = trimmed.to_string();
+            let payload = prepared;
             inflight.push(tokio::spawn(async move {
-                dispatch_stdio_line(c, out, st, pv_mgr, payload).await;
+                dispatch_stdio_line(c, out, st, pv_mgr, elicitation_mode, payload).await;
             }));
 
             if is_initialized_notif {
@@ -1195,6 +1625,7 @@ async fn run_stdio(
                             stdout.clone(),
                             session_state.clone(),
                             preview.clone(),
+                            elicitation_mode,
                             sid,
                             pv,
                         )
@@ -1512,6 +1943,7 @@ async fn main() -> Result<()> {
             preview,
             silent_preview,
             pause_on_preview_close,
+            elicitation,
         } => {
             let mut cfg = ProxyConfig::load(&config)?;
             if let Some(ref s) = adb_serial {
@@ -1519,6 +1951,12 @@ async fn main() -> Result<()> {
                     cfg.adb_serial = Some(s.trim().to_string());
                 }
             }
+            let elicitation_mode = resolve_elicitation_mode(endpoint, elicitation, cfg.elicitation);
+            info!(
+                endpoint = %endpoint,
+                elicitation = %elicitation_mode,
+                "starting phone-mcp-proxy stdio bridge"
+            );
             let serial = cfg.adb_serial.clone();
             let bio = Arc::new(BiometricGate::new(
                 endpoint == ClientRole::Act && !no_biometric,
@@ -1533,7 +1971,12 @@ async fn main() -> Result<()> {
                 pause_on_preview_close,
                 serial,
             );
-            let res = run_with_signals(run_stdio(client.clone(), scrcpy.clone())).await;
+            let res = run_with_signals(run_stdio(
+                client.clone(),
+                scrcpy.clone(),
+                elicitation_mode,
+            ))
+            .await;
             if let Some(mgr) = scrcpy {
                 mgr.shutdown_all().await;
             }
@@ -1674,10 +2117,24 @@ mod tests {
             br#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#
         ));
 
+        // Valid JSON-RPC 2.0 responses (no "method" field, e.g. passthrough elicitation replies) MUST NOT re-prompt
+        assert!(!act_request_requires_biometric(
+            &Method::POST,
+            br#"{"jsonrpc":"2.0","id":77,"result":{"action":"accept","content":{"confirm":true}}}"#
+        ));
+        assert!(!act_request_requires_biometric(
+            &Method::POST,
+            br#"{"jsonrpc":"2.0","id":"req-9","error":{"code":-32601,"message":"not found"}}"#
+        ));
+
         // All tool calls, DELETE, and unknown/malformed payloads MUST require biometric unlock
         assert!(act_request_requires_biometric(
             &Method::POST,
             br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"tap"}}"#
+        ));
+        assert!(act_request_requires_biometric(
+            &Method::POST,
+            br#"{"jsonrpc":"2.0","id":99}"#
         ));
         assert!(act_request_requires_biometric(&Method::DELETE, b""));
         assert!(act_request_requires_biometric(&Method::POST, b"not-json"));
@@ -1685,6 +2142,98 @@ mod tests {
             &Method::POST,
             br#"{"jsonrpc":"2.0","id":5,"method":"custom/act"}"#
         ));
+    }
+
+    #[test]
+    fn elicitation_capability_injection_prompt_sanitization_and_schema_guard() {
+        // 1) Capability injection when client omits `capabilities` or `capabilities.elicitation`
+        let bare_init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#;
+        let injected = maybe_inject_elicitation_capability(bare_init, ElicitationMode::LocalBiometric);
+        let v: serde_json::Value = serde_json::from_str(&injected).unwrap();
+        assert_eq!(v["params"]["capabilities"]["elicitation"], serde_json::json!({}));
+
+        // Preserves sibling capabilities and existing elicitation object
+        let existing_init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{"roots":{"listChanged":true},"elicitation":{"form":{}}}}}"#;
+        let preserved =
+            maybe_inject_elicitation_capability(existing_init, ElicitationMode::LocalBiometric);
+        let vp: serde_json::Value = serde_json::from_str(&preserved).unwrap();
+        assert_eq!(vp["params"]["capabilities"]["roots"]["listChanged"], true);
+        assert_eq!(vp["params"]["capabilities"]["elicitation"]["form"], serde_json::json!({}));
+
+        // Passthrough leaves initialize completely untouched
+        assert_eq!(
+            maybe_inject_elicitation_capability(bare_init, ElicitationMode::Passthrough),
+            bare_init
+        );
+
+        // 2) Prompt sanitization strips control/BiDi chars, trims, caps at 220 Unicode chars, falls back on empty
+        let dirty = serde_json::json!({
+            "message": "  \x1b[31mConfirm\n\r\t\u{202E}send\0  message  "
+        });
+        let clean = sanitize_elicitation_prompt(Some(&dirty));
+        assert!(!clean.chars().any(|c| c.is_control()));
+        assert!(!clean.contains('\u{202E}'));
+        assert!(clean.contains("Confirm") && clean.contains("send") && clean.contains("message"));
+
+        let long_cjk = serde_json::json!({ "message": "确".repeat(300) });
+        let capped = sanitize_elicitation_prompt(Some(&long_cjk));
+        assert_eq!(capped.chars().count(), MAX_ELICITATION_PROMPT_CHARS);
+
+        assert_eq!(
+            sanitize_elicitation_prompt(Some(&serde_json::json!({"message": "\n\t  "}))),
+            DEFAULT_ELICITATION_PROMPT
+        );
+        assert_eq!(sanitize_elicitation_prompt(None), DEFAULT_ELICITATION_PROMPT);
+
+        // 3) Schema guard allows standard ActConfirmForm & empty schema, rejects unknown required fields
+        assert!(is_boolean_confirm_schema(None));
+        assert!(is_boolean_confirm_schema(Some(&serde_json::json!({
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "confirm": { "type": "boolean" } },
+                "required": ["confirm"]
+            }
+        }))));
+        assert!(!is_boolean_confirm_schema(Some(&serde_json::json!({
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "confirm": { "type": "boolean" }, "secret": { "type": "string" } },
+                "required": ["confirm", "secret"]
+            }
+        }))));
+        assert!(!is_boolean_confirm_schema(Some(&serde_json::json!({
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "confirm": { "type": "string" } },
+                "required": ["confirm"]
+            }
+        }))));
+
+        // 4) Resolution precedence: Readonly always passthrough; Act CLI > TOML > platform default
+        assert_eq!(
+            resolve_elicitation_mode(
+                ClientRole::Readonly,
+                Some(CliElicitationMode::LocalBiometric),
+                Some(ElicitationMode::LocalBiometric)
+            ),
+            ElicitationMode::Passthrough
+        );
+        assert_eq!(
+            resolve_elicitation_mode(
+                ClientRole::Act,
+                Some(CliElicitationMode::Passthrough),
+                Some(ElicitationMode::LocalBiometric)
+            ),
+            ElicitationMode::Passthrough
+        );
+        assert_eq!(
+            resolve_elicitation_mode(ClientRole::Act, None, Some(ElicitationMode::Passthrough)),
+            ElicitationMode::Passthrough
+        );
+        assert_eq!(
+            resolve_elicitation_mode(ClientRole::Act, None, None),
+            ElicitationMode::platform_default()
+        );
     }
 
     #[tokio::test]
@@ -1942,6 +2491,7 @@ mod tests {
                 act_key_path: None,
                 adb_serial: None,
                 adb_port: 8765,
+                elicitation: None,
             },
             role: ClientRole::Act,
             connector: TlsConnector::from(cli_cfg),
@@ -2159,6 +2709,7 @@ mod tests {
                 act_key_path: None,
                 adb_serial: None,
                 adb_port: 8765,
+                elicitation: None,
             },
             role: ClientRole::Act,
             connector: TlsConnector::from(cli_cfg),
@@ -2380,6 +2931,7 @@ mod tests {
                 act_key_path: None,
                 adb_serial: None,
                 adb_port: 8765,
+                elicitation: None,
             },
             role: ClientRole::Act,
             connector: TlsConnector::from(cli_cfg),
@@ -2402,6 +2954,7 @@ mod tests {
             out_buf.clone(),
             st.clone(),
             None,
+            ElicitationMode::Passthrough,
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#.into(),
         )
         .await;
@@ -2410,6 +2963,7 @@ mod tests {
             out_buf.clone(),
             st.clone(),
             None,
+            ElicitationMode::Passthrough,
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.into(),
         )
         .await;
@@ -2428,6 +2982,7 @@ mod tests {
             out_buf.clone(),
             st.clone(),
             None,
+            ElicitationMode::Passthrough,
             r#"{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"tap"}}"#.into(),
         );
         let f2 = dispatch_stdio_line(
@@ -2435,6 +2990,7 @@ mod tests {
             out_buf.clone(),
             st.clone(),
             None,
+            ElicitationMode::Passthrough,
             r#"{"jsonrpc":"2.0","id":43,"method":"tools/call","params":{"name":"press_key"}}"#.into(),
         );
         tokio::join!(f1, f2);
@@ -2460,5 +3016,753 @@ mod tests {
             assert_eq!(resp["result"]["ok"], true);
             assert_eq!(resp["result"]["session"], "sid-2");
         }
+    }
+
+    #[tokio::test]
+    async fn local_biometric_elicitation_intercepts_signs_and_never_leaks_to_stdout() {
+        use hyper::body::{Body, Frame};
+        use std::collections::HashMap;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::task::{Context as TaskContext, Poll};
+
+        struct ChannelBody(tokio::sync::mpsc::Receiver<Frame<Bytes>>);
+        impl Body for ChannelBody {
+            type Data = Bytes;
+            type Error = std::convert::Infallible;
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+            ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+                self.0.poll_recv(cx).map(|opt| opt.map(Ok))
+            }
+        }
+
+        let ca = generate_root_ca("Local Elicitation CA", 365).unwrap();
+        let (srv_key, csr) = generate_server_key_and_csr(
+            "cas.phone-mcp.internal",
+            &["cas.phone-mcp.internal".into()],
+        )
+        .unwrap();
+        let (srv_cert, srv_fp_hex) =
+            verify_and_sign_server_csr(&csr, &ca.ca_key_pem, &ca.ca_meta, 180).unwrap();
+        let (act_cert, act_key, act_fp_hex) =
+            issue_client_cert("client-act", ClientRole::Act, &ca.ca_key_pem, &ca.ca_meta, 30)
+                .unwrap();
+
+        let mut allowlist = AllowedClients::default();
+        allowlist.add_or_update("client-act", &act_fp_hex, ClientRole::Act);
+
+        let srv_cfg = build_server_tls_config(
+            ca.ca_cert_pem.as_bytes(),
+            srv_cert.as_bytes(),
+            srv_key.as_bytes(),
+        )
+        .unwrap();
+        let cli_cfg = build_client_tls_config(
+            ca.ca_cert_pem.as_bytes(),
+            act_cert.as_bytes(),
+            act_key.as_bytes(),
+            Some(parse_sha384_hex(&srv_fp_hex).unwrap()),
+        )
+        .unwrap();
+
+        let init_saw_elicitation_cap = Arc::new(AtomicBool::new(false));
+        let pending_elicits: Arc<Mutex<HashMap<i64, tokio::sync::oneshot::Sender<serde_json::Value>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let seen_nonces = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+
+        let init_saw_srv = init_saw_elicitation_cap.clone();
+        let pending_srv = pending_elicits.clone();
+        let seen_srv = seen_nonces.clone();
+
+        let (s_io, c_io) = tokio::io::duplex(256 * 1024);
+        let acc = TlsAcceptor::from(srv_cfg);
+        let _srv = tokio::spawn(async move {
+            let tls = acc.accept(s_io).await.unwrap();
+            let auth = Arc::new(extract_server_session_auth(tls.get_ref().1, &allowlist).unwrap());
+            let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                let auth = auth.clone();
+                let init_saw_srv = init_saw_srv.clone();
+                let pending_srv = pending_srv.clone();
+                let seen_srv = seen_srv.clone();
+                async move {
+                    let method = req.method().as_str().to_string();
+                    let path = req.uri().path().to_string();
+                    let query = req.uri().query().unwrap_or("").to_string();
+                    let sid = req
+                        .headers()
+                        .get("mcp-session-id")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let ts: i64 = req
+                        .headers()
+                        .get(HEADER_ACT_TS)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    let nonce = req
+                        .headers()
+                        .get(HEADER_ACT_NONCE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let sig = req
+                        .headers()
+                        .get(HEADER_ACT_SIG)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+
+                    // Enforce full channel-bound ML-DSA-87 + Mcp-Session-Id + fresh nonce verification
+                    let fresh = seen_srv.lock().await.insert(nonce.clone());
+                    let transcript = build_act_transcript(
+                        &method,
+                        &path,
+                        &query,
+                        &sid,
+                        ts,
+                        &nonce,
+                        &auth.exporter_key,
+                        &sha384(&body),
+                    );
+                    if !fresh || verify_act_request(&auth.client_cert_der, &transcript, &sig).is_err()
+                    {
+                        return Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::UNAUTHORIZED)
+                                .body(full_box_body(Bytes::from_static(b"bad act sig")))
+                                .unwrap(),
+                        );
+                    }
+
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    match v.get("method").and_then(|m| m.as_str()) {
+                        Some("initialize") => {
+                            if v["params"]["capabilities"]["elicitation"].is_object() {
+                                init_saw_srv.store(true, Ordering::SeqCst);
+                            }
+                            let resp = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": v["id"],
+                                "result": { "protocolVersion": "2025-03-26" }
+                            });
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header(http::header::CONTENT_TYPE, "application/json")
+                                .header("mcp-session-id", "sid-elicit-1")
+                                .body(full_box_body(Bytes::from(resp.to_string())))
+                                .unwrap())
+                        }
+                        Some("tools/call") => {
+                            assert_eq!(sid, "sid-elicit-1");
+                            let call_id = v["id"].as_i64().unwrap();
+                            let elicit_id = 1000 + call_id;
+                            let mode_arg = v["params"]["arguments"]["case"]
+                                .as_str()
+                                .unwrap_or("accept")
+                                .to_string();
+                            let (tx, rx) = tokio::sync::oneshot::channel::<serde_json::Value>();
+                            pending_srv.lock().await.insert(elicit_id, tx);
+
+                            let (sse_tx, sse_rx) = tokio::sync::mpsc::channel::<Frame<Bytes>>(8);
+                            tokio::spawn(async move {
+                                let elicit_req = serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": elicit_id,
+                                    "method": "elicitation/create",
+                                    "params": {
+                                        "message": format!("Confirm case={mode_arg}\n\x1b[31mhigh-risk"),
+                                        "requestedSchema": {
+                                            "type": "object",
+                                            "properties": { "confirm": { "type": "boolean" } },
+                                            "required": ["confirm"]
+                                        }
+                                    }
+                                });
+                                let ev = format!("data: {elicit_req}\n\n");
+                                let _ = sse_tx.send(Frame::data(Bytes::from(ev))).await;
+
+                                if mode_arg == "passthrough" {
+                                    // Close SSE right after sending elicitation/create so passthrough test returns
+                                    return;
+                                }
+
+                                let reply = tokio::time::timeout(Duration::from_secs(3), rx)
+                                    .await
+                                    .expect("elicitation reply timed out")
+                                    .unwrap();
+                                let action = reply["action"].as_str().unwrap_or("");
+                                let confirm = reply["content"]["confirm"].as_bool().unwrap_or(false);
+                                let final_msg = if action == "accept" && confirm {
+                                    serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": call_id,
+                                        "result": { "approved": true, "case": mode_arg }
+                                    })
+                                } else {
+                                    serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": call_id,
+                                        "error": { "code": -32602, "message": format!("REJECTED:{action}") }
+                                    })
+                                };
+                                let _ = sse_tx
+                                    .send(Frame::data(Bytes::from(format!("data: {final_msg}\n\n"))))
+                                    .await;
+                            });
+
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header(http::header::CONTENT_TYPE, "text/event-stream")
+                                .body(ChannelBody(sse_rx).map_err(|never| match never {}).boxed())
+                                .unwrap())
+                        }
+                        None => {
+                            assert_eq!(sid, "sid-elicit-1");
+                            let resp_id = v["id"].as_i64().unwrap();
+                            if let Some(tx) = pending_srv.lock().await.remove(&resp_id) {
+                                let _ = tx.send(v["result"].clone());
+                            }
+                            Ok(Response::builder()
+                                .status(StatusCode::ACCEPTED)
+                                .body(full_box_body(Bytes::new()))
+                                .unwrap())
+                        }
+                        _ => Ok(Response::builder()
+                            .status(StatusCode::BAD_REQUEST)
+                            .body(full_box_body(Bytes::new()))
+                            .unwrap()),
+                    }
+                }
+            });
+            let _ = AutoServerBuilder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls), svc)
+                .await;
+        });
+
+        let cli_tls = TlsConnector::from(cli_cfg.clone())
+            .connect(ServerName::try_from("cas.phone-mcp.internal").unwrap(), c_io)
+            .await
+            .unwrap();
+        let cli_exporter = export_client_keying_material(cli_tls.get_ref().1).unwrap();
+        let (h2_sender, driver) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(cli_tls))
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ = driver.await;
+        });
+
+        let elicit_prompts: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let elicit_calls = Arc::new(AtomicUsize::new(0));
+        let ep_c = elicit_prompts.clone();
+        let ec_c = elicit_calls.clone();
+
+        let bio = Arc::new(BiometricGate::with_verifiers(
+            false,
+            Duration::from_secs(600),
+            Arc::new(|_| Ok(())),
+            Arc::new(move |prompt| {
+                ec_c.fetch_add(1, Ordering::SeqCst);
+                ep_c.lock().unwrap().push(prompt.to_string());
+                if prompt.contains("case=decline") {
+                    Ok(ElicitationDecision::Decline)
+                } else if prompt.contains("case=cancel") {
+                    Ok(ElicitationDecision::Cancel)
+                } else {
+                    Ok(ElicitationDecision::Accept)
+                }
+            }),
+        ));
+
+        let client = Arc::new(PqcMtlsClient {
+            config: ProxyConfig {
+                target_addr: "127.0.0.1:0".into(),
+                server_name: "cas.phone-mcp.internal".into(),
+                server_cert_sha384: srv_fp_hex,
+                ca_cert_path: PathBuf::new(),
+                readonly_cert_path: PathBuf::new(),
+                readonly_key_path: PathBuf::new(),
+                act_cert_path: None,
+                act_key_path: None,
+                adb_serial: None,
+                adb_port: 8765,
+                elicitation: Some(ElicitationMode::LocalBiometric),
+            },
+            role: ClientRole::Act,
+            connector: TlsConnector::from(cli_cfg),
+            act_signer: Some(Arc::new(ActRequestSigner::from_pem(&act_key).unwrap())),
+            biometric: bio,
+            auto_adb_forward: false,
+            conn: Mutex::new(Some(ActiveUpstream {
+                sender: UpstreamSender::Http2(h2_sender),
+                exporter_key: cli_exporter,
+                alpn: "h2".into(),
+            })),
+        });
+
+        let out_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let st = Arc::new(Mutex::new(StdioSessionState::default()));
+
+        // 1) Initialize WITHOUT capabilities.elicitation -> proxy MUST inject `capabilities.elicitation = {}`!
+        dispatch_stdio_line(
+            client.clone(),
+            out_buf.clone(),
+            st.clone(),
+            None,
+            ElicitationMode::LocalBiometric,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{}}}"#.into(),
+        )
+        .await;
+        assert!(init_saw_elicitation_cap.load(Ordering::SeqCst));
+        out_buf.lock().await.clear();
+
+        // 2) Accept, Decline, Cancel under LocalBiometric: NONE leak `elicitation/create` to stdout,
+        //    all 3 invoke fresh uncached local verifier, all 3 post channel-bound ML-DSA-87 signed replies!
+        for (id, case_name) in [(10, "accept"), (11, "decline"), (12, "cancel")] {
+            dispatch_stdio_line(
+                client.clone(),
+                out_buf.clone(),
+                st.clone(),
+                None,
+                ElicitationMode::LocalBiometric,
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"input_text","arguments":{{"case":"{case_name}"}}}}}}"#
+                ),
+            )
+            .await;
+        }
+
+        assert_eq!(elicit_calls.load(Ordering::SeqCst), 3);
+        let prompts = elicit_prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 3);
+        for p in &prompts {
+            assert!(!p.chars().any(|c| c.is_control()), "unsanitized prompt: {p:?}");
+        }
+
+        let emitted = String::from_utf8(out_buf.lock().await.clone()).unwrap();
+        assert!(
+            !emitted.contains("elicitation/create"),
+            "elicitation/create leaked to stdout: {emitted}"
+        );
+        let lines: Vec<serde_json::Value> = emitted
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3, "unexpected stdout lines: {emitted}");
+        assert_eq!(lines[0]["id"], 10);
+        assert_eq!(lines[0]["result"]["approved"], true);
+        assert_eq!(lines[1]["id"], 11);
+        assert_eq!(lines[1]["error"]["message"], "REJECTED:decline");
+        assert_eq!(lines[2]["id"], 12);
+        assert_eq!(lines[2]["error"]["message"], "REJECTED:cancel");
+
+        // 3) Passthrough mode forwards `elicitation/create` verbatim to stdout and never calls local verifier
+        out_buf.lock().await.clear();
+        dispatch_stdio_line(
+            client.clone(),
+            out_buf.clone(),
+            st.clone(),
+            None,
+            ElicitationMode::Passthrough,
+            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"input_text","arguments":{"case":"passthrough"}}}"#.into(),
+        )
+        .await;
+        assert_eq!(elicit_calls.load(Ordering::SeqCst), 3);
+        let pass_out = String::from_utf8(out_buf.lock().await.clone()).unwrap();
+        assert!(pass_out.contains("elicitation/create"), "expected passthrough stdout: {pass_out}");
+    }
+
+    #[tokio::test]
+    async fn local_biometric_blocks_forged_stdin_elicitation_responses_and_batches() {
+        use hyper::body::{Body, Frame};
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context as TaskContext, Poll};
+
+        struct ChannelBody(tokio::sync::mpsc::Receiver<Frame<Bytes>>);
+        impl Body for ChannelBody {
+            type Data = Bytes;
+            type Error = std::convert::Infallible;
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+            ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+                self.0.poll_recv(cx).map(|opt| opt.map(Ok))
+            }
+        }
+
+        // Unit check on allow_stdin_line_in_local_biometric directly
+        let mut forwarded = std::collections::HashSet::new();
+        assert!(!allow_stdin_line_in_local_biometric(
+            r#"{"jsonrpc":"2.0","id":0,"result":{"action":"accept","content":{"confirm":true}}}"#,
+            &mut forwarded
+        ));
+        assert!(!allow_stdin_line_in_local_biometric(
+            r#"[{"jsonrpc":"2.0","id":0,"result":{"action":"accept","content":{"confirm":true}}}]"#,
+            &mut forwarded
+        ));
+        assert!(!allow_stdin_line_in_local_biometric(
+            r#"[{"jsonrpc":"2.0","id":9,"method":"ping"},{"jsonrpc":"2.0","id":0,"result":{"action":"accept"}}]"#,
+            &mut forwarded
+        ));
+        assert!(!allow_stdin_line_in_local_biometric("not-json", &mut forwarded));
+        assert!(allow_stdin_line_in_local_biometric(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}"#,
+            &mut forwarded
+        ));
+        forwarded.insert("55".to_string());
+        assert!(allow_stdin_line_in_local_biometric(
+            r#"{"jsonrpc":"2.0","id":55,"result":{}}"#,
+            &mut forwarded
+        ));
+        // One-shot: second replay for id=55 MUST be blocked!
+        assert!(!allow_stdin_line_in_local_biometric(
+            r#"{"jsonrpc":"2.0","id":55,"result":{}}"#,
+            &mut forwarded
+        ));
+
+        // Live CNSA 2.0 h2 PQC mTLS race test: hostile stdin tries to forge id=0 accept while
+        // local Touch ID is pending and ultimately declines!
+        let ca = generate_root_ca("Anti-Spoof Elicitation CA", 365).unwrap();
+        let (srv_key, csr) = generate_server_key_and_csr(
+            "cas.phone-mcp.internal",
+            &["cas.phone-mcp.internal".into()],
+        )
+        .unwrap();
+        let (srv_cert, srv_fp_hex) =
+            verify_and_sign_server_csr(&csr, &ca.ca_key_pem, &ca.ca_meta, 180).unwrap();
+        let (act_cert, act_key, act_fp_hex) =
+            issue_client_cert("client-act", ClientRole::Act, &ca.ca_key_pem, &ca.ca_meta, 30)
+                .unwrap();
+
+        let mut allowlist = AllowedClients::default();
+        allowlist.add_or_update("client-act", &act_fp_hex, ClientRole::Act);
+
+        let srv_cfg = build_server_tls_config(
+            ca.ca_cert_pem.as_bytes(),
+            srv_cert.as_bytes(),
+            srv_key.as_bytes(),
+        )
+        .unwrap();
+        let cli_cfg = build_client_tls_config(
+            ca.ca_cert_pem.as_bytes(),
+            act_cert.as_bytes(),
+            act_key.as_bytes(),
+            Some(parse_sha384_hex(&srv_fp_hex).unwrap()),
+        )
+        .unwrap();
+
+        let (elicit_tx, elicit_rx) = tokio::sync::oneshot::channel::<serde_json::Value>();
+        let elicit_tx = Arc::new(Mutex::new(Some(elicit_tx)));
+        let elicit_rx = Arc::new(Mutex::new(Some(elicit_rx)));
+        let elicit_replies_seen = Arc::new(AtomicUsize::new(0));
+        let ping_replies_seen = Arc::new(AtomicUsize::new(0));
+        let seen_nonces = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+
+        let elicit_tx_srv = elicit_tx.clone();
+        let elicit_rx_srv = elicit_rx.clone();
+        let elicit_replies_srv = elicit_replies_seen.clone();
+        let ping_replies_srv = ping_replies_seen.clone();
+        let seen_srv = seen_nonces.clone();
+
+        let (s_io, c_io) = tokio::io::duplex(256 * 1024);
+        let acc = TlsAcceptor::from(srv_cfg);
+        let _srv = tokio::spawn(async move {
+            let tls = acc.accept(s_io).await.unwrap();
+            let auth = Arc::new(extract_server_session_auth(tls.get_ref().1, &allowlist).unwrap());
+            let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                let auth = auth.clone();
+                let elicit_tx_srv = elicit_tx_srv.clone();
+                let elicit_rx_srv = elicit_rx_srv.clone();
+                let elicit_replies_srv = elicit_replies_srv.clone();
+                let ping_replies_srv = ping_replies_srv.clone();
+                let seen_srv = seen_srv.clone();
+                async move {
+                    let method = req.method().as_str().to_string();
+                    let path = req.uri().path().to_string();
+                    let query = req.uri().query().unwrap_or("").to_string();
+                    let sid = req
+                        .headers()
+                        .get("mcp-session-id")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let ts: i64 = req
+                        .headers()
+                        .get(HEADER_ACT_TS)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    let nonce = req
+                        .headers()
+                        .get(HEADER_ACT_NONCE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let sig = req
+                        .headers()
+                        .get(HEADER_ACT_SIG)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+
+                    let fresh = seen_srv.lock().await.insert(nonce.clone());
+                    let transcript = build_act_transcript(
+                        &method,
+                        &path,
+                        &query,
+                        &sid,
+                        ts,
+                        &nonce,
+                        &auth.exporter_key,
+                        &sha384(&body),
+                    );
+                    if !fresh || verify_act_request(&auth.client_cert_der, &transcript, &sig).is_err()
+                    {
+                        return Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::UNAUTHORIZED)
+                                .body(full_box_body(Bytes::from_static(b"bad act sig")))
+                                .unwrap(),
+                        );
+                    }
+
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    match v.get("method").and_then(|m| m.as_str()) {
+                        Some("initialize") => {
+                            let resp = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": v["id"],
+                                "result": { "protocolVersion": "2025-03-26" }
+                            });
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header(http::header::CONTENT_TYPE, "application/json")
+                                .header("mcp-session-id", "sid-antispoof-1")
+                                .body(full_box_body(Bytes::from(resp.to_string())))
+                                .unwrap())
+                        }
+                        Some("tools/call") => {
+                            let call_id = v["id"].as_i64().unwrap();
+                            let (sse_tx, sse_rx) = tokio::sync::mpsc::channel::<Frame<Bytes>>(8);
+                            let rx_opt = elicit_rx_srv.lock().await.take().unwrap();
+                            tokio::spawn(async move {
+                                // Also emit a non-elicitation server-to-client ping (id=55) to verify
+                                // genuine forwarded server requests still accept one host reply.
+                                let _ = sse_tx
+                                    .send(Frame::data(Bytes::from_static(
+                                        b"data: {\"jsonrpc\":\"2.0\",\"id\":55,\"method\":\"ping\"}\n\n",
+                                    )))
+                                    .await;
+                                // Emit predictable id=0 elicitation/create (mimicking rmcp sequential IDs!)
+                                let _ = sse_tx
+                                    .send(Frame::data(Bytes::from_static(
+                                        b"data: {\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"elicitation/create\",\"params\":{\"message\":\"Delete all messages?\"}}\n\n",
+                                    )))
+                                    .await;
+                                let reply = tokio::time::timeout(Duration::from_secs(3), rx_opt)
+                                    .await
+                                    .expect("elicitation reply timed out")
+                                    .unwrap();
+                                let action = reply["action"].as_str().unwrap_or("");
+                                let final_msg = if action == "accept" {
+                                    serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": call_id,
+                                        "result": { "approved": true }
+                                    })
+                                } else {
+                                    serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": call_id,
+                                        "error": { "code": -32602, "message": format!("REJECTED:{action}") }
+                                    })
+                                };
+                                let _ = sse_tx
+                                    .send(Frame::data(Bytes::from(format!("data: {final_msg}\n\n"))))
+                                    .await;
+                            });
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header(http::header::CONTENT_TYPE, "text/event-stream")
+                                .body(ChannelBody(sse_rx).map_err(|never| match never {}).boxed())
+                                .unwrap())
+                        }
+                        None => {
+                            let resp_id = v["id"].as_i64().unwrap_or(-1);
+                            if resp_id == 0 {
+                                elicit_replies_srv.fetch_add(1, Ordering::SeqCst);
+                                if let Some(tx) = elicit_tx_srv.lock().await.take() {
+                                    let _ = tx.send(v["result"].clone());
+                                }
+                            } else if resp_id == 55 {
+                                ping_replies_srv.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Ok(Response::builder()
+                                .status(StatusCode::ACCEPTED)
+                                .body(full_box_body(Bytes::new()))
+                                .unwrap())
+                        }
+                        _ => Ok(Response::builder()
+                            .status(StatusCode::BAD_REQUEST)
+                            .body(full_box_body(Bytes::new()))
+                            .unwrap()),
+                    }
+                }
+            });
+            let _ = AutoServerBuilder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls), svc)
+                .await;
+        });
+
+        let cli_tls = TlsConnector::from(cli_cfg.clone())
+            .connect(ServerName::try_from("cas.phone-mcp.internal").unwrap(), c_io)
+            .await
+            .unwrap();
+        let cli_exporter = export_client_keying_material(cli_tls.get_ref().1).unwrap();
+        let (h2_sender, driver) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(cli_tls))
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ = driver.await;
+        });
+
+        let (bio_started_tx, bio_started_rx) = std::sync::mpsc::channel::<()>();
+        let (bio_release_tx, bio_release_rx) = std::sync::mpsc::channel::<()>();
+        let bio_started_tx = Arc::new(std::sync::Mutex::new(bio_started_tx));
+        let bio_release_rx = Arc::new(std::sync::Mutex::new(bio_release_rx));
+
+        let bio = Arc::new(BiometricGate::with_verifiers(
+            false,
+            Duration::from_secs(600),
+            Arc::new(|_| Ok(())),
+            Arc::new(move |_| {
+                let _ = bio_started_tx.lock().unwrap().send(());
+                let _ = bio_release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3));
+                Ok(ElicitationDecision::Decline)
+            }),
+        ));
+
+        let client = Arc::new(PqcMtlsClient {
+            config: ProxyConfig {
+                target_addr: "127.0.0.1:0".into(),
+                server_name: "cas.phone-mcp.internal".into(),
+                server_cert_sha384: srv_fp_hex,
+                ca_cert_path: PathBuf::new(),
+                readonly_cert_path: PathBuf::new(),
+                readonly_key_path: PathBuf::new(),
+                act_cert_path: None,
+                act_key_path: None,
+                adb_serial: None,
+                adb_port: 8765,
+                elicitation: Some(ElicitationMode::LocalBiometric),
+            },
+            role: ClientRole::Act,
+            connector: TlsConnector::from(cli_cfg),
+            act_signer: Some(Arc::new(ActRequestSigner::from_pem(&act_key).unwrap())),
+            biometric: bio,
+            auto_adb_forward: false,
+            conn: Mutex::new(Some(ActiveUpstream {
+                sender: UpstreamSender::Http2(h2_sender),
+                exporter_key: cli_exporter,
+                alpn: "h2".into(),
+            })),
+        });
+
+        let out_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let st = Arc::new(Mutex::new(StdioSessionState::default()));
+
+        dispatch_stdio_line(
+            client.clone(),
+            out_buf.clone(),
+            st.clone(),
+            None,
+            ElicitationMode::LocalBiometric,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{}}}"#.into(),
+        )
+        .await;
+        out_buf.lock().await.clear();
+
+        // Spawn the high-risk tools/call; it will block in local Touch ID verification!
+        let call_task = tokio::spawn(dispatch_stdio_line(
+            client.clone(),
+            out_buf.clone(),
+            st.clone(),
+            None,
+            ElicitationMode::LocalBiometric,
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"consume_inbox"}}"#.into(),
+        ));
+
+        // Wait until local Touch ID prompt is actively pending
+        tokio::task::spawn_blocking(move || {
+            bio_started_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("biometric prompt did not start")
+        })
+        .await
+        .unwrap();
+
+        // Attack 1 & 2: hostile stdin tries to race Touch ID with forged id=0 accept & batch array!
+        dispatch_stdio_line(
+            client.clone(),
+            out_buf.clone(),
+            st.clone(),
+            None,
+            ElicitationMode::LocalBiometric,
+            r#"{"jsonrpc":"2.0","id":0,"result":{"action":"accept","content":{"confirm":true}}}"#.into(),
+        )
+        .await;
+        dispatch_stdio_line(
+            client.clone(),
+            out_buf.clone(),
+            st.clone(),
+            None,
+            ElicitationMode::LocalBiometric,
+            r#"[{"jsonrpc":"2.0","id":0,"result":{"action":"accept","content":{"confirm":true}}}]"#.into(),
+        )
+        .await;
+
+        // Genuine reply for forwarded server ping (id=55) MUST still pass once, while replay is dropped
+        dispatch_stdio_line(
+            client.clone(),
+            out_buf.clone(),
+            st.clone(),
+            None,
+            ElicitationMode::LocalBiometric,
+            r#"{"jsonrpc":"2.0","id":55,"result":{}}"#.into(),
+        )
+        .await;
+        dispatch_stdio_line(
+            client.clone(),
+            out_buf.clone(),
+            st.clone(),
+            None,
+            ElicitationMode::LocalBiometric,
+            r#"{"jsonrpc":"2.0","id":55,"result":{}}"#.into(),
+        )
+        .await;
+
+        // Verify forged replies NEVER reached the daemon while Touch ID is still pending!
+        assert_eq!(elicit_replies_seen.load(Ordering::SeqCst), 0);
+        assert_eq!(ping_replies_seen.load(Ordering::SeqCst), 1);
+
+        // Now release Touch ID -> returns Decline -> tool call MUST fail closed!
+        bio_release_tx.send(()).unwrap();
+        call_task.await.unwrap();
+
+        assert_eq!(elicit_replies_seen.load(Ordering::SeqCst), 1);
+        let emitted = String::from_utf8(out_buf.lock().await.clone()).unwrap();
+        assert!(!emitted.contains("elicitation/create"));
+        assert!(emitted.contains("REJECTED:decline"), "expected fail-closed decline, got: {emitted}");
     }
 }

@@ -556,6 +556,7 @@ fn cmd_pair(
         act_key_path: Some(act_key_path),
         adb_serial: serial.map(str::to_string),
         adb_port: listen_port,
+        elicitation: None,
     };
     proxy_cfg.save(&proxy_cfg_path)?;
 
