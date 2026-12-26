@@ -10,6 +10,7 @@ mod screen_tree;
 mod state;
 mod storage;
 mod sys_unix;
+mod vd_internal;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -443,6 +444,10 @@ async fn dispatch_authed_http(
 
     if path == "/internal/vd/resume" {
         return Ok(handle_internal_vd_resume(req, state, auth, act_guard).await);
+    }
+
+    if let Some(route) = vd_internal::parse_internal_vd_route(path) {
+        return Ok(vd_internal::dispatch_internal_vd_route(route, req, state, auth).await);
     }
 
     // Strictly 404 all other paths (no unauthenticated/authenticated /healthz and no legacy /internal/vd/.../frame over TCP)
@@ -948,6 +953,8 @@ mod tests {
                 icon_png_b64: None,
                 human_yield_until_ms: 0,
                 human_locked: false,
+                app_exited: false,
+                app_epoch: 0,
                 last_used_ms: now_epoch_ms(),
                 worker_gen: wgen,
                 created_seq: 0,
@@ -1926,6 +1933,8 @@ mod tests {
                 icon_png_b64: None,
                 human_yield_until_ms: 0,
                 human_locked: false,
+                app_exited: false,
+                app_epoch: 0,
                 last_used_ms: now_epoch_ms(),
                 worker_gen: wgen,
                 created_seq: 0,
@@ -1945,6 +1954,8 @@ mod tests {
                 icon_png_b64: None,
                 human_yield_until_ms: 0,
                 human_locked: false,
+                app_exited: false,
+                app_epoch: 0,
                 last_used_ms: now_epoch_ms(),
                 worker_gen: wgen,
                 created_seq: 0,
@@ -2159,6 +2170,8 @@ mod tests {
                 icon_png_b64: None,
                 human_yield_until_ms: 0,
                 human_locked: false,
+                app_exited: false,
+                app_epoch: 0,
                 last_used_ms: now_epoch_ms(),
                 worker_gen: wgen,
                 created_seq: 0,
@@ -2541,6 +2554,8 @@ mod tests {
                 icon_png_b64: None,
                 human_yield_until_ms: 0,
                 human_locked: false,
+                app_exited: false,
+                app_epoch: 0,
                 last_used_ms: now_epoch_ms(),
                 worker_gen: wgen,
                 created_seq: 0,
@@ -2572,6 +2587,17 @@ mod tests {
             ev_ready["params"]["data"]["active_displays"][0]["foreground_pkg"],
             "tv.danmaku.bili"
         );
+        assert_eq!(ev_ready["params"]["data"]["preview_open_seq"], 0);
+        assert!(ev_ready["params"]["data"]["preview_focus_display_id"].is_null());
+
+        // 4b. Phone-triggered open_desktop_preview bumps preview_open_seq & broadcasts on /mcp/act SSE!
+        assert_eq!(state.request_desktop_preview(Some(84)).unwrap(), (1, Some(84)));
+        state.notify_vd_state_changed().await;
+        let ev_preview =
+            read_next_sse_json(&mut sse_body, &mut sse_buf, Duration::from_secs(3)).await;
+        assert_eq!(ev_preview["params"]["logger"], "phone_mcp.vd_state");
+        assert_eq!(ev_preview["params"]["data"]["preview_open_seq"], 1);
+        assert_eq!(ev_preview["params"]["data"]["preview_focus_display_id"], 84);
 
         // 5. manage_virtual_display(op=create, package=...) pre-checks Layer 1 & VD_APP_CONFLICT
         //    BEFORE creating any VD (zero orphan VDs!)
@@ -2695,6 +2721,8 @@ mod tests {
                 icon_png_b64: None,
                 human_yield_until_ms: 0,
                 human_locked: false,
+                app_exited: false,
+                app_epoch: 0,
                 last_used_ms: now_epoch_ms(),
                 worker_gen: wgen,
                 created_seq: 0,
@@ -2752,6 +2780,8 @@ mod tests {
                 icon_png_b64: None,
                 human_yield_until_ms: 0,
                 human_locked: false,
+                app_exited: false,
+                app_epoch: 0,
                 last_used_ms: now_epoch_ms(),
                 worker_gen: wgen,
                 created_seq: 0,
@@ -2832,6 +2862,963 @@ mod tests {
 
         drop(sse2_body);
         drop(sse_body);
+        drop(sender);
+        drv_h.abort();
+        srv.abort();
+        cancel.cancel();
+        state.store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn end_to_end_internal_vd_events_stream_and_input_security_and_cleanup() {
+        use std::collections::{HashMap, VecDeque};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempdir().unwrap();
+        let paths = ModePaths::for_mode(RuntimeMode::Shell, Some(dir.path()));
+        paths.ensure_dirs().unwrap();
+
+        let ca = generate_root_ca("Test Phase4B Internal VD CA", 365).unwrap();
+        let (srv_key_pem, csr) = generate_server_key_and_csr(
+            "cas.phone-mcp.internal",
+            &["cas.phone-mcp.internal".into(), "localhost".into()],
+        )
+        .unwrap();
+        let (srv_cert_pem, srv_fp_hex) =
+            verify_and_sign_server_csr(&csr, &ca.ca_key_pem, &ca.ca_meta, 180).unwrap();
+        let (ro_cert_pem, ro_key_pem, ro_fp_hex) = issue_client_cert(
+            "mac-ro-p4",
+            ClientRole::Readonly,
+            &ca.ca_key_pem,
+            &ca.ca_meta,
+            30,
+        )
+        .unwrap();
+        let (act_cert_pem, act_key_pem, act_fp_hex) = issue_client_cert(
+            "mac-act-p4",
+            ClientRole::Act,
+            &ca.ca_key_pem,
+            &ca.ca_meta,
+            30,
+        )
+        .unwrap();
+
+        let mut allowlist = AllowedClients::default();
+        allowlist.add_or_update("mac-ro-p4", &ro_fp_hex, ClientRole::Readonly);
+        allowlist.add_or_update("mac-act-p4", &act_fp_hex, ClientRole::Act);
+
+        let state = DaemonState::new(
+            RuntimeMode::Shell,
+            paths,
+            DaemonConfig::default(),
+            Zeroizing::new([0x91u8; 32]),
+            vec![],
+        )
+        .unwrap();
+        *state.test_vd_input_log.lock().unwrap() = Some(Vec::new());
+        *state.test_destroy_log.lock().unwrap() = Some(Vec::new());
+        *state.test_stream_stop_log.lock().unwrap() = Some(Vec::new());
+        *state.test_relaunch_log.lock().unwrap() = Some(Vec::new());
+
+        let clean_vd_win = |did: u32, pkg: &str, flag_secure: bool| crate::gate::DeviceWindowState {
+            display_id: did,
+            screen_on: false,
+            locked: true,
+            ce_unlocked: true,
+            foreground_pkg: pkg.into(),
+            foreground_activity: format!("{pkg}/.MainActivity"),
+            visible_windows: vec![crate::gate::VisibleWindow {
+                display_id: did,
+                title: format!("{pkg}/.MainActivity"),
+                package: pkg.into(),
+                is_on_screen: true,
+                flag_secure,
+            }],
+            flag_secure,
+        };
+
+        // Enable allow_lockscreen_vd so lockscreen-OFF VD streaming/input passes gate cleanly
+        state.set_kill_switch(KillSwitch {
+            capture_paused: false,
+            act_paused: false,
+            allow_lockscreen_vd: true,
+            vd_bubble_enabled: true,
+        });
+        let wgen = state.android.worker_generation();
+        // Seed a valid cached PNG icon on VD 84 to verify GET /internal/vd/84/icon (200/403/404)
+        let mut sample_icon_png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            8,
+            8,
+            image::Rgba([0, 200, 255, 255]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut sample_icon_png),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        let sample_icon_b64 = base64::engine::general_purpose::STANDARD.encode(&sample_icon_png);
+
+        state
+            .insert_vd_entry(crate::state::ManagedVdEntry {
+                display_id: 84,
+                name: "settings".into(),
+                width: 1080,
+                height: 2340,
+                dpi: 440,
+                allow_lockscreen_vd: true,
+                foreground_pkg: Some("com.android.settings".into()),
+                app_label: Some("Settings".into()),
+                icon_sha256: Some("sha_settings_01".into()),
+                icon_png_b64: Some(sample_icon_b64),
+                human_yield_until_ms: 0,
+                human_locked: false,
+                app_exited: false,
+                app_epoch: 0,
+                last_used_ms: now_epoch_ms(),
+                worker_gen: wgen,
+                created_seq: 0,
+            })
+            .unwrap();
+        state
+            .insert_vd_entry(crate::state::ManagedVdEntry {
+                display_id: 85,
+                name: "bili".into(),
+                width: 1080,
+                height: 2340,
+                dpi: 440,
+                allow_lockscreen_vd: true,
+                foreground_pkg: Some("tv.danmaku.bili".into()),
+                app_label: Some("哔哩哔哩".into()),
+                icon_sha256: None,
+                icon_png_b64: None,
+                human_yield_until_ms: 0,
+                human_locked: false,
+                app_exited: false,
+                app_epoch: 0,
+                last_used_ms: now_epoch_ms(),
+                worker_gen: wgen,
+                created_seq: 0,
+            })
+            .unwrap();
+
+        let mut win_map = HashMap::new();
+        win_map.insert(0, clean_vd_win(0, "com.android.systemui", false));
+        win_map.insert(84, clean_vd_win(84, "com.android.settings", false));
+        win_map.insert(85, clean_vd_win(85, "tv.danmaku.bili", false));
+        *state.test_window_states.lock().unwrap() = Some(win_map);
+
+        let srv_cfg = build_server_tls_config(
+            ca.ca_cert_pem.as_bytes(),
+            srv_cert_pem.as_bytes(),
+            srv_key_pem.as_bytes(),
+        )
+        .unwrap();
+        let srv_pin = Some(parse_sha384_hex(&srv_fp_hex).unwrap());
+        let ro_cli_cfg = build_client_tls_config(
+            ca.ca_cert_pem.as_bytes(),
+            ro_cert_pem.as_bytes(),
+            ro_key_pem.as_bytes(),
+            srv_pin,
+        )
+        .unwrap();
+        let act_cli_cfg = build_client_tls_config(
+            ca.ca_cert_pem.as_bytes(),
+            act_cert_pem.as_bytes(),
+            act_key_pem.as_bytes(),
+            srv_pin,
+        )
+        .unwrap();
+
+        let cancel = CancellationToken::new();
+        let app = build_dual_mcp_router(
+            state.clone(),
+            vec!["cas.phone-mcp.internal".into(), "localhost".into()],
+            &cancel,
+        );
+        let act_guard = ActAuthGuard::new(600.0, 60.0);
+        let acceptor = TlsAcceptor::from(srv_cfg);
+
+        // --- A. ClientRole::Readonly MUST get 403 Forbidden on ALL 3 new internal VD endpoints ---
+        {
+            let (srv_io, cli_io) = tokio::io::duplex(256 * 1024);
+            let acc = acceptor.clone();
+            let al = allowlist.clone();
+            let router = app.clone();
+            let st = state.clone();
+            let guard = act_guard.clone();
+            let srv = tokio::spawn(async move {
+                let tls = acc.accept(srv_io).await.unwrap();
+                let auth = extract_server_session_auth(tls.get_ref().1, &al).unwrap();
+                let svc = tower::service_fn(move |req: Request<Incoming>| {
+                    dispatch_authed_http(
+                        req,
+                        router.clone(),
+                        st.clone(),
+                        auth.clone(),
+                        guard.clone(),
+                    )
+                });
+                let _ = AutoServerBuilder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tls), TowerToHyperService::new(svc))
+                    .await;
+            });
+
+            let cli_tls = TlsConnector::from(ro_cli_cfg)
+                .connect(ServerName::try_from("cas.phone-mcp.internal").unwrap(), cli_io)
+                .await
+                .unwrap();
+            let (mut sender, drv) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(cli_tls))
+                    .await
+                    .unwrap();
+            let drv_h = tokio::spawn(async move {
+                let _ = drv.await;
+            });
+
+            for (method, uri, body) in [
+                ("GET", "https://cas.phone-mcp.internal/internal/vd/events", ""),
+                ("GET", "https://cas.phone-mcp.internal/internal/vd/84/stream", ""),
+                ("GET", "https://cas.phone-mcp.internal/internal/vd/0/stream", ""),
+                ("GET", "https://cas.phone-mcp.internal/internal/vd/84/icon", ""),
+                (
+                    "POST",
+                    "https://cas.phone-mcp.internal/internal/vd/84/input",
+                    r#"{"action":"key","keycode":4}"#,
+                ),
+            ] {
+                let req = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(Full::new(Bytes::from(body)))
+                    .unwrap();
+                let resp = sender.send_request(req).await.unwrap();
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::FORBIDDEN,
+                    "readonly cert must get 403 on {method} {uri}"
+                );
+            }
+            drv_h.abort();
+            srv.abort();
+        }
+
+        // --- B. ClientRole::Act full E2E: /events SSE + /input (all actions, allowlist, yield, gates) + /stream PMV1 ---
+        let (srv_io, cli_io) = tokio::io::duplex(512 * 1024);
+        let acc = acceptor.clone();
+        let al = allowlist.clone();
+        let router = app.clone();
+        let st = state.clone();
+        let guard = act_guard.clone();
+        let srv = tokio::spawn(async move {
+            let tls = acc.accept(srv_io).await.unwrap();
+            let auth = extract_server_session_auth(tls.get_ref().1, &al).unwrap();
+            let svc = tower::service_fn(move |req: Request<Incoming>| {
+                dispatch_authed_http(
+                    req,
+                    router.clone(),
+                    st.clone(),
+                    auth.clone(),
+                    guard.clone(),
+                )
+            });
+            let _ = AutoServerBuilder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls), TowerToHyperService::new(svc))
+                .await;
+        });
+
+        let cli_tls = TlsConnector::from(act_cli_cfg)
+            .connect(ServerName::try_from("cas.phone-mcp.internal").unwrap(), cli_io)
+            .await
+            .unwrap();
+        let (mut sender, drv) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(cli_tls))
+                .await
+                .unwrap();
+        let drv_h = tokio::spawn(async move {
+            let _ = drv.await;
+        });
+
+        // 1. GET /internal/vd/events receives immediate initial snapshot with screen_on/locked/active_displays
+        let ev_resp = sender
+            .send_request(
+                Request::builder()
+                    .method("GET")
+                    .uri("https://cas.phone-mcp.internal/internal/vd/events")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ev_resp.status(), StatusCode::OK);
+        let mut ev_body = ev_resp.into_body();
+        let mut ev_buf = String::new();
+        let ev_init = read_next_sse_json(&mut ev_body, &mut ev_buf, Duration::from_secs(3)).await;
+        assert_eq!(ev_init["act_paused"], false);
+        assert_eq!(ev_init["allow_lockscreen_vd"], true);
+        assert_eq!(ev_init["screen_on"], false);
+        assert_eq!(ev_init["locked"], true);
+        assert_eq!(ev_init["preview_open_seq"], 0);
+        assert!(ev_init["preview_focus_display_id"].is_null());
+        assert_eq!(ev_init["active_displays"].as_array().unwrap().len(), 2);
+
+        // 1b. GET /internal/vd/{id}/icon: 200 PNG on VD 84, 404 when no icon (VD 85) or inactive (999), 405 on POST
+        let icon_ok = sender
+            .send_request(
+                Request::builder()
+                    .method("GET")
+                    .uri("https://cas.phone-mcp.internal/internal/vd/84/icon")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(icon_ok.status(), StatusCode::OK);
+        assert_eq!(
+            icon_ok.headers().get(http::header::CONTENT_TYPE).unwrap(),
+            "image/png"
+        );
+        let icon_bytes = icon_ok.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&icon_bytes[..], &sample_icon_png[..]);
+
+        assert_eq!(
+            sender
+                .send_request(
+                    Request::builder()
+                        .method("GET")
+                        .uri("https://cas.phone-mcp.internal/internal/vd/85/icon")
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            sender
+                .send_request(
+                    Request::builder()
+                        .method("GET")
+                        .uri("https://cas.phone-mcp.internal/internal/vd/999/icon")
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            sender
+                .send_request(
+                    Request::builder()
+                        .method("POST")
+                        .uri("https://cas.phone-mcp.internal/internal/vd/84/icon")
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+
+        // 2. POST /internal/vd/84/input: touch, scroll, allowlisted key, commit_text trigger HUMAN_ACTIVE_YIELD
+        //    and clear ONLY VD 84 snapshots (preserving VD 85)!
+        state.snapshots.insert(crate::screen_tree::make_snapshot(
+            "s84_in".into(),
+            1000,
+            84,
+            "com.android.settings".into(),
+            1080,
+            2340,
+            vec![],
+        ));
+        state.snapshots.insert(crate::screen_tree::make_snapshot(
+            "s85_in".into(),
+            1000,
+            85,
+            "tv.danmaku.bili".into(),
+            1080,
+            2340,
+            vec![],
+        ));
+
+        for payload in [
+            r#"{"action":"touch","phase":"down","x":540.0,"y":900.0}"#,
+            r#"{"action":"touch","phase":"move","x":545.0,"y":910.0}"#,
+            r#"{"action":"scroll","x":540.0,"y":900.0,"dx":0.0,"dy":-3.0}"#,
+            r#"{"action":"key","keycode":4}"#,
+            r#"{"action":"key","keycode":123}"#,
+            r#"{"action":"commit_text","text":"你好世界"}"#,
+        ] {
+            let resp = sender
+                .send_request(
+                    Request::builder()
+                        .method("POST")
+                        .uri("https://cas.phone-mcp.internal/internal/vd/84/input")
+                        .header("content-type", "application/json")
+                        .body(Full::new(Bytes::from(payload)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "failed payload: {payload}");
+        }
+        assert!(state.snapshots.latest_for_display(84).is_none());
+        assert!(state.snapshots.latest_for_display(85).is_some());
+        assert!(
+            state
+                .check_vd_human_control(84)
+                .unwrap_err()
+                .to_string()
+                .contains("HUMAN_ACTIVE_YIELD")
+        );
+        assert!(state.check_vd_human_control(85).is_ok());
+        assert_eq!(state.test_vd_input_log.lock().unwrap().as_ref().unwrap().len(), 6);
+
+        // First human input emitted a vd_state SSE update on /internal/vd/events
+        let ev_yield = read_next_sse_json(&mut ev_body, &mut ev_buf, Duration::from_secs(3)).await;
+        assert!(ev_yield["active_displays"][0]["human_yield_remaining_ms"].as_u64().unwrap() > 0);
+
+        // 3. Disallowed keycode (POWER=26), OOB touch, empty text, and inactive VD rejected cleanly
+        for (uri, payload, expected_status) in [
+            (
+                "https://cas.phone-mcp.internal/internal/vd/84/input",
+                r#"{"action":"key","keycode":26}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "https://cas.phone-mcp.internal/internal/vd/84/input",
+                r#"{"action":"touch","phase":"down","x":9999.0,"y":10.0}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "https://cas.phone-mcp.internal/internal/vd/84/input",
+                r#"{"action":"commit_text","text":""}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "https://cas.phone-mcp.internal/internal/vd/999/input",
+                r#"{"action":"key","keycode":4}"#,
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            let resp = sender
+                .send_request(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .body(Full::new(Bytes::from(payload)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected_status, "uri={uri} payload={payload}");
+        }
+
+        // 4. set_lock toggles human_locked and pushes SSE update
+        let lock_resp = sender
+            .send_request(
+                Request::builder()
+                    .method("POST")
+                    .uri("https://cas.phone-mcp.internal/internal/vd/84/input")
+                    .body(Full::new(Bytes::from(
+                        r#"{"action":"set_lock","locked":true}"#,
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lock_resp.status(), StatusCode::OK);
+        assert!(
+            state
+                .check_vd_human_control(84)
+                .unwrap_err()
+                .to_string()
+                .contains("VD_HUMAN_LOCKED")
+        );
+        let ev_locked = read_next_sse_json(&mut ev_body, &mut ev_buf, Duration::from_secs(3)).await;
+        assert_eq!(ev_locked["active_displays"][0]["human_locked"], true);
+        let unlock_resp = sender
+            .send_request(
+                Request::builder()
+                    .method("POST")
+                    .uri("https://cas.phone-mcp.internal/internal/vd/84/input")
+                    .body(Full::new(Bytes::from(
+                        r#"{"action":"set_lock","locked":false}"#,
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unlock_resp.status(), StatusCode::OK);
+        let _ev_unlocked = read_next_sse_json(&mut ev_body, &mut ev_buf, Duration::from_secs(3)).await;
+
+        // 4b. ShellHelperEvent::VdAppExited sets app_exited=true & broadcasts SSE;
+        //     POST /internal/vd/85/input {"action":"relaunch"} clears app_exited & relaunches pkg,
+        //     while act_paused / Layer 1 bank app / FOREGROUND_CONFLICT reject relaunch with 403!
+        state
+            .handle_shell_event(crate::android::ShellHelperEvent::VdAppExited { display_id: 85 })
+            .await;
+        assert!(state.active_vd(85).unwrap().app_exited);
+        let ev_exited =
+            read_next_sse_json(&mut ev_body, &mut ev_buf, Duration::from_secs(3)).await;
+        assert_eq!(ev_exited["active_displays"][1]["app_exited"], true);
+
+        let relaunch_ok = sender
+            .send_request(
+                Request::builder()
+                    .method("POST")
+                    .uri("https://cas.phone-mcp.internal/internal/vd/85/input")
+                    .body(Full::new(Bytes::from(r#"{"action":"relaunch"}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(relaunch_ok.status(), StatusCode::OK);
+        assert!(!state.active_vd(85).unwrap().app_exited);
+        assert_eq!(
+            *state.test_relaunch_log.lock().unwrap(),
+            Some(vec![(85, "tv.danmaku.bili".into())])
+        );
+        let ev_relaunched =
+            read_next_sse_json(&mut ev_body, &mut ev_buf, Duration::from_secs(3)).await;
+        assert_eq!(ev_relaunched["active_displays"][1]["app_exited"], false);
+
+        // Relaunch blocked with 403 when act_paused=true
+        state.set_kill_switch(KillSwitch {
+            capture_paused: false,
+            act_paused: true,
+            allow_lockscreen_vd: true,
+            vd_bubble_enabled: true,
+        });
+        assert_eq!(
+            sender
+                .send_request(
+                    Request::builder()
+                        .method("POST")
+                        .uri("https://cas.phone-mcp.internal/internal/vd/85/input")
+                        .body(Full::new(Bytes::from(r#"{"action":"relaunch"}"#)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        state.set_kill_switch(KillSwitch {
+            capture_paused: false,
+            act_paused: false,
+            allow_lockscreen_vd: true,
+            vd_bubble_enabled: true,
+        });
+
+        // Relaunch blocked with 403 LOCKSCREEN_VD_DISABLED when locked & allow_lockscreen_vd=false!
+        state.set_kill_switch(KillSwitch {
+            capture_paused: false,
+            act_paused: false,
+            allow_lockscreen_vd: false,
+            vd_bubble_enabled: true,
+        });
+        let locked_relaunch = sender
+            .send_request(
+                Request::builder()
+                    .method("POST")
+                    .uri("https://cas.phone-mcp.internal/internal/vd/85/input")
+                    .body(Full::new(Bytes::from(r#"{"action":"relaunch"}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(locked_relaunch.status(), StatusCode::FORBIDDEN);
+        let locked_relaunch_body = String::from_utf8(
+            locked_relaunch
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            locked_relaunch_body.contains("LOCKSCREEN_VD_DISABLED"),
+            "expected LOCKSCREEN_VD_DISABLED, got: {locked_relaunch_body}"
+        );
+        state.set_kill_switch(KillSwitch {
+            capture_paused: false,
+            act_paused: false,
+            allow_lockscreen_vd: true,
+            vd_bubble_enabled: true,
+        });
+
+        // Relaunch blocked with 403 when target package is active on unlocked Display 0 (FOREGROUND_CONFLICT)
+        state
+            .test_window_states
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .insert(
+                0,
+                crate::gate::DeviceWindowState {
+                    display_id: 0,
+                    screen_on: true,
+                    locked: false,
+                    ce_unlocked: true,
+                    foreground_pkg: "tv.danmaku.bili".into(),
+                    foreground_activity: "tv.danmaku.bili/.MainActivityV2".into(),
+                    visible_windows: vec![],
+                    flag_secure: false,
+                },
+            );
+        assert_eq!(
+            sender
+                .send_request(
+                    Request::builder()
+                        .method("POST")
+                        .uri("https://cas.phone-mcp.internal/internal/vd/85/input")
+                        .body(Full::new(Bytes::from(r#"{"action":"relaunch"}"#)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        // Restore Display 0 locked state
+        state
+            .test_window_states
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .insert(0, clean_vd_win(0, "com.android.systemui", false));
+
+        // 5. Sensitive app / FLAG_SECURE / act_paused block BOTH /input and /stream with 403
+        state
+            .test_window_states
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .insert(84, clean_vd_win(84, "com.android.settings", true)); // FLAG_SECURE!
+        for (method, uri, body) in [
+            ("GET", "https://cas.phone-mcp.internal/internal/vd/84/stream", ""),
+            (
+                "POST",
+                "https://cas.phone-mcp.internal/internal/vd/84/input",
+                r#"{"action":"key","keycode":4}"#,
+            ),
+        ] {
+            let r = sender
+                .send_request(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Full::new(Bytes::from(body)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "FLAG_SECURE must block {method} {uri}");
+        }
+        // Restore clean VD 84 window, test act_paused=true -> 403
+        state
+            .test_window_states
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .insert(84, clean_vd_win(84, "com.android.settings", false));
+        state.set_kill_switch(KillSwitch {
+            capture_paused: false,
+            act_paused: true,
+            allow_lockscreen_vd: true,
+            vd_bubble_enabled: true,
+        });
+        assert_eq!(
+            sender
+                .send_request(
+                    Request::builder()
+                        .method("GET")
+                        .uri("https://cas.phone-mcp.internal/internal/vd/84/stream")
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            sender
+                .send_request(
+                    Request::builder()
+                        .method("POST")
+                        .uri("https://cas.phone-mcp.internal/internal/vd/84/input")
+                        .body(Full::new(Bytes::from(r#"{"action":"key","keycode":4}"#)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        state.set_kill_switch(KillSwitch {
+            capture_paused: false,
+            act_paused: false,
+            allow_lockscreen_vd: true,
+            vd_bubble_enabled: true,
+        });
+
+        // 6. Live PMV1 streaming (over in-memory duplex transport):
+        //    verifies 32B CSPRNG token handshake, PMV1 header + packet forwarding,
+        //    single-stream replacement (Viewer 2 cancels Viewer 1 WITHOUT stopping Viewer 2),
+        //    FLAG_PAUSED_SENSITIVE (0x08) emission on bank app transition, AND leak-free vd_stream_stop!
+        let spawn_mock_encoder = |mut enc: tokio::io::DuplexStream,
+                                  token_tx: tokio::sync::oneshot::Sender<[u8; 32]>| {
+            tokio::spawn(async move {
+                let mut tok = [0u8; 32];
+                enc.read_exact(&mut tok).await.unwrap();
+                let _ = token_tx.send(tok);
+
+                let mut hdr = [0u8; 16];
+                hdr[0..4].copy_from_slice(b"PMV1");
+                hdr[4] = 1; // h264
+                hdr[5] = 1; // full color range
+                hdr[8..12].copy_from_slice(&1080u32.to_be_bytes());
+                hdr[12..16].copy_from_slice(&2340u32.to_be_bytes());
+                enc.write_all(&hdr).await.unwrap();
+
+                let payload = b"\x00\x00\x00\x01\x67\x42";
+                let mut pkt = Vec::with_capacity(20 + payload.len());
+                pkt.extend_from_slice(&1000u64.to_be_bytes());
+                pkt.extend_from_slice(&1u32.to_be_bytes()); // FLAG_CONFIG
+                pkt.extend_from_slice(&1080u32.to_be_bytes());
+                pkt.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                pkt.extend_from_slice(payload);
+                enc.write_all(&pkt).await.unwrap();
+                enc.flush().await.unwrap();
+
+                let mut drain = [0u8; 16];
+                let _ = enc.read(&mut drain).await;
+            })
+        };
+
+        let (d1, e1) = tokio::io::duplex(64 * 1024);
+        let (d2, e2) = tokio::io::duplex(64 * 1024);
+        let (d3, e3) = tokio::io::duplex(64 * 1024);
+        let (tok1_tx, tok1_rx) = tokio::sync::oneshot::channel();
+        let (tok2_tx, tok2_rx) = tokio::sync::oneshot::channel();
+        let (tok3_tx, tok3_rx) = tokio::sync::oneshot::channel();
+        let enc1 = spawn_mock_encoder(e1, tok1_tx);
+        let enc2 = spawn_mock_encoder(e2, tok2_tx);
+        let enc3 = spawn_mock_encoder(e3, tok3_tx);
+
+        let stream_info = |idx: u32| crate::android::ShellVdStreamInfo {
+            socket_path: format!("/data/local/tmp/pmcp_stream_1_{idx}.sock"),
+            codec: "h264".into(),
+            width: 1080,
+            height: 2340,
+        };
+        let mut pipe_map: HashMap<
+            u32,
+            VecDeque<(tokio::io::DuplexStream, crate::android::ShellVdStreamInfo)>,
+        > = HashMap::new();
+        pipe_map.insert(
+            84,
+            VecDeque::from([
+                (d1, stream_info(1)),
+                (d2, stream_info(2)),
+            ]),
+        );
+        pipe_map.insert(85, VecDeque::from([(d3, stream_info(3))]));
+        *state.test_stream_pipes.lock().unwrap() = Some(pipe_map);
+
+        // 6a. Viewer 1 connects to VD 84 -> receives 16B PMV1 header + 26B CONFIG packet
+        let stream1_resp = sender
+            .send_request(
+                Request::builder()
+                    .method("GET")
+                    .uri("https://cas.phone-mcp.internal/internal/vd/84/stream?codec=h264&bitrate=6000000&fps=60")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream1_resp.status(), StatusCode::OK);
+        let tok1 = tok1_rx.await.unwrap();
+        assert_ne!(tok1, [0u8; 32], "32-byte CSPRNG token must be written to stream");
+        let mut stream1_body = stream1_resp.into_body();
+        let mut s1_bytes = Vec::new();
+        while s1_bytes.len() < 16 + 26 {
+            let f = tokio::time::timeout(Duration::from_secs(3), stream1_body.frame())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let Ok(d) = f.into_data() {
+                s1_bytes.extend_from_slice(&d);
+            }
+        }
+        assert_eq!(&s1_bytes[0..4], b"PMV1");
+        assert_eq!(u32::from_be_bytes(s1_bytes[8..12].try_into().unwrap()), 1080);
+        assert_eq!(&s1_bytes[36..42], b"\x00\x00\x00\x01\x67\x42");
+
+        // 6b. Viewer 2 replaces Viewer 1 on VD 84 -> Viewer 1 closes cleanly (NO FLAG_PAUSED_SENSITIVE, NO vd_stream_stop!)
+        let stream2_resp = sender
+            .send_request(
+                Request::builder()
+                    .method("GET")
+                    .uri("https://cas.phone-mcp.internal/internal/vd/84/stream?codec=h264")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream2_resp.status(), StatusCode::OK);
+        let tok2 = tok2_rx.await.unwrap();
+        assert_ne!(tok2, tok1);
+
+        // Drain Viewer 1 to EOF: must NOT emit FLAG_PAUSED_SENSITIVE and must NOT stop Viewer 2!
+        while let Ok(Some(Ok(f))) =
+            tokio::time::timeout(Duration::from_secs(3), stream1_body.frame()).await
+        {
+            if let Ok(d) = f.into_data() {
+                s1_bytes.extend_from_slice(&d);
+            }
+        }
+        assert_eq!(s1_bytes.len(), 16 + 26, "replaced viewer must close cleanly without FLAG_PAUSED_SENSITIVE");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            state.test_stream_stop_log.lock().unwrap().as_ref().unwrap().is_empty(),
+            "replaced stream must NOT invoke vd_stream_stop on replacement stream"
+        );
+
+        let mut stream2_body = stream2_resp.into_body();
+        let mut s2_bytes = Vec::new();
+        while s2_bytes.len() < 16 + 26 {
+            let f = tokio::time::timeout(Duration::from_secs(3), stream2_body.frame())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let Ok(d) = f.into_data() {
+                s2_bytes.extend_from_slice(&d);
+            }
+        }
+
+        // 6c. Navigate VD 84 into Layer 1 bank app -> emits 20B FLAG_PAUSED_SENSITIVE (0x08), closes stream, & stops encoder!
+        state
+            .handle_shell_event(crate::android::ShellHelperEvent::VdAppReady {
+                display_id: 84,
+                package: "com.chinamworld.bocmbci".into(),
+            })
+            .await;
+        while let Ok(Some(Ok(f))) =
+            tokio::time::timeout(Duration::from_secs(3), stream2_body.frame()).await
+        {
+            if let Ok(d) = f.into_data() {
+                s2_bytes.extend_from_slice(&d);
+            }
+        }
+        assert_eq!(s2_bytes.len(), 16 + 26 + 20);
+        let tail = &s2_bytes[42..62];
+        assert_eq!(
+            u32::from_be_bytes(tail[8..12].try_into().unwrap()),
+            vd_internal::PMV1_FLAG_PAUSED_SENSITIVE
+        );
+        assert_eq!(u32::from_be_bytes(tail[16..20].try_into().unwrap()), 0);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            *state.test_stream_stop_log.lock().unwrap(),
+            Some(vec![84])
+        );
+        // After VD 84 navigated into bank app, GET /internal/vd/84/icon AND relaunch MUST return 403 Forbidden!
+        assert_eq!(
+            sender
+                .send_request(
+                    Request::builder()
+                        .method("GET")
+                        .uri("https://cas.phone-mcp.internal/internal/vd/84/icon")
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            sender
+                .send_request(
+                    Request::builder()
+                        .method("POST")
+                        .uri("https://cas.phone-mcp.internal/internal/vd/84/input")
+                        .body(Full::new(Bytes::from(r#"{"action":"relaunch"}"#)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 6d. Client disconnect on VD 85 triggers leak-free VdStreamDropGuard -> vd_stream_stop(85)!
+        let stream3_resp = sender
+            .send_request(
+                Request::builder()
+                    .method("GET")
+                    .uri("https://cas.phone-mcp.internal/internal/vd/85/stream?codec=hevc")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream3_resp.status(), StatusCode::OK);
+        let _ = tok3_rx.await.unwrap();
+        let mut stream3_body = stream3_resp.into_body();
+        let _ = tokio::time::timeout(Duration::from_secs(3), stream3_body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(stream3_body); // abrupt client disconnect!
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            *state.test_stream_stop_log.lock().unwrap(),
+            Some(vec![84, 85])
+        );
+        let _ = enc1.await;
+        let _ = enc2.await;
+        let _ = enc3.await;
+
+        // 7. POST /internal/vd/85/input {"action":"destroy"} destroys VD 85 with remove_task=true & DismissedByUser
+        let dst_resp = sender
+            .send_request(
+                Request::builder()
+                    .method("POST")
+                    .uri("https://cas.phone-mcp.internal/internal/vd/85/input")
+                    .body(Full::new(Bytes::from(r#"{"action":"destroy"}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dst_resp.status(), StatusCode::OK);
+        assert!(!state.is_active_vd(85));
+        assert_eq!(
+            state.recent_vd_tombstone(85).unwrap().reason,
+            VdCloseReason::DismissedByUser
+        );
+        assert_eq!(
+            *state.test_destroy_log.lock().unwrap(),
+            Some(vec![(Some(85), true)])
+        );
+
+        drop(ev_body);
         drop(sender);
         drv_h.abort();
         srv.abort();

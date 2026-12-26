@@ -275,6 +275,15 @@ pub async fn probe_keyguard_locked() -> bool {
     parse_keyguard_showing(&wpolicy)
 }
 
+/// Lightweight probe for physical Display 0 `(screen_on, locked)` state (used by `/internal/vd/events`).
+pub async fn probe_screen_and_lock_state() -> (bool, bool) {
+    let (disp, wpolicy) = tokio::join!(
+        run_dumpsys(&["display"]),
+        run_dumpsys(&["window", "policy"]),
+    );
+    (parse_screen_on(&disp, &wpolicy), parse_keyguard_showing(&wpolicy))
+}
+
 pub async fn probe_window_state() -> Result<DeviceWindowState> {
     probe_display_window_state(0).await
 }

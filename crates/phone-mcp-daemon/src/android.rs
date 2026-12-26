@@ -237,6 +237,86 @@ struct ShellRegisterSurfaceResponse {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ShellVdStreamInfo {
+    pub socket_path: String,
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ShellVdStreamStartResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub socket_path: Option<String>,
+    #[serde(default)]
+    pub codec: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+fn is_valid_vd_stream_socket_path(path: &str) -> bool {
+    if let Some(name) = path.strip_prefix('@') {
+        name.starts_with("pmcp_stream_")
+            && name.len() > "pmcp_stream_".len()
+            && name.len() <= 100
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    } else {
+        path.starts_with("/data/local/tmp/pmcp_stream_")
+            && path.len() > "/data/local/tmp/pmcp_stream_".len()
+            && !path.contains("..")
+    }
+}
+
+/// Parse & validate `ShellHelper` `vd-stream-start` reply (fail-closed on unexpected socket path or 0 dims).
+pub fn parse_vd_stream_start_response(line: &str) -> Result<ShellVdStreamInfo> {
+    let resp: ShellVdStreamStartResponse = serde_json::from_str(line.trim())
+        .with_context(|| format!("parse ShellHelper vd-stream-start JSON: {}", line.trim()))?;
+    if !resp.ok {
+        bail!(
+            "ShellHelper vd-stream-start failed: {}",
+            resp.error.unwrap_or_else(|| "unknown".into())
+        );
+    }
+    let socket_path = resp
+        .socket_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("ShellHelper vd-stream-start returned empty socket_path"))?
+        .to_string();
+    if !is_valid_vd_stream_socket_path(&socket_path) {
+        bail!(
+            "SECURITY_REJECTED: unexpected ShellHelper stream socket_path '{socket_path}'"
+        );
+    }
+    let codec = resp
+        .codec
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("h264")
+        .to_string();
+    let width = resp.width.filter(|&w| w > 0).unwrap_or(0);
+    let height = resp.height.filter(|&h| h > 0).unwrap_or(0);
+    if width == 0 || height == 0 {
+        bail!("ShellHelper vd-stream-start returned invalid dimensions {width}x{height}");
+    }
+    Ok(ShellVdStreamInfo {
+        socket_path,
+        codec,
+        width,
+        height,
+    })
+}
+
 /// Unsolicited async events pushed by `ShellHelper` on stdout (plus internal `WorkerStarted`
 /// signal on worker spawn/respawn).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -259,6 +339,9 @@ pub enum ShellHelperEvent {
     VdAppReady {
         display_id: u32,
         package: String,
+    },
+    VdAppExited {
+        display_id: u32,
     },
     #[serde(skip)]
     WorkerStarted {
@@ -1155,6 +1238,122 @@ impl AndroidBridge {
         Ok(())
     }
 
+    /// Mouse-wheel scroll (`ACTION_SCROLL` + `SOURCE_MOUSE`) injection on an active managed VirtualDisplay.
+    pub async fn inject_vd_scroll(
+        &self,
+        display_id: u32,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+    ) -> Result<()> {
+        if display_id == 0 {
+            bail!("INVALID_DISPLAY_ID: inject-scroll requires display_id > 0");
+        }
+        if !x.is_finite() || !y.is_finite() || !dx.is_finite() || !dy.is_finite() {
+            bail!("inject_vd_scroll received non-finite values");
+        }
+        let req = serde_json::json!({
+            "cmd": "inject-scroll",
+            "display_id": display_id,
+            "x": x,
+            "y": y,
+            "dx": dx,
+            "dy": dy,
+        })
+        .to_string();
+        let line = self.send_worker_line(&req).await?;
+        let resp: ShellSimpleOkResponse = serde_json::from_str(line.trim())
+            .with_context(|| format!("parse ShellHelper inject-scroll JSON: {}", line.trim()))?;
+        if !resp.ok {
+            bail!(
+                "ShellHelper inject-scroll failed: {}",
+                resp.error.unwrap_or_else(|| "unknown".into())
+            );
+        }
+        Ok(())
+    }
+
+    /// Start hardware `MediaCodec` `PMV1` UDS video stream for an active managed VirtualDisplay.
+    pub async fn vd_stream_start(
+        &self,
+        display_id: u32,
+        codec: &str,
+        bitrate: u32,
+        fps: u32,
+        token_hex: &str,
+    ) -> Result<ShellVdStreamInfo> {
+        if display_id == 0 {
+            bail!("INVALID_DISPLAY_ID: vd-stream-start requires display_id > 0");
+        }
+        let codec_norm = codec.trim().to_ascii_lowercase();
+        if codec_norm != "h264" && codec_norm != "hevc" {
+            bail!("unsupported stream codec '{codec}' (expected 'h264' or 'hevc')");
+        }
+        if token_hex.len() != 64 || !token_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("vd-stream-start token must be 64 hex chars (32 bytes)");
+        }
+        let req = serde_json::json!({
+            "cmd": "vd-stream-start",
+            "display_id": display_id,
+            "codec": codec_norm,
+            "bitrate": bitrate.clamp(500_000, 20_000_000),
+            "fps": fps.clamp(10, 60),
+            "token": token_hex,
+        })
+        .to_string();
+        let line = self.send_worker_line(&req).await?;
+        parse_vd_stream_start_response(&line)
+    }
+
+    /// Stop hardware `MediaCodec` `PMV1` stream on `display_id` (no-op if worker isn't running).
+    pub async fn vd_stream_stop(&self, display_id: u32) -> Result<()> {
+        if display_id == 0 || !self.is_worker_running().await {
+            return Ok(());
+        }
+        let req = serde_json::json!({
+            "cmd": "vd-stream-stop",
+            "display_id": display_id,
+        })
+        .to_string();
+        let line = self.send_worker_line(&req).await?;
+        let resp: ShellSimpleOkResponse = serde_json::from_str(line.trim())
+            .with_context(|| format!("parse ShellHelper vd-stream-stop JSON: {}", line.trim()))?;
+        if !resp.ok {
+            bail!(
+                "ShellHelper vd-stream-stop failed: {}",
+                resp.error.unwrap_or_else(|| "unknown".into())
+            );
+        }
+        Ok(())
+    }
+
+    /// Request an immediate IDR keyframe on an active `MediaCodec` stream for `display_id`.
+    #[allow(dead_code)]
+    pub async fn vd_stream_sync(&self, display_id: u32) -> Result<()> {
+        if display_id == 0 {
+            bail!("INVALID_DISPLAY_ID: vd-stream-sync requires display_id > 0");
+        }
+        if !self.is_worker_running().await {
+            bail!("ShellHelper worker not running");
+        }
+        let req = serde_json::json!({
+            "cmd": "vd-stream-sync",
+            "display_id": display_id,
+        })
+        .to_string();
+        let line = self.send_worker_line(&req).await?;
+        let resp: ShellSimpleOkResponse = serde_json::from_str(line.trim())
+            .with_context(|| format!("parse ShellHelper vd-stream-sync JSON: {}", line.trim()))?;
+        if !resp.ok {
+            bail!(
+                "ShellHelper vd-stream-sync failed: {}",
+                resp.error.unwrap_or_else(|| "unknown".into())
+            );
+        }
+        Ok(())
+    }
+
     /// Fetch target app localized label + uncropped adaptive icon PNG via `ShellHelper` (`app-icon`).
     pub async fn fetch_app_icon(&self, package: &str) -> Result<AppIconData> {
         let pkg = package.trim();
@@ -1867,6 +2066,10 @@ mod tests {
             })
         );
         assert_eq!(
+            classify_worker_stdout_line(r#"{"event":"vd_app_exited","display_id":84}"#),
+            WorkerStdoutLine::Event(ShellHelperEvent::VdAppExited { display_id: 84 })
+        );
+        assert_eq!(
             classify_worker_stdout_line(r#"{"event":"future_unknown","x":1}"#),
             WorkerStdoutLine::UnknownEvent("future_unknown".into())
         );
@@ -2057,5 +2260,77 @@ mod tests {
             "SHELL_HELPER_TIMEOUT: command 'dump' timed out after 0s"
         );
         assert!(pending_reply.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn parses_vd_stream_start_response_and_rejects_unsafe_socket_path() {
+        // Linux/Android abstract-namespace Unix socket (@pmcp_stream_<pid>_<seq>)
+        let ok_abs = parse_vd_stream_start_response(
+            r#"{"ok":true,"socket_path":"@pmcp_stream_1234_1","codec":"h264","width":1080,"height":2340}"#,
+        )
+        .unwrap();
+        assert_eq!(ok_abs.socket_path, "@pmcp_stream_1234_1");
+        assert_eq!(ok_abs.codec, "h264");
+        assert_eq!((ok_abs.width, ok_abs.height), (1080, 2340));
+
+        // Filesystem UDS path (host/macOS test compatibility)
+        let ok_fs = parse_vd_stream_start_response(
+            r#"{"ok":true,"socket_path":"/data/local/tmp/pmcp_stream_1234_1.sock","codec":"h264","width":1080,"height":2340}"#,
+        )
+        .unwrap();
+        assert_eq!(ok_fs.socket_path, "/data/local/tmp/pmcp_stream_1234_1.sock");
+
+        // Unsafe abstract names, path traversal, and unexpected directories fail closed
+        for bad in [
+            "@evil",
+            "@pmcp_stream_",
+            "@pmcp_stream_../x",
+            "@pmcp_stream_1/2",
+            "@pmcp_stream_1 2",
+            "",
+            "/data/adb/evil.sock",
+            "/data/local/tmp/pmcp_stream_../x.sock",
+        ] {
+            let line = serde_json::json!({
+                "ok": true,
+                "socket_path": bad,
+                "codec": "h264",
+                "width": 1080,
+                "height": 2340
+            })
+            .to_string();
+            let err = parse_vd_stream_start_response(&line)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("SECURITY_REJECTED") || err.contains("empty socket_path"),
+                "expected rejection for '{bad}', got: {err}"
+            );
+        }
+
+        // Abstract name exceeding 100 chars rejected
+        let long_abs = format!("@pmcp_stream_{}", "a".repeat(95));
+        let long_line = serde_json::json!({
+            "ok": true,
+            "socket_path": long_abs,
+            "codec": "h264",
+            "width": 1080,
+            "height": 2340
+        })
+        .to_string();
+        assert!(
+            parse_vd_stream_start_response(&long_line)
+                .unwrap_err()
+                .to_string()
+                .contains("SECURITY_REJECTED")
+        );
+
+        // Zero dimensions rejected
+        assert!(
+            parse_vd_stream_start_response(
+                r#"{"ok":true,"socket_path":"@pmcp_stream_1_1","codec":"hevc","width":0,"height":2340}"#
+            )
+            .is_err()
+        );
     }
 }

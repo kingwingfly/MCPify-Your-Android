@@ -58,13 +58,15 @@ pub enum UiRpcCmd {
     VdInput,
     SetVdHumanLock,
     VdHumanRelease,
+    OpenDesktopPreview,
+    RelaunchVdApp,
 }
 
 impl UiRpcCmd {
     /// Strict fail-closed per-peer IPC command allowlist:
-    /// - `PeerRole::VdHost` (`io.local.vdhost`): VD input/lock/release/destroy + read status only
+    /// - `PeerRole::VdHost` (`io.local.vdhost`): VD input/lock/release/destroy/desktop-preview/relaunch + read status only
     ///   (Bubble & PiP render at 60 FPS via zero-copy GPU `SurfaceView` over 1-hop Binder).
-    /// - `PeerRole::Bridge` (`io.local.phonebridge`): config/kill-switch/rules/inbox/destroy + status only.
+    /// - `PeerRole::Bridge` (`io.local.phonebridge`): config/kill-switch/rules/inbox/destroy/desktop-preview/relaunch + status only.
     pub const fn allowed_for(self, role: PeerRole) -> bool {
         match role {
             PeerRole::VdHost => matches!(
@@ -74,6 +76,8 @@ impl UiRpcCmd {
                     | Self::VdHumanRelease
                     | Self::DestroyVd
                     | Self::GetStatus
+                    | Self::OpenDesktopPreview
+                    | Self::RelaunchVdApp
             ),
             PeerRole::Bridge => matches!(
                 self,
@@ -84,9 +88,22 @@ impl UiRpcCmd {
                     | Self::DeleteRule
                     | Self::SubmitInboxNote
                     | Self::DestroyVd
+                    | Self::OpenDesktopPreview
+                    | Self::RelaunchVdApp
             ),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenDesktopPreviewPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelaunchVdAppPayload {
+    pub display_id: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -376,6 +393,32 @@ mod tests {
         assert!(!UiRpcCmd::SetKillSwitch.allowed_for(PeerRole::VdHost));
         assert!(UiRpcCmd::DestroyVd.allowed_for(PeerRole::Bridge));
         assert!(UiRpcCmd::DestroyVd.allowed_for(PeerRole::VdHost));
+        assert!(UiRpcCmd::OpenDesktopPreview.allowed_for(PeerRole::Bridge));
+        assert!(UiRpcCmd::OpenDesktopPreview.allowed_for(PeerRole::VdHost));
+        assert!(UiRpcCmd::RelaunchVdApp.allowed_for(PeerRole::Bridge));
+        assert!(UiRpcCmd::RelaunchVdApp.allowed_for(PeerRole::VdHost));
+        assert_eq!(
+            serde_json::to_string(&UiRpcCmd::OpenDesktopPreview).unwrap(),
+            "\"open_desktop_preview\""
+        );
+        assert_eq!(
+            serde_json::to_string(&UiRpcCmd::RelaunchVdApp).unwrap(),
+            "\"relaunch_vd_app\""
+        );
+        assert_eq!(
+            serde_json::from_str::<RelaunchVdAppPayload>(r#"{"display_id":84}"#).unwrap(),
+            RelaunchVdAppPayload { display_id: 84 }
+        );
+        assert_eq!(
+            serde_json::from_str::<OpenDesktopPreviewPayload>("{}").unwrap(),
+            OpenDesktopPreviewPayload { display_id: None }
+        );
+        assert_eq!(
+            serde_json::from_str::<OpenDesktopPreviewPayload>(r#"{"display_id":84}"#).unwrap(),
+            OpenDesktopPreviewPayload {
+                display_id: Some(84)
+            }
+        );
         // Removed GetVdFrame must not deserialize as a valid UiRpcCmd
         assert!(serde_json::from_str::<UiRpcCmd>("\"get_vd_frame\"").is_err());
 
@@ -396,6 +439,7 @@ mod tests {
                 allow_lockscreen_vd: false,
                 human_locked: false,
                 human_yield_remaining_ms: 0,
+                app_exited: false,
             }],
             vd_bubble_enabled: true,
             act_paused: false,

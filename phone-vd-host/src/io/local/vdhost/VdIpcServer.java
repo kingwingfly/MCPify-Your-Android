@@ -50,7 +50,8 @@ import javax.crypto.spec.SecretKeySpec;
  * - noroot flavor: loopback-only 127.0.0.1:18766, rate-limited, self-generates 0600 files/ipc.secret.
  *
  * Strictly enforces PeerRole::VdHost UiRpcCmd allowlist:
- *   vd_input, set_vd_human_lock, vd_human_release, destroy_vd, get_status.
+ *   vd_input, set_vd_human_lock, vd_human_release, destroy_vd, get_status,
+ *   open_desktop_preview, relaunch_vd_app.
  */
 public final class VdIpcServer {
     private static final String TAG = "VdHostIpc";
@@ -70,7 +71,9 @@ public final class VdIpcServer {
             "set_vd_human_lock",
             "vd_human_release",
             "destroy_vd",
-            "get_status"
+            "get_status",
+            "open_desktop_preview",
+            "relaunch_vd_app"
     )));
 
     private final Context mContext;
@@ -400,6 +403,32 @@ public final class VdIpcServer {
             @Override
             public void run() {
                 sendUiRpcFireAndForget("vd_human_release", "{\"display_id\":" + displayId + "}");
+            }
+        });
+    }
+
+    /** App-scoped async open_desktop_preview (fire-and-forget over vdhost.sock). */
+    public void openDesktopPreviewAsync(final int displayId) {
+        mTeardownExec.execute(new Runnable() {
+            @Override
+            public void run() {
+                String payload = (displayId > 0)
+                        ? ("{\"display_id\":" + displayId + "}")
+                        : "{}";
+                sendUiRpcFireAndForget("open_desktop_preview", payload);
+                Log.i(TAG, "Requested desktop preview vd=" + (displayId > 0 ? ("#" + displayId) : "auto"));
+            }
+        });
+    }
+
+    /** App-scoped async relaunch_vd_app (fire-and-forget over vdhost.sock). */
+    public void relaunchVdAppAsync(final int displayId) {
+        if (displayId <= 0) return;
+        mTeardownExec.execute(new Runnable() {
+            @Override
+            public void run() {
+                sendUiRpcFireAndForget("relaunch_vd_app", "{\"display_id\":" + displayId + "}");
+                Log.i(TAG, "Requested relaunch_vd_app vd=#" + displayId);
             }
         });
     }

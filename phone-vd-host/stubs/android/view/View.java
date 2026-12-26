@@ -26,6 +26,7 @@ public class View {
     public int getHeight() { return 0; }
     public void setFocusable(boolean focusable) {}
     public void setFocusableInTouchMode(boolean focusableInTouchMode) {}
+    public void setClickable(boolean clickable) {}
     public boolean requestFocus() { return false; }
     public boolean onCheckIsTextEditor() { return false; }
     public InputConnection onCreateInputConnection(EditorInfo outAttrs) { return null; }

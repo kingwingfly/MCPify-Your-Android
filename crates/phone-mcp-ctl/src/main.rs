@@ -1641,6 +1641,7 @@ mod tests {
                     allow_lockscreen_vd: false,
                     human_locked: false,
                     human_yield_remaining_ms: 3500,
+                    app_exited: false,
                 },
                 phone_mcp_core::types::VirtualDisplayInfo {
                     active: true,
@@ -1656,6 +1657,7 @@ mod tests {
                     allow_lockscreen_vd: false,
                     human_locked: true,
                     human_yield_remaining_ms: 0,
+                    app_exited: false,
                 },
             ],
         };

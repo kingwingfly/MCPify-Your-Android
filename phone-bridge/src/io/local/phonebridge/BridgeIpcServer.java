@@ -81,7 +81,8 @@ public final class BridgeIpcServer {
             "upsert_rule",
             "delete_rule",
             "submit_inbox_note",
-            "destroy_vd"
+            "destroy_vd",
+            "open_desktop_preview"
     )));
 
     private final Context mContext;

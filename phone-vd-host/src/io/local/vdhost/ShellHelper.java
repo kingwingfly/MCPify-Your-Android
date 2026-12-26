@@ -25,6 +25,12 @@ import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.Image;
 import android.media.ImageReader;
+import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaFormat;
+import android.net.Credentials;
+import android.net.LocalServerSocket;
+import android.net.LocalSocket;
 import android.os.Binder;
 import android.os.Bundle;
 import android.os.Handler;
@@ -50,8 +56,11 @@ import android.view.Surface;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 
+import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -67,7 +76,9 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Bundled in io.local.vdhost base.apk AND standalone read-only shell_helper.dex (0444).
@@ -91,12 +102,17 @@ public final class ShellHelper {
     private static final int MAX_DEPTH = 48;
 
     private static final int MAX_VIRTUAL_DISPLAYS = 3;
-    private static final int VD_FLAGS_LOCKSCREEN_OFF = 0x0001EDCB;
-    private static final int VD_FLAGS_LOCKSCREEN_FALLBACK = 0x0001FDCB;
+    // Phase 4B: VIRTUAL_DISPLAY_FLAG_PUBLIC (0x1) dropped across all VD modes (verified 100% safe on SDK 37);
+    // third-party apps can no longer enumerate our private VDs via DisplayManager.getDisplays().
+    private static final int VD_FLAGS_LOCKSCREEN_OFF = 0x0001EDCA;
+    private static final int VD_FLAGS_LOCKSCREEN_FALLBACK = 0x0001FDCA;
     // VDM lockscreen VD: DEVICE_DISPLAY_GROUP (0x8000) SET, OWN_DISPLAY_GROUP (0x800) CLEARED,
-    // SECURE (0x4) OMITTED; keeps ALWAYS_UNLOCKED (0x1000) + OWN_FOCUS (0x4000) + STEAL_TOP_FOCUS_DISABLED (0x10000)
+    // PUBLIC (0x1) & SECURE (0x4) OMITTED; keeps ALWAYS_UNLOCKED (0x1000) + OWN_FOCUS (0x4000) + STEAL_TOP_FOCUS_DISABLED (0x10000)
     // so Android 17 LogicalDisplayMapper routes to an independent DisplayGroup >= 1 / PowerGroup >= 1.
-    private static final int VD_FLAGS_LOCKSCREEN_VDM = 0x0001F5CB;
+    private static final int VD_FLAGS_LOCKSCREEN_VDM = 0x0001F5CA;
+    // On-demand mirror VD flags for simultaneous Phone Bubble + Desktop hardware MediaCodec streaming
+    private static final int VD_FLAGS_MIRROR_VDM = 0x00008010; // DEVICE_DISPLAY_GROUP | AUTO_MIRROR
+    private static final int VD_FLAGS_MIRROR_DM = 0x00000010;  // AUTO_MIRROR
     private static final String VDM_PROFILE_APP_STREAMING = "android.app.role.COMPANION_DEVICE_APP_STREAMING";
     private static final String VDM_MAC_ADDR = "02:00:00:56:44:01";
     private static final int POWER_SCREEN_BRIGHT_WAKE_LOCK = 0x0000000a;
@@ -111,6 +127,25 @@ public final class ShellHelper {
     private static final int VD_MIN_DPI = 120;
     private static final int VD_MAX_DPI = 640;
     private static final int INJECT_INPUT_EVENT_MODE_ASYNC = 0;
+
+    // Phase 4B: PMV1 hardware MediaCodec binary UDS video stream protocol
+    private static final byte[] PMV1_MAGIC = new byte[] { 'P', 'M', 'V', '1' };
+    private static final int STREAM_CODEC_H264 = 1;
+    private static final int STREAM_CODEC_HEVC = 2;
+    private static final int STREAM_HDR_FLAG_FULL_RANGE = 0x01;
+    private static final int STREAM_PKT_FLAG_CONFIG = 0x01;
+    private static final int STREAM_PKT_FLAG_KEYFRAME = 0x02;
+    private static final int STREAM_PKT_FLAG_DIMENSION_CHANGE = 0x04;
+    private static final int STREAM_MIN_BITRATE = 500_000;
+    private static final int STREAM_MAX_BITRATE = 20_000_000;
+    private static final int STREAM_DEFAULT_BITRATE = 6_000_000;
+    private static final int STREAM_MIN_FPS = 10;
+    private static final int STREAM_MAX_FPS = 60;
+    private static final int STREAM_DEFAULT_FPS = 60;
+    private static final int STREAM_ACCEPT_TIMEOUT_MS = 10_000;
+    private static final int STREAM_TOKEN_READ_TIMEOUT_MS = 3_000;
+    private static final int STREAM_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024;
+    private static final AtomicLong sStreamSeq = new AtomicLong(1L);
 
     // Shared IVdSurface 1-hop Binder protocol (mirrors VdSurfaceProvider without compile-time coupling)
     private static final String IVD_SURFACE_DESC = "io.local.vdhost.IVdSurface";
@@ -153,6 +188,9 @@ public final class ShellHelper {
 
     // Real-time TaskStackListener state (taskId -> vdDisplayId)
     private static final ConcurrentHashMap<Integer, Integer> sTaskToVd = new ConcurrentHashMap<Integer, Integer>();
+    // Actively-destroying VD display IDs so deliberate teardown never emits vd_app_exited
+    private static final Set<Integer> sDestroyingVds =
+            Collections.newSetFromMap(new ConcurrentHashMap<Integer, Boolean>());
     private static volatile Object sAtmService = null;
     private static volatile TaskStackListener sTaskStackListener = null;
 
@@ -176,6 +214,7 @@ public final class ShellHelper {
         ImageReader reader;
         Surface attachedSurface = null;
         long currentAttachToken = 0L;
+        StreamSession activeStream = null;
         long lastHumanInputEventMs = 0L;
         String lastReportedPkg = null;
         final Object imgLock = new Object();
@@ -378,10 +417,34 @@ public final class ShellHelper {
                     float y = MiniJson.getFloat(req, "y", -1f);
                     return runInjectTouch(displayId, action, x, y);
                 }
+                if ("inject-scroll".equals(c)) {
+                    int displayId = MiniJson.getInt(req, "display_id", -1);
+                    float x = MiniJson.getFloat(req, "x", -1f);
+                    float y = MiniJson.getFloat(req, "y", -1f);
+                    float dx = MiniJson.getFloat(req, "dx", 0f);
+                    float dy = MiniJson.getFloat(req, "dy", 0f);
+                    return runInjectScroll(displayId, x, y, dx, dy);
+                }
                 if ("inject-key".equals(c)) {
                     int displayId = MiniJson.getInt(req, "display_id", -1);
                     int keycode = MiniJson.getInt(req, "keycode", -1);
                     return runInjectKey(displayId, keycode);
+                }
+                if ("vd-stream-start".equals(c)) {
+                    int displayId = MiniJson.getInt(req, "display_id", -1);
+                    String codec = MiniJson.getString(req, "codec");
+                    int bitrate = MiniJson.getInt(req, "bitrate", STREAM_DEFAULT_BITRATE);
+                    int fps = MiniJson.getInt(req, "fps", STREAM_DEFAULT_FPS);
+                    String token = MiniJson.getString(req, "token");
+                    return runVdStreamStart(displayId, codec, bitrate, fps, token);
+                }
+                if ("vd-stream-stop".equals(c)) {
+                    int displayId = MiniJson.getInt(req, "display_id", -1);
+                    return runVdStreamStop(displayId);
+                }
+                if ("vd-stream-sync".equals(c)) {
+                    int displayId = MiniJson.getInt(req, "display_id", -1);
+                    return runVdStreamSync(displayId);
                 }
                 if ("app-icon".equals(c)) {
                     String pkg = MiniJson.getString(req, "package");
@@ -439,6 +502,11 @@ public final class ShellHelper {
                 String[] parts = line.split("\\s+");
                 if (parts.length < 5) return errJson("usage: inject-touch <displayId> <down|move|up|cancel> <x> <y>");
                 return runInjectTouch(Integer.parseInt(parts[1]), parts[2], Float.parseFloat(parts[3]), Float.parseFloat(parts[4]));
+            }
+            if (line.startsWith("inject-scroll ")) {
+                String[] parts = line.split("\\s+");
+                if (parts.length < 6) return errJson("usage: inject-scroll <displayId> <x> <y> <dx> <dy>");
+                return runInjectScroll(Integer.parseInt(parts[1]), Float.parseFloat(parts[2]), Float.parseFloat(parts[3]), Float.parseFloat(parts[4]), Float.parseFloat(parts[5]));
             }
             if (line.startsWith("inject-key ")) {
                 String[] parts = line.split("\\s+");
@@ -737,6 +805,20 @@ public final class ShellHelper {
                             entry.currentAttachToken = attachToken;
                             entry.reader = null;
                             entry.clearCachedImagesQuietly();
+                            if (entry.activeStream != null && !entry.activeStream.stopRequested) {
+                                int ew = alignEvenDim(entry.width);
+                                int eh = alignEvenDim(entry.height);
+                                boolean sizeChanged = (ew != entry.activeStream.targetWidth
+                                        || eh != entry.activeStream.targetHeight);
+                                entry.activeStream.targetWidth = ew;
+                                entry.activeStream.targetHeight = eh;
+                                if (!entry.activeStream.usingMirror) {
+                                    // Bubble/PiP took entry.vd directly; upgrade Desktop stream to on-demand mirror VD
+                                    entry.activeStream.needMirrorUpgrade = true;
+                                } else if (sizeChanged) {
+                                    entry.activeStream.pendingReconfig = true;
+                                }
+                            }
                             actualW = entry.width;
                             actualH = entry.height;
                             actualDpi = entry.dpi;
@@ -1572,9 +1654,10 @@ public final class ShellHelper {
                 public void onTaskRemoved(int taskId) {
                     try {
                         Integer prevVd = sTaskToVd.remove(Integer.valueOf(taskId));
-                        if (prevVd != null && isActiveVd(prevVd.intValue())) {
+                        if (prevVd != null && isActiveVd(prevVd.intValue()) && !sDestroyingVds.contains(prevVd)) {
                             if (getRootTaskIdsOnDisplay(prevVd.intValue()).isEmpty()) {
                                 clearLastReportedPkg(prevVd.intValue());
+                                emitEvent("{\"event\":\"vd_app_exited\",\"display_id\":" + prevVd.intValue() + "}");
                             }
                         }
                     } catch (Throwable ignored) {}
@@ -1721,6 +1804,62 @@ public final class ShellHelper {
         }
         if (!injectTouchInternal(displayId, action, x, y)) {
             return errJson("inject_touch_returned_false");
+        }
+        return "{\"ok\":true}";
+    }
+
+    private static boolean injectScrollInternal(int displayId, float x, float y, float dx, float dy) {
+        MotionEvent ev = null;
+        try {
+            synchronized (INPUT_LOCK) {
+                ensureInputInjectorLocked();
+                long now = SystemClock.uptimeMillis();
+                MotionEvent.PointerProperties pp = new MotionEvent.PointerProperties();
+                pp.id = 0;
+                pp.toolType = MotionEvent.TOOL_TYPE_MOUSE;
+                MotionEvent.PointerCoords pc = new MotionEvent.PointerCoords();
+                pc.x = x;
+                pc.y = y;
+                pc.setAxisValue(MotionEvent.AXIS_VSCROLL, dy);
+                pc.setAxisValue(MotionEvent.AXIS_HSCROLL, dx);
+                ev = MotionEvent.obtain(
+                        now, now,
+                        MotionEvent.ACTION_SCROLL,
+                        1,
+                        new MotionEvent.PointerProperties[] { pp },
+                        new MotionEvent.PointerCoords[] { pc },
+                        0, 0, 1.0f, 1.0f,
+                        0, 0,
+                        InputDevice.SOURCE_MOUSE,
+                        0);
+                if (ev == null) return false;
+                sSetDisplayIdMethod.invoke(ev, Integer.valueOf(displayId));
+                Object res = sInjectInputEventMethod.invoke(
+                        sInputManagerInstance, ev, Integer.valueOf(INJECT_INPUT_EVENT_MODE_ASYNC));
+                return (res instanceof Boolean) && ((Boolean) res).booleanValue();
+            }
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (ev != null) {
+                try { ev.recycle(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static String runInjectScroll(int displayId, float x, float y, float dx, float dy) {
+        // Strictly gated to active managed VDs, never display 0
+        if (displayId <= 0 || !isActiveVd(displayId)) {
+            return errJson("no_active_virtual_display");
+        }
+        if (!Float.isFinite(x) || !Float.isFinite(y) || x < 0f || y < 0f
+                || !Float.isFinite(dx) || !Float.isFinite(dy)) {
+            return errJson("invalid_scroll_args");
+        }
+        float clampedDx = Math.max(-100f, Math.min(100f, dx));
+        float clampedDy = Math.max(-100f, Math.min(100f, dy));
+        if (!injectScrollInternal(displayId, x, y, clampedDx, clampedDy)) {
+            return errJson("inject_scroll_returned_false");
         }
         return "{\"ok\":true}";
     }
@@ -1905,20 +2044,39 @@ public final class ShellHelper {
 
     private static void cleanupAllVirtualDisplaysQuietly() {
         List<VdEntry> toClose;
+        List<StreamSession> streamsToStop = new ArrayList<StreamSession>();
         Object vdmToClose;
         synchronized (VD_LOCK) {
             toClose = new ArrayList<VdEntry>(sVds.values());
+            for (int i = 0; i < toClose.size(); i++) {
+                VdEntry e = toClose.get(i);
+                e.destroying = true;
+                sDestroyingVds.add(Integer.valueOf(e.displayId));
+                if (e.activeStream != null) {
+                    streamsToStop.add(e.activeStream);
+                    e.activeStream = null;
+                }
+            }
             sVds.clear();
             vdmToClose = sLockscreenVirtualDevice;
             sLockscreenVirtualDevice = null;
         }
-        for (int i = 0; i < toClose.size(); i++) {
-            toClose.get(i).closeQuietly();
-        }
-        closeVirtualDeviceQuietly(vdmToClose);
-        sTaskToVd.clear();
-        synchronized (INPUT_LOCK) {
-            sTouchDownTimeMs.clear();
+        try {
+            for (int i = 0; i < streamsToStop.size(); i++) {
+                streamsToStop.get(i).stopAndJoin(1500L);
+            }
+            for (int i = 0; i < toClose.size(); i++) {
+                toClose.get(i).closeQuietly();
+            }
+            closeVirtualDeviceQuietly(vdmToClose);
+            sTaskToVd.clear();
+            synchronized (INPUT_LOCK) {
+                sTouchDownTimeMs.clear();
+            }
+        } finally {
+            for (int i = 0; i < toClose.size(); i++) {
+                sDestroyingVds.remove(Integer.valueOf(toClose.get(i).displayId));
+            }
         }
     }
 
@@ -2060,11 +2218,20 @@ public final class ShellHelper {
 
     private static VirtualDisplay createVirtualDisplayViaVdm(
             Object vdDev, String osVdName, int width, int height, int dpi, Surface surface, int flags) throws Exception {
+        return createVirtualDisplayViaVdm(vdDev, osVdName, width, height, dpi, surface, flags, -1);
+    }
+
+    private static VirtualDisplay createVirtualDisplayViaVdm(
+            Object vdDev, String osVdName, int width, int height, int dpi, Surface surface, int flags,
+            int displayIdToMirror) throws Exception {
         Class<?> cfgBuilderCls = Class.forName("android.hardware.display.VirtualDisplayConfig$Builder");
         Constructor<?> ctor = cfgBuilderCls.getConstructor(String.class, int.class, int.class, int.class);
         Object builder = ctor.newInstance(osVdName, Integer.valueOf(width), Integer.valueOf(height), Integer.valueOf(dpi));
         cfgBuilderCls.getMethod("setSurface", Surface.class).invoke(builder, surface);
         cfgBuilderCls.getMethod("setFlags", int.class).invoke(builder, Integer.valueOf(flags));
+        if (displayIdToMirror >= 0) {
+            cfgBuilderCls.getMethod("setDisplayIdToMirror", int.class).invoke(builder, Integer.valueOf(displayIdToMirror));
+        }
         Object cfg = cfgBuilderCls.getMethod("build").invoke(builder);
 
         Class<?> cfgCls = Class.forName("android.hardware.display.VirtualDisplayConfig");
@@ -2072,6 +2239,25 @@ public final class ShellHelper {
         Class<?> cbCls = Class.forName("android.hardware.display.VirtualDisplay$Callback");
         Method createM = vdDev.getClass().getMethod("createVirtualDisplay", cfgCls, execCls, cbCls);
         return (VirtualDisplay) createM.invoke(vdDev, cfg, null, null);
+    }
+
+    private static VirtualDisplay createMirrorVirtualDisplayViaDm(
+            Context fakeCtx, String osVdName, int width, int height, int dpi, Surface surface,
+            int flags, int displayIdToMirror) throws Exception {
+        Class<?> cfgBuilderCls = Class.forName("android.hardware.display.VirtualDisplayConfig$Builder");
+        Constructor<?> ctor = cfgBuilderCls.getConstructor(String.class, int.class, int.class, int.class);
+        Object builder = ctor.newInstance(osVdName, Integer.valueOf(width), Integer.valueOf(height), Integer.valueOf(dpi));
+        cfgBuilderCls.getMethod("setSurface", Surface.class).invoke(builder, surface);
+        cfgBuilderCls.getMethod("setFlags", int.class).invoke(builder, Integer.valueOf(flags));
+        cfgBuilderCls.getMethod("setDisplayIdToMirror", int.class).invoke(builder, Integer.valueOf(displayIdToMirror));
+        Object cfg = cfgBuilderCls.getMethod("build").invoke(builder);
+
+        Constructor<DisplayManager> dmCtor = DisplayManager.class.getDeclaredConstructor(Context.class);
+        dmCtor.setAccessible(true);
+        DisplayManager dm = dmCtor.newInstance(fakeCtx);
+        Class<?> cfgCls = Class.forName("android.hardware.display.VirtualDisplayConfig");
+        Method createM = DisplayManager.class.getMethod("createVirtualDisplay", cfgCls);
+        return (VirtualDisplay) createM.invoke(dm, cfg);
     }
 
     private static int queryDisplayGroupId(int displayId) {
@@ -2183,6 +2369,7 @@ public final class ShellHelper {
 
         Object vdmToCloseAfterReplace = null;
         VdEntry replacedEntry = null;
+        StreamSession replacedStream = null;
         String earlyResp = null;
         int wakeExistingDisplayId = -1;
         int wakeExistingGroupId = 0;
@@ -2216,6 +2403,9 @@ public final class ShellHelper {
                 } else {
                     sVds.remove(Integer.valueOf(existingByName.displayId));
                     clearTrackedTasksForVd(existingByName.displayId);
+                    existingByName.destroying = true;
+                    replacedStream = existingByName.activeStream;
+                    existingByName.activeStream = null;
                     replacedEntry = existingByName;
                     if (!allowLockscreen) {
                         vdmToCloseAfterReplace = popUnusedLockscreenVirtualDeviceLocked();
@@ -2231,6 +2421,9 @@ public final class ShellHelper {
                 wakeIndependentDisplayGroupQuietly(wakeExistingDisplayId, wakeExistingGroupId);
             }
             return earlyResp;
+        }
+        if (replacedStream != null) {
+            replacedStream.stopAndJoin(1500L);
         }
         if (replacedEntry != null) {
             replacedEntry.closeQuietly();
@@ -2424,12 +2617,18 @@ public final class ShellHelper {
 
     private static String runVdDestroy(int displayId, boolean all, boolean removeTask) {
         List<VdEntry> targets = new ArrayList<VdEntry>();
+        List<StreamSession> streamsToStop = new ArrayList<StreamSession>();
         boolean singleRequest = false;
 
         synchronized (VD_LOCK) {
             if (all) {
                 for (VdEntry e : sVds.values()) {
                     e.destroying = true;
+                    sDestroyingVds.add(Integer.valueOf(e.displayId));
+                    if (e.activeStream != null) {
+                        streamsToStop.add(e.activeStream);
+                        e.activeStream = null;
+                    }
                     targets.add(e);
                 }
                 sVds.clear();
@@ -2444,6 +2643,11 @@ public final class ShellHelper {
                 }
                 if (removed != null) {
                     removed.destroying = true;
+                    sDestroyingVds.add(Integer.valueOf(removed.displayId));
+                    if (removed.activeStream != null) {
+                        streamsToStop.add(removed.activeStream);
+                        removed.activeStream = null;
+                    }
                     targets.add(removed);
                 }
             } else if (sVds.isEmpty()) {
@@ -2456,6 +2660,11 @@ public final class ShellHelper {
                     sTouchDownTimeMs.remove(Integer.valueOf(only.displayId));
                 }
                 only.destroying = true;
+                sDestroyingVds.add(Integer.valueOf(only.displayId));
+                if (only.activeStream != null) {
+                    streamsToStop.add(only.activeStream);
+                    only.activeStream = null;
+                }
                 targets.add(only);
                 displayId = only.displayId;
             } else {
@@ -2465,15 +2674,26 @@ public final class ShellHelper {
 
         int removedTasks = 0;
         StringBuilder ids = new StringBuilder("[");
-        for (int i = 0; i < targets.size(); i++) {
-            VdEntry e = targets.get(i);
-            if (i > 0) ids.append(',');
-            ids.append(e.displayId);
-            clearTrackedTasksForVd(e.displayId);
-            if (removeTask) {
-                removedTasks += removeTasksOnVdBeforeRelease(e.displayId);
+        try {
+            // Stop & join any active MediaCodec streams BEFORE releasing VDs or closing sLockscreenVirtualDevice
+            for (int i = 0; i < streamsToStop.size(); i++) {
+                streamsToStop.get(i).stopAndJoin(1500L);
             }
-            e.closeQuietly();
+
+            for (int i = 0; i < targets.size(); i++) {
+                VdEntry e = targets.get(i);
+                if (i > 0) ids.append(',');
+                ids.append(e.displayId);
+                clearTrackedTasksForVd(e.displayId);
+                if (removeTask) {
+                    removedTasks += removeTasksOnVdBeforeRelease(e.displayId);
+                }
+                e.closeQuietly();
+            }
+        } finally {
+            for (int i = 0; i < targets.size(); i++) {
+                sDestroyingVds.remove(Integer.valueOf(targets.get(i).displayId));
+            }
         }
         ids.append(']');
 
@@ -2495,6 +2715,687 @@ public final class ShellHelper {
                 + ",\"destroyed_count\":" + count
                 + ",\"destroyed_ids\":" + ids
                 + ",\"removed_tasks\":" + removedTasks + "}";
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 4B: Hardware MediaCodec Binary UDS Video Stream (PMV1)
+    // ------------------------------------------------------------------
+
+    private static int alignEvenDim(int dim) {
+        int clamped = Math.max(VD_MIN_DIM, Math.min(VD_MAX_DIM, dim));
+        return Math.max(VD_MIN_DIM, clamped & ~1);
+    }
+
+    private static byte[] parseHexToken32(String hex) {
+        if (hex == null || hex.length() != 64) return null;
+        byte[] out = new byte[32];
+        for (int i = 0; i < 32; i++) {
+            int hi = Character.digit(hex.charAt(i * 2), 16);
+            int lo = Character.digit(hex.charAt(i * 2 + 1), 16);
+            if (hi < 0 || lo < 0) return null;
+            out[i] = (byte) ((hi << 4) | lo);
+        }
+        return out;
+    }
+
+    private static String runVdStreamStart(int displayId, String rawCodec, int rawBitrate, int rawFps, String tokenHex) {
+        if (displayId <= 0) {
+            return errJson("invalid_display_id");
+        }
+        String codecStr = (rawCodec == null || rawCodec.trim().isEmpty()) ? "h264" : rawCodec.trim().toLowerCase();
+        final String mime;
+        final int codecId;
+        if ("h264".equals(codecStr)) {
+            mime = "video/avc";
+            codecId = STREAM_CODEC_H264;
+        } else if ("hevc".equals(codecStr)) {
+            mime = "video/hevc";
+            codecId = STREAM_CODEC_HEVC;
+        } else {
+            return errJson("unsupported_codec");
+        }
+        byte[] expectedToken = parseHexToken32(tokenHex);
+        if (expectedToken == null) {
+            return errJson("invalid_stream_token");
+        }
+        int bitrate = Math.max(STREAM_MIN_BITRATE, Math.min(STREAM_MAX_BITRATE, rawBitrate));
+        int fps = Math.max(STREAM_MIN_FPS, Math.min(STREAM_MAX_FPS, rawFps));
+
+        // Stop any prior stream on this VD cleanly before binding a new session
+        StreamSession prior = null;
+        synchronized (VD_LOCK) {
+            VdEntry entry = sVds.get(Integer.valueOf(displayId));
+            if (entry == null || entry.closed || entry.destroying) {
+                return errJson("no_active_virtual_display");
+            }
+            if (entry.activeStream != null) {
+                prior = entry.activeStream;
+                entry.activeStream = null;
+            }
+        }
+        if (prior != null) {
+            prior.stopAndJoin(1500L);
+        }
+
+        // Bind Linux abstract-namespace Unix socket synchronously BEFORE returning socket_path
+        // (no filesystem sock_file -> permitted under u:r:shell:s0 SELinux & auto-cleaned on kill -9)
+        long seq = sStreamSeq.getAndIncrement();
+        String abstractName = "pmcp_stream_" + Process.myPid() + "_" + seq;
+        String socketPath = "@" + abstractName;
+        LocalServerSocket serverSock = null;
+        try {
+            serverSock = new LocalServerSocket(abstractName);
+        } catch (Throwable t) {
+            closeQuietly(serverSock);
+            return errJson("stream_socket_bind_failed: " + t.getClass().getSimpleName() + ": " + t.getMessage());
+        }
+
+        StreamSession session;
+        int initW;
+        int initH;
+        synchronized (VD_LOCK) {
+            VdEntry entry = sVds.get(Integer.valueOf(displayId));
+            if (entry == null || entry.closed || entry.destroying) {
+                closeQuietly(serverSock);
+                return errJson("no_active_virtual_display");
+            }
+            if (entry.activeStream != null) {
+                // Another concurrent vd-stream-start raced; abort cleanly
+                closeQuietly(serverSock);
+                return errJson("stream_start_race");
+            }
+            initW = alignEvenDim(entry.width);
+            initH = alignEvenDim(entry.height);
+            session = new StreamSession(
+                    entry, codecStr, mime, codecId, bitrate, fps,
+                    initW, initH, expectedToken, serverSock);
+            entry.activeStream = session;
+        }
+
+        session.startThreads();
+        return "{\"ok\":true,\"socket_path\":" + MiniJson.quote(socketPath)
+                + ",\"codec\":" + MiniJson.quote(codecStr)
+                + ",\"width\":" + initW
+                + ",\"height\":" + initH + "}";
+    }
+
+    private static String runVdStreamStop(int displayId) {
+        if (displayId <= 0) {
+            return errJson("invalid_display_id");
+        }
+        StreamSession session = null;
+        synchronized (VD_LOCK) {
+            VdEntry entry = sVds.get(Integer.valueOf(displayId));
+            if (entry != null && entry.activeStream != null) {
+                session = entry.activeStream;
+                entry.activeStream = null;
+            }
+        }
+        if (session != null) {
+            session.stopAndJoin(1500L);
+        }
+        return "{\"ok\":true,\"stopped\":" + (session != null) + ",\"display_id\":" + displayId + "}";
+    }
+
+    private static String runVdStreamSync(int displayId) {
+        if (displayId <= 0) {
+            return errJson("invalid_display_id");
+        }
+        StreamSession session;
+        synchronized (VD_LOCK) {
+            VdEntry entry = sVds.get(Integer.valueOf(displayId));
+            session = (entry != null && !entry.closed && !entry.destroying) ? entry.activeStream : null;
+        }
+        if (session == null || session.stopRequested) {
+            return errJson("no_active_stream");
+        }
+        boolean ok = session.requestSyncFrame();
+        return ok ? ("{\"ok\":true,\"display_id\":" + displayId + "}")
+                  : errJson("stream_sync_failed");
+    }
+
+    private static void closeQuietly(java.io.Closeable c) {
+        if (c != null) {
+            try { c.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void putU16BE(byte[] b, int off, int v) {
+        b[off]     = (byte) ((v >>> 8) & 0xFF);
+        b[off + 1] = (byte) (v & 0xFF);
+    }
+
+    private static void putU32BE(byte[] b, int off, int v) {
+        b[off]     = (byte) ((v >>> 24) & 0xFF);
+        b[off + 1] = (byte) ((v >>> 16) & 0xFF);
+        b[off + 2] = (byte) ((v >>> 8) & 0xFF);
+        b[off + 3] = (byte) (v & 0xFF);
+    }
+
+    private static void putU64BE(byte[] b, int off, long v) {
+        b[off]     = (byte) ((v >>> 56) & 0xFF);
+        b[off + 1] = (byte) ((v >>> 48) & 0xFF);
+        b[off + 2] = (byte) ((v >>> 40) & 0xFF);
+        b[off + 3] = (byte) ((v >>> 32) & 0xFF);
+        b[off + 4] = (byte) ((v >>> 24) & 0xFF);
+        b[off + 5] = (byte) ((v >>> 16) & 0xFF);
+        b[off + 6] = (byte) ((v >>> 8) & 0xFF);
+        b[off + 7] = (byte) (v & 0xFF);
+    }
+
+    private static final class StreamSession {
+        final VdEntry entry;
+        final String codecStr;
+        final String mime;
+        final int codecId;
+        final int bitrate;
+        final int fps;
+        final byte[] expectedToken;
+
+        final Object acceptLock = new Object();
+        final Object codecParamLock = new Object();
+
+        volatile boolean stopRequested = false;
+        volatile boolean accepted = false;
+        volatile boolean usingMirror = false;
+        volatile boolean attachedDirectlyToVd = false;
+        volatile boolean needMirrorUpgrade = false;
+        volatile boolean pendingReconfig = false;
+        volatile int targetWidth;
+        volatile int targetHeight;
+
+        volatile LocalServerSocket serverSock;
+        volatile LocalSocket clientSock;
+        volatile MediaCodec currentCodec = null;
+        volatile Surface encoderSurface = null;
+
+        private VirtualDisplay mirrorVd = null;
+        private IBinder mirrorWakeLock = null;
+        private Thread workerThread = null;
+        private Thread watchdogThread = null;
+
+        StreamSession(VdEntry entry, String codecStr, String mime, int codecId, int bitrate, int fps,
+                      int initW, int initH, byte[] expectedToken, LocalServerSocket serverSock) {
+            this.entry = entry;
+            this.codecStr = codecStr;
+            this.mime = mime;
+            this.codecId = codecId;
+            this.bitrate = bitrate;
+            this.fps = fps;
+            this.targetWidth = initW;
+            this.targetHeight = initH;
+            this.expectedToken = expectedToken;
+            this.serverSock = serverSock;
+        }
+
+        void startThreads() {
+            Thread w = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    runLoop();
+                }
+            }, "VdStream-" + entry.displayId);
+            w.setDaemon(true);
+            workerThread = w;
+
+            Thread wd = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    synchronized (acceptLock) {
+                        if (!accepted && !stopRequested) {
+                            try {
+                                acceptLock.wait(STREAM_ACCEPT_TIMEOUT_MS);
+                            } catch (InterruptedException ignored) {}
+                        }
+                        if (!accepted && !stopRequested) {
+                            stopRequested = true;
+                            closeServerSockets();
+                        }
+                    }
+                }
+            }, "VdStreamAcceptWd-" + entry.displayId);
+            wd.setDaemon(true);
+            watchdogThread = wd;
+
+            w.start();
+            wd.start();
+        }
+
+        void requestStop() {
+            stopRequested = true;
+            synchronized (acceptLock) {
+                acceptLock.notifyAll();
+            }
+            closeServerSockets();
+            LocalSocket cs = clientSock;
+            clientSock = null;
+            closeQuietly(cs);
+        }
+
+        void stopAndJoin(long timeoutMs) {
+            requestStop();
+            Thread t = workerThread;
+            if (t != null && t != Thread.currentThread()) {
+                try {
+                    t.join(timeoutMs);
+                } catch (InterruptedException ignored) {}
+            }
+        }
+
+        boolean requestSyncFrame() {
+            synchronized (codecParamLock) {
+                MediaCodec c = currentCodec;
+                if (c == null || stopRequested) return false;
+                try {
+                    Bundle b = new Bundle();
+                    b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                    c.setParameters(b);
+                    return true;
+                } catch (Throwable ignored) {
+                    return false;
+                }
+            }
+        }
+
+        private void closeServerSockets() {
+            LocalServerSocket ss = serverSock;
+            serverSock = null;
+            closeQuietly(ss);
+        }
+
+        private boolean readExact(InputStream is, byte[] dst) throws IOException {
+            int off = 0;
+            while (off < dst.length) {
+                int n = is.read(dst, off, dst.length - off);
+                if (n < 0) return false;
+                off += n;
+            }
+            return true;
+        }
+
+        private static final class StartedCodec {
+            final MediaCodec codec;
+            final Surface surface;
+            final boolean fullColorRange;
+            StartedCodec(MediaCodec codec, Surface surface, boolean fullColorRange) {
+                this.codec = codec;
+                this.surface = surface;
+                this.fullColorRange = fullColorRange;
+            }
+        }
+
+        private MediaFormat buildFormat(int w, int h, boolean withFullRange, boolean withVendorHints) {
+            MediaFormat f = MediaFormat.createVideoFormat(mime, w, h);
+            f.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+            f.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
+            f.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
+            f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
+            f.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L);
+            f.setInteger(MediaFormat.KEY_PRIORITY, 0);
+            if (withFullRange) {
+                f.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL);
+            }
+            if (withVendorHints) {
+                f.setInteger(MediaFormat.KEY_LATENCY, 1);
+                f.setInteger("prepend-sps-pps-to-idr-frames", 1);
+            }
+            return f;
+        }
+
+        private StartedCodec startCodec(int w, int h) throws Exception {
+            boolean[][] attempts = new boolean[][] {
+                    { true, true },
+                    { true, false },
+                    { false, false },
+            };
+            Throwable lastErr = null;
+            for (int i = 0; i < attempts.length; i++) {
+                boolean reqFull = attempts[i][0];
+                boolean reqHints = attempts[i][1];
+                MediaCodec c = null;
+                Surface s = null;
+                try {
+                    c = MediaCodec.createEncoderByType(mime);
+                    MediaFormat fmt = buildFormat(w, h, reqFull, reqHints);
+                    c.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                    s = c.createInputSurface();
+                    c.start();
+                    boolean actualFull = reqFull;
+                    try {
+                        MediaFormat outFmt = c.getOutputFormat();
+                        if (outFmt != null && outFmt.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                            actualFull = (outFmt.getInteger(MediaFormat.KEY_COLOR_RANGE) == MediaFormat.COLOR_RANGE_FULL);
+                        }
+                    } catch (Throwable ignored) {}
+                    return new StartedCodec(c, s, actualFull);
+                } catch (Throwable t) {
+                    lastErr = t;
+                    if (c != null) {
+                        try { c.stop(); } catch (Throwable ignored) {}
+                        try { c.release(); } catch (Throwable ignored) {}
+                    }
+                    if (s != null) {
+                        try { s.release(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+            throw (lastErr instanceof Exception) ? (Exception) lastErr : new RuntimeException(lastErr);
+        }
+
+        private void releaseMirrorQuietly() {
+            IBinder wl = mirrorWakeLock;
+            mirrorWakeLock = null;
+            if (wl != null) {
+                releaseDisplayWakeLockQuietly(wl);
+            }
+            VirtualDisplay mvd = mirrorVd;
+            mirrorVd = null;
+            if (mvd != null) {
+                try { mvd.release(); } catch (Throwable ignored) {}
+            }
+        }
+
+        private void releaseCodecAndSurfaceQuietly() {
+            MediaCodec c;
+            synchronized (codecParamLock) {
+                c = currentCodec;
+                currentCodec = null;
+            }
+            if (c != null) {
+                try { c.stop(); } catch (Throwable ignored) {}
+                try { c.release(); } catch (Throwable ignored) {}
+            }
+            Surface s = encoderSurface;
+            encoderSurface = null;
+            if (s != null) {
+                try { s.release(); } catch (Throwable ignored) {}
+            }
+        }
+
+        private boolean attachEncoderSurface(Surface surf, int w, int h, boolean forceMirror) throws Exception {
+            boolean shouldMirror;
+            boolean usesVdm;
+            int dpi;
+            Object vdmDev;
+            Context fakeCtx;
+            ImageReader oldReaderToClose = null;
+
+            synchronized (VD_LOCK) {
+                if (stopRequested || entry.closed || entry.destroying || entry.activeStream != this) {
+                    return false;
+                }
+                shouldMirror = forceMirror || (entry.attachedSurface != null);
+                usesVdm = entry.usesVdm;
+                dpi = entry.dpi;
+                vdmDev = sLockscreenVirtualDevice;
+                fakeCtx = getOrCreateFakeShellContextLocked();
+                if (!shouldMirror) {
+                    // Direct zero-copy GPU surface attachment to primary VD (zero extra mirror display)
+                    entry.vd.setSurface(surf);
+                    oldReaderToClose = entry.reader;
+                    entry.reader = null;
+                    entry.clearCachedImagesQuietly();
+                    usingMirror = false;
+                    attachedDirectlyToVd = true;
+                } else {
+                    usingMirror = true;
+                    attachedDirectlyToVd = false;
+                }
+                if (w == targetWidth && h == targetHeight) {
+                    pendingReconfig = false;
+                    if (shouldMirror || entry.attachedSurface == null) {
+                        needMirrorUpgrade = false;
+                    }
+                }
+            }
+
+            if (oldReaderToClose != null) {
+                try { oldReaderToClose.close(); } catch (Throwable ignored) {}
+            }
+
+            if (!shouldMirror) {
+                return true;
+            }
+
+            // Simultaneous Phone Bubble/PiP + Desktop: create on-demand mirror VirtualDisplay
+            String mName = "vdhost_mirror_" + entry.displayId;
+            VirtualDisplay mvd;
+            if (usesVdm && vdmDev != null) {
+                mvd = createVirtualDisplayViaVdm(
+                        vdmDev, mName, w, h, dpi, surf, VD_FLAGS_MIRROR_VDM, entry.displayId);
+            } else {
+                mvd = createMirrorVirtualDisplayViaDm(
+                        fakeCtx, mName, w, h, dpi, surf, VD_FLAGS_MIRROR_DM, entry.displayId);
+            }
+            if (mvd == null || mvd.getDisplay() == null) {
+                if (mvd != null) {
+                    try { mvd.release(); } catch (Throwable ignored) {}
+                }
+                return false;
+            }
+            int mirrorDisplayId = mvd.getDisplay().getDisplayId();
+            IBinder mWl = null;
+            if (usesVdm && mirrorDisplayId > 0) {
+                int mGid = queryDisplayGroupIdWithRetry(mirrorDisplayId);
+                if (mGid > 0) {
+                    wakeIndependentDisplayGroupQuietly(mirrorDisplayId, mGid);
+                    mWl = acquireIndependentDisplayWakeLockQuietly(mirrorDisplayId, mGid);
+                }
+            }
+            if (stopRequested || entry.closed || entry.destroying) {
+                if (mWl != null) releaseDisplayWakeLockQuietly(mWl);
+                try { mvd.release(); } catch (Throwable ignored) {}
+                return false;
+            }
+            mirrorVd = mvd;
+            mirrorWakeLock = mWl;
+            return true;
+        }
+
+        private void runLoop() {
+            BufferedOutputStream bos = null;
+            try {
+                LocalServerSocket ss = serverSock;
+                if (ss == null || stopRequested) return;
+                LocalSocket client = ss.accept();
+                synchronized (acceptLock) {
+                    accepted = true;
+                    acceptLock.notifyAll();
+                }
+                // Single-accept: immediately close listening abstract socket
+                closeServerSockets();
+
+                if (stopRequested || client == null) {
+                    closeQuietly(client);
+                    return;
+                }
+                clientSock = client;
+
+                // Authenticate peer UID (root=0 or shell=2000) via SO_PEERCRED
+                Credentials cred = client.getPeerCredentials();
+                int peerUid = (cred != null) ? cred.getUid() : -1;
+                if (peerUid != 0 && peerUid != 2000) {
+                    return;
+                }
+
+                // Read 32-byte raw token within 3s and verify constant-time equality
+                client.setSoTimeout(STREAM_TOKEN_READ_TIMEOUT_MS);
+                byte[] recvToken = new byte[32];
+                if (!readExact(client.getInputStream(), recvToken)) {
+                    return;
+                }
+                if (!MessageDigest.isEqual(recvToken, expectedToken)) {
+                    return;
+                }
+                client.setSoTimeout(0);
+
+                bos = new BufferedOutputStream(client.getOutputStream(), 65536);
+
+                // Start initial encoder at current even-aligned VD size
+                int curW = targetWidth;
+                int curH = targetHeight;
+                needMirrorUpgrade = false;
+                pendingReconfig = false;
+
+                StartedCodec sc = startCodec(curW, curH);
+                synchronized (codecParamLock) {
+                    currentCodec = sc.codec;
+                }
+                encoderSurface = sc.surface;
+                if (!attachEncoderSurface(sc.surface, curW, curH, false)) {
+                    return;
+                }
+
+                // Write 16-byte PMV1 Stream Header:
+                //   "PMV1" (4) | codec_id (u8) | flags (u8: 0x01=full range) | reserved (u16=0) | width (u32) | height (u32)
+                byte[] streamHdr = new byte[16];
+                System.arraycopy(PMV1_MAGIC, 0, streamHdr, 0, 4);
+                streamHdr[4] = (byte) (codecId & 0xFF);
+                streamHdr[5] = (byte) (sc.fullColorRange ? STREAM_HDR_FLAG_FULL_RANGE : 0);
+                putU16BE(streamHdr, 6, 0);
+                putU32BE(streamHdr, 8, curW);
+                putU32BE(streamHdr, 12, curH);
+                bos.write(streamHdr);
+                bos.flush();
+
+                MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
+                byte[] pktHdr = new byte[20];
+                byte[] pktBuf = new byte[65536];
+
+                while (!stopRequested && !entry.closed && !entry.destroying) {
+                    // Handle Bubble/PiP surface upgrade or dynamic VD resize cleanly
+                    if (needMirrorUpgrade || pendingReconfig) {
+                        needMirrorUpgrade = false;
+                        pendingReconfig = false;
+
+                        int newW = targetWidth;
+                        int newH = targetHeight;
+                        boolean dimChanged = (newW != curW || newH != curH);
+                        boolean bubbleCurrentlyAttached;
+                        synchronized (VD_LOCK) {
+                            bubbleCurrentlyAttached = (entry.attachedSurface != null);
+                        }
+                        boolean forceMirror = bubbleCurrentlyAttached || usingMirror;
+
+                        if (dimChanged) {
+                            curW = newW;
+                            curH = newH;
+                            byte[] dimPayload = new byte[8];
+                            putU32BE(dimPayload, 0, curW);
+                            putU32BE(dimPayload, 4, curH);
+                            putU64BE(pktHdr, 0, 0L);
+                            putU32BE(pktHdr, 8, STREAM_PKT_FLAG_DIMENSION_CHANGE);
+                            putU32BE(pktHdr, 12, curW);
+                            putU32BE(pktHdr, 16, 8);
+                            bos.write(pktHdr);
+                            bos.write(dimPayload);
+                            bos.flush();
+                        }
+
+                        // Tear down old mirror VD + codec cleanly before starting fresh surface/codec
+                        releaseMirrorQuietly();
+                        releaseCodecAndSurfaceQuietly();
+
+                        StartedCodec nextSc = startCodec(curW, curH);
+                        synchronized (codecParamLock) {
+                            currentCodec = nextSc.codec;
+                        }
+                        encoderSurface = nextSc.surface;
+                        if (!attachEncoderSurface(nextSc.surface, curW, curH, forceMirror)) {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    MediaCodec activeCodec = currentCodec;
+                    if (activeCodec == null) break;
+
+                    int idx;
+                    try {
+                        idx = activeCodec.dequeueOutputBuffer(bi, 15_000L);
+                    } catch (IllegalStateException ise) {
+                        break;
+                    }
+                    if (idx < 0) {
+                        continue;
+                    }
+
+                    int sz = bi.size;
+                    long ptsUs = bi.presentationTimeUs;
+                    int cFlags = bi.flags;
+                    boolean validPkt = (sz > 0 && sz <= STREAM_MAX_PAYLOAD_BYTES);
+                    if (validPkt) {
+                        if (pktBuf.length < sz) {
+                            pktBuf = new byte[Math.min(STREAM_MAX_PAYLOAD_BYTES, Math.max(sz, pktBuf.length * 2))];
+                        }
+                        ByteBuffer ob = activeCodec.getOutputBuffer(idx);
+                        if (ob != null) {
+                            ob.position(bi.offset);
+                            ob.limit(bi.offset + sz);
+                            ob.get(pktBuf, 0, sz);
+                        } else {
+                            validPkt = false;
+                        }
+                    }
+                    activeCodec.releaseOutputBuffer(idx, false);
+
+                    if (!validPkt) continue;
+
+                    int pmvFlags = 0;
+                    if ((cFlags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                        pmvFlags |= STREAM_PKT_FLAG_CONFIG;
+                    }
+                    if ((cFlags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0) {
+                        pmvFlags |= STREAM_PKT_FLAG_KEYFRAME;
+                    }
+
+                    putU64BE(pktHdr, 0, ptsUs);
+                    putU32BE(pktHdr, 8, pmvFlags);
+                    putU32BE(pktHdr, 12, curW);
+                    putU32BE(pktHdr, 16, sz);
+                    bos.write(pktHdr);
+                    bos.write(pktBuf, 0, sz);
+                    bos.flush();
+                }
+            } catch (Throwable ignored) {
+                // Client EOF / broken pipe / socket close on stop / accept timeout
+            } finally {
+                stopRequested = true;
+                synchronized (acceptLock) {
+                    acceptLock.notifyAll();
+                }
+                closeServerSockets();
+                closeQuietly(bos);
+                LocalSocket cs = clientSock;
+                clientSock = null;
+                closeQuietly(cs);
+
+                // Restore offscreen ImageReader BEFORE releasing encoderSurface if we owned entry.vd directly
+                ImageReader oldReaderToClose = null;
+                synchronized (VD_LOCK) {
+                    if (entry.activeStream == this) {
+                        entry.activeStream = null;
+                    }
+                    if (attachedDirectlyToVd && entry.activeStream == null
+                            && !entry.closed && !entry.destroying && entry.attachedSurface == null) {
+                        try {
+                            ImageReader newReader = createOffscreenReaderLocked(entry, entry.width, entry.height);
+                            entry.vd.setSurface(newReader.getSurface());
+                            oldReaderToClose = entry.reader;
+                            entry.reader = newReader;
+                            entry.clearCachedImagesQuietly();
+                            attachedDirectlyToVd = false;
+                        } catch (Throwable ignored) {}
+                    }
+                }
+                if (oldReaderToClose != null) {
+                    try { oldReaderToClose.close(); } catch (Throwable ignored) {}
+                }
+
+                releaseMirrorQuietly();
+                releaseCodecAndSurfaceQuietly();
+            }
+        }
     }
 
     // ------------------------------------------------------------------

@@ -199,6 +199,8 @@ pub struct VirtualDisplayInfo {
     pub human_locked: bool,
     #[serde(default)]
     pub human_yield_remaining_ms: u64,
+    #[serde(default)]
+    pub app_exited: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -574,6 +576,7 @@ mod tests {
             allow_lockscreen_vd: false,
             human_locked: false,
             human_yield_remaining_ms: 0,
+            app_exited: false,
         };
         let vd2 = VirtualDisplayInfo {
             active: true,
@@ -589,6 +592,7 @@ mod tests {
             allow_lockscreen_vd: false,
             human_locked: true,
             human_yield_remaining_ms: 4200,
+            app_exited: true,
         };
         let resp = McpManageVirtualDisplayResponse {
             virtual_display: vd1.clone(),
@@ -599,5 +603,11 @@ mod tests {
         let dec: McpManageVirtualDisplayResponse = serde_json::from_str(&enc).unwrap();
         assert_eq!(dec, resp);
         assert_eq!(dec.virtual_displays.len(), 2);
+        assert!(!dec.virtual_displays[0].app_exited);
+        assert!(dec.virtual_displays[1].app_exited);
+        // Backward-compat default when `app_exited` is omitted from JSON
+        let legacy_vd: VirtualDisplayInfo =
+            serde_json::from_str(r#"{"active":true,"idle_timeout_secs":600}"#).unwrap();
+        assert!(!legacy_vd.app_exited);
     }
 }

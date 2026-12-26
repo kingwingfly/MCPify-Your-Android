@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use phone_mcp_core::ipc::{
-    DestroyVdPayload, IpcCodec, IpcMessage, SetVdHumanLockPayload, UiRpcCmd,
-    VdHumanReleasePayload, VdInputPayload,
+    DestroyVdPayload, IpcCodec, IpcMessage, OpenDesktopPreviewPayload, RelaunchVdAppPayload,
+    SetVdHumanLockPayload, UiRpcCmd, VdHumanReleasePayload, VdInputPayload,
 };
 use phone_mcp_core::pqc::{hex_decode, hex_encode, random_bytes};
 use phone_mcp_core::safety::{is_hard_denied_package, pseudonymize_sender, redact_sensitive_text};
@@ -613,7 +613,8 @@ async fn handle_ui_rpc(
                 }
                 if destroyed == 0
                     && (prev.act_paused != ks.act_paused
-                        || prev.vd_bubble_enabled != ks.vd_bubble_enabled)
+                        || prev.vd_bubble_enabled != ks.vd_bubble_enabled
+                        || lockscreen_changed)
                 {
                     state.notify_vd_state_changed().await;
                 }
@@ -730,6 +731,32 @@ async fn handle_ui_rpc(
                     "ok": true,
                     "display_id": p.display_id,
                     "released": released,
+                }))
+            }
+            UiRpcCmd::OpenDesktopPreview => {
+                let p: OpenDesktopPreviewPayload = if payload.is_null() {
+                    OpenDesktopPreviewPayload::default()
+                } else {
+                    serde_json::from_value(payload)
+                        .context("invalid open_desktop_preview payload")?
+                };
+                let (seq, focus_id) = state.request_desktop_preview(p.display_id)?;
+                state.notify_vd_state_changed().await;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "preview_open_seq": seq,
+                    "display_id": focus_id,
+                }))
+            }
+            UiRpcCmd::RelaunchVdApp => {
+                let p: RelaunchVdAppPayload = serde_json::from_value(payload)
+                    .context("invalid relaunch_vd_app payload")?;
+                let pkg = state.relaunch_vd_app(p.display_id).await?;
+                let _ = state.record_human_input(p.display_id);
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "display_id": p.display_id,
+                    "package": pkg,
                 }))
             }
             UiRpcCmd::DestroyVd => {
@@ -871,6 +898,8 @@ mod tests {
             icon_png_b64: None,
             human_yield_until_ms: 0,
             human_locked: false,
+            app_exited: false,
+            app_epoch: 0,
             last_used_ms: now_epoch_ms(),
             worker_gen: wgen,
             created_seq: 0,
@@ -1091,6 +1120,36 @@ mod tests {
             }
             other => panic!("expected VdStateEvent on Bridge, got: {other:?}"),
         }
+
+        // 4b. OpenDesktopPreview from Bridge bumps preview_open_seq and broadcasts to /internal/vd/events
+        let mut ev_sub = state.subscribe_vd_events();
+        bridge
+            .write_message(
+                &mut bridge_io,
+                &IpcMessage::UiRpc {
+                    req_id: "odp1".into(),
+                    cmd: UiRpcCmd::OpenDesktopPreview,
+                    payload: serde_json::json!({ "display_id": 3 }),
+                },
+            )
+            .await
+            .unwrap();
+        let (rodp, _) = read_rpc_resp(&mut bridge, &mut bridge_io).await;
+        match rodp {
+            IpcMessage::UiRpcResp {
+                ok: true,
+                data: Some(data),
+                ..
+            } => {
+                assert_eq!(data["preview_open_seq"], 1);
+                assert_eq!(data["display_id"], 3);
+            }
+            other => panic!("expected ok OpenDesktopPreview resp from Bridge, got: {other:?}"),
+        }
+        let pushed_json: serde_json::Value =
+            serde_json::from_str(&ev_sub.recv().await.unwrap()).unwrap();
+        assert_eq!(pushed_json["preview_open_seq"], 1);
+        assert_eq!(pushed_json["preview_focus_display_id"], 3);
 
         // 4c. DestroyVd removes VD and pushes VdStateEvent
         bridge
@@ -1589,6 +1648,88 @@ mod tests {
                 .contains("VD_HUMAN_LOCKED")
         );
         assert!(state.check_vd_human_control(4).is_ok());
+
+        // 5b. OpenDesktopPreview from VdHost (Bubble top pill) bumps preview_open_seq & focuses VD 3
+        let mut vh_ev_sub = state.subscribe_vd_events();
+        vh.write_message(
+            &mut vdhost_io,
+            &IpcMessage::UiRpc {
+                req_id: "odp_vh".into(),
+                cmd: UiRpcCmd::OpenDesktopPreview,
+                payload: serde_json::json!({ "display_id": 3 }),
+            },
+        )
+        .await
+        .unwrap();
+        let (rodp_vh, _) = read_rpc_resp(&mut vh, &mut vdhost_io).await;
+        match rodp_vh {
+            IpcMessage::UiRpcResp {
+                ok: true,
+                data: Some(data),
+                ..
+            } => {
+                assert_eq!(data["preview_open_seq"], 1);
+                assert_eq!(data["display_id"], 3);
+            }
+            other => panic!("expected ok OpenDesktopPreview resp from VdHost, got: {other:?}"),
+        }
+        let vh_pushed: serde_json::Value =
+            serde_json::from_str(&vh_ev_sub.recv().await.unwrap()).unwrap();
+        assert_eq!(vh_pushed["preview_open_seq"], 1);
+        assert_eq!(vh_pushed["preview_focus_display_id"], 3);
+
+        // 5c. RelaunchVdApp from VdHost (Bubble recovery button) clears app_exited and relaunches last pkg
+        //     (simulate unlocked Display 0 since VD 3 has allow_lockscreen_vd=false!)
+        {
+            let mut win_map = std::collections::HashMap::new();
+            win_map.insert(
+                0,
+                crate::gate::DeviceWindowState {
+                    display_id: 0,
+                    screen_on: true,
+                    locked: false,
+                    ce_unlocked: true,
+                    foreground_pkg: "com.android.launcher3".into(),
+                    foreground_activity: "com.android.launcher3/.QuickstepLauncher".into(),
+                    visible_windows: vec![],
+                    flag_secure: false,
+                },
+            );
+            *state.test_window_states.lock().unwrap() = Some(win_map);
+        }
+        *state.test_relaunch_log.lock().unwrap() = Some(Vec::new());
+        assert!(state.mark_vd_app_exited(3));
+        assert!(state.active_vd(3).unwrap().app_exited);
+        vh.write_message(
+            &mut vdhost_io,
+            &IpcMessage::UiRpc {
+                req_id: "rel_app_3".into(),
+                cmd: UiRpcCmd::RelaunchVdApp,
+                payload: serde_json::json!({ "display_id": 3 }),
+            },
+        )
+        .await
+        .unwrap();
+        let (rrel_app, _) = read_rpc_resp(&mut vh, &mut vdhost_io).await;
+        match rrel_app {
+            IpcMessage::UiRpcResp {
+                ok: true,
+                data: Some(data),
+                ..
+            } => {
+                assert_eq!(data["display_id"], 3);
+                assert_eq!(data["package"], "tv.danmaku.bili");
+            }
+            other => panic!("expected ok RelaunchVdApp resp from VdHost, got: {other:?}"),
+        }
+        assert!(!state.active_vd(3).unwrap().app_exited);
+        assert_eq!(
+            *state.test_relaunch_log.lock().unwrap(),
+            Some(vec![(3, "tv.danmaku.bili".into())])
+        );
+        let vh_relaunch_ev: serde_json::Value =
+            serde_json::from_str(&vh_ev_sub.recv().await.unwrap()).unwrap();
+        assert_eq!(vh_relaunch_ev["active_displays"][0]["app_exited"], false);
 
         // 6. Reconnect fresh VdHost session -> icon_sha256 is resent immediately on fresh connect!
         cancel.cancel();

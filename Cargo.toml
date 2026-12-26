@@ -6,6 +6,11 @@ members = [
     "crates/phone-mcp-proxy",
     "crates/phone-mcp-ctl",
 ]
+# Kept as an independent crate workspace so stable-Rust `cargo test --workspace`, headless builds,
+# and Android musl cross-compilation never require Rust 1.100+/nightly, gpui, or FFmpeg headers.
+exclude = [
+    "crates/phone-mcp-view",
+]
 
 [workspace.package]
 version = "0.1.0"

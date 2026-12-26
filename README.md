@@ -3,7 +3,7 @@
 A standalone, post-quantum secured **Model Context Protocol (MCP)** server for Android devices, built in Rust with a decoupled three-layer Android architecture (`v0.1.0`):
 
 1. **Core Runtime** (`phone-mcpd` + launcher-invisible `phone-vd-host` / `io.local.vdhost` + read-only `shell_helper.dex` fallback) — runs completely standalone without needing the user-facing companion app.
-2. **Host Tooling** (`phone-mcp-proxy` + `phone-mcp-ctl` + native host `scrcpy`) — pure Rust PQC mTLS proxy (zero AppKit bloat; 50-LOC Touch ID gate on macOS) dynamically launching staggered 60 FPS `scrcpy --display-id=<vid>` windows over USB or wireless ADB.
+2. **Host Tooling** (`phone-mcp-proxy` + `phone-mcp-ctl` + standalone native `phone-mcp-view`) — headless pure-Rust PQC mTLS proxy (zero `scrcpy`, zero desktop ADB preview, zero AppKit/FFmpeg bloat; 50-LOC Touch ID gate on macOS) + cross-platform `gpui 0.3.0` + `ffmpeg-next 9.1.0` hardware-accelerated PQC video viewer (`--preview=native|silent`) streaming directly over CNSA 2.0 mTLS.
 3. **Optional User App** (**棱镜 / Prism**, `io.local.phonebridge`) — zero-permission root flavor (no `POST_NOTIFICATIONS`, no `INTERNET`, no `SYSTEM_ALERT_WINDOW`) for configuration, environment self-check, silent notification capture rules, and scratchpad inbox (`noroot` flavor also ships a pure-Java Shizuku v13 launcher).
 
 Designed for **zero Xposed / LSPosed**, **zero persistent Accessibility Service**, **zero `SYSTEM_ALERT_WINDOW`**, **zero Android SDK / NDK / Gradle bloat** on the host, **CNSA 2.0 post-quantum cryptography**, and a **3-slot managed off-screen VirtualDisplay pool** with **1 App = 1 real-icon native Bubble ⇄ PiP** and **human-priority co-control**.
@@ -14,27 +14,28 @@ Designed for **zero Xposed / LSPosed**, **zero persistent Accessibility Service*
 
 ```text
 +----------------------------------+          CNSA 2.0 PQC mTLS over HTTP/2 (h2)          +----------------------------------------+
-| Host (macOS / Linux)             |   SECP384R1MLKEM1024 + TLS13_AES_256_GCM_SHA384      | Android Core Runtime (Standalone)      |
+| Host (macOS / Linux / Windows)   |   SECP384R1MLKEM1024 + TLS13_AES_256_GCM_SHA384      | Android Core Runtime (Standalone)      |
 |                                  |          RFC 9881 ML-DSA-87 Client/Server Certs      |                                        |
 |  MCP Host (Claude / agy / etc.)  |  + Channel-Bound Detached ML-DSA-87 Sig (/mcp/act)   |  phone-mcpd (static aarch64 musl)      |
 |          |  stdio / local HTTP   |                                                      |    ├── /mcp/readonly (5 tools, 4 res)  |
 |          v                       |        ADB forward / LAN / Tailscale (untrusted)     |    ├── /mcp/act      (9 tools + gate)  |
-|  phone-mcp-proxy                 | ===================================================> |    ├── POST /internal/vd/{pause,resume}|
-|    ├── Touch ID 10m TTL (/act)   |                                                      |    ├── SQLite AES-256-GCM + RAM FTS5   |
-|    ├── scrcpy --display-id mgr   |     scrcpy (USB & wireless ADB, 60 FPS co-control)   |    ├── 3-VD Pool + 5s Human Yield      |
-|    └── Server SHA-384 pin        |  - - - - - - - - - - - - - - - - - - - - - - - - ->  |    └── Warm ShellHelper (UID 2000)     |
-|                                  |                                                      |          (vdhost APK or 0444 .dex)     |
-|  phone-mcp-ctl                   |        Offline ML-DSA-87 CA / deploy / pause|resume  |        ^                       ^       |
-|    └── ML-KEM-1024 key backup    | ---------------------------------------------------> |  UDS/18766 (VdHost)     UDS/18765 (UI) |
-+----------------------------------+                                                      |        v                       v       |
-|                                                                                          | phone-vd-host        棱镜 / Prism    |
-|                                                                                          | (io.local.vdhost)    (optional app)  |
-|                                                                                          | • No launcher icon   • 0 perms(root) |
-|                                                                                          | • 1 App = 1 Bubble   • Notif capture |
-|                                                                                          | • 60 FPS GPU Surface • Self-check    |
-|                                                                                          | • 0.33ms 1-hop touch • Shizuku(shell)|
-|                                                                                          | • Seamless PiP swap                  |
-+----------------------------------+                                                      +----------------------------------------+
+|  phone-mcp-proxy (100% headless) | ===================================================> |    ├── /internal/vd/{events,stream,in} |
+|    ├── Touch ID 10m + Elicit     |                                                      |    ├── POST /internal/vd/{pause,resume}|
+|    ├── Silent vd_state SSE sync  |    PMV1 60 FPS H.264/HEVC + Touch/Scroll/IME over    |    ├── SQLite AES-256-GCM + RAM FTS5   |
+|    └── Server SHA-384 pin        |  <================================================>  |    ├── 3-VD Pool + 5s Human Yield      |
+|                                  |         Pure CNSA 2.0 PQC mTLS (ZERO scrcpy!)        |    └── Warm ShellHelper (UID 2000)     |
+|  phone-mcp-view (gpui + FFmpeg)  |                                                      |          (vdhost APK or 0444 .dex)     |
+|    ├── macOS VideoToolbox Metal  |                                                      |        ^                       ^       |
+|    ├── Linux/Win BGRA RenderImg  |        Offline ML-DSA-87 CA / deploy / pause|resume  |  UDS/18766 (VdHost)     UDS/18765 (UI) |
+|    └── Native OS CJK IME + 熔断  | ---------------------------------------------------> |        v                       v       |
+|  phone-mcp-ctl (ML-KEM backup)   |                                                      | phone-vd-host        棱镜 / Prism    |
++----------------------------------+                                                      | (io.local.vdhost)    (optional app)  |
+                                                                                          | • No launcher icon   • 0 perms(root) |
+                                                                                          | • 1 App = 1 Bubble   • Notif capture |
+                                                                                          | • MediaCodec H264/HEVC • Self-check  |
+                                                                                          | • 0.33ms 1-hop touch • Shizuku(shell)|
+                                                                                          | • Seamless PiP swap                  |
+                                                                                          +----------------------------------------+
 ```
 
 ### Workspace Crates & Components
@@ -42,12 +43,13 @@ Designed for **zero Xposed / LSPosed**, **zero persistent Accessibility Service*
 | Component | Path | Purpose |
 | :--- | :--- | :--- |
 | **`phone-mcp-core`** | `crates/phone-mcp-core/` | CNSA 2.0 `rustls` provider, RFC 9881 `ML-DSA-87` PKI/CSR & detached request signing, `ML-KEM-1024` master-key backup, Wire Protocol v1 AES-256-GCM framing, `PeerRole::{Bridge, VdHost}` fail-closed `UiRpcCmd` allowlists, Layer 1 immutable deny-list, CJK-safe PII/OTP redactor, keyed HMAC-SHA384 pseudonymizer, and shared VD/input DTOs. |
-| **`phone-mcp-daemon`** (`phone-mcpd`) | `crates/phone-mcp-daemon/` | Static `aarch64-unknown-linux-musl` daemon (`--mode=root\|shell`), dual isolated `rmcp 3.17` Streamable HTTP servers (`/mcp/readonly` & `/mcp/act`), channel-bound `ML-DSA-87` `POST /internal/vd/{pause,resume}`, dual full-duplex `PeerIpcTransport` (`Bridge` + `VdHost`), async event-driven `ShellHelper` loader (`io.local.vdhost` / `0444` `shell_helper.dex`, `vd_task_handoff`, `vd_human_input`, `vd_resized`, `register-surface-host`), encrypted SQLite + `:memory:` FTS5 `trigram`, per-display Layer 2 `FLAG_SECURE`/Keyguard gate, foreground & cross-VD anti-steal guards, 3-VD pool + 5s `HUMAN_ACTIVE_YIELD` + per-VD `VD_HUMAN_LOCKED` + 10-min idle reaper, NEON resize & SoM overlays. |
-| **`phone-mcp-proxy`** | `crates/phone-mcp-proxy/` | Pure-Rust host MCP `stdio` and local loopback HTTP reverse proxy over direct `tokio-rustls` + multiplexed `hyper` `h2`, channel-bound `/mcp/act` detached signing, transparent HTTP `404 Session not found` auto-recovery (replays cached `initialize` + `notifications/initialized` and re-signs), non-blocking bidirectional SSE + local native macOS Touch ID MCP Elicitation handler (`--elicitation=local-biometric\|passthrough`, auto-advertising `capabilities.elicitation = {}`, fresh uncached `LAContext` per high-risk prompt, zero AppKit), 10-minute `LocalAuthentication` `/mcp/act` session unlock, and dynamic host `scrcpy --display-id=<vid>` window manager (`--preview=scrcpy\|silent`, `--pause-on-preview-close`, USB & wireless ADB). |
+| **`phone-mcp-daemon`** (`phone-mcpd`) | `crates/phone-mcp-daemon/` | Static `aarch64-unknown-linux-musl` daemon (`--mode=root\|shell`), dual isolated `rmcp 3.17` Streamable HTTP servers (`/mcp/readonly` & `/mcp/act`), `PeerRole::Act`-gated CNSA 2.0 internal VD routes (`GET /internal/vd/events` SSE, cancel-safe `GET /internal/vd/{id}/stream` `PMV1` binary video relay with out-of-band `FLAG_SECURE`/Layer-1 gate watcher & live `FLAG_PAUSED_SENSITIVE`, `POST /internal/vd/{id}/input` with 13-keycode allowlist & automatic 5s `HUMAN_ACTIVE_YIELD`), channel-bound `ML-DSA-87` `POST /internal/vd/{pause,resume}`, dual full-duplex `PeerIpcTransport` (`Bridge` + `VdHost`), async event-driven `ShellHelper` loader (`io.local.vdhost` / `0444` `shell_helper.dex`, `vd_app_ready`, `vd_task_handoff`, `vd_human_input`, `vd_resized`, `register-surface-host`), encrypted SQLite + `:memory:` FTS5 `trigram`, per-display Layer 2 `FLAG_SECURE`/Keyguard gate, foreground & cross-VD anti-steal guards, 3-VD pool + 10-entry VD tombstones + 10-min idle reaper, NEON resize & SoM overlays. |
+| **`phone-mcp-proxy`** | `crates/phone-mcp-proxy/` | Pure-Rust 100% headless host MCP `stdio` and local loopback HTTP reverse proxy over direct `tokio-rustls` + multiplexed `hyper` `h2` (zero `scrcpy`, zero desktop ADB preview, zero `AppKit`/`gpui`/`ffmpeg`), channel-bound `/mcp/act` detached signing, transparent HTTP `404 Session not found` auto-recovery, non-blocking bidirectional SSE + local native macOS Touch ID MCP Elicitation handler (`--elicitation=local-biometric\|passthrough`, fresh uncached `LAContext`, forged-stdin response protection), 10-minute `LocalAuthentication` `/mcp/act` session unlock, and on-demand sibling `phone-mcp-view` lifecycle launcher (`--preview=native\|silent`, `--pause-on-preview-close`). |
+| **`phone-mcp-view`** *(standalone)* | `crates/phone-mcp-view/` | Cross-platform native Obsidian-glass PQC mTLS VirtualDisplay viewer (`gpui 0.3.0` + `ffmpeg-next 9.1.0`, kept in `workspace.exclude` so headless crates build on stable Rust with zero GUI/FFmpeg deps): connects directly to `phone-mcpd` over CNSA 2.0 mTLS (works even while phone screen is OFF & locked!), decodes `PMV1` hardware H.264/HEVC via **macOS VideoToolbox zero-copy `CVPixelBuffer` (`420f`) Metal `gpui::surface`** or cross-platform **BGRA `gpui::RenderImage`** (with mandatory `window.drop_image(old)`), multi-VD tabs + `返回`/`锁定`/`关闭`/`ML-DSA-87` `熔断`, privacy shield on `FLAG_PAUSED_SENSITIVE`/`act_paused`, ordered FIFO touch/scroll/keyboard input (120 Hz move coalescing), and full native OS Chinese/CJK IME (`gpui::EntityInputHandler`). |
 | **`phone-mcp-ctl`** | `crates/phone-mcp-ctl/` | Offline `ML-DSA-87` Root CA management, on-device CSR signing & ADB pairing, one-command `deploy --mode root\|shell`, 15ms signed `pause` / `resume`, certificate rotation/revocation, `ML-KEM-1024` backup verification, status inspection (all active VDs, yield/lock states, `bridge_connected` & `vdhost_connected`), and `print-mcp-config`. |
-| **`phone-vd-host`** (`io.local.vdhost`) | `phone-vd-host/` | Launcher-invisible VD runtime companion (`v0.1.0`, `ACTION_MAIN`-only `.DummyMainActivity`, root APK requests **only `POST_NOTIFICATIONS`** — zero `INTERNET`, zero `SYSTEM_ALERT_WINDOW`, zero `<queries>`): bundles `io.local.vdhost.ShellHelper` (also emitted standalone as `dist/shell_helper.dex`) with cross-process zero-copy GPU `Surface` Binder (`VdSurfaceProvider` + `VirtualDisplay.resize`), `0.33 ms` 1-hop Binder touch, unified 3-tier zero-clipboard text engine (`KeyCharacterMap` → `ACTION_SET_TEXT` → `EXTRA_IS_SENSITIVE` fallback) + `TX_IS_FOCUSED_EDITABLE` main-screen IME proxy, `IWindowManager.captureDisplay` (`ScreenCaptureInternal`) flicker-free capture, real-time `TaskStackListener` desktop handoff & `removeTask` cleanup, non-exported `IconProvider`, **1 App = 1 real-icon 60 FPS `SurfaceView` Bubble** (`VdBubbleActivity`: zero-modal Display 0 live IME `ImeProxyView`, native side-swipe Back passthrough via `OnBackInvokedCallback`, pure 2-button double-tap pill `PiP | 锁定`, `deleteIntent`/`Disable_Bubble` cleanup), and full-screen GPU-scaled `TextureView` in-place `VdPipActivity` with native PiP controls only. |
+| **`phone-vd-host`** (`io.local.vdhost`) | `phone-vd-host/` | Launcher-invisible VD runtime companion (`v0.1.0`, `ACTION_MAIN`-only `.DummyMainActivity`, root APK requests **only `POST_NOTIFICATIONS`** — zero `INTERNET`, zero `SYSTEM_ALERT_WINDOW`, zero `<queries>`): bundles `io.local.vdhost.ShellHelper` (also emitted standalone as `dist/shell_helper.dex`) with private non-enumerable VDs (`VIRTUAL_DISPLAY_FLAG_PUBLIC` dropped: `0x0001F5CA` / `0x0001EDCA`), hardware `MediaCodec` H.264/HEVC `PMV1` streaming (`COLOR_RANGE_FULL`, `0600` + `SO_PEERCRED` + 32B token UDS, simultaneous Bubble/PiP VDM mirror `0x8010`), `inject-scroll` + `0.33 ms` 1-hop Binder touch, cross-process zero-copy GPU `Surface` Binder (`VdSurfaceProvider` + `VirtualDisplay.resize`), unified 3-tier zero-clipboard text engine + `TX_IS_FOCUSED_EDITABLE` main-screen IME proxy, `IWindowManager.captureDisplay` (`ScreenCaptureInternal`) flicker-free capture, real-time `TaskStackListener` (`vd_app_ready` + `vd_task_handoff`), **1 App = 1 real-icon 60 FPS `SurfaceView` Bubble** (`VdBubbleActivity`), and full-screen GPU-scaled `TextureView` in-place `VdPipActivity`. |
 | **`phone-bridge`** (**棱镜 / Prism**, `io.local.phonebridge`) | `phone-bridge/` | Optional standalone user app (`v0.1.0`, Adaptive Icon; **`root` APK has 0 permissions**): `NotificationListenerService` (Silent Capture Rules), translucent `ShareReceiverActivity` (`存入棱镜`), hardened obsidian dark-glass 3-tab `WebView` UI (**总览 + 环境自检 / 随手记 / 捕获规则**), and in `noroot` flavor only, a pure-Java **Shizuku v13 Binder launcher** + clipboard pairing helper. |
-| **Scripts** | `scripts/` | `build-android.sh` (static musl cross-build), `build-mac.sh` (native macOS build), `90-phone-mcpd.sh` (universal `/data/adb/service.d/` boot script). |
+| **Scripts** | `scripts/` | `build-android.sh` (static musl cross-build), `build-mac.sh` (headless macOS `proxy`/`ctl` build on stable Rust), `build-view.sh` (native `gpui` + FFmpeg `phone-mcp-view` build), `90-phone-mcpd.sh` (universal `/data/adb/service.d/` boot script). |
 
 ---
 
@@ -72,15 +74,16 @@ All transport, authentication, backup, and storage layers eliminate RSA-2048, Ed
 
 ---
 
-## Managed Off-Screen VirtualDisplay Pool & Native-Grade Co-Control (Phase 3A–3D)
+## Managed Off-Screen VirtualDisplay Pool & Native-Grade Co-Control (Phase 3A–4)
 
 `phone-mcpd` and `io.local.vdhost.ShellHelper` manage a **3-slot isolated off-screen Android VirtualDisplay pool** (`MAX_VIRTUAL_DISPLAYS = 3`, `1080×2340 @ 440dpi` default) so the agent and user can view and co-control multiple background apps concurrently without disturbing the physical screen:
 
+- **Private Non-Enumerable VirtualDisplays (`VIRTUAL_DISPLAY_FLAG_PUBLIC` Dropped)**: Because external `scrcpy` mirroring is completely removed, all VirtualDisplays omit `VIRTUAL_DISPLAY_FLAG_PUBLIC (0x1)` (`0x0001EDCA` default-OFF / `0x0001F5CA` VDM lockscreen-ON / `0x0001FDCA` legacy fallback) — third-party apps cannot enumerate our VDs via `DisplayManager.getDisplays()`, further shrinking the detection surface.
 - **Lockscreen Policy — Disabled by Default (`allow_lockscreen_vd = false`) & True Lockscreen-OFF Independent `PowerGroup >= 1` (`VirtualDeviceManager`, Root & Non-Root UID 2000)**:
-  - By default, `allow_lockscreen_vd` is **`false`** and VirtualDisplays stay on the `DisplayManager` `0x0001EDCB` path (explicitly **omitting** `VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED = 0x1000`, zero `VirtualDevice`, zero wakelock).
+  - By default, `allow_lockscreen_vd` is **`false`** and VirtualDisplays stay on the `DisplayManager` `0x0001EDCA` path (explicitly **omitting** `VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED = 0x1000`, zero `VirtualDevice`, zero wakelock).
   - If the phone is locked while `allow_lockscreen_vd = false`, `phone-mcpd` hard-blocks VirtualDisplay operations with **`LOCKSCREEN_VD_DISABLED`** and self-explanatory instructions guiding the agent to ask the user to unlock the phone or explicitly enable **「允许锁屏后台副屏」** in **棱镜 → 总览**.
-  - Only when the user manually enables **「允许锁屏后台副屏」** on the phone (still requiring post-first-unlock FBE `sys.user.0.ce_available=true`) does `ShellHelper` (running as UID 2000 in both `--mode=root` and `--mode=shell`) bypass the Android 17 `separate_timeouts` `LogicalDisplayMapper` `DisplayGroup 0` bug by reusing a single idempotent self-managed `COMPANION_DEVICE_APP_STREAMING` association (`02:00:00:56:44:01`) + shared `VirtualDevice(LOCK_STATE_ALWAYS_UNLOCKED)` + VDM `VirtualDisplay` (`0x0001F5CB`: `VIRTUAL_DISPLAY_FLAG_DEVICE_DISPLAY_GROUP` set, `VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP` cleared, `SECURE` omitted, `STEAL_TOP_FOCUS_DISABLED` preserved; graceful fallback to `0x0001FDCB` on Android <14). Strictly guarded on `displayGroupId > 0`, `ShellHelper` wakes only that independent `PowerGroup >= 1` via `IPowerManager.wakeUpWithDisplayId` and holds a dedicated per-VD `Binder`-tokenized `SCREEN_BRIGHT_WAKE_LOCK` (auto-released on destroy or `kill -9`) so **physical Display 0 (`PowerGroup 0`) stays 100% `STATE_OFF` & locked** while VDs render at 60 FPS with Tier 1/2 zero-clipboard input (Tier 3 clipboard fallback remains fail-closed with `DEVICE_LOCKED_CLIPBOARD_PROTECTED`). Switching `allow_lockscreen_vd` in either direction immediately destroys active VirtualDisplays to prevent OS flag desync.
-- **`FLAG_SECURE` Preserved**: Intentionally **omits** `VIRTUAL_DISPLAY_FLAG_SECURE (0x4)` so Android blacks out any `FLAG_SECURE` content on every VD (including in `scrcpy` mirrors), reinforced by per-display Layer 2 window inspection and `ScreenshotHardwareBuffer.containsSecureLayers()` fail-closed rejection on `get_screen_image`.
+  - Only when the user manually enables **「允许锁屏后台副屏」** on the phone (still requiring post-first-unlock FBE `sys.user.0.ce_available=true`) does `ShellHelper` (running as UID 2000 in both `--mode=root` and `--mode=shell`) bypass the Android 17 `separate_timeouts` `LogicalDisplayMapper` `DisplayGroup 0` bug by reusing a single idempotent self-managed `COMPANION_DEVICE_APP_STREAMING` association (`02:00:00:56:44:01`) + shared `VirtualDevice(LOCK_STATE_ALWAYS_UNLOCKED)` + VDM `VirtualDisplay` (`0x0001F5CA`: `VIRTUAL_DISPLAY_FLAG_DEVICE_DISPLAY_GROUP` set, `VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP` cleared, `PUBLIC` and `SECURE` omitted, `STEAL_TOP_FOCUS_DISABLED` preserved; graceful fallback to `0x0001FDCA` on Android <14). Strictly guarded on `displayGroupId > 0`, `ShellHelper` wakes only that independent `PowerGroup >= 1` via `IPowerManager.wakeUpWithDisplayId` and holds a dedicated per-VD `Binder`-tokenized `SCREEN_BRIGHT_WAKE_LOCK` (auto-released on destroy or `kill -9`) so **physical Display 0 (`PowerGroup 0`) stays 100% `STATE_OFF` & locked** while VDs render at 60 FPS with Tier 1/2 zero-clipboard input (Tier 3 clipboard fallback remains fail-closed with `DEVICE_LOCKED_CLIPBOARD_PROTECTED`). Switching `allow_lockscreen_vd` in either direction immediately destroys active VirtualDisplays to prevent OS flag desync.
+- **`FLAG_SECURE` Preserved**: Intentionally **omits** `VIRTUAL_DISPLAY_FLAG_SECURE (0x4)` so Android blacks out any `FLAG_SECURE` content on every VD, reinforced by per-display Layer 2 window inspection, out-of-band 1 Hz `FLAG_SECURE` / Layer 1 video stream cancellation (`FLAG_PAUSED_SENSITIVE`), and `ScreenshotHardwareBuffer.containsSecureLayers()` fail-closed rejection on `get_screen_image`.
 - **Foreground & Cross-VD Anti-Steal Guards**: Before `launch_app(..., display_id > 0)`, `phone-mcpd` checks both (a) `display 0` awake+unlocked foreground (`FOREGROUND_CONFLICT`) and (b) every other active VD (`VD_APP_CONFLICT`), and serializes `clip-paste` behind a global clipboard mutex.
 - **60 FPS Zero-Copy GPU `SurfaceView` Bubble ⇄ PiP & `0.33 ms` 1-Hop Binder Touch (`phone-vd-host`)**:
   - `io.local.vdhost` is 100% invisible in the app drawer (`ACTION_MAIN`-only `.DummyMainActivity`) and requests **only `POST_NOTIFICATIONS`** in root mode (zero `INTERNET`, zero `SYSTEM_ALERT_WINDOW`, zero `<queries>`).
@@ -95,9 +98,14 @@ All transport, authentication, backup, and storage layers eliminate RSA-2048, Ed
 - **Seamless Desktop↔Bubble Handoff & `Disable_Bubble` Lifecycle Cleanup**:
   - `ShellHelper` registers an Android `TaskStackListener`: opening a VD app on physical Display 0 fires `vd_task_handoff` in `<5 ms`, immediately tearing down the VD (`remove_task=false`) and dismissing its Bubble so zero black-screen ghost Bubbles linger while keeping the user's Display 0 app untouched.
   - Swiping a Bubble to `×`, tapping `Manage → Don't bubble` (`Disable_Bubble`), or disabling app bubbles fires `BubbleMetadata.deleteIntent` / `Notification.deleteIntent` + a 1.5s active-VD watchdog → instant `destroy_vd(remove_task=true)` + `nm.cancel()` + orphaned conversation child channel cleanup.
-- **Host Native 60 FPS `scrcpy` Preview, Event-Driven Lifecycle Sync & Transparent 404 Session Recovery (`phone-mcp-proxy`)**:
-  - `phone-mcp-proxy --endpoint act` defaults to `--preview=scrcpy` (pass `--preview=silent` / `--silent-preview` or `PHONE_MCP_SILENT_PREVIEW=1` to disable; gracefully degrades if `scrcpy` is absent), subscribing silently to real-time `phone_mcp.vd_state` SSE pushes (0 LLM tokens / never emitted to `stdout`, with bounded-backoff `GET` SSE auto-reconnect). `scrcpy` launch is **deferred until a VD has a ready `foreground_pkg`** (triggered immediately by `TaskStackListener` `vd_app_ready` or 1-call `manage_virtual_display(create, package=...)` / `launch_app`), eliminating the 5-second empty-VD black screen and always showing the real app title (`设置 · VD #84`); dismissing a Bubble, handing off an app to Display 0, or pausing on the phone immediately closes the corresponding Mac `scrcpy` window (`<50 ms`, optional `--pause-on-preview-close` sends signed `POST /internal/vd/pause`).
-  - In `stdio` mode, `phone-mcp-proxy` caches the client's `initialize` / `notifications/initialized` handshake; if a long-idle or restarted daemon returns `HTTP 404: Session not found`, the proxy transparently re-initializes once, re-signs `/mcp/act` with the fresh `Mcp-Session-Id` + `tls_exporter`, restarts the background `GET` SSE stream, and retries cleanly without leaking duplicate `initialize` replies.
+- **End-to-End CNSA 2.0 PQC Native Video Viewer (`phone-mcp-view` + `PMV1` Stream, Zero `scrcpy` / Zero Desktop ADB)**:
+  - **Phone (`ShellHelper`)**: Encodes active VDs via hardware `MediaCodec` H.264/HEVC (`c2.qti.avc.encoder` / `c2.qti.hevc.encoder`, `COLOR_RANGE_FULL`, `priority=0`, `latency=1`, `prepend-sps-pps-to-idr-frames=1`) into the compact **`PMV1`** binary framing (16B stream header + 20B per-packet header, `4 MiB` frame cap) over a single-accept Linux abstract-namespace Unix socket (`@pmcp_stream_<pid>_<seq>`, kernel auto-cleaned on exit) gated by `SO_PEERCRED` (`uid 0/2000`) + constant-time 32B token handshake. Attaches directly to the VD when Phone Bubble/PiP is closed (zero extra GPU pass, works seamlessly while Display 0 is `STATE_OFF` & locked!) and spawns an on-demand VDM mirror VD (`0x8010` sharing the exact `PowerGroup >= 1`) whenever Bubble/PiP opens simultaneously so both phone and desktop run at 60 FPS concurrently.
+  - **Daemon (`phone-mcpd`)**: Relays `PMV1` video, live state SSE, app icons, and low-latency human input directly over the existing CNSA 2.0 PQC mTLS `h2` listener (`ClientRole::Act` required, `403` for `readonly`):
+    - `GET /internal/vd/events` (`text/event-stream` live VD pool snapshots including `preview_open_seq` / `preview_focus_display_id` + 15s keepalive);
+    - `GET /internal/vd/{display_id}/icon` (real Android app icon PNG, `<= 256 KiB`, `Cache-Control: no-store`, Layer-1 guarded);
+    - `GET /internal/vd/{display_id}/stream?codec=h264|hevc&bitrate=...&fps=...` (cancel-safe reader with out-of-band linked 600 ms `FLAG_SECURE`/Layer-1 gate watcher emitting `FLAG_PAUSED_SENSITIVE (0x08)` and refreshing the 1.5s input gate cache, per-VD single-stream replacement, and leak-free `VdStreamDropGuard` calling `vd-stream-stop`);
+    - `POST /internal/vd/{display_id}/input` (`<= 64 KiB`; `touch`, `scroll`, 13-keycode allowlist `key`, unified 3-tier zero-clipboard `commit_text`, `set_lock`, `destroy`), enforcing Layer 1/2 gates via the watcher-refreshed fast-path cache (instantly invalidated on pause/app-change/destroy) and **automatically triggering 5s `HUMAN_ACTIVE_YIELD` + `SnapshotCache` invalidation** on every desktop human interaction.
+  - **Desktop (`phone-mcp-proxy` + `phone-mcp-view`)**: `phone-mcp-proxy --endpoint act` stays 100% headless (`--preview=native|silent`, default `native`, `PHONE_MCP_SILENT_PREVIEW=1` disables; zero `scrcpy`, zero `adb`, zero `AppKit`/`gpui`/`ffmpeg`), silently consuming `/mcp/act` `phone_mcp.vd_state` SSE pushes (0 LLM tokens, bounded-backoff `GET` SSE auto-reconnect + transparent `404 Session not found` recovery), spawning ONE sibling multi-VD `phone-mcp-view` window once `>= 1` VD has a ready `foreground_pkg` (exiting with dedicated code `42` on `--auto-exit-when-empty` so `--pause-on-preview-close` never races with phone-side VD close), and **auto-reopening from phone** whenever Prism (`桌面投屏`) or Bubble (`桌面`) fires `open_desktop_preview` (`preview_open_seq` advances, clearing any manual-close silence). `phone-mcp-view` (`gpui 0.3.0` + `ffmpeg-next 9.1.0`) auto-fits **exact 1:1 aspect-ratio** window dimensions (portrait `372×850` for `1080×2340`, landscape, and Bubble resizes with zero black bars without fighting manual resizing), renders **zero-copy Metal `gpui::surface(CFRetained<CVPixelBuffer>)`** (`420f`) via macOS VideoToolbox or cross-platform **BGRA `gpui::RenderImage`** (with mandatory `window.drop_image(old)`), displays an Obsidian Privacy Shield on `FLAG_PAUSED_SENSITIVE`/`act_paused`, routes interactive inputs over a single persistent HTTP/2 mTLS connection through an ordered FIFO worker (120 Hz move coalescing), supports full native OS Chinese/CJK IME via `EntityInputHandler`, selects native CoreText/system CJK fonts (`PingFang SC` / `Noto Sans CJK SC` / `Microsoft YaHei`), focuses/activates the window on phone-triggered `preview_open_seq`, and exposes real Android app-icon multi-VD tabs + crisp vector SVG toolbar buttons (`返回`/`锁定`/`关闭`/red `ML-DSA-87`-signed `熔断`).
 - **Automatic Lifecycle Hygiene & VD Tombstones**: Per-VD idle auto-reaper destroys unused VDs after **600s (10 min)**; toggling `act_paused=true` (via Prism or `phone-mcp-ctl pause`), changing `allow_lockscreen_vd`, or stopping `phone-mcpd` tears down all VDs immediately. The daemon retains tombstones for the last **10** destroyed VDs so subsequent calls referencing an inactive `display_id` receive an actionable close-reason code (`VD_IDLE_EXPIRED`, `VD_HANDED_OFF_TO_USER`, `VD_DISMISSED_BY_USER`, `VD_CLOSED_BY_PAUSE`, or `INVALID_DISPLAY_ID`), while stalled `ShellHelper` commands return structured `SHELL_HELPER_TIMEOUT` errors.
 
 ---
@@ -119,34 +127,59 @@ All transport, authentication, backup, and storage layers eliminate RSA-2048, Ed
 
 No Android Studio, no Android SDK, no Android NDK, no Gradle, and no host JDK are required.
 
-### Prerequisites (macOS arm64 / Linux)
-- Rust toolchain (`rustup target add aarch64-unknown-linux-musl`)
-- `zig` + `cargo-zigbuild` (for compiling bundled `aws-lc-sys` and `libsqlite3-sys` C code)
-- `podman` (ephemeral `eclipse-temurin:21-jdk-alpine` container via tar-over-stdio) + `python3` + `openssl` + `rsvg-convert`/`magick` (only for building **棱镜** APKs & Adaptive Icons)
-- `adb` (Android Platform-Tools) and optional `scrcpy` (for 60 FPS host VD mirroring; degrades silently if omitted)
+### Prerequisites
+- **Headless Core & Daemon (macOS / Linux / Windows)**:
+  - Stable Rust toolchain (`rustup target add aarch64-unknown-linux-musl`) — `crates/phone-mcp-view` lives in `workspace.exclude`, so `phone-mcp-{core,daemon,proxy,ctl}` compile on stable Rust with **zero GUI or FFmpeg dependencies**.
+  - `zig` + `cargo-zigbuild` (for cross-compiling `phone-mcpd` with bundled `aws-lc-sys` and `libsqlite3-sys`, zero Android NDK)
+  - `podman` (ephemeral `eclipse-temurin:21-jdk-alpine` container via tar-over-stdio) + `python3` + `openssl` + `rsvg-convert`/`magick` (only for building Android APKs)
+  - `adb` (Android Platform-Tools — only for initial USB/wireless deploy & pairing, NOT required for desktop preview!)
+- **Optional Cross-Platform Native Viewer (`phone-mcp-view` — `gpui 0.3.0` + `ffmpeg-next 9.1.0`, zero `scrcpy`)**:
+  - Rust `>= 1.100` (or `rustup toolchain install nightly` for `gpui-macros 0.3.0`)
+  - **macOS (Apple Silicon / Intel — zero Xcode required, uses `gpui_platform` `runtime_shaders`)**:
+    ```bash
+    brew install ffmpeg pkg-config
+    ./scripts/build-view.sh
+    ```
+  - **Linux (Wayland & X11 enabled automatically via target deps in `crates/phone-mcp-view/Cargo.toml`)**:
+    ```bash
+    # Debian / Ubuntu:
+    sudo apt install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev pkg-config clang \
+                     libxkbcommon-dev libwayland-dev libxcb1-dev libvulkan-dev
+    ./scripts/build-view.sh
+    ```
+  - **Windows (x64 / arm64)**:
+    - Install LLVM (`clang` for `ffmpeg-sys-next` bindgen) and `libav*` development libraries via **vcpkg** (`vcpkg install ffmpeg:x64-windows` + `VCPKG_ROOT`) **or** download a prebuilt FFmpeg **shared-dev** archive (Gyan.dev / BtbN `ffmpeg-master-latest-win64-gpl-shared.zip`), set `FFMPEG_DIR=<path-to-ffmpeg-dev>` (and add `%FFMPEG_DIR%\bin` to `PATH`), then build:
+      ```powershell
+      cargo +nightly build --release --manifest-path crates\phone-mcp-view\Cargo.toml --target-dir crates\phone-mcp-view\target
+      copy crates\phone-mcp-view\target\release\phone-mcp-view.exe target\release\phone-mcp-view.exe
+      ```
 
 ### Build Commands
 
 ```bash
-# 1. Run full Rust workspace unit & integration tests
+# 1. Run full headless Rust workspace unit & integration tests (stable Rust, zero GUI/FFmpeg)
 cargo test --workspace
 
 # 2. Cross-compile static aarch64-unknown-linux-musl phone-mcpd (~11 MB, zero NDK)
 ./scripts/build-android.sh
 # Output: target/aarch64-unknown-linux-musl/release/phone-mcpd
 
-# 3. Build host Mac binaries (phone-mcp-proxy & phone-mcp-ctl)
+# 3. Build headless host Mac binaries (phone-mcp-proxy & phone-mcp-ctl, stable Rust, zero AppKit)
 ./scripts/build-mac.sh
 # Output: target/release/phone-mcp-proxy, target/release/phone-mcp-ctl
 
-# 4. Build phone-vd-host APKs + standalone shell_helper.dex (v0.1.0, zero host JDK/SDK)
+# 4. Build optional native PQC desktop viewer (phone-mcp-view, gpui + FFmpeg, zero scrcpy)
+./scripts/build-view.sh
+# Output: target/release/phone-mcp-view (placed beside phone-mcp-proxy for automatic discovery)
+
+# 5. Build phone-vd-host APKs + standalone shell_helper.dex (v0.1.0, zero host JDK/SDK)
 python3 phone-vd-host/build.py
 # Output:
 #   phone-vd-host/dist/phone-vd-host-root.apk   (POST_NOTIFICATIONS only; zero INTERNET/overlay/launcher icon)
 #   phone-vd-host/dist/phone-vd-host-noroot.apk (POST_NOTIFICATIONS + loopback 127.0.0.1:18766)
 #   phone-vd-host/dist/shell_helper.dex         (standalone read-only fallback DEX)
 
-# 5. Build optional 棱镜 / Prism APKs (v0.1.0, zero host JDK/SDK)
+# 6. Build optional 棱镜 / Prism APKs (v0.1.0, zero host JDK/SDK)
 python3 phone-bridge/build.py
 # Output:
 #   phone-bridge/dist/phone-bridge-root.apk     (0 permissions; zero INTERNET/overlay/POST_NOTIFICATIONS)
@@ -239,7 +272,11 @@ Paste the generated `mcpServers` block (`phone-readonly` and `phone-act`) into y
   - `press_key` (optional `display_id`, `back | home | recents | enter | delete | volume_up | volume_down | wake`)
   - `launch_app` (optional `display_id`, strictly blocks Layer 1, `io.local.vdhost`, cross-package activities, `display 0` foreground conflicts, and cross-VD app collisions)
 
-### Internal mTLS Emergency Control Routes (Same `127.0.0.1:8765` CNSA 2.0 Listener)
+### Internal mTLS VD Streaming, Human Input & Emergency Control Routes (Same `127.0.0.1:8765` CNSA 2.0 Listener)
+All routes strictly require `client-act` CNSA 2.0 mTLS (`403 Forbidden` for `client-readonly`; legacy `/internal/vd/.../frame` remains `404`):
+- `GET /internal/vd/events` — `text/event-stream` pushing immediate and real-time VD pool snapshots (`active_displays`, `act_paused`, `allow_lockscreen_vd`, `screen_on`, `locked`) with 15s keepalives.
+- `GET /internal/vd/{display_id}/stream` (`codec=h264|hevc`, `bitrate`, `fps`) — Streams hardware `MediaCodec` `PMV1` binary video directly from `ShellHelper` over HTTP/2 with an out-of-band 1 Hz `FLAG_SECURE`/Layer-1 gate watcher emitting `FLAG_PAUSED_SENSITIVE (0x08)` and leak-free `vd-stream-stop` on disconnect.
+- `POST /internal/vd/{display_id}/input` (`<= 64 KiB`) — Delivers desktop human `touch`, `scroll`, 13-keycode allowlist `key`, 3-tier zero-clipboard `commit_text`, `set_lock`, and `destroy` (`DismissedByUser`), enforcing Layer 1/2 gates and automatically triggering 5s `HUMAN_ACTIVE_YIELD` + `SnapshotCache` invalidation.
 - `POST /internal/vd/pause` — Requires `client-act` mTLS cert + channel-bound detached `ML-DSA-87` signature (exempt from rate limits); atomically sets `act_paused=true`, destroys all active VDs, and notifies both `phone-vd-host` and **棱镜** via `VdStateEvent`.
 - `POST /internal/vd/resume` — Requires `client-act` mTLS cert + channel-bound detached `ML-DSA-87` signature (exempt from `act_paused` block); atomically clears `act_paused=false` and broadcasts updated `VdStateEvent`.
 

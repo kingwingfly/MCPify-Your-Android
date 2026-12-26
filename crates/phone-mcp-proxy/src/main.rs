@@ -1,5 +1,5 @@
 mod biometric;
-mod scrcpy_preview;
+mod native_preview;
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -39,7 +39,9 @@ use tracing::{info, warn};
 use zeroize::Zeroizing;
 
 use crate::biometric::{BiometricGate, ElicitationDecision};
-use crate::scrcpy_preview::{PreviewMode, ScrcpyPreviewManager, is_env_silent_preview};
+use crate::native_preview::{
+    NativePreviewManager, NativeViewerLaunchSpec, PreviewMode, is_env_silent_preview,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum CliElicitationMode {
@@ -104,13 +106,13 @@ enum Commands {
         /// Session unlock TTL in seconds for `/mcp/act` (default: 600 = 10 min)
         #[arg(long, default_value_t = 600)]
         biometric_ttl_secs: u64,
-        /// Host VirtualDisplay preview mode (default: scrcpy; set silent or PHONE_MCP_SILENT_PREVIEW=1 to disable)
-        #[arg(long, value_enum, default_value_t = PreviewMode::Scrcpy)]
+        /// Host VirtualDisplay preview mode (default: native `phone-mcp-view`; set silent or PHONE_MCP_SILENT_PREVIEW=1 to disable)
+        #[arg(long, value_enum, default_value_t = PreviewMode::Native)]
         preview: PreviewMode,
         /// Deprecated alias for `--preview=silent` (kept for backward compatibility)
         #[arg(long, default_value_t = false)]
         silent_preview: bool,
-        /// Automatically send signed `POST /internal/vd/pause` when the user closes a scrcpy preview window
+        /// Automatically send signed `POST /internal/vd/pause` when the user closes the native preview window
         #[arg(long, default_value_t = false)]
         pause_on_preview_close: bool,
         /// How to handle `/mcp/act` MCP `elicitation/create` requests (`local-biometric` default on macOS, `passthrough` elsewhere)
@@ -140,13 +142,13 @@ enum Commands {
         /// Session unlock TTL in seconds for `/mcp/act` (default: 600 = 10 min)
         #[arg(long, default_value_t = 600)]
         biometric_ttl_secs: u64,
-        /// Host VirtualDisplay preview mode (default: scrcpy; set silent or PHONE_MCP_SILENT_PREVIEW=1 to disable)
-        #[arg(long, value_enum, default_value_t = PreviewMode::Scrcpy)]
+        /// Host VirtualDisplay preview mode (default: native `phone-mcp-view`; set silent or PHONE_MCP_SILENT_PREVIEW=1 to disable)
+        #[arg(long, value_enum, default_value_t = PreviewMode::Native)]
         preview: PreviewMode,
         /// Deprecated alias for `--preview=silent` (kept for backward compatibility)
         #[arg(long, default_value_t = false)]
         silent_preview: bool,
-        /// Automatically send signed `POST /internal/vd/pause` when the user closes a scrcpy preview window
+        /// Automatically send signed `POST /internal/vd/pause` when the user closes the native preview window
         #[arg(long, default_value_t = false)]
         pause_on_preview_close: bool,
     },
@@ -1095,10 +1097,10 @@ async fn handle_upstream_stdio_message<W: tokio::io::AsyncWrite + Unpin>(
     client: &Arc<PqcMtlsClient>,
     stdout: &Arc<Mutex<W>>,
     session_state: &Arc<Mutex<StdioSessionState>>,
-    preview: &Option<Arc<ScrcpyPreviewManager>>,
+    preview: &Option<Arc<NativePreviewManager>>,
     elicitation_mode: ElicitationMode,
 ) -> Result<()> {
-    // Consume internal `phone_mcp.vd_state` SSE pushes locally to sync host `scrcpy` windows
+    // Consume internal `phone_mcp.vd_state` SSE pushes locally to sync native `phone-mcp-view`
     // without emitting to stdout (zero LLM tokens, zero host noise).
     if let Some(vd_data) = try_extract_vd_state_notification(msg) {
         if let Some(mgr) = preview {
@@ -1148,7 +1150,7 @@ async fn forward_sse_response_to_stdout<W: tokio::io::AsyncWrite + Unpin>(
     client: Arc<PqcMtlsClient>,
     stdout: Arc<Mutex<W>>,
     session_state: Arc<Mutex<StdioSessionState>>,
-    preview: Option<Arc<ScrcpyPreviewManager>>,
+    preview: Option<Arc<NativePreviewManager>>,
     elicitation_mode: ElicitationMode,
 ) -> Result<()> {
     let mut parser = IncrementalSseParser::default();
@@ -1190,7 +1192,7 @@ fn spawn_background_get_sse<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
     client: Arc<PqcMtlsClient>,
     stdout: Arc<Mutex<W>>,
     session_state: Arc<Mutex<StdioSessionState>>,
-    preview: Option<Arc<ScrcpyPreviewManager>>,
+    preview: Option<Arc<NativePreviewManager>>,
     elicitation_mode: ElicitationMode,
     generation: u64,
     sid: String,
@@ -1335,7 +1337,7 @@ async fn recover_stdio_session<W: tokio::io::AsyncWrite + Unpin + Send + 'static
     client: &Arc<PqcMtlsClient>,
     stdout: &Arc<Mutex<W>>,
     session_state: &Arc<Mutex<StdioSessionState>>,
-    preview: &Option<Arc<ScrcpyPreviewManager>>,
+    preview: &Option<Arc<NativePreviewManager>>,
     elicitation_mode: ElicitationMode,
     stale_sid: &str,
 ) -> Result<String> {
@@ -1492,7 +1494,7 @@ async fn dispatch_stdio_line<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
     client: Arc<PqcMtlsClient>,
     stdout: Arc<Mutex<W>>,
     session_state: Arc<Mutex<StdioSessionState>>,
-    preview: Option<Arc<ScrcpyPreviewManager>>,
+    preview: Option<Arc<NativePreviewManager>>,
     elicitation_mode: ElicitationMode,
     line: String,
 ) {
@@ -1690,7 +1692,7 @@ async fn dispatch_stdio_line<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
 
 async fn run_stdio(
     client: Arc<PqcMtlsClient>,
-    preview: Option<Arc<ScrcpyPreviewManager>>,
+    preview: Option<Arc<NativePreviewManager>>,
     elicitation_mode: ElicitationMode,
 ) -> Result<()> {
     let stdin = tokio::io::stdin();
@@ -1787,14 +1789,14 @@ async fn run_stdio(
     Ok(())
 }
 
-/// Zero-buffering pass-through HTTP body wrapper that taps SSE/JSON frames to drive scrcpy
-/// windows in `serve` mode without delaying streaming responses.
+/// Zero-buffering pass-through HTTP body wrapper that taps SSE/JSON frames to drive native preview
+/// in `serve` mode without delaying streaming responses.
 struct PreviewTapBody {
     inner: Incoming,
     is_sse: bool,
     sse: IncrementalSseParser,
     json_buf: Vec<u8>,
-    preview: Arc<ScrcpyPreviewManager>,
+    preview: Arc<NativePreviewManager>,
 }
 
 impl Body for PreviewTapBody {
@@ -1843,7 +1845,7 @@ impl Body for PreviewTapBody {
 async fn run_http_proxy(
     listen: SocketAddr,
     client: Arc<PqcMtlsClient>,
-    preview: Option<Arc<ScrcpyPreviewManager>>,
+    preview: Option<Arc<NativePreviewManager>>,
 ) -> Result<()> {
     if !listen.ip().is_loopback() {
         warn!(%listen, "binding local proxy on non-loopback address is discouraged");
@@ -1889,7 +1891,7 @@ fn is_hop_by_hop_header(name: &http::header::HeaderName) -> bool {
 
 async fn handle_local_http(
     client: Arc<PqcMtlsClient>,
-    preview: Option<Arc<ScrcpyPreviewManager>>,
+    preview: Option<Arc<NativePreviewManager>>,
     req: Request<Incoming>,
 ) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, std::convert::Infallible> {
     let method = req.method().clone();
@@ -2035,11 +2037,11 @@ async fn run_with_signals<F: Future<Output = Result<()>>>(fut: F) -> Result<()> 
 fn build_preview_manager(
     client: &Arc<PqcMtlsClient>,
     endpoint: ClientRole,
+    config_path: &std::path::Path,
     preview: PreviewMode,
     silent_preview: bool,
     pause_on_preview_close: bool,
-    serial: Option<String>,
-) -> Option<Arc<ScrcpyPreviewManager>> {
+) -> Option<Arc<NativePreviewManager>> {
     if endpoint != ClientRole::Act {
         return None;
     }
@@ -2051,11 +2053,24 @@ fn build_preview_manager(
     if effective_mode == PreviewMode::Silent {
         return None;
     }
+    let pki_dir = client
+        .config
+        .ca_cert_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .to_path_buf();
+    let launch_spec = NativeViewerLaunchSpec {
+        config_path: Some(config_path.to_path_buf()),
+        endpoint_url: format!("https://{}", client.config.target_addr),
+        pki_dir,
+        ca_pin: client.config.server_cert_sha384.clone(),
+        server_name: client.config.server_name.clone(),
+    };
     let client_c = client.clone();
-    Some(ScrcpyPreviewManager::new(
+    Some(NativePreviewManager::new(
         effective_mode,
         pause_on_preview_close,
-        serial,
+        launch_spec,
         Arc::new(move || {
             let c = client_c.clone();
             Box::pin(async move { c.send_emergency_pause().await })
@@ -2100,27 +2115,26 @@ async fn main() -> Result<()> {
                 elicitation = %elicitation_mode,
                 "starting phone-mcp-proxy stdio bridge"
             );
-            let serial = cfg.adb_serial.clone();
             let bio = Arc::new(BiometricGate::new(
                 endpoint == ClientRole::Act && !no_biometric,
                 Duration::from_secs(biometric_ttl_secs),
             ));
             let client = Arc::new(PqcMtlsClient::new(cfg, endpoint, auto_adb_forward, bio)?);
-            let scrcpy = build_preview_manager(
+            let native_view = build_preview_manager(
                 &client,
                 endpoint,
+                &config,
                 preview,
                 silent_preview,
                 pause_on_preview_close,
-                serial,
             );
             let res = run_with_signals(run_stdio(
                 client.clone(),
-                scrcpy.clone(),
+                native_view.clone(),
                 elicitation_mode,
             ))
             .await;
-            if let Some(mgr) = scrcpy {
+            if let Some(mgr) = native_view {
                 mgr.shutdown_all().await;
             }
             res
@@ -2143,22 +2157,22 @@ async fn main() -> Result<()> {
                     cfg.adb_serial = Some(s.trim().to_string());
                 }
             }
-            let serial = cfg.adb_serial.clone();
             let bio = Arc::new(BiometricGate::new(
                 endpoint == ClientRole::Act && !no_biometric,
                 Duration::from_secs(biometric_ttl_secs),
             ));
             let client = Arc::new(PqcMtlsClient::new(cfg, endpoint, auto_adb_forward, bio)?);
-            let scrcpy = build_preview_manager(
+            let native_view = build_preview_manager(
                 &client,
                 endpoint,
+                &config,
                 preview,
                 silent_preview,
                 pause_on_preview_close,
-                serial,
             );
-            let res = run_with_signals(run_http_proxy(listen, client.clone(), scrcpy.clone())).await;
-            if let Some(mgr) = scrcpy {
+            let res =
+                run_with_signals(run_http_proxy(listen, client.clone(), native_view.clone())).await;
+            if let Some(mgr) = native_view {
                 mgr.shutdown_all().await;
             }
             res
@@ -3640,7 +3654,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn vd_state_sse_push_syncs_scrcpy_silently_without_stdout_and_reconnects() {
+    async fn vd_state_sse_push_syncs_native_viewer_silently_without_stdout_and_reconnects() {
         use hyper::body::{Body, Frame};
         use std::pin::Pin;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3658,9 +3672,9 @@ mod tests {
             }
         }
 
-        // Create harmless fake scrcpy binary (`sleep 30`) so we verify real child spawn + instant kill
+        // Create harmless fake phone-mcp-view binary (`sleep 30`) so we verify real child spawn + instant kill
         let script_path = std::env::temp_dir().join(format!(
-            "pmcp_h2_fake_scrcpy_{}_{}.sh",
+            "pmcp_h2_fake_view_{}_{}.sh",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -3722,8 +3736,6 @@ mod tests {
                         let n = get_connects_srv.fetch_add(1, Ordering::SeqCst) + 1;
                         let (sse_tx, sse_rx) = tokio::sync::mpsc::channel::<Frame<Bytes>>(16);
                         if n == 1 {
-                            // First GET SSE emits an empty VD (must NOT spawn scrcpy) and then closes cleanly
-                            // to verify bounded reconnect!
                             tokio::spawn(async move {
                                 let empty_vd = serde_json::json!({
                                     "jsonrpc": "2.0",
@@ -3742,10 +3754,8 @@ mod tests {
                                 let _ = sse_tx
                                     .send(Frame::data(Bytes::from(format!("data: {empty_vd}\n\n"))))
                                     .await;
-                                // Close stream cleanly -> client must reconnect!
                             });
                         } else {
-                            // Second GET SSE stays open and streams live events from `push_tx`
                             let rx_opt = push_rx_srv.lock().await.take();
                             tokio::spawn(async move {
                                 if let Some(mut rx) = rx_opt {
@@ -3797,7 +3807,7 @@ mod tests {
             config: ProxyConfig {
                 target_addr: "127.0.0.1:0".into(),
                 server_name: "cas.phone-mcp.internal".into(),
-                server_cert_sha384: srv_fp_hex,
+                server_cert_sha384: srv_fp_hex.clone(),
                 ca_cert_path: PathBuf::new(),
                 readonly_cert_path: PathBuf::new(),
                 readonly_key_path: PathBuf::new(),
@@ -3819,9 +3829,15 @@ mod tests {
             })),
         });
 
-        let preview = ScrcpyPreviewManager::new_with_binary(
+        let preview = NativePreviewManager::new_with_binary(
             script_path.clone(),
-            "fake-serial".into(),
+            NativeViewerLaunchSpec {
+                config_path: None,
+                endpoint_url: "https://127.0.0.1:8765".into(),
+                pki_dir: PathBuf::from("/tmp/pki"),
+                ca_pin: srv_fp_hex,
+                server_name: "cas.phone-mcp.internal".into(),
+            },
             false,
             Arc::new(|| Box::pin(async { Ok(()) })),
         );
@@ -3857,11 +3873,11 @@ mod tests {
         .await
         .expect("background GET SSE did not reconnect after clean close");
 
-        // Empty VD must NOT have spawned scrcpy and must NOT have leaked to stdout!
-        assert!(preview.running_display_ids().await.is_empty());
+        // Empty VD must NOT have spawned viewer and must NOT have leaked to stdout!
+        assert!(!preview.is_viewer_running().await);
         assert!(out_buf.lock().await.is_empty());
 
-        // 1) Push `phone_mcp.vd_state` with foreground_pkg ready -> spawns scrcpy, 0 bytes on stdout!
+        // 1) Push `phone_mcp.vd_state` with foreground_pkg ready -> spawns viewer, 0 bytes on stdout!
         let ready_ev = serde_json::json!({
             "jsonrpc": "2.0",
             "method": "notifications/message",
@@ -3879,20 +3895,20 @@ mod tests {
         push_tx.send(ready_ev.to_string()).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if preview.running_display_ids().await == vec![84] {
+                if preview.is_viewer_running().await {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
         })
         .await
-        .expect("scrcpy did not spawn on ready phone_mcp.vd_state push");
+        .expect("native viewer did not spawn on ready phone_mcp.vd_state push");
         assert!(
             out_buf.lock().await.is_empty(),
             "phone_mcp.vd_state leaked to stdout!"
         );
 
-        // 2) Push empty `active_displays` (Bubble dismiss / handoff) -> kills scrcpy immediately!
+        // 2) Push empty `active_displays` (Bubble dismiss / handoff) -> closes viewer immediately!
         let closed_ev = serde_json::json!({
             "jsonrpc": "2.0",
             "method": "notifications/message",
@@ -3908,14 +3924,14 @@ mod tests {
         push_tx.send(closed_ev.to_string()).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if preview.running_display_ids().await.is_empty() {
+                if !preview.is_viewer_running().await {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
         })
         .await
-        .expect("scrcpy did not close immediately on empty phone_mcp.vd_state push");
+        .expect("native viewer did not close immediately on empty phone_mcp.vd_state push");
         assert!(
             out_buf.lock().await.is_empty(),
             "phone_mcp.vd_state leaked to stdout on teardown!"

@@ -1,0 +1,1008 @@
+use std::collections::HashSet;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::ValueEnum;
+use tokio::process::Command;
+use tokio::sync::{Mutex, oneshot};
+use tracing::{info, warn};
+
+/// Exit code emitted by `phone-mcp-view --auto-exit-when-empty` when all VDs close naturally.
+/// Distinguished from manual user close (exit `0`) so `--pause-on-preview-close` never fires
+/// a false emergency pause or silences future sessions during SSE race windows.
+pub const VIEWER_EXIT_AUTO_EMPTY: i32 = 42;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PreviewMode {
+    Native,
+    Silent,
+}
+
+pub type PauseCallback =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> + Send + Sync>;
+
+/// Connection parameters forwarded to the sibling `phone-mcp-view` process so it connects
+/// directly over CNSA 2.0 PQC mTLS (zero ADB, zero plaintext localhost HTTP, zero `scrcpy`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeViewerLaunchSpec {
+    pub config_path: Option<PathBuf>,
+    pub endpoint_url: String,
+    pub pki_dir: PathBuf,
+    pub ca_pin: String,
+    pub server_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveVdSpec {
+    pub display_id: u32,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VdSyncUpdate {
+    /// Authoritative snapshot of all currently active VDs (from `phone_mcp.vd_state` SSE push
+    /// or `manage_virtual_display`).
+    /// - `existing_ids`: every active `display_id > 0` (including empty VDs).
+    /// - `ready`: active VDs with a non-empty `foreground_pkg` eligible to trigger the viewer.
+    /// - `preview_open_seq`: monotonic sequence incremented when the user clicks "桌面投屏" / "桌面" on the phone.
+    /// - `preview_focus_display_id`: optional target VD requested by the phone trigger.
+    FullSnapshot {
+        existing_ids: HashSet<u32>,
+        ready: Vec<ActiveVdSpec>,
+        preview_open_seq: Option<u64>,
+        preview_focus_display_id: Option<u32>,
+    },
+    /// Incremental notification that a specific VD has a ready foreground app (from `launch_app`
+    /// or actuation targeting `display_id > 0` with a non-empty `foreground_pkg`).
+    EnsureSingle(ActiveVdSpec),
+}
+
+struct RunningViewer {
+    generation: u64,
+    kill_tx: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Default)]
+struct ManagerState {
+    running: Option<RunningViewer>,
+    known_active_ids: HashSet<u32>,
+    /// Set if the user manually closes `phone-mcp-view` while VDs remain active; reset once all
+    /// VDs are destroyed OR when the phone triggers `open_desktop_preview` (`preview_open_seq` advances).
+    silenced: bool,
+    /// Last observed `preview_open_seq` from `phone_mcp.vd_state` SSE snapshots.
+    last_preview_open_seq: Option<u64>,
+    next_gen: u64,
+    warned_no_viewer: bool,
+    shutting_down: bool,
+}
+
+/// Manages a single multi-VD native `phone-mcp-view` child process spawned on demand when at
+/// least one VirtualDisplay has a ready `foreground_pkg`. Keeps `phone-mcp-proxy` 100% headless.
+pub struct NativePreviewManager {
+    mode: PreviewMode,
+    pause_on_preview_close: bool,
+    launch_spec: NativeViewerLaunchSpec,
+    viewer_bin: Option<PathBuf>,
+    pause_cb: PauseCallback,
+    state: Arc<Mutex<ManagerState>>,
+}
+
+impl NativePreviewManager {
+    pub fn new(
+        mode: PreviewMode,
+        pause_on_preview_close: bool,
+        launch_spec: NativeViewerLaunchSpec,
+        pause_cb: PauseCallback,
+    ) -> Arc<Self> {
+        let viewer_bin = if mode == PreviewMode::Native {
+            locate_viewer_binary()
+        } else {
+            None
+        };
+        if mode == PreviewMode::Native && viewer_bin.is_none() {
+            warn!("phone-mcp-view binary not found beside proxy or in PATH; degrading silently to no desktop preview");
+        }
+        Arc::new(Self {
+            mode,
+            pause_on_preview_close,
+            launch_spec,
+            viewer_bin,
+            pause_cb,
+            state: Arc::new(Mutex::new(ManagerState::default())),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn new_with_binary(
+        viewer_bin: PathBuf,
+        launch_spec: NativeViewerLaunchSpec,
+        pause_on_preview_close: bool,
+        pause_cb: PauseCallback,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            mode: PreviewMode::Native,
+            pause_on_preview_close,
+            launch_spec,
+            viewer_bin: Some(viewer_bin),
+            pause_cb,
+            state: Arc::new(Mutex::new(ManagerState::default())),
+        })
+    }
+
+    #[cfg(test)]
+    pub async fn is_viewer_running(&self) -> bool {
+        self.state.lock().await.running.is_some()
+    }
+
+    /// Synchronizes the native viewer from a real-time `phone_mcp.vd_state` SSE push payload
+    /// (`{"active_displays": [...], "act_paused": bool}`).
+    pub async fn sync_from_vd_state_json(self: &Arc<Self>, data: &serde_json::Value) {
+        if self.mode != PreviewMode::Native {
+            return;
+        }
+        if let Some(update) = parse_vd_state_push_value(data) {
+            self.apply_update(update).await;
+        }
+    }
+
+    pub async fn observe_mcp_json(self: &Arc<Self>, raw_json: &str) {
+        if self.mode != PreviewMode::Native {
+            return;
+        }
+        if let Some(update) = extract_vd_updates_from_mcp_json(raw_json) {
+            self.apply_update(update).await;
+        }
+    }
+
+    pub async fn apply_update(self: &Arc<Self>, update: VdSyncUpdate) {
+        if self.mode != PreviewMode::Native {
+            return;
+        }
+        let Some(viewer_bin) = self.viewer_bin.clone() else {
+            let mut st = self.state.lock().await;
+            if !st.warned_no_viewer {
+                st.warned_no_viewer = true;
+                warn!("phone-mcp-view binary unavailable; skipping native desktop preview");
+            }
+            return;
+        };
+
+        let mut kill_tx_opt: Option<oneshot::Sender<()>> = None;
+        let mut spawn_gen: Option<u64> = None;
+
+        {
+            let mut st = self.state.lock().await;
+            if st.shutting_down {
+                return;
+            }
+            match update {
+                VdSyncUpdate::FullSnapshot {
+                    existing_ids,
+                    ready,
+                    preview_open_seq,
+                    preview_focus_display_id,
+                } => {
+                    let phone_triggered = match preview_open_seq {
+                        Some(seq) => {
+                            let bumped = st.last_preview_open_seq.is_some_and(|prev| seq > prev);
+                            st.last_preview_open_seq = Some(seq);
+                            bumped
+                        }
+                        None => false,
+                    };
+
+                    st.known_active_ids = existing_ids;
+                    if st.known_active_ids.is_empty() {
+                        st.silenced = false;
+                        if let Some(mut running) = st.running.take() {
+                            kill_tx_opt = running.kill_tx.take();
+                        }
+                    } else {
+                        if phone_triggered {
+                            info!(
+                                preview_open_seq = ?preview_open_seq,
+                                focus_display_id = ?preview_focus_display_id,
+                                "phone requested desktop preview; clearing silence and ensuring viewer is open"
+                            );
+                            st.silenced = false;
+                        }
+                        if (!ready.is_empty() || phone_triggered)
+                            && st.running.is_none()
+                            && !st.silenced
+                        {
+                            st.next_gen = st.next_gen.wrapping_add(1);
+                            spawn_gen = Some(st.next_gen);
+                        }
+                    }
+                }
+                VdSyncUpdate::EnsureSingle(spec) => {
+                    if spec.display_id > 0 {
+                        st.known_active_ids.insert(spec.display_id);
+                        if st.running.is_none() && !st.silenced {
+                            st.next_gen = st.next_gen.wrapping_add(1);
+                            spawn_gen = Some(st.next_gen);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(tx) = kill_tx_opt {
+            info!("closing native phone-mcp-view because no active virtual displays remain");
+            let _ = tx.send(());
+        }
+
+        let Some(generation) = spawn_gen else {
+            return;
+        };
+
+        let args = build_native_viewer_args(&self.launch_spec);
+        let mut cmd = Command::new(&viewer_bin);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        match cmd.spawn() {
+            Ok(mut child) => {
+                let (kill_tx, kill_rx) = oneshot::channel::<()>();
+                let inserted = {
+                    let mut st = self.state.lock().await;
+                    if st.shutting_down
+                        || st.known_active_ids.is_empty()
+                        || st.running.is_some()
+                        || st.silenced
+                    {
+                        false
+                    } else {
+                        st.running = Some(RunningViewer {
+                            generation,
+                            kill_tx: Some(kill_tx),
+                        });
+                        true
+                    }
+                };
+                if !inserted {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return;
+                }
+                info!(
+                    bin = %viewer_bin.display(),
+                    endpoint = %self.launch_spec.endpoint_url,
+                    "spawned native PQC phone-mcp-view window"
+                );
+
+                let state = self.state.clone();
+                let pause_on_close = self.pause_on_preview_close;
+                let pause_cb = self.pause_cb.clone();
+                tokio::spawn(async move {
+                    let unexpected_exit = tokio::select! {
+                        _ = kill_rx => {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            None
+                        }
+                        res = child.wait() => Some(res),
+                    };
+
+                    if let Some(exit_res) = unexpected_exit {
+                        let is_auto_empty = matches!(
+                            &exit_res,
+                            Ok(status) if status.code() == Some(VIEWER_EXIT_AUTO_EMPTY)
+                        );
+                        let (still_ours, had_active_vds) = {
+                            let mut st = state.lock().await;
+                            if st.shutting_down {
+                                (false, false)
+                            } else if st.running.as_ref().map(|r| r.generation) == Some(generation) {
+                                st.running = None;
+                                let active = !st.known_active_ids.is_empty();
+                                if active && !is_auto_empty {
+                                    st.silenced = true;
+                                }
+                                (true, active)
+                            } else {
+                                (false, false)
+                            }
+                        };
+                        if still_ours {
+                            match exit_res {
+                                Ok(_) if is_auto_empty => {
+                                    info!(
+                                        code = VIEWER_EXIT_AUTO_EMPTY,
+                                        "native phone-mcp-view auto-exited on empty VD list"
+                                    );
+                                }
+                                Ok(status) => {
+                                    info!(
+                                        code = ?status.code(),
+                                        pause_on_close,
+                                        had_active_vds,
+                                        "native phone-mcp-view exited"
+                                    );
+                                    if pause_on_close && had_active_vds && status.success() {
+                                        if let Err(e) = (pause_cb)().await {
+                                            warn!(
+                                                error = %e,
+                                                "failed to send POST /internal/vd/pause on viewer close"
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!(error = %e, "phone-mcp-view child wait error");
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            Err(e) => {
+                warn!(
+                    bin = %viewer_bin.display(),
+                    error = %e,
+                    "failed to spawn phone-mcp-view; degrading silently"
+                );
+            }
+        }
+    }
+
+    pub async fn shutdown_all(&self) {
+        let kill_tx = {
+            let mut st = self.state.lock().await;
+            st.shutting_down = true;
+            st.running.take().and_then(|mut r| r.kill_tx.take())
+        };
+        if let Some(tx) = kill_tx {
+            let _ = tx.send(());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+pub fn build_native_viewer_args(spec: &NativeViewerLaunchSpec) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(ref cfg) = spec.config_path {
+        if !cfg.as_os_str().is_empty() {
+            args.push("--config".to_string());
+            args.push(cfg.to_string_lossy().into_owned());
+        }
+    }
+    args.push("--endpoint".to_string());
+    args.push(spec.endpoint_url.clone());
+    args.push("--pki-dir".to_string());
+    args.push(spec.pki_dir.to_string_lossy().into_owned());
+    args.push("--ca-pin".to_string());
+    args.push(spec.ca_pin.clone());
+    if !spec.server_name.trim().is_empty() {
+        args.push("--server-name".to_string());
+        args.push(spec.server_name.clone());
+    }
+    args.push("--auto-exit-when-empty".to_string());
+    args
+}
+
+pub fn locate_viewer_binary() -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) {
+        "phone-mcp-view.exe"
+    } else {
+        "phone-mcp-view"
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(bin_name);
+            if is_executable_file(&sibling) {
+                return Some(sibling);
+            }
+        }
+    }
+    find_in_path(bin_name)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub fn find_in_path(bin: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn has_ready_foreground_app(v: &serde_json::Value) -> bool {
+    v.get("foreground_pkg")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+}
+
+fn label_from_vd_json(v: &serde_json::Value) -> String {
+    for key in ["app_label", "foreground_pkg", "name"] {
+        if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    "VirtualDisplay".to_string()
+}
+
+fn collect_vd_entry(
+    item: &serde_json::Value,
+    default_active: bool,
+    existing_ids: &mut HashSet<u32>,
+    ready: &mut Vec<ActiveVdSpec>,
+) {
+    if !item
+        .get("active")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(default_active)
+    {
+        return;
+    }
+    let Some(id) = item
+        .get("display_id")
+        .and_then(|d| d.as_u64())
+        .and_then(|d| u32::try_from(d).ok())
+        .filter(|&d| d > 0)
+    else {
+        return;
+    };
+    existing_ids.insert(id);
+    if has_ready_foreground_app(item) {
+        ready.push(ActiveVdSpec {
+            display_id: id,
+            label: label_from_vd_json(item),
+        });
+    }
+}
+
+/// Parses a `phone_mcp.vd_state` SSE `params.data` payload (`{"active_displays": [...], "act_paused": bool, "preview_open_seq": u64, "preview_focus_display_id": u32|null}`).
+pub fn parse_vd_state_push_value(data: &serde_json::Value) -> Option<VdSyncUpdate> {
+    let preview_open_seq = data.get("preview_open_seq").and_then(|v| v.as_u64());
+    let preview_focus_display_id = data
+        .get("preview_focus_display_id")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&d| d > 0);
+
+    if data.get("act_paused").and_then(|b| b.as_bool()) == Some(true) {
+        return Some(VdSyncUpdate::FullSnapshot {
+            existing_ids: HashSet::new(),
+            ready: Vec::new(),
+            preview_open_seq,
+            preview_focus_display_id,
+        });
+    }
+    let arr = data.get("active_displays")?.as_array()?;
+    let mut existing_ids = HashSet::new();
+    let mut ready = Vec::new();
+    for item in arr {
+        collect_vd_entry(item, true, &mut existing_ids, &mut ready);
+    }
+    Some(VdSyncUpdate::FullSnapshot {
+        existing_ids,
+        ready,
+        preview_open_seq,
+        preview_focus_display_id,
+    })
+}
+
+fn parse_vd_payload_value(payload: &serde_json::Value) -> Option<VdSyncUpdate> {
+    // 1. `McpManageVirtualDisplayResponse`
+    if payload.get("virtual_displays").is_some() || payload.get("virtual_display").is_some() {
+        let mut existing_ids = HashSet::new();
+        let mut ready = Vec::new();
+        if let Some(arr) = payload.get("virtual_displays").and_then(|x| x.as_array()) {
+            for item in arr {
+                collect_vd_entry(item, false, &mut existing_ids, &mut ready);
+            }
+        }
+        if existing_ids.is_empty() {
+            if let Some(single) = payload.get("virtual_display") {
+                collect_vd_entry(single, false, &mut existing_ids, &mut ready);
+            }
+        }
+        return Some(VdSyncUpdate::FullSnapshot {
+            existing_ids,
+            ready,
+            preview_open_seq: None,
+            preview_focus_display_id: None,
+        });
+    }
+
+    // 2. `McpActExecResponse` (`launch_app` / actuation targeting `display_id > 0` with ready app)
+    if payload.get("executed").and_then(|b| b.as_bool()) == Some(true)
+        && has_ready_foreground_app(payload)
+    {
+        if let Some(id) = payload
+            .get("display_id")
+            .and_then(|d| d.as_u64())
+            .and_then(|d| u32::try_from(d).ok())
+            .filter(|&d| d > 0)
+        {
+            return Some(VdSyncUpdate::EnsureSingle(ActiveVdSpec {
+                display_id: id,
+                label: label_from_vd_json(payload),
+            }));
+        }
+    }
+
+    None
+}
+
+/// Extracts VirtualDisplay lifecycle updates from a JSON-RPC 2.0 MCP message (either a
+/// `phone_mcp.vd_state` SSE `notifications/message` push or a tool response).
+pub fn extract_vd_updates_from_mcp_json(raw_json: &str) -> Option<VdSyncUpdate> {
+    let v: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    if v.get("method").and_then(|m| m.as_str()) == Some("notifications/message") {
+        let params = v.get("params")?;
+        if params.get("logger").and_then(|l| l.as_str()) == Some("phone_mcp.vd_state") {
+            return parse_vd_state_push_value(params.get("data")?);
+        }
+        return None;
+    }
+    let result = v.get("result")?;
+    if result.get("isError").and_then(|b| b.as_bool()) == Some(true) {
+        return None;
+    }
+    if let Some(structured) = result.get("structuredContent") {
+        if let Some(upd) = parse_vd_payload_value(structured) {
+            return Some(upd);
+        }
+    }
+    if let Some(content) = result.get("content").and_then(|c| c.as_array()) {
+        for block in content {
+            if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
+                if let Ok(inner) = serde_json::from_str::<serde_json::Value>(text) {
+                    if let Some(upd) = parse_vd_payload_value(&inner) {
+                        return Some(upd);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn is_env_silent_preview() -> bool {
+    matches!(
+        std::env::var("PHONE_MCP_SILENT_PREVIEW")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_spec() -> NativeViewerLaunchSpec {
+        NativeViewerLaunchSpec {
+            config_path: Some(PathBuf::from("/tmp/proxy.toml")),
+            endpoint_url: "https://127.0.0.1:8765".into(),
+            pki_dir: PathBuf::from("/tmp/pki"),
+            ca_pin: "ab".repeat(48),
+            server_name: "cas.phone-mcp.internal".into(),
+        }
+    }
+
+    #[test]
+    fn builds_native_viewer_cli_args_without_adb_or_scrcpy() {
+        let args = build_native_viewer_args(&sample_spec());
+        assert_eq!(
+            args,
+            vec![
+                "--config",
+                "/tmp/proxy.toml",
+                "--endpoint",
+                "https://127.0.0.1:8765",
+                "--pki-dir",
+                "/tmp/pki",
+                "--ca-pin",
+                &"ab".repeat(48),
+                "--server-name",
+                "cas.phone-mcp.internal",
+                "--auto-exit-when-empty",
+            ]
+        );
+        assert!(!args.iter().any(|a| a.contains("adb") || a.contains("scrcpy")));
+    }
+
+    #[test]
+    fn extracts_vd_updates_from_mcp_tool_responses_and_sse_pushes() {
+        let create_resp = r#"{
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "{\"virtual_display\":{\"active\":true,\"name\":\"bili\",\"display_id\":7,\"foreground_pkg\":\"tv.danmaku.bili\",\"app_label\":\"哔哩哔哩\",\"idle_timeout_secs\":600},\"virtual_displays\":[{\"active\":true,\"name\":\"bili\",\"display_id\":7,\"foreground_pkg\":\"tv.danmaku.bili\",\"app_label\":\"哔哩哔哩\",\"idle_timeout_secs\":600},{\"active\":true,\"name\":\"blank\",\"display_id\":9,\"idle_timeout_secs\":600}],\"changed\":true}"
+                    }
+                ]
+            }
+        }"#;
+        assert_eq!(
+            extract_vd_updates_from_mcp_json(create_resp),
+            Some(VdSyncUpdate::FullSnapshot {
+                existing_ids: HashSet::from([7, 9]),
+                ready: vec![ActiveVdSpec {
+                    display_id: 7,
+                    label: "哔哩哔哩".into(),
+                }],
+                preview_open_seq: None,
+                preview_focus_display_id: None,
+            })
+        );
+
+        let paused_push = serde_json::json!({
+            "active_displays": [
+                {"active": true, "display_id": 85, "foreground_pkg": "com.android.settings"}
+            ],
+            "act_paused": true,
+            "preview_open_seq": 2,
+            "preview_focus_display_id": 85
+        });
+        assert_eq!(
+            parse_vd_state_push_value(&paused_push),
+            Some(VdSyncUpdate::FullSnapshot {
+                existing_ids: HashSet::new(),
+                ready: vec![],
+                preview_open_seq: Some(2),
+                preview_focus_display_id: Some(85),
+            })
+        );
+
+        let focus_push = serde_json::json!({
+            "active_displays": [
+                {"active": true, "display_id": 85, "foreground_pkg": "com.android.settings", "app_label": "设置"}
+            ],
+            "act_paused": false,
+            "preview_open_seq": 3,
+            "preview_focus_display_id": 85
+        });
+        assert_eq!(
+            parse_vd_state_push_value(&focus_push),
+            Some(VdSyncUpdate::FullSnapshot {
+                existing_ids: HashSet::from([85]),
+                ready: vec![ActiveVdSpec {
+                    display_id: 85,
+                    label: "设置".into(),
+                }],
+                preview_open_seq: Some(3),
+                preview_focus_display_id: Some(85),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_mode_degrades_cleanly_without_spawning() {
+        let mgr = NativePreviewManager::new(
+            PreviewMode::Silent,
+            false,
+            sample_spec(),
+            Arc::new(|| Box::pin(async { Ok(()) })),
+        );
+        mgr.apply_update(VdSyncUpdate::FullSnapshot {
+            existing_ids: HashSet::from([7]),
+            ready: vec![ActiveVdSpec {
+                display_id: 7,
+                label: "Settings".into(),
+            }],
+            preview_open_seq: Some(1),
+            preview_focus_display_id: Some(7),
+        })
+        .await;
+        assert!(!mgr.is_viewer_running().await);
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn spawns_single_viewer_on_ready_vd_and_closes_when_empty() {
+        let script_path = std::env::temp_dir().join(format!(
+            "pmcp_fake_view_{}_{}.sh",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::write(&script_path, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mgr = NativePreviewManager::new_with_binary(
+            script_path.clone(),
+            sample_spec(),
+            false,
+            Arc::new(|| Box::pin(async { Ok(()) })),
+        );
+
+        // 1) Empty VD (no foreground_pkg) MUST NOT spawn viewer
+        mgr.sync_from_vd_state_json(&serde_json::json!({
+            "active_displays": [
+                {"active": true, "display_id": 84, "name": "work", "foreground_pkg": null}
+            ],
+            "act_paused": false
+        }))
+        .await;
+        assert!(!mgr.is_viewer_running().await);
+
+        // 2) Ready VD spawns ONE single viewer even across 2 VDs
+        mgr.sync_from_vd_state_json(&serde_json::json!({
+            "active_displays": [
+                {"active": true, "display_id": 84, "foreground_pkg": "com.android.settings", "app_label": "设置"},
+                {"active": true, "display_id": 85, "foreground_pkg": "tv.danmaku.bili", "app_label": "哔哩哔哩"}
+            ],
+            "act_paused": false
+        }))
+        .await;
+        assert!(mgr.is_viewer_running().await);
+
+        // 3) Empty active_displays tears down the viewer immediately
+        mgr.sync_from_vd_state_json(&serde_json::json!({
+            "active_displays": [],
+            "act_paused": false
+        }))
+        .await;
+        assert!(!mgr.is_viewer_running().await);
+
+        mgr.shutdown_all().await;
+        let _ = std::fs::remove_file(&script_path);
+    }
+
+    #[tokio::test]
+    async fn pause_on_preview_close_invokes_callback_and_silences_until_empty() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let true_bin = PathBuf::from("/usr/bin/true");
+        if !true_bin.exists() {
+            return;
+        }
+
+        let pauses = Arc::new(AtomicUsize::new(0));
+        let pauses_c = pauses.clone();
+        let mgr = NativePreviewManager::new_with_binary(
+            true_bin,
+            sample_spec(),
+            true,
+            Arc::new(move || {
+                let p = pauses_c.clone();
+                Box::pin(async move {
+                    p.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            }),
+        );
+
+        mgr.apply_update(VdSyncUpdate::FullSnapshot {
+            existing_ids: HashSet::from([7]),
+            ready: vec![ActiveVdSpec {
+                display_id: 7,
+                label: "Settings".into(),
+            }],
+            preview_open_seq: Some(0),
+            preview_focus_display_id: None,
+        })
+        .await;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if pauses.load(Ordering::SeqCst) == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("pause callback must fire on clean viewer close");
+
+        // Silenced while VDs remain active
+        assert!(mgr.state.lock().await.silenced);
+        mgr.apply_update(VdSyncUpdate::EnsureSingle(ActiveVdSpec {
+            display_id: 7,
+            label: "Settings".into(),
+        }))
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(pauses.load(Ordering::SeqCst), 1);
+
+        // Empty snapshot clears silence
+        mgr.apply_update(VdSyncUpdate::FullSnapshot {
+            existing_ids: HashSet::new(),
+            ready: vec![],
+            preview_open_seq: Some(0),
+            preview_focus_display_id: None,
+        })
+        .await;
+        assert!(!mgr.state.lock().await.silenced);
+    }
+
+    #[tokio::test]
+    async fn auto_exit_code_42_does_not_trigger_pause_or_silence() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let script_path = std::env::temp_dir().join(format!(
+            "pmcp_fake_view_auto42_{}_{}.sh",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::write(&script_path, "#!/bin/sh\nexit 42\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let pauses = Arc::new(AtomicUsize::new(0));
+        let pauses_c = pauses.clone();
+        let mgr = NativePreviewManager::new_with_binary(
+            script_path.clone(),
+            sample_spec(),
+            true,
+            Arc::new(move || {
+                let p = pauses_c.clone();
+                Box::pin(async move {
+                    p.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            }),
+        );
+
+        mgr.apply_update(VdSyncUpdate::FullSnapshot {
+            existing_ids: HashSet::from([7]),
+            ready: vec![ActiveVdSpec {
+                display_id: 7,
+                label: "Settings".into(),
+            }],
+            preview_open_seq: Some(0),
+            preview_focus_display_id: None,
+        })
+        .await;
+
+        // Wait until child exits with code 42 and state.running clears
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !mgr.is_viewer_running().await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("viewer child did not exit with code 42");
+
+        // MUST NOT fire emergency pause AND MUST NOT silence future spawns!
+        assert_eq!(pauses.load(Ordering::SeqCst), 0);
+        assert!(!mgr.state.lock().await.silenced);
+
+        let _ = std::fs::remove_file(&script_path);
+    }
+
+    #[tokio::test]
+    async fn phone_triggered_preview_open_seq_clears_silence_and_respawns_viewer() {
+        let count_file = std::env::temp_dir().join(format!(
+            "pmcp_fake_view_reopen_count_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let script_path = std::env::temp_dir().join(format!(
+            "pmcp_fake_view_reopen_{}_{}.sh",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        // First invocation exits 0 quickly (simulating manual close); second stays alive!
+        let script = format!(
+            "#!/bin/sh\nif [ ! -f \"{cf}\" ]; then\n  echo 1 > \"{cf}\"\n  exit 0\nfi\necho 2 >> \"{cf}\"\nexec sleep 30\n",
+            cf = count_file.display()
+        );
+        std::fs::write(&script_path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mgr = NativePreviewManager::new_with_binary(
+            script_path.clone(),
+            sample_spec(),
+            false,
+            Arc::new(|| Box::pin(async { Ok(()) })),
+        );
+
+        // 1) Initial snapshot initializes last_preview_open_seq = Some(0) and spawns viewer #1
+        mgr.sync_from_vd_state_json(&serde_json::json!({
+            "active_displays": [
+                {"active": true, "display_id": 84, "foreground_pkg": "tv.danmaku.bili", "app_label": "哔哩哔哩"}
+            ],
+            "act_paused": false,
+            "preview_open_seq": 0,
+            "preview_focus_display_id": null
+        }))
+        .await;
+
+        // Wait for viewer #1 to exit 0 (manual close) -> sets silenced = true
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let st = mgr.state.lock().await;
+                if st.running.is_none() && st.silenced {
+                    break;
+                }
+                drop(st);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("manual viewer close must set silenced = true");
+
+        // 2) Subsequent normal snapshot with unchanged preview_open_seq = 0 MUST stay silenced
+        mgr.sync_from_vd_state_json(&serde_json::json!({
+            "active_displays": [
+                {"active": true, "display_id": 84, "foreground_pkg": "tv.danmaku.bili", "app_label": "哔哩哔哩"}
+            ],
+            "act_paused": false,
+            "preview_open_seq": 0,
+            "preview_focus_display_id": null
+        }))
+        .await;
+        assert!(!mgr.is_viewer_running().await);
+        assert!(mgr.state.lock().await.silenced);
+
+        // 3) Phone triggers open_desktop_preview -> preview_open_seq bumps to 1 -> clears silenced & respawns!
+        mgr.sync_from_vd_state_json(&serde_json::json!({
+            "active_displays": [
+                {"active": true, "display_id": 84, "foreground_pkg": "tv.danmaku.bili", "app_label": "哔哩哔哩"}
+            ],
+            "act_paused": false,
+            "preview_open_seq": 1,
+            "preview_focus_display_id": 84
+        }))
+        .await;
+        assert!(mgr.is_viewer_running().await);
+        assert!(!mgr.state.lock().await.silenced);
+
+        mgr.shutdown_all().await;
+        let _ = std::fs::remove_file(&script_path);
+        let _ = std::fs::remove_file(&count_file);
+    }
+}

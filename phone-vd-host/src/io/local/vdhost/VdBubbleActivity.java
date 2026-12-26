@@ -55,7 +55,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * - Seamless Main-Screen Display 0 Live IME Proxy (ZERO blocking modal dialogs!):
  *   - Invisible 1x1px focusable ImeProxyView hosts Display 0's real keyboard (Gboard / Chinese
  *     Pinyin / swipe / candidates) locally while streaming committed text, Backspace, and Enter
- *     to the VD via 1-hop Binder (`TX_COMMIT_TEXT` / `TX_INJECT_KEY`), preserving `0x0001EDCB`
+ *     to the VD via 1-hop Binder (`TX_COMMIT_TEXT` / `TX_INJECT_KEY`), preserving `0x0001EDCA`
  *     (`STEAL_TOP_FOCUS_DISABLED`) isolation so background AI never steals Display 0 focus.
  *   - WindowInsets.Type.ime() pads SurfaceView bottom above Display 0's keyboard -> automatic
  *     VirtualDisplay.resize(w, h - imeBottom, dpi) keeps VD input boxes visible above keyboard.
@@ -63,7 +63,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *     to auto-pop Display 0's keyboard when tapping EditTexts and auto-hide when tapping elsewhere.
  * - System side-swipe Back gesture (`OnBackInvokedCallback` + `onBackPressed`) intercepts
  *   Back without collapsing the Bubble and forwards `KEYCODE_BACK` via 1-hop Binder to the VD.
- * - Hidden double-tap top-44dp dark-glass pill: PiP | 锁定接管.
+ * - Hidden double-tap top-44dp dark-glass pill: PiP | 桌面 | 锁定接管.
  */
 public final class VdBubbleActivity extends Activity implements SurfaceHolder.Callback {
     private static final String TAG = "VdHostBubbleUi";
@@ -95,6 +95,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     private volatile int mVdWidth = 720;
     private volatile int mVdHeight = 1560;
     private volatile boolean mHumanLocked = false;
+    private volatile boolean mAppExited = false;
     private volatile boolean mImeVisible = false;
     private volatile long mLastMoveSentMs = 0L;
 
@@ -122,6 +123,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     private SurfaceView mSurfaceView;
     private ImeProxyView mImeProxyView;
     private TextView mPlaceholderText;
+    private LinearLayout mAppExitedOverlay;
     private LinearLayout mControlBar;
     private TextView mBtnLock;
     private TextView mLockBadge;
@@ -240,6 +242,8 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         }
         if (mDisplayId > 0) {
             sInstances.put(Integer.valueOf(mDisplayId), this);
+            mAppExited = false;
+            refreshAppExitedUi();
             VdBubbleManager.VdSummary cur = VdBubbleManager.get(this).getDisplay(mDisplayId);
             if (cur != null) applySummary(cur);
             attachCurrentSurfaceAsync();
@@ -493,6 +497,68 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         root.addView(mPlaceholderText, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
 
+        // 1b. App-exited dark overlay (shown when root Activity exits on VD with no Launcher)
+        mAppExitedOverlay = new LinearLayout(this);
+        mAppExitedOverlay.setOrientation(LinearLayout.VERTICAL);
+        mAppExitedOverlay.setGravity(Gravity.CENTER);
+        mAppExitedOverlay.setBackgroundColor(0xE8090D16);
+        mAppExitedOverlay.setClickable(true);
+        mAppExitedOverlay.setPadding(dp(24), dp(24), dp(24), dp(24));
+        mAppExitedOverlay.setVisibility(View.GONE);
+
+        LinearLayout exitedCard = new LinearLayout(this);
+        exitedCard.setOrientation(LinearLayout.VERTICAL);
+        exitedCard.setGravity(Gravity.CENTER_HORIZONTAL);
+        exitedCard.setPadding(dp(22), dp(20), dp(22), dp(20));
+        GradientDrawable cardBg = new GradientDrawable();
+        cardBg.setColor(0xF2111827);
+        cardBg.setCornerRadius(dp(18));
+        cardBg.setStroke(dp(1), 0x4438BDF8);
+        exitedCard.setBackground(cardBg);
+
+        TextView exitedTitle = new TextView(this);
+        exitedTitle.setText("当前应用已退出");
+        exitedTitle.setTextColor(TEXT_MAIN);
+        exitedTitle.setTextSize(15f);
+        exitedTitle.setGravity(Gravity.CENTER);
+        exitedCard.addView(exitedTitle);
+
+        TextView exitedSub = new TextView(this);
+        exitedSub.setText("虚拟副屏无系统桌面，按返回键已退出当前应用");
+        exitedSub.setTextColor(TEXT_MUTED);
+        exitedSub.setTextSize(12f);
+        exitedSub.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        subLp.setMargins(0, dp(6), 0, dp(16));
+        exitedCard.addView(exitedSub, subLp);
+
+        TextView btnRelaunch = new TextView(this);
+        btnRelaunch.setText("重新打开");
+        btnRelaunch.setTextColor(0xFFFFFFFF);
+        btnRelaunch.setTextSize(13f);
+        btnRelaunch.setSingleLine(true);
+        btnRelaunch.setGravity(Gravity.CENTER);
+        btnRelaunch.setPadding(dp(22), dp(10), dp(22), dp(10));
+        GradientDrawable relaunchBg = new GradientDrawable();
+        relaunchBg.setColor(0xFF0284C7);
+        relaunchBg.setCornerRadius(dp(14));
+        relaunchBg.setStroke(dp(1), 0x8838BDF8);
+        btnRelaunch.setBackground(relaunchBg);
+        btnRelaunch.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                VdHostApp.ensureIpc(VdBubbleActivity.this).relaunchVdAppAsync(mDisplayId);
+            }
+        });
+        exitedCard.addView(btnRelaunch, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        mAppExitedOverlay.addView(exitedCard, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(mAppExitedOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         // 2. Subtle non-blocking badge ONLY when human_locked == true
         mLockBadge = new TextView(this);
         mLockBadge.setText("已锁定接管 · 双击顶部展开控制条");
@@ -511,7 +577,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         badgeLp.setMargins(0, dp(8), 0, 0);
         root.addView(mLockBadge, badgeLp);
 
-        // 3. Slide-down ultra-clean 2-button dark-glass pill (HIDDEN by default; double-tap top 44dp strip)
+        // 3. Slide-down ultra-clean 3-button dark-glass pill (HIDDEN by default; double-tap top 44dp strip)
         //    Main-screen Display 0 IME auto-pops on tapping EditTexts; side-swipe Back forwards
         //    KEYCODE_BACK natively; drag-to-X handles VD teardown.
         mControlBar = new LinearLayout(this);
@@ -531,6 +597,13 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
                 hideControlBar();
                 hideMainIme(true);
                 handoffToPip();
+            }
+        });
+        addPillButton(mControlBar, "桌面", 0xFF0F766E, 0x882DD4BF, 0xFFCCFBF1, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                hideControlBar();
+                VdHostApp.ensureIpc(VdBubbleActivity.this).openDesktopPreviewAsync(mDisplayId);
             }
         });
         mBtnLock = addPillButton(mControlBar, "锁定", BTN_BG, 0x55FBBF24, 0xFFFDE68A, new View.OnClickListener() {
@@ -578,7 +651,20 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         if (d.width > 0) mVdWidth = d.width;
         if (d.height > 0) mVdHeight = d.height;
         mHumanLocked = d.humanLocked;
+        mAppExited = d.appExited;
         refreshLockUi();
+        refreshAppExitedUi();
+    }
+
+    private void refreshAppExitedUi() {
+        if (mAppExitedOverlay != null) {
+            if (mAppExited) {
+                mAppExitedOverlay.setVisibility(View.VISIBLE);
+                hideMainIme(true);
+            } else {
+                mAppExitedOverlay.setVisibility(View.GONE);
+            }
+        }
     }
 
     private void refreshLockUi() {

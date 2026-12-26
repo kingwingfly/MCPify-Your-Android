@@ -432,6 +432,11 @@
     border-color: rgba(248, 113, 113, 0.42);
     color: #fecaca;
   }
+  .btn-cyan {
+    background: rgba(14, 116, 144, 0.44);
+    border-color: rgba(56, 189, 248, 0.48);
+    color: #bae6fd;
+  }
   .btn-sm { padding: 6px 10px; font-size: 12px; border-radius: 9px; }
   .btn-full { width: 100%; }
   .btn-row { display: flex; gap: 8px; margin-top: 10px; }
@@ -955,6 +960,7 @@
             <span class="vd-banner-meta mono">${escapeHtml(metaParts.join(' · ') || '运行中')}</span>
           </div>
           <div class="vd-banner-actions">
+            <button class="btn btn-cyan btn-sm" data-vd-id="${escapeHtml(String(vd.display_id))}" onclick="openDesktopPreview(Number(this.dataset.vdId))">桌面投屏</button>
             <button class="btn btn-danger btn-sm" data-vd-id="${escapeHtml(String(vd.display_id))}" onclick="destroyVd(Number(this.dataset.vdId))">销毁</button>
           </div>
         </div>
@@ -1297,6 +1303,15 @@
       }
     } else {
       showToast('更新失败: ' + (res.error || '守护进程未连接'));
+    }
+  }
+
+  async function openDesktopPreview(displayId) {
+    const res = await callRpc('open_desktop_preview', { display_id: displayId });
+    if (res.ok) {
+      showToast('已请求打开桌面投屏');
+    } else {
+      showToast('桌面投屏失败: ' + (res.error || '守护进程未连接'));
     }
   }
 

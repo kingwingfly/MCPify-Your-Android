@@ -66,10 +66,11 @@ public final class VdBubbleManager {
         public final int height;
         public final boolean humanLocked;
         public final long humanYieldRemainingMs;
+        public final boolean appExited;
 
         public VdSummary(int displayId, String name, String foregroundPkg, String appLabel,
                          String iconSha256, int width, int height, boolean humanLocked,
-                         long humanYieldRemainingMs) {
+                         long humanYieldRemainingMs, boolean appExited) {
             this.displayId = displayId;
             this.name = (name != null && !name.isEmpty()) ? name : "default";
             this.foregroundPkg = foregroundPkg != null ? foregroundPkg : "";
@@ -79,6 +80,7 @@ public final class VdBubbleManager {
             this.height = height > 0 ? height : 1560;
             this.humanLocked = humanLocked;
             this.humanYieldRemainingMs = Math.max(0L, humanYieldRemainingMs);
+            this.appExited = appExited;
         }
 
         public String displayLabel() {
@@ -639,7 +641,8 @@ public final class VdBubbleManager {
                         MiniJson.getInt(m, "width", 720),
                         MiniJson.getInt(m, "height", 1560),
                         MiniJson.getBool(m, "human_locked", false),
-                        MiniJson.getLong(m, "human_yield_remaining_ms", 0L)
+                        MiniJson.getLong(m, "human_yield_remaining_ms", 0L),
+                        MiniJson.getBool(m, "app_exited", false)
                 ));
             }
         }
