@@ -384,6 +384,13 @@ def build_manifest(include_internet: bool) -> bytes:
     ])
     ax.end_tag("receiver")
 
+    # 4b. Non-exported Bubble & Notification Dismiss Receiver (Swipe-X / Dismiss / Don't bubble)
+    ax.start_tag("receiver", [
+        (ANDROID_NS, "name", TYPE_STRING, ".VdBubbleDismissReceiver"),
+        (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, False),
+    ])
+    ax.end_tag("receiver")
+
     # 5. Daemon wakeup service:
     #    - root: exported=false (UID 0 bypasses)
     #    - noroot: exported=true + INTERACT_ACROSS_USERS_FULL (allows UID 2000 shell, blocks normal apps)
@@ -402,6 +409,16 @@ def build_manifest(include_internet: bool) -> bytes:
         (ANDROID_NS, "authorities", TYPE_STRING, PKG_NAME + ".icons"),
         (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, False),
         (ANDROID_NS, "grantUriPermissions", TYPE_INT_BOOLEAN, True),
+    ])
+    ax.end_tag("provider")
+
+    # 6b. Phase 3D 1-hop IVdSurface Binder receiver (BOTH root & noroot; UID 2000/0 + INTERACT_ACROSS_USERS_FULL)
+    ax.start_tag("provider", [
+        (ANDROID_NS, "name", TYPE_STRING, ".VdSurfaceProvider"),
+        (ANDROID_NS, "authorities", TYPE_STRING, PKG_NAME + ".surface"),
+        (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, True),
+        (ANDROID_NS, "multiprocess", TYPE_INT_BOOLEAN, False),
+        (ANDROID_NS, "permission", TYPE_STRING, "android.permission.INTERACT_ACROSS_USERS_FULL"),
     ])
     ax.end_tag("provider")
 

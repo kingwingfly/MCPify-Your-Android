@@ -1,15 +1,16 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex, mpsc::UnboundedSender, oneshot};
+use tokio::task::JoinHandle;
 
 use phone_mcp_core::config::DEFAULT_VDHOST_PACKAGE;
 use phone_mcp_core::safety;
@@ -150,12 +151,16 @@ struct ShellVdDestroyResponse {
     #[serde(default)]
     pub destroyed_count: Option<usize>,
     #[serde(default)]
+    pub removed_tasks: Option<usize>,
+    #[serde(default)]
     pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct ShellVdGrabResponse {
     pub ok: bool,
+    #[serde(default)]
+    pub secure: bool,
     #[serde(default)]
     pub display_id: Option<u32>,
     #[serde(default)]
@@ -164,19 +169,122 @@ struct ShellVdGrabResponse {
     #[serde(default)]
     #[allow(dead_code)]
     pub height: Option<u32>,
-    #[serde(default)]
-    pub unchanged: bool,
-    #[serde(default)]
-    pub frame_hash: Option<String>,
-    #[serde(default)]
-    pub jpeg_base64: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "data_b64")]
     pub png_base64: Option<String>,
     #[serde(default)]
     #[allow(dead_code)]
     pub ms: Option<u64>,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ShellRegisterSurfaceResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub registered: bool,
+    #[serde(default)]
+    pub vdhost_uid: Option<u32>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Unsolicited async events pushed by `ShellHelper` on stdout (plus internal `WorkerStarted`
+/// signal on worker spawn/respawn).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ShellHelperEvent {
+    VdTaskHandoff {
+        display_id: u32,
+        task_id: i32,
+        new_display_id: u32,
+    },
+    VdHumanInput {
+        display_id: u32,
+    },
+    VdResized {
+        display_id: u32,
+        width: u32,
+        height: u32,
+        dpi: u32,
+    },
+    #[serde(skip)]
+    WorkerStarted {
+        worker_gen: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WorkerStdoutLine {
+    Event(ShellHelperEvent),
+    UnknownEvent(String),
+    Reply(String),
+}
+
+#[derive(Debug, Deserialize)]
+struct TopLevelEventTag<'a> {
+    #[serde(borrow)]
+    event: Option<&'a str>,
+}
+
+/// Classify a trimmed `ShellHelper` stdout JSON line:
+/// - Unsolicited async events ALWAYS carry a top-level string `"event"` key.
+/// - Command replies NEVER carry a top-level `"event"` key.
+/// - Large lines (> 8 KiB, e.g. PNG base64 dumps) bypass event probing in O(1).
+fn classify_worker_stdout_line(trimmed: &str) -> WorkerStdoutLine {
+    if trimmed.len() <= 8_192
+        && trimmed.contains("\"event\"")
+        && let Ok(probe) = serde_json::from_str::<TopLevelEventTag<'_>>(trimmed)
+        && let Some(ev_name) = probe.event
+    {
+        return match serde_json::from_str::<ShellHelperEvent>(trimmed) {
+            Ok(ev) => WorkerStdoutLine::Event(ev),
+            Err(_) => WorkerStdoutLine::UnknownEvent(ev_name.to_string()),
+        };
+    }
+    WorkerStdoutLine::Reply(trimmed.to_string())
+}
+
+/// Parse `ShellHelper` `vd-grab` PNG response with fail-closed `FLAG_SECURE` enforcement.
+pub fn parse_vd_grab_png_response(line: &str, expected_display_id: u32) -> Result<Vec<u8>> {
+    let resp: ShellVdGrabResponse = serde_json::from_str(line.trim())
+        .with_context(|| format!("parse ShellHelper vd-grab JSON: {}", line.trim()))?;
+    if resp.secure {
+        bail!(
+            "BLOCKED_SENSITIVE_CONTEXT: FLAG_SECURE layer detected on display {expected_display_id}"
+        );
+    }
+    if !resp.ok {
+        let err = resp.error.unwrap_or_else(|| "unknown".into());
+        if err.contains("FLAG_SECURE") {
+            bail!(
+                "BLOCKED_SENSITIVE_CONTEXT: FLAG_SECURE on display {expected_display_id} ({err})"
+            );
+        }
+        bail!("ShellHelper vd-grab failed: {err}");
+    }
+    if let Some(actual_id) = resp.display_id
+        && actual_id != expected_display_id
+    {
+        bail!(
+            "ShellHelper vd-grab returned display_id={actual_id}, expected {expected_display_id}"
+        );
+    }
+    let b64 = resp
+        .png_base64
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("ShellHelper vd-grab returned empty png_base64"))?;
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .context("decode vd-grab png_base64")?;
+    if png.len() < 24 || &png[..8] != b"\x89PNG\r\n\x1a\n" {
+        bail!(
+            "ShellHelper vd-grab returned invalid PNG payload ({} bytes)",
+            png.len()
+        );
+    }
+    Ok(png)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -207,21 +315,6 @@ pub struct AppIconData {
     pub label: String,
     pub icon_sha256: String,
     pub icon_png_b64: String,
-}
-
-#[derive(Debug, Clone)]
-pub enum ShellVdGrabPreview {
-    Unchanged {
-        frame_hash: String,
-    },
-    Jpeg {
-        jpeg_base64: String,
-        frame_hash: Option<String>,
-    },
-    Png {
-        png_bytes: Vec<u8>,
-        frame_hash: Option<String>,
-    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -318,10 +411,13 @@ pub fn parse_resolved_launcher_component(stdout: &str, expected_package: &str) -
     bail!("no launchable activity resolved for package '{expected}'");
 }
 
+type PendingReplySlot = Arc<StdMutex<Option<oneshot::Sender<Result<String>>>>>;
+
 struct WorkerProcess {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    pending_reply: PendingReplySlot,
+    reader_handle: JoinHandle<()>,
 }
 
 impl WorkerProcess {
@@ -331,6 +427,85 @@ impl WorkerProcess {
         let _ = tokio::time::timeout(Duration::from_millis(400), self.child.wait()).await;
         let _ = self.child.start_kill();
         let _ = self.child.wait().await;
+        self.reader_handle.abort();
+        if let Some(tx) = self
+            .pending_reply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = tx.send(Err(anyhow!("ShellHelper worker terminated")));
+        }
+    }
+}
+
+/// Dedicated background stdout demux loop for `ShellHelper`:
+/// - Unsolicited `"event"` lines are pushed immediately to `event_tx` without blocking command replies.
+/// - Normal command reply lines fulfill the currently pending FIFO `oneshot::Sender`.
+async fn run_worker_stdout_loop<R: AsyncBufRead + Unpin>(
+    mut reader: R,
+    pending_reply: PendingReplySlot,
+    event_tx: Arc<StdMutex<Option<UnboundedSender<ShellHelperEvent>>>>,
+) {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line).await {
+            Ok(0) => {
+                if let Some(tx) = pending_reply
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    let _ = tx.send(Err(anyhow!("ShellHelper EOF")));
+                }
+                break;
+            }
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match classify_worker_stdout_line(trimmed) {
+                    WorkerStdoutLine::Event(ev) => {
+                        let tx_opt = event_tx
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        if let Some(tx) = tx_opt {
+                            let _ = tx.send(ev);
+                        }
+                    }
+                    WorkerStdoutLine::UnknownEvent(name) => {
+                        tracing::debug!(event = %name, "ignoring unknown ShellHelper async event");
+                    }
+                    WorkerStdoutLine::Reply(reply) => {
+                        let tx_opt = pending_reply
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        if let Some(tx) = tx_opt {
+                            let _ = tx.send(Ok(reply));
+                        } else {
+                            tracing::debug!(
+                                line_len = reply.len(),
+                                "ignoring unexpected ShellHelper stdout line with no pending request"
+                            );
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if let Some(tx) = pending_reply
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    let _ = tx.send(Err(anyhow!("ShellHelper stdout read error: {e}")));
+                }
+                break;
+            }
+        }
     }
 }
 
@@ -366,6 +541,7 @@ pub struct AndroidBridge {
     shell_helper_dex_fallback: PathBuf,
     worker: Arc<Mutex<Option<WorkerProcess>>>,
     worker_gen: Arc<AtomicU64>,
+    event_tx: Arc<StdMutex<Option<UnboundedSender<ShellHelperEvent>>>>,
     /// Global clipboard paste lock so concurrent VirtualDisplays never clobber
     /// each other's save/set/paste/restore clipboard sequence.
     clip_mutex: Arc<Mutex<()>>,
@@ -392,8 +568,14 @@ impl AndroidBridge {
             shell_helper_dex_fallback,
             worker: Arc::new(Mutex::new(None)),
             worker_gen: Arc::new(AtomicU64::new(0)),
+            event_tx: Arc::new(StdMutex::new(None)),
             clip_mutex: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// Attach or detach the unsolicited `ShellHelperEvent` receiver channel.
+    pub fn set_event_sender(&self, tx: Option<UnboundedSender<ShellHelperEvent>>) {
+        *self.event_tx.lock().unwrap_or_else(|e| e.into_inner()) = tx;
     }
 
     pub fn worker_generation(&self) -> u64 {
@@ -403,10 +585,18 @@ impl AndroidBridge {
     pub async fn is_worker_running(&self) -> bool {
         let mut guard = self.worker.lock().await;
         if let Some(proc) = guard.as_mut() {
+            if proc.reader_handle.is_finished() {
+                if let Some(mut dead) = guard.take() {
+                    dead.kill_quietly().await;
+                }
+                return false;
+            }
             match proc.child.try_wait() {
                 Ok(None) => return true,
                 _ => {
-                    *guard = None;
+                    if let Some(mut dead) = guard.take() {
+                        dead.kill_quietly().await;
+                    }
                     return false;
                 }
             }
@@ -566,33 +756,83 @@ impl AndroidBridge {
             bail!("ShellHelper reported ready=false");
         }
 
-        self.worker_gen.fetch_add(1, Ordering::Release);
+        let new_gen = self.worker_gen.fetch_add(1, Ordering::Release) + 1;
+        let pending_reply: PendingReplySlot = Arc::new(StdMutex::new(None));
+        let reader_handle = tokio::spawn(run_worker_stdout_loop(
+            reader,
+            pending_reply.clone(),
+            self.event_tx.clone(),
+        ));
+
+        let tx_opt = self
+            .event_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(tx) = tx_opt {
+            let _ = tx.send(ShellHelperEvent::WorkerStarted {
+                worker_gen: new_gen,
+            });
+        }
+
         Ok(WorkerProcess {
             child,
             stdin,
-            stdout: reader,
+            pending_reply,
+            reader_handle,
         })
     }
 
     async fn send_worker_line(&self, line: &str) -> Result<String> {
         let mut guard = self.worker.lock().await;
         for attempt in 0..2 {
+            if guard
+                .as_ref()
+                .is_some_and(|p| p.reader_handle.is_finished())
+                && let Some(mut dead) = guard.take()
+            {
+                dead.kill_quietly().await;
+            }
             if guard.is_none() {
                 *guard = Some(self.spawn_worker().await?);
             }
             let proc = guard.as_mut().unwrap();
             let res: Result<String> = async {
-                proc.stdin.write_all(line.as_bytes()).await?;
-                proc.stdin.write_all(b"\n").await?;
-                proc.stdin.flush().await?;
-                let mut resp = String::new();
-                let n = tokio::time::timeout(WORKER_CMD_TIMEOUT, proc.stdout.read_line(&mut resp))
-                    .await
-                    .context("ShellHelper command timeout")??;
-                if n == 0 {
-                    bail!("ShellHelper EOF");
+                let (tx, rx) = oneshot::channel();
+                {
+                    let mut slot = proc
+                        .pending_reply
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *slot = Some(tx);
                 }
-                Ok(resp)
+                if let Err(e) = async {
+                    proc.stdin.write_all(line.as_bytes()).await?;
+                    proc.stdin.write_all(b"\n").await?;
+                    proc.stdin.flush().await?;
+                    Ok::<(), std::io::Error>(())
+                }
+                .await
+                {
+                    let _ = proc
+                        .pending_reply
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    return Err(e.into());
+                }
+                match tokio::time::timeout(WORKER_CMD_TIMEOUT, rx).await {
+                    Ok(Ok(reply_res)) => reply_res,
+                    Ok(Err(_)) => bail!("ShellHelper reply channel dropped"),
+                    Err(_) => {
+                        let _ = proc
+                            .pending_reply
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        bail!("ShellHelper command timeout")
+                    }
+                }
             }
             .await;
 
@@ -610,6 +850,33 @@ impl AndroidBridge {
             }
         }
         unreachable!()
+    }
+
+    /// Ask `ShellHelper` (UID 2000) to push its live `IVdSurface` `IBinder` to `io.local.vdhost`'s
+    /// `VdSurfaceProvider` (`content://io.local.vdhost.surface`) for 60 FPS zero-copy GPU SurfaceView.
+    pub async fn register_surface_host(&self) -> Result<()> {
+        let authority = format!("{}.surface", self.vdhost_package);
+        let req = serde_json::json!({
+            "cmd": "register-surface-host",
+            "authority": authority,
+            "package": self.vdhost_package,
+        })
+        .to_string();
+        let line = self.send_worker_line(&req).await?;
+        let resp: ShellRegisterSurfaceResponse = serde_json::from_str(line.trim())
+            .with_context(|| format!("parse ShellHelper register-surface-host JSON: {}", line.trim()))?;
+        if !resp.ok {
+            bail!(
+                "ShellHelper register-surface-host failed: {}",
+                resp.error.unwrap_or_else(|| "unknown".into())
+            );
+        }
+        tracing::info!(
+            registered = resp.registered,
+            vdhost_uid = ?resp.vdhost_uid,
+            "registered live IVdSurface IBinder with io.local.vdhost"
+        );
+        Ok(())
     }
 
     /// Create or reuse a named VirtualDisplay in the 3-VD pool via warm `ShellHelper`.
@@ -658,13 +925,17 @@ impl AndroidBridge {
     }
 
     /// Destroy a specific VirtualDisplay inside `ShellHelper` (no-op if worker is not running).
-    pub async fn vd_destroy_one(&self, display_id: u32) -> Result<bool> {
+    /// When `remove_task == true`, `ShellHelper` removes root tasks currently on `display_id`
+    /// BEFORE releasing the VD (never touching tasks on Display 0).
+    pub async fn vd_destroy_one(&self, display_id: u32, remove_task: bool) -> Result<bool> {
         if !self.is_worker_running().await {
             return Ok(false);
         }
         let req = serde_json::json!({
             "cmd": "vd-destroy",
             "display_id": display_id,
+            "all": false,
+            "remove_task": remove_task,
         })
         .to_string();
         let line = self.send_worker_line(&req).await?;
@@ -676,17 +947,23 @@ impl AndroidBridge {
                 resp.error.unwrap_or_else(|| "unknown".into())
             );
         }
+        if let Some(removed) = resp.removed_tasks
+            && removed > 0
+        {
+            tracing::debug!(display_id, removed_tasks = removed, "vd-destroy removed VD tasks");
+        }
         Ok(resp.destroyed || resp.destroyed_count.unwrap_or(0) > 0)
     }
 
     /// Destroy ALL active VirtualDisplays inside `ShellHelper` (no-op if worker is not running).
-    pub async fn vd_destroy_all(&self) -> Result<usize> {
+    pub async fn vd_destroy_all(&self, remove_task: bool) -> Result<usize> {
         if !self.is_worker_running().await {
             return Ok(0);
         }
         let req = serde_json::json!({
             "cmd": "vd-destroy",
             "all": true,
+            "remove_task": remove_task,
         })
         .to_string();
         let line = self.send_worker_line(&req).await?;
@@ -698,13 +975,19 @@ impl AndroidBridge {
                 resp.error.unwrap_or_else(|| "unknown".into())
             );
         }
+        if let Some(removed) = resp.removed_tasks
+            && removed > 0
+        {
+            tracing::debug!(removed_tasks = removed, "vd-destroy(all) removed VD tasks");
+        }
         Ok(resp
             .destroyed_count
             .unwrap_or(usize::from(resp.destroyed)))
     }
 
-    /// Capture raw PNG bytes directly from the target VirtualDisplay's `ImageReader` via `ShellHelper`
-    /// (preserves full-resolution `get_screen_image` + SoM).
+    /// Capture raw PNG bytes directly from the target VirtualDisplay via `ShellHelper`
+    /// (`IWindowManager.captureDisplay` / `ScreenCaptureInternal` with fail-closed `secure: true` handling)
+    /// for full-resolution `get_screen_image` + SoM.
     pub async fn vd_grab_png(&self, display_id: u32) -> Result<Vec<u8>> {
         let req = serde_json::json!({
             "cmd": "vd-grab",
@@ -713,94 +996,7 @@ impl AndroidBridge {
         })
         .to_string();
         let line = self.send_worker_line(&req).await?;
-        let resp: ShellVdGrabResponse = serde_json::from_str(line.trim())
-            .with_context(|| format!("parse ShellHelper vd-grab JSON: {}", line.trim()))?;
-        if !resp.ok {
-            bail!(
-                "ShellHelper vd-grab failed: {}",
-                resp.error.unwrap_or_else(|| "unknown".into())
-            );
-        }
-        if let Some(actual_id) = resp.display_id
-            && actual_id != display_id
-        {
-            bail!(
-                "ShellHelper vd-grab returned display_id={actual_id}, expected {display_id}"
-            );
-        }
-        let b64 = resp
-            .png_base64
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow!("ShellHelper vd-grab returned empty png_base64"))?;
-        let png = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .context("decode vd-grab png_base64")?;
-        if png.len() < 24 || &png[..8] != b"\x89PNG\r\n\x1a\n" {
-            bail!("ShellHelper vd-grab returned invalid PNG payload ({} bytes)", png.len());
-        }
-        Ok(png)
-    }
-
-    /// Grab a preview frame from the target VirtualDisplay via `ShellHelper` with fast in-worker
-    /// RGBA frame-hash dedup (`if_none_match_hash` -> `unchanged: true`) and direct JPEG output.
-    pub async fn vd_grab_preview(
-        &self,
-        display_id: u32,
-        quality: u8,
-        max_width: u32,
-        if_none_match_hash: Option<&str>,
-    ) -> Result<ShellVdGrabPreview> {
-        let mut obj = serde_json::json!({
-            "cmd": "vd-grab",
-            "display_id": display_id,
-            "format": "jpeg",
-            "quality": quality.clamp(30, 85),
-            "max_width": max_width.clamp(160, 720),
-        });
-        if let Some(h) = if_none_match_hash.map(str::trim).filter(|s| !s.is_empty()) {
-            obj["if_none_match_hash"] = serde_json::Value::String(h.to_string());
-        }
-        let line = self.send_worker_line(&obj.to_string()).await?;
-        let resp: ShellVdGrabResponse = serde_json::from_str(line.trim())
-            .with_context(|| format!("parse ShellHelper vd-grab preview JSON: {}", line.trim()))?;
-        if !resp.ok {
-            bail!(
-                "ShellHelper vd-grab preview failed: {}",
-                resp.error.unwrap_or_else(|| "unknown".into())
-            );
-        }
-        if let Some(actual_id) = resp.display_id
-            && actual_id != display_id
-        {
-            bail!(
-                "ShellHelper vd-grab returned display_id={actual_id}, expected {display_id}"
-            );
-        }
-        let frame_hash = resp.frame_hash.filter(|s| !s.trim().is_empty());
-        if resp.unchanged {
-            return Ok(ShellVdGrabPreview::Unchanged {
-                frame_hash: frame_hash
-                    .or_else(|| if_none_match_hash.map(ToOwned::to_owned))
-                    .unwrap_or_default(),
-            });
-        }
-        if let Some(jpeg_b64) = resp.jpeg_base64.filter(|s| !s.is_empty()) {
-            return Ok(ShellVdGrabPreview::Jpeg {
-                jpeg_base64: jpeg_b64,
-                frame_hash,
-            });
-        }
-        if let Some(png_b64) = resp.png_base64.filter(|s| !s.is_empty()) {
-            let png_bytes = base64::engine::general_purpose::STANDARD
-                .decode(&png_b64)
-                .context("decode vd-grab fallback png_base64")?;
-            return Ok(ShellVdGrabPreview::Png {
-                png_bytes,
-                frame_hash,
-            });
-        }
-        bail!("ShellHelper vd-grab preview returned neither unchanged nor image payload")
+        parse_vd_grab_png_response(&line, display_id)
     }
 
     /// 0.2ms direct `InputManagerGlobal.injectInputEvent` touch injection on `display_id`.
@@ -1529,5 +1725,135 @@ mod tests {
 
         // Empty / not found
         assert!(parse_resolved_launcher_component("No activity found\n", "com.example.none").is_err());
+    }
+
+    #[test]
+    fn classifies_shell_helper_events_and_replies_and_rejects_secure_vd_grab() {
+        assert_eq!(
+            classify_worker_stdout_line(
+                r#"{"event":"vd_task_handoff","display_id":7,"task_id":1784,"new_display_id":0}"#
+            ),
+            WorkerStdoutLine::Event(ShellHelperEvent::VdTaskHandoff {
+                display_id: 7,
+                task_id: 1784,
+                new_display_id: 0,
+            })
+        );
+        assert_eq!(
+            classify_worker_stdout_line(r#"{"event":"vd_human_input","display_id":7}"#),
+            WorkerStdoutLine::Event(ShellHelperEvent::VdHumanInput { display_id: 7 })
+        );
+        assert_eq!(
+            classify_worker_stdout_line(
+                r#"{"event":"vd_resized","display_id":7,"width":992,"height":1748,"dpi":440}"#
+            ),
+            WorkerStdoutLine::Event(ShellHelperEvent::VdResized {
+                display_id: 7,
+                width: 992,
+                height: 1748,
+                dpi: 440,
+            })
+        );
+        assert_eq!(
+            classify_worker_stdout_line(r#"{"event":"future_unknown","x":1}"#),
+            WorkerStdoutLine::UnknownEvent("future_unknown".into())
+        );
+
+        // UI dump reply containing the literal substring `"event"` inside a nested node MUST stay Reply!
+        let dump_reply = r#"{"ok":true,"pkg":"com.example","nodes":[{"t":"handle \"event\" now"}]}"#;
+        assert_eq!(
+            classify_worker_stdout_line(dump_reply),
+            WorkerStdoutLine::Reply(dump_reply.to_string())
+        );
+
+        // vd-grab secure=true fails closed with BLOCKED_SENSITIVE_CONTEXT: FLAG_SECURE
+        let sec_err = parse_vd_grab_png_response(
+            r#"{"ok":false,"secure":true,"error":"FLAG_SECURE"}"#,
+            7,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            sec_err.contains("BLOCKED_SENSITIVE_CONTEXT") && sec_err.contains("FLAG_SECURE"),
+            "got: {sec_err}"
+        );
+
+        // Accepts both png_base64 and data_b64 alias for valid PNG payload
+        let mut sample_png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            8,
+            8,
+            image::Rgba([10, 20, 30, 255]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut sample_png), image::ImageFormat::Png)
+        .unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&sample_png);
+        let resp1 = format!(r#"{{"ok":true,"display_id":7,"png_base64":"{b64}"}}"#);
+        let resp2 = format!(r#"{{"ok":true,"display_id":7,"data_b64":"{b64}"}}"#);
+        assert_eq!(parse_vd_grab_png_response(&resp1, 7).unwrap(), sample_png);
+        assert_eq!(parse_vd_grab_png_response(&resp2, 7).unwrap(), sample_png);
+    }
+
+    #[tokio::test]
+    async fn stdout_demux_loop_interleaves_async_events_and_fifo_command_replies() {
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let pending_reply: PendingReplySlot = Arc::new(StdMutex::new(None));
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let event_slot = Arc::new(StdMutex::new(Some(ev_tx)));
+
+        let task = tokio::spawn(run_worker_stdout_loop(
+            BufReader::new(reader),
+            pending_reply.clone(),
+            event_slot,
+        ));
+
+        // 1. Unsolicited event BEFORE any pending command
+        writer
+            .write_all(b"{\"event\":\"vd_human_input\",\"display_id\":5}\n")
+            .await
+            .unwrap();
+        assert_eq!(
+            ev_rx.recv().await.unwrap(),
+            ShellHelperEvent::VdHumanInput { display_id: 5 }
+        );
+
+        // 2. Interleaved events DURING a pending command never hijack the oneshot reply
+        let (tx1, rx1) = oneshot::channel();
+        *pending_reply.lock().unwrap() = Some(tx1);
+        writer
+            .write_all(
+                b"{\"event\":\"vd_resized\",\"display_id\":5,\"width\":992,\"height\":1748,\"dpi\":440}\n\
+                  {\"event\":\"vd_task_handoff\",\"display_id\":5,\"task_id\":99,\"new_display_id\":0}\n\
+                  {\"ok\":true,\"registered\":true,\"vdhost_uid\":10235}\n",
+            )
+            .await
+            .unwrap();
+
+        let reply1 = rx1.await.unwrap().unwrap();
+        assert!(reply1.contains("\"registered\":true"));
+        assert_eq!(
+            ev_rx.recv().await.unwrap(),
+            ShellHelperEvent::VdResized {
+                display_id: 5,
+                width: 992,
+                height: 1748,
+                dpi: 440,
+            }
+        );
+        assert_eq!(
+            ev_rx.recv().await.unwrap(),
+            ShellHelperEvent::VdTaskHandoff {
+                display_id: 5,
+                task_id: 99,
+                new_display_id: 0,
+            }
+        );
+
+        // 3. EOF cleanly fails any in-flight pending reply
+        let (tx2, rx2) = oneshot::channel();
+        *pending_reply.lock().unwrap() = Some(tx2);
+        drop(writer);
+        assert!(rx2.await.unwrap().is_err());
+        let _ = task.await;
     }
 }

@@ -6,6 +6,7 @@ public final class Bitmap {
     public enum CompressFormat { PNG, JPEG }
     public static Bitmap createBitmap(int w, int h, Config c) { return null; }
     public static Bitmap createScaledBitmap(Bitmap src, int dstWidth, int dstHeight, boolean filter) { return null; }
+    public Bitmap copy(Config config, boolean isMutable) { return null; }
     public int getWidth() { return 0; }
     public int getHeight() { return 0; }
     public void eraseColor(int color) {}

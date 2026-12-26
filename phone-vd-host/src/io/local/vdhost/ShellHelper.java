@@ -1,11 +1,15 @@
 package io.local.vdhost;
 
 import android.accessibilityservice.AccessibilityServiceInfo;
+import android.app.ActivityManager;
+import android.app.ITaskStackListener;
+import android.app.TaskStackListener;
 import android.app.UiAutomation;
 import android.app.UiAutomationConnection;
 import android.content.AttributionSource;
 import android.content.ClipData;
 import android.content.ClipDescription;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.IClipboard;
@@ -21,12 +25,16 @@ import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.Image;
 import android.media.ImageReader;
+import android.os.Binder;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.Parcel;
 import android.os.PersistableBundle;
 import android.os.Process;
+import android.os.RemoteException;
 import android.os.ServiceManager;
 import android.os.SystemClock;
 import android.util.Base64;
@@ -37,6 +45,7 @@ import android.view.InputDevice;
 import android.view.InputEvent;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.Surface;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 
@@ -53,19 +62,25 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Bundled in io.local.vdhost base.apk AND standalone read-only shell_helper.dex (0444).
  * Invoked by phone-mcpd as UID 2000 (u:r:shell:s0) via:
  *   CLASSPATH=<base.apk|shell_helper.dex> app_process64 /system/bin io.local.vdhost.ShellHelper worker
  *
- * Phase 3C capabilities on Android 17 (SDK 37):
+ * Phase 3D capabilities on Android 17 (SDK 37):
  * - 3-VD Pool (0x0001EDCB / 0x0001FDCB, always omits VIRTUAL_DISPLAY_FLAG_SECURE)
- * - Fast raw-RGBA SHA-256 frame change detection (vd-grab if_none_match_hash + optional JPEG resize)
- * - Sub-millisecond InputManagerGlobal.injectInputEvent + InputEvent.setDisplayId (inject-touch / inject-key)
+ * - 1-hop IVdSurface Binder pushed to io.local.vdhost.surface for zero-copy 60 FPS GPU SurfaceView,
+ *   dynamic VirtualDisplay.resize(), monotonic attachToken detach handoff, and sub-ms touch/key injection
+ * - Primary screenshots via SDK 37 IWindowManager.captureDisplay (ScreenCaptureInternal) with
+ *   containsSecureLayers() fail-closed FLAG_SECURE detection even while SurfaceView is attached
+ * - Real-time ActivityTaskManager TaskStackListener for Desktop<->Bubble handoff (`vd_task_handoff`)
+ *   plus targeted per-VD `removeTask()` on explicit Bubble dismiss/close (`vd-destroy remove_task=true`)
  * - Unmasked 162x162 adaptive app icon + localized label extractor (app-icon)
  * - Fast display-aware UiAutomation tree dump + SDK 37 4-arg IClipboard (clip-get / clip-set / clip-clear / clip-paste)
  */
@@ -82,18 +97,45 @@ public final class ShellHelper {
     private static final int VD_DEFAULT_DPI = 440;
     private static final String VD_DEFAULT_NAME = "default";
     private static final int VD_MIN_DIM = 240;
+    private static final int VD_MAX_WIDTH = 2160;
     private static final int VD_MAX_DIM = 4096;
     private static final int VD_MIN_DPI = 120;
     private static final int VD_MAX_DPI = 640;
     private static final int INJECT_INPUT_EVENT_MODE_ASYNC = 0;
 
+    // Shared IVdSurface 1-hop Binder protocol (mirrors VdSurfaceProvider without compile-time coupling)
+    private static final String IVD_SURFACE_DESC = "io.local.vdhost.IVdSurface";
+    private static final String DEFAULT_SURFACE_AUTHORITY = "io.local.vdhost.surface";
+    private static final String DEFAULT_SURFACE_PKG = "io.local.vdhost";
+    private static final String METHOD_REGISTER_BINDER = "register_binder";
+    private static final String EXTRA_VD_BINDER = "vd_binder";
+    private static final String EXTRA_CLIENT_TOKEN = "client_token";
+    private static final int TX_ATTACH_SURFACE = IBinder.FIRST_CALL_TRANSACTION;
+    private static final int TX_DETACH_SURFACE = IBinder.FIRST_CALL_TRANSACTION + 1;
+    private static final int TX_INJECT_TOUCH = IBinder.FIRST_CALL_TRANSACTION + 2;
+    private static final int TX_INJECT_KEY = IBinder.FIRST_CALL_TRANSACTION + 3;
+    private static final long HUMAN_INPUT_MOVE_THROTTLE_MS = 1000L;
+
+    private static final Object OUT_LOCK = new Object();
     private static final Object VD_LOCK = new Object();
     private static final Object INPUT_LOCK = new Object();
+    private static final Object SURFACE_HOST_LOCK = new Object();
+
+    private static volatile boolean sWorkerMode = false;
+    private static volatile int sExpectedVdHostUid = -1;
+    private static final VdSurfaceBinder sVdSurfaceBinder = new VdSurfaceBinder();
+    private static IBinder sClientTokenBinder = null;
+    private static IBinder.DeathRecipient sClientDeathRecipient = null;
 
     private static Context sFakeShellContext = null;
     private static HandlerThread sVdImgHt = null;
     private static Handler sVdImgHandler = null;
     private static final LinkedHashMap<Integer, VdEntry> sVds = new LinkedHashMap<Integer, VdEntry>();
+
+    // Real-time TaskStackListener state (taskId -> vdDisplayId)
+    private static final ConcurrentHashMap<Integer, Integer> sTaskToVd = new ConcurrentHashMap<Integer, Integer>();
+    private static volatile Object sAtmService = null;
+    private static volatile TaskStackListener sTaskStackListener = null;
 
     // Cached reflection handles for sub-millisecond Android 17 InputManagerGlobal injection
     private static Object sInputManagerInstance = null;
@@ -104,16 +146,20 @@ public final class ShellHelper {
     private static final class VdEntry {
         final int displayId;
         final String name;
-        final int width;
-        final int height;
-        final int dpi;
+        int width;
+        int height;
+        int dpi;
         final boolean allowLockscreen;
         final VirtualDisplay vd;
-        final ImageReader reader;
+        ImageReader reader;
+        Surface attachedSurface = null;
+        long currentAttachToken = 0L;
+        long lastHumanInputEventMs = 0L;
         final Object imgLock = new Object();
         Image latestImage = null;
         Bitmap cachedBitmap = null;
         String cachedFrameHash = null;
+        volatile boolean destroying = false;
         volatile boolean closed = false;
 
         VdEntry(int displayId, String name, int width, int height, int dpi, boolean allowLockscreen,
@@ -128,8 +174,7 @@ public final class ShellHelper {
             this.reader = reader;
         }
 
-        void closeQuietly() {
-            closed = true;
+        void clearCachedImagesQuietly() {
             synchronized (imgLock) {
                 if (latestImage != null) {
                     try { latestImage.close(); } catch (Throwable ignored) {}
@@ -145,22 +190,50 @@ public final class ShellHelper {
                 }
                 cachedFrameHash = null;
             }
+        }
+
+        void closeQuietly() {
+            destroying = true;
+            closed = true;
+            clearCachedImagesQuietly();
             if (vd != null) {
                 try { vd.release(); } catch (Throwable ignored) {}
             }
-            if (reader != null) {
-                try { reader.close(); } catch (Throwable ignored) {}
+            Surface s = attachedSurface;
+            attachedSurface = null;
+            currentAttachToken = 0L;
+            if (s != null) {
+                try { s.release(); } catch (Throwable ignored) {}
+            }
+            ImageReader r = reader;
+            reader = null;
+            if (r != null) {
+                try { r.close(); } catch (Throwable ignored) {}
             }
         }
     }
 
     private ShellHelper() {}
 
+    private static void emitLine(String json) {
+        if (json == null) return;
+        synchronized (OUT_LOCK) {
+            System.out.println(json);
+            System.out.flush();
+        }
+    }
+
+    private static void emitEvent(String json) {
+        if (!sWorkerMode || json == null) return;
+        emitLine(json);
+    }
+
     public static void main(String[] args) throws Exception {
         Looper.prepareMainLooper();
         Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
             @Override
             public void run() {
+                unregisterTaskStackListenerQuietly();
                 cleanupAllVirtualDisplaysQuietly();
             }
         }, "VdHostShellCleanup"));
@@ -171,8 +244,9 @@ public final class ShellHelper {
         ht.start();
         try {
             if ("worker".equals(cmd)) {
-                System.out.println("{\"ready\":true,\"uid\":" + Process.myUid() + ",\"pid\":" + Process.myPid() + "}");
-                System.out.flush();
+                sWorkerMode = true;
+                registerTaskStackListenerQuietly();
+                emitLine("{\"ready\":true,\"uid\":" + Process.myUid() + ",\"pid\":" + Process.myPid() + "}");
                 BufferedReader br = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
                 String line;
                 while ((line = br.readLine()) != null) {
@@ -181,8 +255,7 @@ public final class ShellHelper {
                     if ("quit".equals(line)) break;
                     String resp = dispatchLine(ht, line);
                     if (resp == null) break;
-                    System.out.println(resp);
-                    System.out.flush();
+                    emitLine(resp);
                 }
             } else {
                 StringBuilder joined = new StringBuilder(cmd);
@@ -191,11 +264,12 @@ public final class ShellHelper {
                 }
                 String resp = dispatchLine(ht, joined.toString());
                 if (resp != null) {
-                    System.out.println(resp);
-                    System.out.flush();
+                    emitLine(resp);
                 }
             }
         } finally {
+            sWorkerMode = false;
+            unregisterTaskStackListenerQuietly();
             cleanupAllVirtualDisplaysQuietly();
             synchronized (VD_LOCK) {
                 if (sVdImgHt != null) {
@@ -214,6 +288,11 @@ public final class ShellHelper {
                 Map<String, Object> req = MiniJson.parseObject(line);
                 String c = MiniJson.getString(req, "cmd");
                 if ("quit".equals(c)) return null;
+                if ("register-surface-host".equals(c)) {
+                    String authority = MiniJson.getString(req, "authority");
+                    String pkg = MiniJson.getString(req, "package");
+                    return runRegisterSurfaceHost(authority, pkg);
+                }
                 if ("dump".equals(c)) {
                     boolean compressed = MiniJson.getBool(req, "compressed", true);
                     int displayId = MiniJson.getInt(req, "display_id", 0);
@@ -233,7 +312,8 @@ public final class ShellHelper {
                 if ("vd-destroy".equals(c)) {
                     boolean all = MiniJson.getBool(req, "all", false);
                     int displayId = MiniJson.getInt(req, "display_id", -1);
-                    return runVdDestroy(displayId, all);
+                    boolean removeTask = MiniJson.getBool(req, "remove_task", false);
+                    return runVdDestroy(displayId, all, removeTask);
                 }
                 if ("vd-grab".equals(c)) {
                     int displayId = MiniJson.getInt(req, "display_id", -1);
@@ -281,6 +361,9 @@ public final class ShellHelper {
                 return errJson("unknown_cmd");
             }
 
+            if ("register-surface-host".equals(line)) {
+                return runRegisterSurfaceHost(null, null);
+            }
             if ("dump".equals(line) || line.startsWith("dump ")) {
                 return runFastDump(ht, line.contains("--compressed"), 0);
             }
@@ -288,7 +371,7 @@ public final class ShellHelper {
                 return runVdList();
             }
             if ("vd-destroy".equals(line)) {
-                return runVdDestroy(-1, true);
+                return runVdDestroy(-1, true, false);
             }
             if ("vd-grab".equals(line) || line.startsWith("vd-grab ")) {
                 String[] parts = line.split("\\s+");
@@ -337,6 +420,604 @@ public final class ShellHelper {
     }
 
     // ------------------------------------------------------------------
+    // Phase 3D: 1-Hop IVdSurface Binder & Host Registration
+    // ------------------------------------------------------------------
+
+    private static String runRegisterSurfaceHost(String rawAuthority, String rawPkg) {
+        String authority = (rawAuthority != null && !rawAuthority.trim().isEmpty())
+                ? rawAuthority.trim() : DEFAULT_SURFACE_AUTHORITY;
+        String pkg = (rawPkg != null && !rawPkg.trim().isEmpty())
+                ? rawPkg.trim() : DEFAULT_SURFACE_PKG;
+        if (!isValidPackageName(pkg)) {
+            return errJson("invalid_package_name");
+        }
+        if (authority.length() > 160 || authority.contains(" ") || !authority.contains(".")) {
+            return errJson("invalid_authority");
+        }
+
+        Object am = null;
+        Binder token = new Binder();
+        boolean acquired = false;
+        try {
+            Context fakeCtx;
+            synchronized (VD_LOCK) {
+                fakeCtx = getOrCreateFakeShellContextLocked();
+            }
+            PackageManager pm = fakeCtx.getPackageManager();
+            if (pm == null) return errJson("package_manager_unavailable");
+
+            int uid = pm.getPackageUid(pkg, 0);
+            if (uid <= 0) return errJson("invalid_vdhost_uid");
+            sExpectedVdHostUid = uid;
+
+            IBinder amBinder = ServiceManager.getService("activity");
+            if (amBinder == null) return errJson("activity_service_unavailable");
+            Class<?> iamStub = Class.forName("android.app.IActivityManager$Stub");
+            am = iamStub.getMethod("asInterface", IBinder.class).invoke(null, amBinder);
+            if (am == null) return errJson("activity_manager_unavailable");
+
+            Method getCp = am.getClass().getMethod(
+                    "getContentProviderExternal", String.class, int.class, IBinder.class, String.class);
+            Object holder = getCp.invoke(am, authority, Integer.valueOf(0), token, "*vdhost*");
+            if (holder == null) {
+                return errJson("surface_provider_unavailable");
+            }
+            acquired = true;
+            Object provider = holder.getClass().getField("provider").get(holder);
+            if (provider == null) {
+                return errJson("surface_provider_null");
+            }
+
+            Bundle extras = new Bundle();
+            extras.putBinder(EXTRA_VD_BINDER, sVdSurfaceBinder);
+            Method callMethod = provider.getClass().getMethod(
+                    "call", AttributionSource.class, String.class, String.class, String.class, Bundle.class);
+            Object replyObj = callMethod.invoke(
+                    provider, fakeCtx.getAttributionSource(), authority, METHOD_REGISTER_BINDER, null, extras);
+
+            if (replyObj instanceof Bundle) {
+                IBinder clientToken = ((Bundle) replyObj).getBinder(EXTRA_CLIENT_TOKEN);
+                if (clientToken != null && clientToken.isBinderAlive()) {
+                    installClientDeathMonitor(clientToken);
+                }
+            }
+            return "{\"ok\":true,\"registered\":true,\"vdhost_uid\":" + uid + "}";
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            return errJson("register_surface_host_failed: " + cause.getClass().getSimpleName() + ": " + cause.getMessage());
+        } finally {
+            if (acquired && am != null) {
+                try {
+                    Method rmCp = am.getClass().getMethod(
+                            "removeContentProviderExternalAsUser", String.class, IBinder.class, int.class);
+                    rmCp.invoke(am, authority, token, Integer.valueOf(0));
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static void installClientDeathMonitor(final IBinder clientToken) {
+        synchronized (SURFACE_HOST_LOCK) {
+            if (sClientTokenBinder != null && sClientDeathRecipient != null) {
+                try { sClientTokenBinder.unlinkToDeath(sClientDeathRecipient, 0); } catch (Throwable ignored) {}
+            }
+            final IBinder.DeathRecipient recipient = new IBinder.DeathRecipient() {
+                @Override
+                public void binderDied() {
+                    synchronized (SURFACE_HOST_LOCK) {
+                        if (sClientTokenBinder == clientToken) {
+                            sClientTokenBinder = null;
+                            sClientDeathRecipient = null;
+                        }
+                    }
+                    restoreOffscreenReadersForAllAttachedVds();
+                }
+            };
+            try {
+                clientToken.linkToDeath(recipient, 0);
+                sClientTokenBinder = clientToken;
+                sClientDeathRecipient = recipient;
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void restoreOffscreenReadersForAllAttachedVds() {
+        List<Surface> surfacesToRelease = new ArrayList<Surface>();
+        List<ImageReader> readersToClose = new ArrayList<ImageReader>();
+        synchronized (VD_LOCK) {
+            for (VdEntry e : sVds.values()) {
+                if (e.closed || e.destroying || e.attachedSurface == null) continue;
+                try {
+                    Object[] old = reattachOffscreenReaderLocked(e);
+                    if (old[0] instanceof Surface) surfacesToRelease.add((Surface) old[0]);
+                    if (old[1] instanceof ImageReader) readersToClose.add((ImageReader) old[1]);
+                } catch (Throwable ignored) {}
+            }
+        }
+        for (int i = 0; i < surfacesToRelease.size(); i++) {
+            try { surfacesToRelease.get(i).release(); } catch (Throwable ignored) {}
+        }
+        for (int i = 0; i < readersToClose.size(); i++) {
+            try { readersToClose.get(i).close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static ImageReader createOffscreenReaderLocked(final VdEntry entry, int width, int height) {
+        ensureVdImgThreadLocked();
+        ImageReader reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3);
+        reader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
+            @Override
+            public void onImageAvailable(ImageReader r) {
+                Image img;
+                try {
+                    img = r.acquireLatestImage();
+                } catch (Throwable ignored) {
+                    return;
+                }
+                if (img == null) return;
+                if (entry.closed) {
+                    try { img.close(); } catch (Throwable ignored) {}
+                    return;
+                }
+                synchronized (entry.imgLock) {
+                    if (entry.closed) {
+                        try { img.close(); } catch (Throwable ignored) {}
+                        return;
+                    }
+                    if (entry.latestImage != null) {
+                        try { entry.latestImage.close(); } catch (Throwable ignored) {}
+                    }
+                    entry.latestImage = img;
+                }
+            }
+        }, sVdImgHandler);
+        return reader;
+    }
+
+    /** Must hold VD_LOCK. Returns {oldAttachedSurface, oldImageReader} to close outside lock. */
+    private static Object[] reattachOffscreenReaderLocked(VdEntry entry) {
+        ImageReader newReader = createOffscreenReaderLocked(entry, entry.width, entry.height);
+        entry.vd.setSurface(newReader.getSurface());
+        Surface oldAttached = entry.attachedSurface;
+        ImageReader oldReader = entry.reader;
+        entry.attachedSurface = null;
+        entry.currentAttachToken = 0L;
+        entry.reader = newReader;
+        entry.clearCachedImagesQuietly();
+        return new Object[] { oldAttached, oldReader };
+    }
+
+    private static final class VdSurfaceBinder extends Binder {
+        @Override
+        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+            if (code < TX_ATTACH_SURFACE || code > TX_INJECT_KEY) {
+                return super.onTransact(code, data, reply, flags);
+            }
+            data.enforceInterface(IVD_SURFACE_DESC);
+            int expectedUid = sExpectedVdHostUid;
+            int callerUid = Binder.getCallingUid();
+            if (expectedUid <= 0 || callerUid != expectedUid) {
+                throw new SecurityException("unauthorized_vdhost_uid:" + callerUid);
+            }
+
+            long ident = Binder.clearCallingIdentity();
+            try {
+                if (code == TX_ATTACH_SURFACE) {
+                    handleAttachSurface(data, reply);
+                    return true;
+                }
+                if (code == TX_DETACH_SURFACE) {
+                    handleDetachSurface(data, reply);
+                    return true;
+                }
+                if (code == TX_INJECT_TOUCH) {
+                    handleInjectTouch(data, reply);
+                    return true;
+                }
+                if (code == TX_INJECT_KEY) {
+                    handleInjectKey(data, reply);
+                    return true;
+                }
+                return false;
+            } finally {
+                Binder.restoreCallingIdentity(ident);
+            }
+        }
+
+        private void handleAttachSurface(Parcel data, Parcel reply) {
+            int displayId = data.readInt();
+            int reqW = data.readInt();
+            int reqH = data.readInt();
+            int reqDpi = data.readInt();
+            long attachToken = data.readLong();
+            int hasSurface = data.readInt();
+            Surface surface = (hasSurface != 0) ? Surface.CREATOR.createFromParcel(data) : null;
+
+            boolean ok = false;
+            int actualW = 0;
+            int actualH = 0;
+            int actualDpi = 0;
+            String resizedEventJson = null;
+            Surface oldAttached = null;
+            ImageReader oldReader = null;
+            boolean releaseIncoming = false;
+
+            if (displayId <= 0 || attachToken <= 0L || surface == null || !surface.isValid()) {
+                releaseIncoming = (surface != null);
+            } else {
+                synchronized (VD_LOCK) {
+                    VdEntry entry = sVds.get(Integer.valueOf(displayId));
+                    if (entry == null || entry.closed || entry.destroying) {
+                        releaseIncoming = true;
+                    } else {
+                        try {
+                            if (reqW > 0 && reqH > 0) {
+                                int newW = Math.max(VD_MIN_DIM, Math.min(VD_MAX_WIDTH, reqW));
+                                int newH = Math.max(VD_MIN_DIM, Math.min(VD_MAX_DIM, reqH));
+                                int newDpi = (reqDpi > 0)
+                                        ? Math.max(VD_MIN_DPI, Math.min(VD_MAX_DPI, reqDpi))
+                                        : entry.dpi;
+                                if (newW != entry.width || newH != entry.height || newDpi != entry.dpi) {
+                                    entry.vd.resize(newW, newH, newDpi);
+                                    entry.width = newW;
+                                    entry.height = newH;
+                                    entry.dpi = newDpi;
+                                    resizedEventJson = "{\"event\":\"vd_resized\",\"display_id\":" + displayId
+                                            + ",\"width\":" + newW
+                                            + ",\"height\":" + newH
+                                            + ",\"dpi\":" + newDpi + "}";
+                                }
+                            }
+                            entry.vd.setSurface(surface);
+                            oldAttached = entry.attachedSurface;
+                            oldReader = entry.reader;
+                            entry.attachedSurface = surface;
+                            entry.currentAttachToken = attachToken;
+                            entry.reader = null;
+                            entry.clearCachedImagesQuietly();
+                            actualW = entry.width;
+                            actualH = entry.height;
+                            actualDpi = entry.dpi;
+                            ok = true;
+                        } catch (Throwable t) {
+                            releaseIncoming = true;
+                        }
+                    }
+                }
+            }
+
+            if (releaseIncoming && surface != null) {
+                try { surface.release(); } catch (Throwable ignored) {}
+            }
+            if (oldAttached != null && oldAttached != surface) {
+                try { oldAttached.release(); } catch (Throwable ignored) {}
+            }
+            if (oldReader != null) {
+                try { oldReader.close(); } catch (Throwable ignored) {}
+            }
+            if (resizedEventJson != null) {
+                emitEvent(resizedEventJson);
+            }
+
+            if (reply != null) {
+                reply.writeNoException();
+                reply.writeInt(ok ? 1 : 0);
+                reply.writeInt(actualW);
+                reply.writeInt(actualH);
+                reply.writeInt(actualDpi);
+            }
+        }
+
+        private void handleDetachSurface(Parcel data, Parcel reply) {
+            int displayId = data.readInt();
+            long attachToken = data.readLong();
+            boolean detached = false;
+            Surface oldAttached = null;
+            ImageReader oldReader = null;
+
+            if (displayId > 0 && attachToken > 0L) {
+                synchronized (VD_LOCK) {
+                    VdEntry entry = sVds.get(Integer.valueOf(displayId));
+                    if (entry != null && !entry.closed && !entry.destroying
+                            && entry.currentAttachToken == attachToken) {
+                        try {
+                            Object[] old = reattachOffscreenReaderLocked(entry);
+                            oldAttached = (Surface) old[0];
+                            oldReader = (ImageReader) old[1];
+                            detached = true;
+                        } catch (Throwable ignored) {}
+                    }
+                }
+            }
+
+            if (oldAttached != null) {
+                try { oldAttached.release(); } catch (Throwable ignored) {}
+            }
+            if (oldReader != null) {
+                try { oldReader.close(); } catch (Throwable ignored) {}
+            }
+
+            if (reply != null) {
+                reply.writeNoException();
+                reply.writeInt(detached ? 1 : 0);
+            }
+        }
+
+        private void handleInjectTouch(Parcel data, Parcel reply) {
+            int displayId = data.readInt();
+            int actionInt = data.readInt();
+            float x = data.readFloat();
+            float y = data.readFloat();
+
+            boolean ok = false;
+            boolean emitHumanInput = false;
+            boolean validAction = (actionInt == MotionEvent.ACTION_DOWN
+                    || actionInt == MotionEvent.ACTION_MOVE
+                    || actionInt == MotionEvent.ACTION_UP
+                    || actionInt == MotionEvent.ACTION_CANCEL);
+
+            if (displayId > 0 && validAction && Float.isFinite(x) && Float.isFinite(y) && x >= 0f && y >= 0f) {
+                VdEntry entry;
+                synchronized (VD_LOCK) {
+                    entry = sVds.get(Integer.valueOf(displayId));
+                    if (entry != null && (entry.closed || entry.destroying)) {
+                        entry = null;
+                    }
+                }
+                if (entry != null) {
+                    ok = injectTouchInternal(displayId, actionInt, x, y);
+                    if (ok) {
+                        long now = SystemClock.uptimeMillis();
+                        synchronized (VD_LOCK) {
+                            if (actionInt == MotionEvent.ACTION_DOWN
+                                    || (now - entry.lastHumanInputEventMs) >= HUMAN_INPUT_MOVE_THROTTLE_MS) {
+                                entry.lastHumanInputEventMs = now;
+                                emitHumanInput = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (emitHumanInput) {
+                emitEvent("{\"event\":\"vd_human_input\",\"display_id\":" + displayId + "}");
+            }
+            if (reply != null) {
+                reply.writeNoException();
+                reply.writeInt(ok ? 1 : 0);
+            }
+        }
+
+        private void handleInjectKey(Parcel data, Parcel reply) {
+            int displayId = data.readInt();
+            int keycode = data.readInt();
+
+            boolean ok = false;
+            if (displayId > 0 && keycode > 0 && keycode <= 1000) {
+                VdEntry entry;
+                synchronized (VD_LOCK) {
+                    entry = sVds.get(Integer.valueOf(displayId));
+                    if (entry != null && (entry.closed || entry.destroying)) {
+                        entry = null;
+                    }
+                }
+                if (entry != null) {
+                    ok = injectKeyInternal(displayId, keycode);
+                    if (ok) {
+                        long now = SystemClock.uptimeMillis();
+                        synchronized (VD_LOCK) {
+                            entry.lastHumanInputEventMs = now;
+                        }
+                    }
+                }
+            }
+
+            if (ok) {
+                emitEvent("{\"event\":\"vd_human_input\",\"display_id\":" + displayId + "}");
+            }
+            if (reply != null) {
+                reply.writeNoException();
+                reply.writeInt(ok ? 1 : 0);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 3D: Real-Time TaskStackListener & Targeted Per-VD removeTask
+    // ------------------------------------------------------------------
+
+    private static Object getActivityTaskManagerService() {
+        Object cur = sAtmService;
+        if (cur != null) return cur;
+        try {
+            Class<?> atmCls = Class.forName("android.app.ActivityTaskManager");
+            Object svc = atmCls.getMethod("getService").invoke(null);
+            if (svc != null) {
+                sAtmService = svc;
+                return svc;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static int readIntField(Object obj, String fieldName, int def) {
+        if (obj == null) return def;
+        try {
+            Field f = obj.getClass().getField(fieldName);
+            return f.getInt(obj);
+        } catch (Throwable ignored) {}
+        Class<?> c = obj.getClass();
+        while (c != null) {
+            try {
+                Field f = c.getDeclaredField(fieldName);
+                f.setAccessible(true);
+                return f.getInt(obj);
+            } catch (Throwable ignored) {
+                c = c.getSuperclass();
+            }
+        }
+        return def;
+    }
+
+    private static List<Integer> getRootTaskIdsOnDisplay(int displayId) {
+        List<Integer> ids = new ArrayList<Integer>();
+        if (displayId <= 0) return ids;
+        try {
+            Object atm = getActivityTaskManagerService();
+            if (atm == null) return ids;
+            Method m = atm.getClass().getMethod("getAllRootTaskInfosOnDisplay", int.class);
+            Object res = m.invoke(atm, Integer.valueOf(displayId));
+            if (res instanceof List) {
+                List<?> list = (List<?>) res;
+                for (int i = 0; i < list.size(); i++) {
+                    Object info = list.get(i);
+                    int tid = readIntField(info, "taskId", -1);
+                    if (tid > 0) {
+                        ids.add(Integer.valueOf(tid));
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return ids;
+    }
+
+    private static boolean removeTaskById(int taskId) {
+        if (taskId <= 0) return false;
+        try {
+            Object atm = getActivityTaskManagerService();
+            if (atm == null) return false;
+            Method m = atm.getClass().getMethod("removeTask", int.class);
+            Object res = m.invoke(atm, Integer.valueOf(taskId));
+            return (res instanceof Boolean) && ((Boolean) res).booleanValue();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isActiveVd(int displayId) {
+        if (displayId <= 0) return false;
+        synchronized (VD_LOCK) {
+            VdEntry e = sVds.get(Integer.valueOf(displayId));
+            return e != null && !e.closed && !e.destroying;
+        }
+    }
+
+    private static List<Integer> snapshotActiveVdIds() {
+        synchronized (VD_LOCK) {
+            List<Integer> ids = new ArrayList<Integer>(sVds.size());
+            for (VdEntry e : sVds.values()) {
+                if (!e.closed && !e.destroying) {
+                    ids.add(Integer.valueOf(e.displayId));
+                }
+            }
+            return ids;
+        }
+    }
+
+    private static void syncTasksForAllActiveVds() {
+        List<Integer> vdIds = snapshotActiveVdIds();
+        for (int i = 0; i < vdIds.size(); i++) {
+            int vid = vdIds.get(i).intValue();
+            List<Integer> tids = getRootTaskIdsOnDisplay(vid);
+            for (int j = 0; j < tids.size(); j++) {
+                sTaskToVd.put(tids.get(j), Integer.valueOf(vid));
+            }
+        }
+    }
+
+    private static void maybeEmitTaskHandoff(int vdDisplayId, int taskId, int newDisplayId) {
+        if (vdDisplayId <= 0 || newDisplayId != 0) return;
+        if (!isActiveVd(vdDisplayId)) return;
+        List<Integer> remaining = getRootTaskIdsOnDisplay(vdDisplayId);
+        if (remaining.isEmpty()) {
+            emitEvent("{\"event\":\"vd_task_handoff\",\"display_id\":" + vdDisplayId
+                    + ",\"task_id\":" + taskId
+                    + ",\"new_display_id\":0}");
+        }
+    }
+
+    private static void registerTaskStackListenerQuietly() {
+        if (sTaskStackListener != null) return;
+        try {
+            Object atm = getActivityTaskManagerService();
+            if (atm == null) return;
+            TaskStackListener listener = new TaskStackListener() {
+                @Override
+                public void onTaskCreated(int taskId, ComponentName componentName) {
+                    try {
+                        syncTasksForAllActiveVds();
+                    } catch (Throwable ignored) {}
+                }
+
+                @Override
+                public void onTaskDisplayChanged(int taskId, int newDisplayId) {
+                    try {
+                        if (newDisplayId > 0 && isActiveVd(newDisplayId)) {
+                            sTaskToVd.put(Integer.valueOf(taskId), Integer.valueOf(newDisplayId));
+                        } else if (newDisplayId == 0) {
+                            Integer prevVd = sTaskToVd.remove(Integer.valueOf(taskId));
+                            if (prevVd != null) {
+                                maybeEmitTaskHandoff(prevVd.intValue(), taskId, 0);
+                            }
+                        } else {
+                            sTaskToVd.remove(Integer.valueOf(taskId));
+                        }
+                    } catch (Throwable ignored) {}
+                }
+
+                @Override
+                public void onTaskMovedToFront(ActivityManager.RunningTaskInfo taskInfo) {
+                    if (taskInfo == null) return;
+                    try {
+                        int tid = readIntField(taskInfo, "taskId", -1);
+                        int did = readIntField(taskInfo, "displayId", -1);
+                        if (tid <= 0) return;
+                        if (did > 0 && isActiveVd(did)) {
+                            sTaskToVd.put(Integer.valueOf(tid), Integer.valueOf(did));
+                        } else if (did == 0) {
+                            Integer prevVd = sTaskToVd.remove(Integer.valueOf(tid));
+                            if (prevVd != null) {
+                                maybeEmitTaskHandoff(prevVd.intValue(), tid, 0);
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+
+                @Override
+                public void onTaskRemoved(int taskId) {
+                    sTaskToVd.remove(Integer.valueOf(taskId));
+                }
+            };
+            Method reg = atm.getClass().getMethod("registerTaskStackListener", ITaskStackListener.class);
+            reg.invoke(atm, listener);
+            sTaskStackListener = listener;
+        } catch (Throwable ignored) {}
+    }
+
+    private static void unregisterTaskStackListenerQuietly() {
+        TaskStackListener listener = sTaskStackListener;
+        sTaskStackListener = null;
+        if (listener == null) return;
+        try {
+            Object atm = getActivityTaskManagerService();
+            if (atm != null) {
+                Method unreg = atm.getClass().getMethod("unregisterTaskStackListener", ITaskStackListener.class);
+                unreg.invoke(atm, listener);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void clearTrackedTasksForVd(int displayId) {
+        Iterator<Map.Entry<Integer, Integer>> it = sTaskToVd.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<Integer, Integer> e = it.next();
+            if (e.getValue() != null && e.getValue().intValue() == displayId) {
+                it.remove();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Sub-Millisecond Android 17 InputManagerGlobal Touch & Key Injection
     // ------------------------------------------------------------------
 
@@ -357,7 +1038,6 @@ public final class ShellHelper {
             }
         } catch (Throwable ignored) {}
 
-        // Fallback via FakeShellContext.getSystemService("input")
         Context ctx;
         synchronized (VD_LOCK) {
             ctx = getOrCreateFakeShellContextLocked();
@@ -370,24 +1050,7 @@ public final class ShellHelper {
         sInjectInputEventMethod = im.getClass().getMethod("injectInputEvent", InputEvent.class, int.class);
     }
 
-    private static String runInjectTouch(int displayId, String actionStr, float x, float y) {
-        if (displayId < 0) return errJson("invalid_display_id");
-        if (actionStr == null || !Float.isFinite(x) || !Float.isFinite(y) || x < 0f || y < 0f) {
-            return errJson("invalid_touch_args");
-        }
-        int action;
-        if ("down".equals(actionStr)) {
-            action = MotionEvent.ACTION_DOWN;
-        } else if ("move".equals(actionStr)) {
-            action = MotionEvent.ACTION_MOVE;
-        } else if ("up".equals(actionStr)) {
-            action = MotionEvent.ACTION_UP;
-        } else if ("cancel".equals(actionStr)) {
-            action = MotionEvent.ACTION_CANCEL;
-        } else {
-            return errJson("invalid_touch_action");
-        }
-
+    private static boolean injectTouchInternal(int displayId, int action, float x, float y) {
         MotionEvent ev = null;
         try {
             synchronized (INPUT_LOCK) {
@@ -407,16 +1070,12 @@ public final class ShellHelper {
                 ev = MotionEvent.obtain(downTime, now, action, x, y, 0);
                 ev.setSource(InputDevice.SOURCE_TOUCHSCREEN);
                 sSetDisplayIdMethod.invoke(ev, Integer.valueOf(displayId));
-                Object res = sInjectInputEventMethod.invoke(sInputManagerInstance, ev, Integer.valueOf(INJECT_INPUT_EVENT_MODE_ASYNC));
-                boolean ok = (res instanceof Boolean) && ((Boolean) res).booleanValue();
-                if (!ok) {
-                    return errJson("inject_touch_returned_false");
-                }
-                return "{\"ok\":true}";
+                Object res = sInjectInputEventMethod.invoke(
+                        sInputManagerInstance, ev, Integer.valueOf(INJECT_INPUT_EVENT_MODE_ASYNC));
+                return (res instanceof Boolean) && ((Boolean) res).booleanValue();
             }
-        } catch (Throwable t) {
-            Throwable cause = t.getCause() != null ? t.getCause() : t;
-            return errJson("inject_touch_failed: " + cause.getClass().getSimpleName() + ": " + cause.getMessage());
+        } catch (Throwable ignored) {
+            return false;
         } finally {
             if (ev != null) {
                 try { ev.recycle(); } catch (Throwable ignored) {}
@@ -424,9 +1083,7 @@ public final class ShellHelper {
         }
     }
 
-    private static String runInjectKey(int displayId, int keycode) {
-        if (displayId < 0) return errJson("invalid_display_id");
-        if (keycode <= 0 || keycode > 1000) return errJson("invalid_keycode");
+    private static boolean injectKeyInternal(int displayId, int keycode) {
         try {
             synchronized (INPUT_LOCK) {
                 ensureInputInjectorLocked();
@@ -437,17 +1094,44 @@ public final class ShellHelper {
                 sSetDisplayIdMethod.invoke(up, Integer.valueOf(displayId));
                 Object r1 = sInjectInputEventMethod.invoke(sInputManagerInstance, down, Integer.valueOf(INJECT_INPUT_EVENT_MODE_ASYNC));
                 Object r2 = sInjectInputEventMethod.invoke(sInputManagerInstance, up, Integer.valueOf(INJECT_INPUT_EVENT_MODE_ASYNC));
-                boolean ok = (r1 instanceof Boolean && ((Boolean) r1).booleanValue())
+                return (r1 instanceof Boolean && ((Boolean) r1).booleanValue())
                         && (r2 instanceof Boolean && ((Boolean) r2).booleanValue());
-                if (!ok) {
-                    return errJson("inject_key_returned_false");
-                }
-                return "{\"ok\":true}";
             }
-        } catch (Throwable t) {
-            Throwable cause = t.getCause() != null ? t.getCause() : t;
-            return errJson("inject_key_failed: " + cause.getClass().getSimpleName() + ": " + cause.getMessage());
+        } catch (Throwable ignored) {
+            return false;
         }
+    }
+
+    private static String runInjectTouch(int displayId, String actionStr, float x, float y) {
+        if (displayId < 0) return errJson("invalid_display_id");
+        if (actionStr == null || !Float.isFinite(x) || !Float.isFinite(y) || x < 0f || y < 0f) {
+            return errJson("invalid_touch_args");
+        }
+        int action;
+        if ("down".equals(actionStr)) {
+            action = MotionEvent.ACTION_DOWN;
+        } else if ("move".equals(actionStr)) {
+            action = MotionEvent.ACTION_MOVE;
+        } else if ("up".equals(actionStr)) {
+            action = MotionEvent.ACTION_UP;
+        } else if ("cancel".equals(actionStr)) {
+            action = MotionEvent.ACTION_CANCEL;
+        } else {
+            return errJson("invalid_touch_action");
+        }
+        if (!injectTouchInternal(displayId, action, x, y)) {
+            return errJson("inject_touch_returned_false");
+        }
+        return "{\"ok\":true}";
+    }
+
+    private static String runInjectKey(int displayId, int keycode) {
+        if (displayId < 0) return errJson("invalid_display_id");
+        if (keycode <= 0 || keycode > 1000) return errJson("invalid_keycode");
+        if (!injectKeyInternal(displayId, keycode)) {
+            return errJson("inject_key_returned_false");
+        }
+        return "{\"ok\":true}";
     }
 
     // ------------------------------------------------------------------
@@ -497,7 +1181,6 @@ public final class ShellHelper {
             bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
             Canvas c = new Canvas(bmp);
             if (d instanceof AdaptiveIconDrawable) {
-                // Draw unmasked background + foreground so SystemUI applies the Bubble circular mask once cleanly
                 AdaptiveIconDrawable ad = (AdaptiveIconDrawable) d;
                 Drawable bgD = ad.getBackground();
                 Drawable fgD = ad.getForeground();
@@ -515,7 +1198,7 @@ public final class ShellHelper {
                 }
             } else if (d != null) {
                 c.drawColor(0xFF111827);
-                int pad = 27; // 16.7% inset inside 66% adaptive safe zone
+                int pad = 27;
                 d.setBounds(pad, pad, size - pad, size - pad);
                 d.draw(c);
             } else {
@@ -627,6 +1310,7 @@ public final class ShellHelper {
             }
             sVds.clear();
         }
+        sTaskToVd.clear();
         synchronized (INPUT_LOCK) {
             sTouchDownTimeMs.clear();
         }
@@ -675,7 +1359,8 @@ public final class ShellHelper {
                             + ",\"allow_lockscreen\":" + existingByName.allowLockscreen
                             + ",\"created\":false}";
                 }
-                sVds.remove(existingByName.displayId);
+                sVds.remove(Integer.valueOf(existingByName.displayId));
+                clearTrackedTasksForVd(existingByName.displayId);
                 existingByName.closeQuietly();
             } else if (sVds.size() >= MAX_VIRTUAL_DISPLAYS) {
                 return errJson("MAX_VIRTUAL_DISPLAYS_REACHED");
@@ -737,7 +1422,7 @@ public final class ShellHelper {
 
                 VdEntry entry = new VdEntry(displayId, name, width, height, dpi, allowLockscreen, vd, reader);
                 entryHolder[0] = entry;
-                sVds.put(displayId, entry);
+                sVds.put(Integer.valueOf(displayId), entry);
 
                 setDisplayImePolicyQuietly(displayId, 0);
 
@@ -793,57 +1478,91 @@ public final class ShellHelper {
         }
     }
 
-    private static String runVdDestroy(int displayId, boolean all) {
+    private static int removeTasksOnVdBeforeRelease(int vdDisplayId) {
+        if (vdDisplayId <= 0) return 0;
+        int removedCount = 0;
+        List<Integer> taskIds = getRootTaskIdsOnDisplay(vdDisplayId);
+        for (int i = 0; i < taskIds.size(); i++) {
+            int tid = taskIds.get(i).intValue();
+            if (removeTaskById(tid)) {
+                removedCount++;
+            }
+        }
+        return removedCount;
+    }
+
+    private static String runVdDestroy(int displayId, boolean all, boolean removeTask) {
+        List<VdEntry> targets = new ArrayList<VdEntry>();
+        boolean singleRequest = false;
+
         synchronized (VD_LOCK) {
             if (all) {
-                int count = sVds.size();
-                StringBuilder ids = new StringBuilder("[");
-                int idx = 0;
                 for (VdEntry e : sVds.values()) {
-                    if (idx++ > 0) ids.append(',');
-                    ids.append(e.displayId);
-                    e.closeQuietly();
+                    e.destroying = true;
+                    targets.add(e);
                 }
-                ids.append(']');
                 sVds.clear();
                 synchronized (INPUT_LOCK) {
                     sTouchDownTimeMs.clear();
                 }
-                return "{\"ok\":true,\"destroyed\":" + (count > 0)
-                        + ",\"destroyed_count\":" + count
-                        + ",\"destroyed_ids\":" + ids + "}";
-            }
-
-            if (displayId > 0) {
-                VdEntry removed = sVds.remove(displayId);
+            } else if (displayId > 0) {
+                singleRequest = true;
+                VdEntry removed = sVds.remove(Integer.valueOf(displayId));
                 synchronized (INPUT_LOCK) {
                     sTouchDownTimeMs.remove(Integer.valueOf(displayId));
                 }
                 if (removed != null) {
-                    removed.closeQuietly();
-                    return "{\"ok\":true,\"destroyed\":true,\"display_id\":" + displayId
-                            + ",\"destroyed_count\":1,\"destroyed_ids\":[" + displayId + "]}";
+                    removed.destroying = true;
+                    targets.add(removed);
                 }
-                return "{\"ok\":true,\"destroyed\":false,\"display_id\":" + displayId
-                        + ",\"destroyed_count\":0,\"destroyed_ids\":[]}";
-            }
-
-            if (sVds.isEmpty()) {
-                return "{\"ok\":true,\"destroyed\":false,\"destroyed_count\":0,\"destroyed_ids\":[]}";
-            }
-            if (sVds.size() == 1) {
+            } else if (sVds.isEmpty()) {
+                return "{\"ok\":true,\"destroyed\":false,\"destroyed_count\":0,\"destroyed_ids\":[],\"removed_tasks\":0}";
+            } else if (sVds.size() == 1) {
+                singleRequest = true;
                 VdEntry only = sVds.values().iterator().next();
-                sVds.remove(only.displayId);
+                sVds.remove(Integer.valueOf(only.displayId));
                 synchronized (INPUT_LOCK) {
                     sTouchDownTimeMs.remove(Integer.valueOf(only.displayId));
                 }
-                only.closeQuietly();
-                return "{\"ok\":true,\"destroyed\":true,\"display_id\":" + only.displayId
-                        + ",\"destroyed_count\":1,\"destroyed_ids\":[" + only.displayId + "]}";
+                only.destroying = true;
+                targets.add(only);
+                displayId = only.displayId;
+            } else {
+                return errJson("multiple_vds_specify_display_id_or_all");
             }
-            return errJson("multiple_vds_specify_display_id_or_all");
         }
+
+        int removedTasks = 0;
+        StringBuilder ids = new StringBuilder("[");
+        for (int i = 0; i < targets.size(); i++) {
+            VdEntry e = targets.get(i);
+            if (i > 0) ids.append(',');
+            ids.append(e.displayId);
+            clearTrackedTasksForVd(e.displayId);
+            if (removeTask) {
+                removedTasks += removeTasksOnVdBeforeRelease(e.displayId);
+            }
+            e.closeQuietly();
+        }
+        ids.append(']');
+
+        int count = targets.size();
+        if (singleRequest) {
+            return "{\"ok\":true,\"destroyed\":" + (count > 0)
+                    + ",\"display_id\":" + displayId
+                    + ",\"destroyed_count\":" + count
+                    + ",\"destroyed_ids\":" + ids
+                    + ",\"removed_tasks\":" + removedTasks + "}";
+        }
+        return "{\"ok\":true,\"destroyed\":" + (count > 0)
+                + ",\"destroyed_count\":" + count
+                + ",\"destroyed_ids\":" + ids
+                + ",\"removed_tasks\":" + removedTasks + "}";
     }
+
+    // ------------------------------------------------------------------
+    // VirtualDisplay Screenshot Capture (SDK 37 ScreenCaptureInternal Primary)
+    // ------------------------------------------------------------------
 
     private static final class FrameCapture {
         final Bitmap bitmap;
@@ -852,6 +1571,80 @@ public final class ShellHelper {
             this.bitmap = bitmap;
             this.sha256 = sha256;
         }
+    }
+
+    private static final class ScreenCaptureOutcome {
+        final Bitmap bitmap;
+        final boolean secure;
+        ScreenCaptureOutcome(Bitmap bitmap, boolean secure) {
+            this.bitmap = bitmap;
+            this.secure = secure;
+        }
+    }
+
+    /**
+     * SDK 37 primary display screenshot via IWindowManager.captureDisplay(ScreenCaptureInternal).
+     * Works seamlessly even while a SurfaceView is attached to the VirtualDisplay, and reports
+     * containsSecureLayers() so FLAG_SECURE windows fail closed!
+     */
+    private static ScreenCaptureOutcome captureDisplayViaWindowManager(int displayId) {
+        try {
+            IBinder wb = ServiceManager.getService("window");
+            if (wb == null) return null;
+            IWindowManager wm = IWindowManager.Stub.asInterface(wb);
+            if (wm == null) return null;
+
+            Class<?> sciCls = Class.forName("android.window.ScreenCaptureInternal");
+            Class<?> argsCls = Class.forName("android.window.ScreenCaptureInternal$CaptureArgs");
+            Class<?> builderCls = Class.forName("android.window.ScreenCaptureInternal$CaptureArgs$Builder");
+            Class<?> listenerCls = Class.forName("android.window.ScreenCaptureInternal$ScreenCaptureListener");
+
+            Object builder = builderCls.getDeclaredConstructor().newInstance();
+            Object args = builderCls.getMethod("build").invoke(builder);
+            Object syncListener = sciCls.getMethod("createSyncCaptureListener").invoke(null);
+
+            Method capMethod = wm.getClass().getMethod("captureDisplay", int.class, argsCls, listenerCls);
+            capMethod.invoke(wm, Integer.valueOf(displayId), args, syncListener);
+
+            Object shb = syncListener.getClass().getMethod("getBuffer").invoke(syncListener);
+            if (shb == null) return null;
+
+            boolean secure = false;
+            try {
+                Object secObj = shb.getClass().getMethod("containsSecureLayers").invoke(shb);
+                if (secObj instanceof Boolean) {
+                    secure = ((Boolean) secObj).booleanValue();
+                }
+            } catch (Throwable ignored) {}
+            if (secure) {
+                closeHardwareBufferQuietly(shb);
+                return new ScreenCaptureOutcome(null, true);
+            }
+
+            Bitmap hwBmp = (Bitmap) shb.getClass().getMethod("asBitmap").invoke(shb);
+            if (hwBmp == null) {
+                closeHardwareBufferQuietly(shb);
+                return null;
+            }
+            try {
+                Bitmap swBmp = hwBmp.copy(Bitmap.Config.ARGB_8888, false);
+                return swBmp != null ? new ScreenCaptureOutcome(swBmp, false) : null;
+            } finally {
+                try { hwBmp.recycle(); } catch (Throwable ignored) {}
+                closeHardwareBufferQuietly(shb);
+            }
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void closeHardwareBufferQuietly(Object shb) {
+        try {
+            Object hb = shb.getClass().getMethod("getHardwareBuffer").invoke(shb);
+            if (hb instanceof AutoCloseable) {
+                ((AutoCloseable) hb).close();
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static FrameCapture imageToBitmapAndHash(Image img) throws Exception {
@@ -923,7 +1716,7 @@ public final class ShellHelper {
         VdEntry entry;
         synchronized (VD_LOCK) {
             if (requestedDisplayId > 0) {
-                entry = sVds.get(requestedDisplayId);
+                entry = sVds.get(Integer.valueOf(requestedDisplayId));
             } else {
                 entry = sVds.isEmpty() ? null : sVds.values().iterator().next();
             }
@@ -935,60 +1728,71 @@ public final class ShellHelper {
         boolean wantJpeg = "jpeg".equalsIgnoreCase(format)
                 || (format == null && (quality > 0 || maxWidth > 0));
 
+        Bitmap targetBmp = null;
+        boolean targetOwned = false;
+        String frameHash = null;
         try {
-            Bitmap targetBmp = null;
-            String frameHash = null;
-            synchronized (entry.imgLock) {
-                if (entry.closed) {
-                    return errJson("no_active_virtual_display");
+            // 1. Primary SDK 37 path: IWindowManager.captureDisplay (works with SurfaceView attached + FLAG_SECURE check)
+            ScreenCaptureOutcome cap = captureDisplayViaWindowManager(displayId);
+            if (cap != null) {
+                if (cap.secure) {
+                    return "{\"ok\":false,\"display_id\":" + displayId
+                            + ",\"secure\":true,\"error\":\"FLAG_SECURE\"}";
                 }
-                try {
-                    Image fresh = entry.reader.acquireLatestImage();
-                    if (fresh != null) {
-                        if (entry.latestImage != null) {
-                            try { entry.latestImage.close(); } catch (Throwable ignored) {}
-                        }
-                        entry.latestImage = fresh;
-                    }
-                } catch (Throwable ignored) {}
-
-                if (entry.latestImage != null) {
-                    try {
-                        FrameCapture fc = imageToBitmapAndHash(entry.latestImage);
-                        if (entry.cachedBitmap != null && !entry.cachedBitmap.isRecycled()) {
-                            entry.cachedBitmap.recycle();
-                        }
-                        entry.cachedBitmap = fc.bitmap;
-                        entry.cachedFrameHash = fc.sha256;
-                    } finally {
-                        try { entry.latestImage.close(); } catch (Throwable ignored) {}
-                        entry.latestImage = null;
-                    }
-                }
-
-                if (entry.cachedBitmap != null && !entry.cachedBitmap.isRecycled()) {
-                    targetBmp = entry.cachedBitmap;
-                    frameHash = entry.cachedFrameHash;
+                if (cap.bitmap != null) {
+                    targetBmp = cap.bitmap;
+                    targetOwned = true;
+                    frameHash = hashBitmap(targetBmp);
                 }
             }
 
-            boolean fallbackOwned = false;
+            // 2. Fallback to offscreen ImageReader (only when captureDisplay returned null and reader exists)
+            if (targetBmp == null) {
+                synchronized (entry.imgLock) {
+                    if (entry.closed) {
+                        return errJson("no_active_virtual_display");
+                    }
+                    ImageReader r = entry.reader;
+                    if (r != null) {
+                        try {
+                            Image fresh = r.acquireLatestImage();
+                            if (fresh != null) {
+                                if (entry.latestImage != null) {
+                                    try { entry.latestImage.close(); } catch (Throwable ignored) {}
+                                }
+                                entry.latestImage = fresh;
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+
+                    if (entry.latestImage != null) {
+                        try {
+                            FrameCapture fc = imageToBitmapAndHash(entry.latestImage);
+                            if (entry.cachedBitmap != null && !entry.cachedBitmap.isRecycled()) {
+                                entry.cachedBitmap.recycle();
+                            }
+                            entry.cachedBitmap = fc.bitmap;
+                            entry.cachedFrameHash = fc.sha256;
+                        } finally {
+                            try { entry.latestImage.close(); } catch (Throwable ignored) {}
+                            entry.latestImage = null;
+                        }
+                    }
+
+                    if (entry.cachedBitmap != null && !entry.cachedBitmap.isRecycled()) {
+                        targetBmp = entry.cachedBitmap;
+                        frameHash = entry.cachedFrameHash;
+                    }
+                }
+            }
+
+            // 3. Final fallback via UiAutomation.takeScreenshot(displayId)
             if (targetBmp == null) {
                 Bitmap shot = takeUiAutomationScreenshot(uiHt, displayId);
                 if (shot != null) {
-                    String shotHash = hashBitmap(shot);
-                    synchronized (entry.imgLock) {
-                        if (!entry.closed && (entry.cachedBitmap == null || entry.cachedBitmap.isRecycled())) {
-                            entry.cachedBitmap = shot;
-                            entry.cachedFrameHash = shotHash;
-                            targetBmp = entry.cachedBitmap;
-                            frameHash = shotHash;
-                        } else {
-                            targetBmp = shot;
-                            frameHash = shotHash;
-                            fallbackOwned = true;
-                        }
-                    }
+                    targetBmp = shot;
+                    targetOwned = true;
+                    frameHash = hashBitmap(shot);
                 }
             }
 
@@ -1002,9 +1806,6 @@ public final class ShellHelper {
             int srcW = targetBmp.getWidth();
             int srcH = targetBmp.getHeight();
             if (ifNoneMatchHash != null && !ifNoneMatchHash.isEmpty() && ifNoneMatchHash.equals(frameHash)) {
-                if (fallbackOwned && !targetBmp.isRecycled()) {
-                    targetBmp.recycle();
-                }
                 long ms = (System.nanoTime() - t0) / 1_000_000L;
                 return "{\"ok\":true,\"display_id\":" + displayId
                         + ",\"unchanged\":true"
@@ -1042,9 +1843,6 @@ public final class ShellHelper {
                 if (scaledOwned && encodeBmp != null && !encodeBmp.isRecycled()) {
                     encodeBmp.recycle();
                 }
-                if (fallbackOwned && !targetBmp.isRecycled()) {
-                    targetBmp.recycle();
-                }
             }
 
             long ms = (System.nanoTime() - t0) / 1_000_000L;
@@ -1059,6 +1857,10 @@ public final class ShellHelper {
                     + ",\"ms\":" + ms + "}";
         } catch (Throwable t) {
             return errJson("vd_grab_failed: " + t.getClass().getSimpleName() + ": " + t.getMessage());
+        } finally {
+            if (targetOwned && targetBmp != null && !targetBmp.isRecycled()) {
+                targetBmp.recycle();
+            }
         }
     }
 
@@ -1327,7 +2129,7 @@ public final class ShellHelper {
             }
             boolean allowLock;
             synchronized (VD_LOCK) {
-                VdEntry e = sVds.get(displayId);
+                VdEntry e = sVds.get(Integer.valueOf(displayId));
                 allowLock = (e != null && !e.closed && e.allowLockscreen);
             }
             String errCode = allowLock ? "DEVICE_LOCKED_CLIPBOARD_PROTECTED" : "LOCKSCREEN_VD_DISABLED";

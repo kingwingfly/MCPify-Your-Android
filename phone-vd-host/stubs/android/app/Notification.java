@@ -6,12 +6,14 @@ public class Notification {
     public static final int VISIBILITY_SECRET = -1;
     public static final int FLAG_ONGOING_EVENT = 2;
     public static final int FLAG_GROUP_SUMMARY = 512;
+    public static final int FLAG_BUBBLE = 0x00001000;
     public static final String CATEGORY_MESSAGE = "msg";
     public Bundle extras;
     public String category;
     public int flags;
     public int visibility;
     public String getShortcutId() { return null; }
+    public BubbleMetadata getBubbleMetadata() { return null; }
 
     public static abstract class Style {}
 
@@ -28,6 +30,7 @@ public class Notification {
             public Builder setDesiredHeight(int height) { return this; }
             public Builder setAutoExpandBubble(boolean shouldExpand) { return this; }
             public Builder setSuppressNotification(boolean shouldSuppress) { return this; }
+            public Builder setDeleteIntent(PendingIntent deleteIntent) { return this; }
             public BubbleMetadata build() { return null; }
         }
     }
@@ -42,6 +45,7 @@ public class Notification {
         public Builder setStyle(Style style) { return this; }
         public Builder setBubbleMetadata(BubbleMetadata data) { return this; }
         public Builder setContentIntent(PendingIntent intent) { return this; }
+        public Builder setDeleteIntent(PendingIntent intent) { return this; }
         public Builder addPerson(Person person) { return this; }
         public Builder setOnlyAlertOnce(boolean onlyAlertOnce) { return this; }
         public Notification build() { return null; }

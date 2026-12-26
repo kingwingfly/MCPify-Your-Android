@@ -351,7 +351,7 @@ async fn handle_internal_vd_pause(
     let mut ks = state.kill_switch();
     ks.act_paused = true;
     state.set_kill_switch(ks);
-    let destroyed_count = state.destroy_all_vds().await.unwrap_or(0);
+    let destroyed_count = state.destroy_all_vds(true).await.unwrap_or(0);
     // Ensure VdStateEvent is pushed even when destroyed_count == 0
     if destroyed_count == 0 {
         let _ = state.write_health_file().await;
@@ -483,6 +483,9 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
     state.write_health_file().await?;
 
     let cancel = CancellationToken::new();
+
+    // 0. Async ShellHelper stdout event consumer (vd_task_handoff / vd_human_input / vd_resized / WorkerStarted)
+    state.spawn_shell_event_consumer(cancel.clone());
 
     // 1. Background dual-peer IPC supervisors (PeerRole::Bridge + PeerRole::VdHost)
     bridge_ipc::spawn_peer_supervisors(state.clone(), cancel.clone());
@@ -621,7 +624,7 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
     }
 
     cancel.cancel();
-    let _ = state.destroy_all_vds().await;
+    let _ = state.destroy_all_vds(true).await;
     state.android.shutdown().await;
     state.store.shutdown();
     let _ = state.write_health_file().await;

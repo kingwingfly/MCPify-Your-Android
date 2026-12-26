@@ -7,48 +7,48 @@ import android.app.RemoteAction;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.util.Base64;
 import android.util.Log;
 import android.util.Rational;
 import android.view.Gravity;
+import android.view.Surface;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.widget.FrameLayout;
-import android.widget.ImageView;
 import android.widget.TextView;
 
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Seamless In-Place Channel-Switching 9:19 Portrait Picture-in-Picture Activity.
+ * Native 60 FPS Zero-Copy GPU SurfaceView Picture-in-Picture Activity.
  *
- * Fixes the multi-VD PiP swap bug: when app1 is already live in PiP and the user taps "PiP"
- * inside app2's Bubble, `openOrSwap()` swaps `mDisplayId` / `mLabel` / `setPictureInPictureParams()`
- * directly IN-PROCESS with ZERO Activity relaunch, ZERO flicker, and ZERO accidental PiP close!
+ * Phase 3D architecture:
+ * - Zero JPEG polling, zero ImageView, zero Bitmap decode: attaches SurfaceView Surface via
+ *   1-hop Binder (IVdSurface) with width=0, height=0, dpi=0 so VD logical resolution is preserved.
+ * - Dynamic PiP aspect ratio matches actual VD width/height clamped to Android's [0.42..2.39] bounds.
+ * - Seamless in-place channel switching (`openOrSwap` / `swapDisplayInPlace`) detaches old VD
+ *   and attaches new VD directly to the live SurfaceView with zero flicker.
+ * - Fixes the multi-VD hijack bug: when `mDisplayId` disappears from `notifyDisplaysUpdated()`,
+ *   PiP closes cleanly immediately instead of hijacking another active VD!
  */
-public final class VdPipActivity extends Activity {
+public final class VdPipActivity extends Activity implements SurfaceHolder.Callback {
     private static final String TAG = "VdHostPip";
     private static final int OBSIDIAN_BG = 0xFF090D16;
-    private static final long POLL_INTERVAL_MS = 200L; // 5 FPS
 
     private static volatile VdPipActivity sInstance;
 
     private final Handler mMain = new Handler(Looper.getMainLooper());
-    private final ExecutorService mExec = Executors.newSingleThreadExecutor();
-    private final AtomicBoolean mPollInFlight = new AtomicBoolean(false);
+    private final ExecutorService mSurfaceExec = Executors.newSingleThreadExecutor();
+    private final Object mSurfaceLock = new Object();
 
     private volatile boolean mStarted = false;
     private volatile boolean mWantPip = true;
@@ -56,18 +56,26 @@ public final class VdPipActivity extends Activity {
     private boolean mPendingExpandFromPip = false;
     private volatile int mDisplayId = -1;
     private volatile String mLabel = "后台副屏";
-    private volatile String mLastFrameHash = null;
-    private Bitmap mCurrentBitmap;
+    private volatile int mVdWidth = 9;
+    private volatile int mVdHeight = 19;
 
-    private ImageView mImageView;
+    private Surface mLiveSurface = null;
+    private Surface mLastAttachedSurface = null;
+    private int mLastAttachedDisplayId = -1;
+    private long mAttachToken = 0L;
+
+    private SurfaceView mSurfaceView;
     private TextView mStatusText;
 
-    private final Runnable mPollTick = new Runnable() {
+    private final Runnable mBinderReadyListener = new Runnable() {
         @Override
         public void run() {
-            if (!mStarted) return;
-            requestNextFrame();
-            mMain.postDelayed(this, POLL_INTERVAL_MS);
+            synchronized (mSurfaceLock) {
+                mLastAttachedSurface = null;
+                mLastAttachedDisplayId = -1;
+                mAttachToken = 0L;
+            }
+            attachCurrentSurfaceAsync();
         }
     };
 
@@ -103,16 +111,13 @@ public final class VdPipActivity extends Activity {
             @Override
             public void run() {
                 if (mClosingOrHandled || isFinishing() || isDestroyed()) return;
-                Log.i(TAG, "swapDisplayInPlace old=" + mDisplayId + " -> new=" + newDisplayId + " label=" + newLabel);
+                final int oldDisplayId = mDisplayId;
+                Log.i(TAG, "swapDisplayInPlace old=" + oldDisplayId + " -> new=" + newDisplayId + " label=" + newLabel);
                 mDisplayId = newDisplayId;
                 mLabel = (newLabel != null && !newLabel.isEmpty()) ? newLabel : ("副屏 #" + newDisplayId);
-                mLastFrameHash = null;
-                try {
-                    setPictureInPictureParams(buildPipParams());
-                } catch (Throwable t) {
-                    Log.w(TAG, "setPictureInPictureParams on swap failed: " + t.getMessage());
-                }
-                requestNextFrame();
+                syncDimsFromManager(newDisplayId);
+                updatePipParamsQuietly();
+                rebindSurfaceForSwapAsync(oldDisplayId, newDisplayId);
             }
         });
     }
@@ -146,17 +151,28 @@ public final class VdPipActivity extends Activity {
                 for (int i = 0; i < displays.size(); i++) {
                     VdBubbleManager.VdSummary d = displays.get(i);
                     if (d.displayId == cur.mDisplayId) {
+                        boolean changed = false;
                         String lbl = d.displayLabel();
                         if (!lbl.equals(cur.mLabel)) {
                             cur.mLabel = lbl;
-                            try { cur.setPictureInPictureParams(cur.buildPipParams()); } catch (Throwable ignored) {}
+                            changed = true;
+                        }
+                        if (d.width > 0 && d.height > 0 && (d.width != cur.mVdWidth || d.height != cur.mVdHeight)) {
+                            cur.mVdWidth = d.width;
+                            cur.mVdHeight = d.height;
+                            changed = true;
+                        }
+                        if (changed) {
+                            cur.updatePipParamsQuietly();
                         }
                         return;
                     }
                 }
-                // Current displayed VD was destroyed; switch cleanly to first remaining active VD
-                VdBubbleManager.VdSummary next = displays.get(0);
-                cur.swapDisplayInPlace(next.displayId, next.displayLabel());
+                // Current displayed VD was destroyed or handed off: close PiP immediately, NEVER hijack another VD!
+                Log.i(TAG, "Current PiP displayId=#" + cur.mDisplayId + " no longer active -> closing PiP");
+                cur.mClosingOrHandled = true;
+                cur.mPendingExpandFromPip = false;
+                try { cur.finishAndRemoveTask(); } catch (Throwable ignored) {}
             }
         });
     }
@@ -183,16 +199,18 @@ public final class VdPipActivity extends Activity {
         } catch (Throwable ignored) {}
 
         parseIntent(getIntent());
+        syncDimsFromManager(mDisplayId);
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(OBSIDIAN_BG);
 
-        mImageView = new ImageView(this);
-        mImageView.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        root.addView(mImageView, new FrameLayout.LayoutParams(
+        mSurfaceView = new SurfaceView(this);
+        mSurfaceView.getHolder().addCallback(this);
+        root.addView(mSurfaceView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         mStatusText = new TextView(this);
+        mStatusText.setBackgroundColor(OBSIDIAN_BG);
         mStatusText.setText(mLabel);
         mStatusText.setTextColor(0xFF94A3B8);
         mStatusText.setTextSize(12f);
@@ -202,6 +220,7 @@ public final class VdPipActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
 
         setContentView(root);
+        VdSurfaceProvider.addReadyListener(mBinderReadyListener);
     }
 
     @Override
@@ -213,7 +232,12 @@ public final class VdPipActivity extends Activity {
             swapDisplayInPlace(did, lbl);
             return;
         }
+        int oldId = mDisplayId;
         parseIntent(intent);
+        syncDimsFromManager(mDisplayId);
+        if (oldId > 0 && oldId != mDisplayId) {
+            rebindSurfaceForSwapAsync(oldId, mDisplayId);
+        }
     }
 
     private void parseIntent(Intent intent) {
@@ -224,7 +248,19 @@ public final class VdPipActivity extends Activity {
             String lbl = intent.getStringExtra("label");
             if (lbl != null && !lbl.isEmpty()) mLabel = lbl;
         }
-        mLastFrameHash = null;
+    }
+
+    private void syncDimsFromManager(int displayId) {
+        if (displayId <= 0) return;
+        VdBubbleManager.VdSummary d = VdBubbleManager.get(this).getDisplay(displayId);
+        if (d != null) {
+            if (d.width > 0 && d.height > 0) {
+                mVdWidth = d.width;
+                mVdHeight = d.height;
+            }
+            String lbl = d.displayLabel();
+            if (!lbl.isEmpty()) mLabel = lbl;
+        }
     }
 
     @Override
@@ -232,8 +268,7 @@ public final class VdPipActivity extends Activity {
         super.onStart();
         sInstance = this;
         mStarted = true;
-        mMain.removeCallbacks(mPollTick);
-        mMain.post(mPollTick);
+        attachCurrentSurfaceAsync();
     }
 
     @Override
@@ -278,22 +313,168 @@ public final class VdPipActivity extends Activity {
     protected void onStop() {
         mStarted = false;
         mPendingExpandFromPip = false;
-        mMain.removeCallbacks(mPollTick);
+        detachSurfaceSync(mDisplayId);
         super.onStop();
     }
 
     @Override
     protected void onDestroy() {
         mStarted = false;
+        VdSurfaceProvider.removeReadyListener(mBinderReadyListener);
         mMain.removeCallbacksAndMessages(null);
-        mExec.shutdownNow();
-        if (sInstance == this) sInstance = null;
-        if (mImageView != null) mImageView.setImageBitmap(null);
-        if (mCurrentBitmap != null && !mCurrentBitmap.isRecycled()) {
-            mCurrentBitmap.recycle();
-            mCurrentBitmap = null;
+        detachSurfaceSync(mDisplayId);
+        if (mSurfaceView != null && mSurfaceView.getHolder() != null) {
+            mSurfaceView.getHolder().removeCallback(this);
         }
+        mSurfaceExec.shutdownNow();
+        if (sInstance == this) sInstance = null;
         super.onDestroy();
+    }
+
+    @Override
+    public void surfaceCreated(SurfaceHolder holder) {
+        if (holder == null) return;
+        synchronized (mSurfaceLock) {
+            mLiveSurface = holder.getSurface();
+        }
+        attachCurrentSurfaceAsync();
+    }
+
+    @Override
+    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        if (holder == null) return;
+        synchronized (mSurfaceLock) {
+            mLiveSurface = holder.getSurface();
+        }
+        attachCurrentSurfaceAsync();
+    }
+
+    @Override
+    public void surfaceDestroyed(SurfaceHolder holder) {
+        synchronized (mSurfaceLock) {
+            mLiveSurface = null;
+            mLastAttachedSurface = null;
+            mLastAttachedDisplayId = -1;
+            if (mDisplayId > 0 && mAttachToken > 0L) {
+                VdSurfaceProvider.detachSurface(mDisplayId, mAttachToken);
+                mAttachToken = 0L;
+            }
+        }
+    }
+
+    private void detachSurfaceSync(int displayId) {
+        synchronized (mSurfaceLock) {
+            mLastAttachedSurface = null;
+            mLastAttachedDisplayId = -1;
+            if (displayId > 0 && mAttachToken > 0L) {
+                VdSurfaceProvider.detachSurface(displayId, mAttachToken);
+                mAttachToken = 0L;
+            }
+        }
+    }
+
+    private void attachCurrentSurfaceAsync() {
+        if (!mStarted || mClosingOrHandled || mDisplayId <= 0 || mSurfaceExec.isShutdown()) return;
+        final int targetId = mDisplayId;
+        try {
+            mSurfaceExec.execute(new Runnable() {
+                @Override
+                public void run() {
+                    synchronized (mSurfaceLock) {
+                        if (!mStarted || mClosingOrHandled || mDisplayId != targetId) return;
+                        if (mLiveSurface == null || !mLiveSurface.isValid()) return;
+                        if (mAttachToken > 0L && mLastAttachedSurface == mLiveSurface && mLastAttachedDisplayId == targetId) {
+                            return;
+                        }
+                        if (!VdSurfaceProvider.isBinderReady()) return;
+
+                        long tok = VdSurfaceProvider.nextAttachToken();
+                        // width=0, height=0, dpi=0: preserve VD logical resolution (NO resize on PiP!)
+                        int[] actual = VdSurfaceProvider.attachSurface(targetId, 0, 0, 0, tok, mLiveSurface);
+                        if (actual != null) {
+                            mAttachToken = tok;
+                            mLastAttachedSurface = mLiveSurface;
+                            mLastAttachedDisplayId = targetId;
+                            boolean dimsChanged = (actual[0] > 0 && actual[1] > 0
+                                    && (actual[0] != mVdWidth || actual[1] != mVdHeight));
+                            if (dimsChanged) {
+                                mVdWidth = actual[0];
+                                mVdHeight = actual[1];
+                            }
+                            final boolean needParamsRefresh = dimsChanged;
+                            runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (mStatusText != null) mStatusText.setVisibility(View.GONE);
+                                    if (needParamsRefresh) updatePipParamsQuietly();
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+        } catch (RejectedExecutionException ignored) {}
+    }
+
+    private void rebindSurfaceForSwapAsync(final int oldDisplayId, final int newDisplayId) {
+        if (mSurfaceExec.isShutdown()) return;
+        try {
+            mSurfaceExec.execute(new Runnable() {
+                @Override
+                public void run() {
+                    synchronized (mSurfaceLock) {
+                        if (oldDisplayId > 0 && oldDisplayId != newDisplayId && mAttachToken > 0L) {
+                            VdSurfaceProvider.detachSurface(oldDisplayId, mAttachToken);
+                            mAttachToken = 0L;
+                        }
+                        mLastAttachedSurface = null;
+                        mLastAttachedDisplayId = -1;
+                        if (!mStarted || mClosingOrHandled || mDisplayId != newDisplayId) return;
+                        if (mLiveSurface == null || !mLiveSurface.isValid()) return;
+                        if (!VdSurfaceProvider.isBinderReady()) return;
+
+                        long tok = VdSurfaceProvider.nextAttachToken();
+                        int[] actual = VdSurfaceProvider.attachSurface(newDisplayId, 0, 0, 0, tok, mLiveSurface);
+                        if (actual != null) {
+                            mAttachToken = tok;
+                            mLastAttachedSurface = mLiveSurface;
+                            mLastAttachedDisplayId = newDisplayId;
+                            boolean dimsChanged = (actual[0] > 0 && actual[1] > 0
+                                    && (actual[0] != mVdWidth || actual[1] != mVdHeight));
+                            if (dimsChanged) {
+                                mVdWidth = actual[0];
+                                mVdHeight = actual[1];
+                            }
+                            final boolean needParamsRefresh = dimsChanged;
+                            runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (mStatusText != null) mStatusText.setVisibility(View.GONE);
+                                    if (needParamsRefresh) updatePipParamsQuietly();
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+        } catch (RejectedExecutionException ignored) {}
+    }
+
+    private void updatePipParamsQuietly() {
+        if (mClosingOrHandled || isFinishing() || isDestroyed()) return;
+        try {
+            setPictureInPictureParams(buildPipParams());
+        } catch (Throwable t) {
+            Log.w(TAG, "setPictureInPictureParams failed: " + t.getMessage());
+        }
+    }
+
+    private static Rational clampPipAspectRatio(int w, int h) {
+        if (w <= 0 || h <= 0) return new Rational(9, 19);
+        double ratio = (double) w / (double) h;
+        if (ratio < 0.42) return new Rational(42, 100);
+        if (ratio > 2.39) return new Rational(239, 100);
+        return new Rational(w, h);
     }
 
     private PictureInPictureParams buildPipParams() {
@@ -323,116 +504,9 @@ public final class VdPipActivity extends Activity {
                 destroyPi));
 
         return new PictureInPictureParams.Builder()
-                .setAspectRatio(new Rational(9, 19))
+                .setAspectRatio(clampPipAspectRatio(mVdWidth, mVdHeight))
                 .setActions(actions)
                 .setTitle(mLabel)
                 .build();
-    }
-
-    private void requestNextFrame() {
-        if (!mStarted || mDisplayId <= 0 || mExec.isShutdown() || !mPollInFlight.compareAndSet(false, true)) return;
-        final int targetId = mDisplayId;
-        final String lastHash = mLastFrameHash;
-        try {
-            mExec.execute(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        VdIpcServer ipc = VdHostApp.ensureIpc(VdPipActivity.this);
-                        if (!ipc.isConnected()) {
-                            finishQuietly();
-                            return;
-                        }
-                        Map<String, Object> req = new LinkedHashMap<String, Object>();
-                        req.put("display_id", Integer.valueOf(targetId));
-                        req.put("max_width", Integer.valueOf(360));
-                        req.put("quality", Integer.valueOf(58));
-                        if (lastHash != null && !lastHash.isEmpty()) {
-                            req.put("if_none_match_hash", lastHash);
-                        }
-                        String respJson = ipc.callUiRpc("get_vd_frame", MiniJson.stringify(req), 2500L);
-                        Map<String, Object> resp = MiniJson.parseObject(respJson);
-                        if (!MiniJson.getBool(resp, "ok", false)) return;
-
-                        Map<String, Object> data = MiniJson.getMap(resp, "data");
-                        if (data == null || !MiniJson.getBool(data, "active", false)) {
-                            if (mDisplayId == targetId) {
-                                finishQuietly();
-                            }
-                            return;
-                        }
-                        if (mDisplayId != targetId) return;
-
-                        final boolean blocked = MiniJson.getBool(data, "blocked", false);
-                        if (blocked) {
-                            runOnUiThread(new Runnable() {
-                                @Override
-                                public void run() {
-                                    if (!mStarted || mDisplayId != targetId) return;
-                                    mLastFrameHash = null;
-                                    mImageView.setImageBitmap(null);
-                                    if (mCurrentBitmap != null && !mCurrentBitmap.isRecycled()) {
-                                        mCurrentBitmap.recycle();
-                                        mCurrentBitmap = null;
-                                    }
-                                    mStatusText.setText("敏感界面已保护");
-                                    mStatusText.setVisibility(View.VISIBLE);
-                                }
-                            });
-                            return;
-                        }
-
-                        final String newHash = MiniJson.getString(data, "frame_hash");
-                        if (MiniJson.getBool(data, "unchanged", false)) {
-                            if (newHash != null && !newHash.isEmpty()) {
-                                runOnUiThread(new Runnable() {
-                                    @Override
-                                    public void run() {
-                                        if (mStarted && mDisplayId == targetId) {
-                                            mLastFrameHash = newHash;
-                                        }
-                                    }
-                                });
-                            }
-                            return;
-                        }
-
-                        String jpegB64 = MiniJson.getString(data, "jpeg_base64");
-                        if (jpegB64 == null || jpegB64.isEmpty()) return;
-                        byte[] bytes = Base64.decode(jpegB64, Base64.DEFAULT);
-                        final Bitmap decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
-                        if (decoded == null) return;
-
-                        runOnUiThread(new Runnable() {
-                            @Override
-                            public void run() {
-                                if (!mStarted || mDisplayId != targetId) {
-                                    if (!decoded.isRecycled()) decoded.recycle();
-                                    return;
-                                }
-                                // Mutate mLastFrameHash strictly on UI thread after targetId check so
-                                // swapDisplayInPlace() never gets its reset hash clobbered by a stale frame
-                                if (newHash != null && !newHash.isEmpty()) {
-                                    mLastFrameHash = newHash;
-                                }
-                                Bitmap prev = mCurrentBitmap;
-                                mCurrentBitmap = decoded;
-                                mImageView.setImageBitmap(decoded);
-                                mStatusText.setVisibility(View.GONE);
-                                if (prev != null && prev != decoded && !prev.isRecycled()) {
-                                    prev.recycle();
-                                }
-                            }
-                        });
-                    } catch (Throwable t) {
-                        Log.w(TAG, "PiP poll error: " + t.getMessage());
-                    } finally {
-                        mPollInFlight.set(false);
-                    }
-                }
-            });
-        } catch (RejectedExecutionException ignored) {
-            mPollInFlight.set(false);
-        }
     }
 }

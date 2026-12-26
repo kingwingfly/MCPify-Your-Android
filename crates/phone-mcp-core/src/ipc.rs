@@ -54,7 +54,6 @@ pub enum UiRpcCmd {
     UpsertRule,
     DeleteRule,
     SubmitInboxNote,
-    GetVdFrame,
     DestroyVd,
     VdInput,
     SetVdHumanLock,
@@ -63,7 +62,8 @@ pub enum UiRpcCmd {
 
 impl UiRpcCmd {
     /// Strict fail-closed per-peer IPC command allowlist:
-    /// - `PeerRole::VdHost` (`io.local.vdhost`): VD frame/input/lock/release/destroy + read status only.
+    /// - `PeerRole::VdHost` (`io.local.vdhost`): VD input/lock/release/destroy + read status only
+    ///   (Bubble & PiP render at 60 FPS via zero-copy GPU `SurfaceView` over 1-hop Binder).
     /// - `PeerRole::Bridge` (`io.local.phonebridge`): config/kill-switch/rules/inbox/destroy + status only.
     pub const fn allowed_for(self, role: PeerRole) -> bool {
         match role {
@@ -72,7 +72,6 @@ impl UiRpcCmd {
                 Self::VdInput
                     | Self::SetVdHumanLock
                     | Self::VdHumanRelease
-                    | Self::GetVdFrame
                     | Self::DestroyVd
                     | Self::GetStatus
             ),
@@ -90,6 +89,16 @@ impl UiRpcCmd {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DestroyVdPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<u32>,
+    #[serde(default)]
+    pub all: bool,
+    #[serde(default)]
+    pub remove_task: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VdInputPayload {
     pub display_id: u32,
@@ -105,47 +114,6 @@ pub struct SetVdHumanLockPayload {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VdHumanReleasePayload {
     pub display_id: u32,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GetVdFramePayload {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_id: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quality: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_width: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub if_none_match_hash: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VdFrameRespData {
-    pub active: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_id: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub foreground_pkg: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub app_label: Option<String>,
-    #[serde(default)]
-    pub blocked: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    #[serde(default)]
-    pub unchanged: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub frame_hash: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub jpeg_base64: Option<String>,
-    #[serde(default)]
-    pub human_locked: bool,
-    #[serde(default)]
-    pub human_yield_remaining_ms: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub displays: Vec<VirtualDisplayInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -397,19 +365,19 @@ mod tests {
         frame3[last_idx] ^= 0x01;
         assert!(bridge.decode_frame(&frame3[4..]).is_err());
 
-        // Phase 3B/3C VdStateEvent (Daemon -> Peer), strict PeerRole allowlists & typed UiRpc payloads
+        // Phase 3C/3D VdStateEvent (Daemon -> Peer), strict PeerRole allowlists & typed UiRpc payloads
         assert!(UiRpcCmd::VdInput.allowed_for(PeerRole::VdHost));
         assert!(!UiRpcCmd::VdInput.allowed_for(PeerRole::Bridge));
         assert!(UiRpcCmd::SetVdHumanLock.allowed_for(PeerRole::VdHost));
         assert!(!UiRpcCmd::SetVdHumanLock.allowed_for(PeerRole::Bridge));
         assert!(UiRpcCmd::VdHumanRelease.allowed_for(PeerRole::VdHost));
         assert!(!UiRpcCmd::VdHumanRelease.allowed_for(PeerRole::Bridge));
-        assert!(UiRpcCmd::GetVdFrame.allowed_for(PeerRole::VdHost));
-        assert!(!UiRpcCmd::GetVdFrame.allowed_for(PeerRole::Bridge));
         assert!(UiRpcCmd::SetKillSwitch.allowed_for(PeerRole::Bridge));
         assert!(!UiRpcCmd::SetKillSwitch.allowed_for(PeerRole::VdHost));
         assert!(UiRpcCmd::DestroyVd.allowed_for(PeerRole::Bridge));
         assert!(UiRpcCmd::DestroyVd.allowed_for(PeerRole::VdHost));
+        // Removed GetVdFrame must not deserialize as a valid UiRpcCmd
+        assert!(serde_json::from_str::<UiRpcCmd>("\"get_vd_frame\"").is_err());
 
         let mut icons = BTreeMap::new();
         icons.insert("deadbeef".to_string(), "iVBORw0KGgo=".to_string());
@@ -441,21 +409,6 @@ mod tests {
         let frame4 = daemon.encode_frame(&vd_evt).unwrap();
         assert_eq!(bridge.decode_frame(&frame4[4..]).unwrap(), vd_evt);
 
-        let frame_req = GetVdFramePayload {
-            display_id: Some(6),
-            quality: Some(65),
-            max_width: Some(480),
-            if_none_match_hash: Some("hash123".into()),
-        };
-        let rpc_frame = IpcMessage::UiRpc {
-            req_id: "r-frame".into(),
-            cmd: UiRpcCmd::GetVdFrame,
-            payload: serde_json::to_value(&frame_req).unwrap(),
-        };
-        assert_eq!(serde_json::to_value(&rpc_frame).unwrap()["cmd"], "get_vd_frame");
-        let frame5 = bridge.encode_frame(&rpc_frame).unwrap();
-        assert_eq!(daemon.decode_frame(&frame5[4..]).unwrap(), rpc_frame);
-
         let input_req = VdInputPayload {
             display_id: 6,
             event: VdInputEvent::Touch {
@@ -470,36 +423,33 @@ mod tests {
             payload: serde_json::to_value(&input_req).unwrap(),
         };
         assert_eq!(serde_json::to_value(&rpc_input).unwrap()["cmd"], "vd_input");
-        let frame6 = bridge.encode_frame(&rpc_input).unwrap();
-        assert_eq!(daemon.decode_frame(&frame6[4..]).unwrap(), rpc_input);
+        let frame5 = bridge.encode_frame(&rpc_input).unwrap();
+        assert_eq!(daemon.decode_frame(&frame5[4..]).unwrap(), rpc_input);
 
-        let frame_resp = VdFrameRespData {
-            active: true,
+        let destroy_req = DestroyVdPayload {
             display_id: Some(6),
-            name: Some("default".into()),
-            foreground_pkg: Some("com.android.settings".into()),
-            app_label: Some("设置".into()),
-            blocked: false,
-            reason: None,
-            unchanged: true,
-            frame_hash: Some("hash123".into()),
-            jpeg_base64: None,
-            human_locked: false,
-            human_yield_remaining_ms: 4800,
-            displays: vec![],
+            all: false,
+            remove_task: true,
         };
-        let resp_val = serde_json::to_value(&frame_resp).unwrap();
-        assert_eq!(resp_val["unchanged"], true);
-        assert_eq!(resp_val["frame_hash"], "hash123");
-        assert!(resp_val.get("jpeg_base64").is_none());
+        let destroy_val = serde_json::to_value(&destroy_req).unwrap();
+        assert_eq!(destroy_val["display_id"], 6);
+        assert_eq!(destroy_val["remove_task"], true);
+        assert_eq!(
+            serde_json::from_str::<DestroyVdPayload>(r#"{"all":true}"#).unwrap(),
+            DestroyVdPayload {
+                display_id: None,
+                all: true,
+                remove_task: false,
+            }
+        );
 
         let rpc_destroy = IpcMessage::UiRpc {
             req_id: "r-destroy".into(),
             cmd: UiRpcCmd::DestroyVd,
-            payload: serde_json::json!({"all": true}),
+            payload: destroy_val,
         };
         assert_eq!(serde_json::to_value(&rpc_destroy).unwrap()["cmd"], "destroy_vd");
-        let frame7 = bridge.encode_frame(&rpc_destroy).unwrap();
-        assert_eq!(daemon.decode_frame(&frame7[4..]).unwrap(), rpc_destroy);
+        let frame6 = bridge.encode_frame(&rpc_destroy).unwrap();
+        assert_eq!(daemon.decode_frame(&frame6[4..]).unwrap(), rpc_destroy);
     }
 }

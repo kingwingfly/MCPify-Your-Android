@@ -93,15 +93,15 @@ pub struct ManageVirtualDisplayParams {
     /// Optional target display ID for op="destroy" (required when >1 VD is active unless using op="destroy_all").
     #[serde(default)]
     pub display_id: Option<u32>,
-    /// Virtual display width in pixels for op="create" (default 1080, range 360..=2160).
-    #[serde(default = "default_vd_width")]
-    pub width: u32,
-    /// Virtual display height in pixels for op="create" (default 2340, range 360..=4096).
-    #[serde(default = "default_vd_height")]
-    pub height: u32,
-    /// Virtual display density in DPI for op="create" (default 440, range 120..=640).
-    #[serde(default = "default_vd_dpi")]
-    pub dpi: u32,
+    /// Virtual display width in pixels for op="create" (default 1080 for new VDs; omits to keep existing VD's live dimensions; range 240..=2160).
+    #[serde(default)]
+    pub width: Option<u32>,
+    /// Virtual display height in pixels for op="create" (default 2340 for new VDs; omits to keep existing VD's live dimensions; range 240..=4096).
+    #[serde(default)]
+    pub height: Option<u32>,
+    /// Virtual display density in DPI for op="create" (default 440 for new VDs; omits to keep existing VD's live dimensions; range 120..=640).
+    #[serde(default)]
+    pub dpi: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -215,15 +215,6 @@ fn default_mark_read() -> ConsumeInboxAction {
 }
 fn default_true() -> bool {
     true
-}
-fn default_vd_width() -> u32 {
-    1080
-}
-fn default_vd_height() -> u32 {
-    2340
-}
-fn default_vd_dpi() -> u32 {
-    440
 }
 fn default_3() -> u32 {
     3
@@ -503,7 +494,7 @@ impl ActMcpServer {
                 }
                 let (destroyed, remaining) = self
                     .state
-                    .destroy_vd_by_id(p.display_id)
+                    .destroy_vd_by_id(p.display_id, true)
                     .await
                     .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
                 let first = remaining
@@ -520,7 +511,7 @@ impl ActMcpServer {
                 }
                 let count = self
                     .state
-                    .destroy_all_vds()
+                    .destroy_all_vds(true)
                     .await
                     .map_err(|e| McpError::internal_error(e.to_string(), None))?;
                 (self.state.inactive_vd_info(), Vec::new(), count > 0)

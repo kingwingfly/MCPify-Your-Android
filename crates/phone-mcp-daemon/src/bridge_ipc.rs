@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use phone_mcp_core::ipc::{
-    GetVdFramePayload, IpcCodec, IpcMessage, SetVdHumanLockPayload, UiRpcCmd,
-    VdFrameRespData, VdHumanReleasePayload, VdInputPayload,
+    DestroyVdPayload, IpcCodec, IpcMessage, SetVdHumanLockPayload, UiRpcCmd,
+    VdHumanReleasePayload, VdInputPayload,
 };
 use phone_mcp_core::pqc::{hex_decode, hex_encode, random_bytes};
 use phone_mcp_core::safety::{is_hard_denied_package, pseudonymize_sender, redact_sensitive_text};
@@ -19,8 +19,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::state::{
-    BridgeConnInfo, DAEMON_VERSION, DaemonState, HUMAN_YIELD_DURATION_MS, VdFrameOutcome,
-    now_epoch_ms,
+    BridgeConnInfo, DAEMON_VERSION, DaemonState, HUMAN_YIELD_DURATION_MS, now_epoch_ms,
 };
 use crate::storage::{InsertOutcome, NewEvent};
 use crate::sys_unix;
@@ -266,6 +265,15 @@ where
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<IpcMessage>();
     state.set_peer_push_tx(role, Some(out_tx.clone()));
     let _push_guard = PeerPushGuard { state, role };
+
+    // On VdHost handshake, register the live IVdSurface IBinder BEFORE sending initial VdStateEvent
+    // whenever ShellHelper is already running or VDs are active (so Bubbles attach at 60 FPS immediately).
+    if role == PeerRole::VdHost
+        && (state.android.is_worker_running().await || !state.active_vds().is_empty())
+        && let Err(e) = state.ensure_surface_host_registered().await
+    {
+        tracing::debug!(error = %e, "register-surface-host on VdHost handshake skipped/failed");
+    }
 
     // Immediately push initial VdStateEvent tailored to this peer (with full icons for VdHost, none for Bridge)
     state.send_vd_state_to_peer(role).await;
@@ -559,21 +567,6 @@ struct SetKillSwitchPayload {
     vd_bubble_enabled: Option<bool>,
 }
 
-fn default_preview_width() -> u32 {
-    480
-}
-fn default_preview_quality() -> u8 {
-    68
-}
-
-#[derive(Debug, Deserialize)]
-struct DestroyVdPayload {
-    #[serde(default)]
-    display_id: Option<u32>,
-    #[serde(default)]
-    all: bool,
-}
-
 /// Strictly restricted WebView & Bubble/PiP UI RPC surface: NEVER returns historical DB rows.
 async fn handle_ui_rpc(
     state: &DaemonState,
@@ -603,7 +596,7 @@ async fn handle_ui_rpc(
                 let lockscreen_changed = prev.allow_lockscreen_vd != ks.allow_lockscreen_vd;
                 let mut destroyed = 0usize;
                 if ks.act_paused || lockscreen_changed {
-                    match state.destroy_all_vds().await {
+                    match state.destroy_all_vds(true).await {
                         Ok(n) => destroyed = n,
                         Err(e) => tracing::warn!(
                             error = %e,
@@ -626,114 +619,6 @@ async fn handle_ui_rpc(
                     "allow_lockscreen_vd": ks.allow_lockscreen_vd,
                     "vd_bubble_enabled": ks.vd_bubble_enabled,
                 }))
-            }
-            UiRpcCmd::GetVdFrame => {
-                let p: GetVdFramePayload = if payload.is_null() {
-                    GetVdFramePayload::default()
-                } else {
-                    serde_json::from_value(payload).context("invalid get_vd_frame payload")?
-                };
-                let max_width = p.max_width.unwrap_or_else(default_preview_width).clamp(160, 720);
-                let quality = p.quality.unwrap_or_else(default_preview_quality).clamp(30, 85);
-                let resp = match state
-                    .capture_guarded_vd_frame(
-                        p.display_id,
-                        true,
-                        max_width,
-                        quality,
-                        p.if_none_match_hash.as_deref(),
-                    )
-                    .await?
-                {
-                    VdFrameOutcome::NoActiveVd => VdFrameRespData {
-                        active: false,
-                        display_id: None,
-                        name: None,
-                        foreground_pkg: None,
-                        app_label: None,
-                        blocked: false,
-                        reason: None,
-                        unchanged: false,
-                        frame_hash: None,
-                        jpeg_base64: None,
-                        human_locked: false,
-                        human_yield_remaining_ms: 0,
-                        displays: Vec::new(),
-                    },
-                    VdFrameOutcome::Blocked {
-                        display_id,
-                        name,
-                        app_label,
-                        reason,
-                        human_locked,
-                        human_yield_remaining_ms,
-                        displays,
-                    } => VdFrameRespData {
-                        active: true,
-                        display_id: Some(display_id),
-                        name: Some(name),
-                        foreground_pkg: None,
-                        app_label,
-                        blocked: true,
-                        reason: Some(reason),
-                        unchanged: false,
-                        frame_hash: None,
-                        jpeg_base64: None,
-                        human_locked,
-                        human_yield_remaining_ms,
-                        displays,
-                    },
-                    VdFrameOutcome::Unchanged {
-                        display_id,
-                        name,
-                        foreground_pkg,
-                        app_label,
-                        frame_hash,
-                        human_locked,
-                        human_yield_remaining_ms,
-                        displays,
-                    } => VdFrameRespData {
-                        active: true,
-                        display_id: Some(display_id),
-                        name: Some(name),
-                        foreground_pkg: Some(foreground_pkg),
-                        app_label,
-                        blocked: false,
-                        reason: None,
-                        unchanged: true,
-                        frame_hash: Some(frame_hash),
-                        jpeg_base64: None,
-                        human_locked,
-                        human_yield_remaining_ms,
-                        displays,
-                    },
-                    VdFrameOutcome::Frame {
-                        display_id,
-                        name,
-                        foreground_pkg,
-                        app_label,
-                        frame_hash,
-                        jpeg_base64,
-                        human_locked,
-                        human_yield_remaining_ms,
-                        displays,
-                    } => VdFrameRespData {
-                        active: true,
-                        display_id: Some(display_id),
-                        name: Some(name),
-                        foreground_pkg: Some(foreground_pkg),
-                        app_label,
-                        blocked: false,
-                        reason: None,
-                        unchanged: false,
-                        frame_hash,
-                        jpeg_base64: Some(jpeg_base64),
-                        human_locked,
-                        human_yield_remaining_ms,
-                        displays,
-                    },
-                };
-                Ok(serde_json::to_value(resp)?)
             }
             UiRpcCmd::VdInput => {
                 let p: VdInputPayload =
@@ -841,24 +726,24 @@ async fn handle_ui_rpc(
             }
             UiRpcCmd::DestroyVd => {
                 let p: DestroyVdPayload = if payload.is_null() {
-                    DestroyVdPayload {
-                        display_id: None,
-                        all: false,
-                    }
+                    DestroyVdPayload::default()
                 } else {
                     serde_json::from_value(payload).context("invalid destroy_vd payload")?
                 };
                 if p.all {
-                    let count = state.destroy_all_vds().await?;
+                    let count = state.destroy_all_vds(p.remove_task).await?;
                     Ok(serde_json::json!({
                         "destroyed": count > 0,
                         "destroyed_count": count,
+                        "remove_task": p.remove_task,
                         "displays": [],
                     }))
                 } else {
-                    let (destroyed, displays) = state.destroy_vd_by_id(p.display_id).await?;
+                    let (destroyed, displays) =
+                        state.destroy_vd_by_id(p.display_id, p.remove_task).await?;
                     Ok(serde_json::json!({
                         "destroyed": destroyed,
+                        "remove_task": p.remove_task,
                         "displays": displays,
                     }))
                 }
@@ -1088,10 +973,6 @@ mod tests {
 
         // 2b. Bridge peer MUST fail-closed with IPC_CMD_FORBIDDEN on VdHost-only commands!
         for (idx, (cmd, payload)) in [
-            (
-                UiRpcCmd::GetVdFrame,
-                serde_json::json!({ "display_id": 3 }),
-            ),
             (
                 UiRpcCmd::VdInput,
                 serde_json::json!({ "display_id": 3, "event": { "kind": "key", "keycode": 4 } }),
@@ -1323,7 +1204,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn vdhost_peer_allowlist_icon_dedup_frame_hash_and_human_priority_control() {
+    async fn vdhost_peer_allowlist_icon_dedup_surface_bootstrap_and_human_priority_control() {
         let dir = tempdir().unwrap();
         let paths = ModePaths::for_mode(RuntimeMode::Shell, Some(dir.path()));
         paths.ensure_dirs().unwrap();
@@ -1336,6 +1217,8 @@ mod tests {
         )
         .unwrap();
         *state.test_vd_input_log.lock().unwrap() = Some(Vec::new());
+        *state.test_destroy_log.lock().unwrap() = Some(Vec::new());
+        *state.test_register_surface_calls.lock().unwrap() = Some(Vec::new());
 
         let wgen = state.android.worker_generation();
         let mut vd3 = sample_vd(3, "bili", wgen, false);
@@ -1372,7 +1255,7 @@ mod tests {
         .await
         .unwrap();
 
-        // 1. Initial VdStateEvent on VdHost carries icon PNG ONCE
+        // 1. Initial VdStateEvent on VdHost carries icon PNG ONCE & surface host registered on handshake!
         let init_ev = vh.read_message(&mut vdhost_io).await.unwrap();
         match init_ev {
             IpcMessage::VdStateEvent {
@@ -1386,6 +1269,11 @@ mod tests {
             other => panic!("expected initial VdStateEvent on VdHost, got: {other:?}"),
         }
         assert!(state.health_status().await.vdhost_connected);
+        assert_eq!(
+            state.test_register_surface_calls.lock().unwrap().as_ref().unwrap().len(),
+            1,
+            "VdHost handshake with active VDs must bootstrap register-surface-host before initial VdStateEvent"
+        );
 
         // 1b. Second VdStateEvent on SAME VdHost connection deduplicates already-sent icon!
         state.notify_vd_state_changed().await;
@@ -1488,148 +1376,29 @@ mod tests {
         let (sack, _) = read_rpc_resp(&mut vh, &mut vdhost_io).await;
         assert!(matches!(sack, IpcMessage::ShareAck { ok: false, .. }));
 
-        // 3. GetVdFrame: Blocked -> Frame (with frame_hash) -> if_none_match_hash -> unchanged: true!
-        *state.test_vd_frame_hook.write().unwrap() = Some(
-            crate::state::TestVdFrameBehavior::Blocked("BLOCKED_SENSITIVE_CONTEXT".into()),
+        // 3. DestroyVd with remove_task=true forwards exact remove_task=true flag and pushes VdStateEvent
+        vh.write_message(
+            &mut vdhost_io,
+            &IpcMessage::UiRpc {
+                req_id: "dst4".into(),
+                cmd: UiRpcCmd::DestroyVd,
+                payload: serde_json::json!({ "display_id": 4, "remove_task": true }),
+            },
+        )
+        .await
+        .unwrap();
+        let (rdst4, mut evs_dst4) = read_rpc_resp(&mut vh, &mut vdhost_io).await;
+        assert!(matches!(rdst4, IpcMessage::UiRpcResp { ok: true, .. }));
+        if evs_dst4.is_empty() {
+            evs_dst4.push(vh.read_message(&mut vdhost_io).await.unwrap());
+        }
+        assert!(matches!(evs_dst4[0], IpcMessage::VdStateEvent { .. }));
+        assert_eq!(
+            *state.test_destroy_log.lock().unwrap(),
+            Some(vec![(Some(4), true)])
         );
-        vh.write_message(
-            &mut vdhost_io,
-            &IpcMessage::UiRpc {
-                req_id: "f1".into(),
-                cmd: UiRpcCmd::GetVdFrame,
-                payload: serde_json::json!({ "display_id": 3, "max_width": 320, "quality": 65 }),
-            },
-        )
-        .await
-        .unwrap();
-        let (rf1, _) = read_rpc_resp(&mut vh, &mut vdhost_io).await;
-        match rf1 {
-            IpcMessage::UiRpcResp { ok: true, data: Some(d), .. } => {
-                assert_eq!(d["active"], true);
-                assert_eq!(d["blocked"], true);
-                assert!(d.get("jpeg_base64").is_none() || d["jpeg_base64"].is_null());
-            }
-            other => panic!("unexpected blocked get_vd_frame resp: {other:?}"),
-        }
-
-        let mut png_bytes = Vec::new();
-        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
-            320,
-            640,
-            image::Rgba([20, 40, 80, 255]),
-        ))
-        .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
-        .unwrap();
-        *state.test_vd_frame_hook.write().unwrap() = Some(crate::state::TestVdFrameBehavior::Png {
-            foreground_pkg: "tv.danmaku.bili".into(),
-            png_bytes,
-            frame_hash: Some("deadbeef00112233".into()),
-        });
-        vh.write_message(
-            &mut vdhost_io,
-            &IpcMessage::UiRpc {
-                req_id: "f2".into(),
-                cmd: UiRpcCmd::GetVdFrame,
-                payload: serde_json::json!({ "display_id": 3, "max_width": 240, "quality": 65 }),
-            },
-        )
-        .await
-        .unwrap();
-        let (rf2, _) = read_rpc_resp(&mut vh, &mut vdhost_io).await;
-        match rf2 {
-            IpcMessage::UiRpcResp { ok: true, data: Some(d), .. } => {
-                assert_eq!(d["active"], true);
-                assert_eq!(d["blocked"], false);
-                assert_eq!(d["unchanged"], false);
-                assert_eq!(d["frame_hash"], "deadbeef00112233");
-                assert!(d["jpeg_base64"].as_str().is_some_and(|s| s.len() > 20));
-            }
-            other => panic!("unexpected ok get_vd_frame resp: {other:?}"),
-        }
-
-        // Same if_none_match_hash -> unchanged=true and jpeg_base64 omitted!
-        vh.write_message(
-            &mut vdhost_io,
-            &IpcMessage::UiRpc {
-                req_id: "f3".into(),
-                cmd: UiRpcCmd::GetVdFrame,
-                payload: serde_json::json!({
-                    "display_id": 3,
-                    "max_width": 240,
-                    "quality": 65,
-                    "if_none_match_hash": "deadbeef00112233"
-                }),
-            },
-        )
-        .await
-        .unwrap();
-        let (rf3, _) = read_rpc_resp(&mut vh, &mut vdhost_io).await;
-        match rf3 {
-            IpcMessage::UiRpcResp { ok: true, data: Some(d), .. } => {
-                assert_eq!(d["active"], true);
-                assert_eq!(d["blocked"], false);
-                assert_eq!(d["unchanged"], true);
-                assert_eq!(d["frame_hash"], "deadbeef00112233");
-                assert!(d.get("jpeg_base64").is_none() || d["jpeg_base64"].is_null());
-            }
-            other => panic!("unexpected unchanged get_vd_frame resp: {other:?}"),
-        }
-        // 3b. Navigating to a different app on VD 3 during GetVdFrame immediately refreshes
-        //     label/icon and proactively pushes VdStateEvent with the new icon to VdHost!
-        state.seed_icon_cache(
-            "com.android.settings",
-            crate::state::CachedAppIcon {
-                label: "设置".into(),
-                icon_sha256: "sha_settings_99".into(),
-                icon_png_b64: "iVBORw0KGgoSETTINGS=".into(),
-            },
-        );
-        let mut png_bytes2 = Vec::new();
-        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
-            320,
-            640,
-            image::Rgba([80, 40, 20, 255]),
-        ))
-        .write_to(&mut std::io::Cursor::new(&mut png_bytes2), image::ImageFormat::Png)
-        .unwrap();
-        *state.test_vd_frame_hook.write().unwrap() = Some(crate::state::TestVdFrameBehavior::Png {
-            foreground_pkg: "com.android.settings".into(),
-            png_bytes: png_bytes2,
-            frame_hash: Some("cafebabe44556677".into()),
-        });
-        vh.write_message(
-            &mut vdhost_io,
-            &IpcMessage::UiRpc {
-                req_id: "f4".into(),
-                cmd: UiRpcCmd::GetVdFrame,
-                payload: serde_json::json!({ "display_id": 3, "max_width": 240, "quality": 65 }),
-            },
-        )
-        .await
-        .unwrap();
-        let (rf4, mut evs_f4) = read_rpc_resp(&mut vh, &mut vdhost_io).await;
-        match rf4 {
-            IpcMessage::UiRpcResp { ok: true, data: Some(d), .. } => {
-                assert_eq!(d["foreground_pkg"], "com.android.settings");
-                assert_eq!(d["app_label"], "设置");
-            }
-            other => panic!("unexpected app-switch get_vd_frame resp: {other:?}"),
-        }
-        if evs_f4.is_empty() {
-            evs_f4.push(vh.read_message(&mut vdhost_io).await.unwrap());
-        }
-        match &evs_f4[0] {
-            IpcMessage::VdStateEvent { icons, active_displays, .. } => {
-                assert_eq!(
-                    icons.get("sha_settings_99").map(String::as_str),
-                    Some("iVBORw0KGgoSETTINGS="),
-                    "expected immediate VdStateEvent with new app icon on foreground switch"
-                );
-                assert_eq!(active_displays[0].app_label.as_deref(), Some("设置"));
-            }
-            other => panic!("expected VdStateEvent on app switch, got: {other:?}"),
-        }
-        *state.test_vd_frame_hook.write().unwrap() = None;
+        // Re-insert VD 4 for remaining sibling isolation checks
+        state.insert_vd_entry(sample_vd(4, "settings", wgen, false)).unwrap();
 
         // 4. VdInput (Touch Down/Move, Key, TextPaste) + SnapshotCache invalidation + VdHumanRelease
         state.snapshots.insert(crate::screen_tree::make_snapshot(
@@ -1825,13 +1594,18 @@ mod tests {
         match reconn_ev {
             IpcMessage::VdStateEvent { icons, .. } => {
                 assert_eq!(
-                    icons.get("sha_settings_99").map(String::as_str),
-                    Some("iVBORw0KGgoSETTINGS="),
+                    icons.get("sha_bili_abc").map(String::as_str),
+                    Some("iVBORw0KGgoBILI="),
                     "fresh VdHost reconnect must resend active VD icons"
                 );
             }
             other => panic!("expected reconnect VdStateEvent, got: {other:?}"),
         }
+        assert_eq!(
+            state.test_register_surface_calls.lock().unwrap().as_ref().unwrap().len(),
+            2,
+            "fresh VdHost reconnect must re-register IVdSurface IBinder"
+        );
 
         cancel2.cancel();
         let _ = srv_task2.await;

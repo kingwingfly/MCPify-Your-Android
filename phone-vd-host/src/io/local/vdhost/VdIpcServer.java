@@ -50,7 +50,7 @@ import javax.crypto.spec.SecretKeySpec;
  * - noroot flavor: loopback-only 127.0.0.1:18766, rate-limited, self-generates 0600 files/ipc.secret.
  *
  * Strictly enforces PeerRole::VdHost UiRpcCmd allowlist:
- *   vd_input, set_vd_human_lock, vd_human_release, get_vd_frame, destroy_vd, get_status.
+ *   vd_input, set_vd_human_lock, vd_human_release, destroy_vd, get_status.
  */
 public final class VdIpcServer {
     private static final String TAG = "VdHostIpc";
@@ -69,7 +69,6 @@ public final class VdIpcServer {
             "vd_input",
             "set_vd_human_lock",
             "vd_human_release",
-            "get_vd_frame",
             "destroy_vd",
             "get_status"
     )));
@@ -405,13 +404,22 @@ public final class VdIpcServer {
         });
     }
 
-    /** App-scoped async destroy_vd (survives Activity teardown/shutdownNow). */
+    /** App-scoped async destroy_vd (defaults remove_task=true for explicit user close). */
     public void destroyVdAsync(final int displayId) {
+        destroyVdAsync(displayId, true);
+    }
+
+    /** App-scoped async destroy_vd with explicit remove_task flag (survives Activity teardown). */
+    public void destroyVdAsync(final int displayId, final boolean removeTask) {
         if (displayId <= 0) return;
         mTeardownExec.execute(new Runnable() {
             @Override
             public void run() {
-                callUiRpc("destroy_vd", "{\"display_id\":" + displayId + "}", 4000L);
+                callUiRpc(
+                        "destroy_vd",
+                        "{\"display_id\":" + displayId + ",\"remove_task\":" + removeTask + "}",
+                        4000L
+                );
             }
         });
     }

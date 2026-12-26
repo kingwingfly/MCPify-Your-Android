@@ -8,7 +8,8 @@ import android.util.Log;
 /**
  * Non-exported receiver for native PiP RemoteAction buttons:
  * - ACTION_EXPAND_BUBBLE ("返回控制"): expands the exact VD's Bubble and closes PiP.
- * - ACTION_DESTROY_VD ("关闭此副屏"): destroys ONLY the currently viewed VirtualDisplay.
+ * - ACTION_DESTROY_VD ("关闭此副屏"): destroys ONLY the currently viewed VirtualDisplay
+ *   (with remove_task=true so the VD's app task is cleanly terminated too).
  */
 public final class VdPipActionReceiver extends BroadcastReceiver {
     private static final String TAG = "VdHostPipAction";
@@ -26,7 +27,10 @@ public final class VdPipActionReceiver extends BroadcastReceiver {
             VdBubbleManager.get(context).expandBubble(displayId);
             VdPipActivity.finishQuietly();
         } else if (ACTION_DESTROY_VD.equals(action) && displayId > 0) {
-            VdHostApp.ensureIpc(context).destroyVdAsync(displayId);
+            VdHostApp.ensureIpc(context).destroyVdAsync(displayId, true);
+            if (VdPipActivity.getActiveDisplayId() == displayId) {
+                VdPipActivity.finishQuietly();
+            }
         }
     }
 }

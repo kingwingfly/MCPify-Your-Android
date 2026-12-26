@@ -121,50 +121,6 @@ pub fn process_screenshot(
     })
 }
 
-/// Fast NEON downscale by `max_width` (clamped `160..=720`) + JPEG encode (`30..=85`)
-/// for live VirtualDisplay preview streams (`GET /internal/vd/.../frame` & `ui_rpc` `get_vd_frame`).
-pub fn encode_preview_jpeg(
-    png_bytes: &[u8],
-    max_width: u32,
-    jpeg_quality: u8,
-) -> Result<(Vec<u8>, u32, u32)> {
-    let decoded = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)
-        .or_else(|_| image::load_from_memory(png_bytes))
-        .context("decode preview png")?;
-    let rgba = decoded.to_rgba8();
-    let (orig_w, orig_h) = rgba.dimensions();
-    if orig_w == 0 || orig_h == 0 {
-        return Err(anyhow!("empty preview image dimensions"));
-    }
-
-    let target_max_w = max_width.clamp(160, 720);
-    let (canvas, out_w, out_h) = if orig_w > target_max_w {
-        let scale = target_max_w as f32 / orig_w as f32;
-        let out_w = target_max_w;
-        let out_h = ((orig_h as f32 * scale).round() as u32).max(1);
-
-        let src = FirImage::from_vec_u8(orig_w, orig_h, rgba.into_raw(), PixelType::U8x4)
-            .map_err(|e| anyhow!("fast_image_resize src init failed: {e}"))?;
-        let mut dst = FirImage::new(out_w, out_h, PixelType::U8x4);
-        let mut resizer = Resizer::new();
-        resizer
-            .resize(&src, &mut dst, None)
-            .map_err(|e| anyhow!("fast_image_resize resize failed: {e}"))?;
-        let resized = RgbaImage::from_raw(out_w, out_h, dst.into_vec())
-            .ok_or_else(|| anyhow!("RgbaImage::from_raw failed"))?;
-        (resized, out_w, out_h)
-    } else {
-        (rgba, orig_w, orig_h)
-    };
-
-    let rgb = DynamicImage::ImageRgba8(canvas).to_rgb8();
-    let q = jpeg_quality.clamp(30, 85);
-    let mut encoded = Vec::with_capacity(24 * 1024);
-    let mut enc = JpegEncoder::new_with_quality(&mut encoded, q);
-    enc.encode_image(&rgb).context("encode preview jpeg")?;
-    Ok((encoded, out_w, out_h))
-}
-
 fn draw_som_overlay(img: &mut RgbaImage, elems: &[UiElement], scale: f32) -> usize {
     let (w, h) = img.dimensions();
     let mut drawn = 0usize;

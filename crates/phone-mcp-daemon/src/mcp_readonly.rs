@@ -596,7 +596,14 @@ impl ReadonlyMcpServer {
             .android
             .capture_screenshot_png(display_id)
             .await
-            .map_err(|e| McpError::internal_error(format!("screencap failed: {e}"), None))?;
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("BLOCKED_SENSITIVE_CONTEXT") || msg.contains("FLAG_SECURE") {
+                    McpError::invalid_request(msg, None)
+                } else {
+                    McpError::internal_error(format!("screencap failed: {msg}"), None)
+                }
+            })?;
 
         let max_edge = p.max_long_edge;
         let quality = p.quality;

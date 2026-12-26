@@ -665,15 +665,37 @@ fn extract_jsonrpc_messages(content_type: &str, body: &[u8]) -> Vec<String> {
     }
 }
 
-#[derive(Default)]
 struct StdioSessionState {
     session_id: Option<String>,
     protocol_version: Option<String>,
     get_sse_started: bool,
+    cached_init_request: Option<String>,
+    cached_initialized_notif: Option<String>,
+    /// Serializes transparent 404 session recovery so concurrent requests hitting an expired
+    /// session only replay `initialize` once.
+    reinit_lock: Arc<Mutex<()>>,
 }
 
-async fn emit_stdout_line(
-    stdout: &Arc<Mutex<tokio::io::Stdout>>,
+impl Default for StdioSessionState {
+    fn default() -> Self {
+        Self {
+            session_id: None,
+            protocol_version: None,
+            get_sse_started: false,
+            cached_init_request: None,
+            cached_initialized_notif: None,
+            reinit_lock: Arc::new(Mutex::new(())),
+        }
+    }
+}
+
+fn is_session_not_found_404(status: StatusCode, body_text: &str) -> bool {
+    status == StatusCode::NOT_FOUND
+        && body_text.to_ascii_lowercase().contains("session not found")
+}
+
+async fn emit_stdout_line<W: tokio::io::AsyncWrite + Unpin>(
+    stdout: &Arc<Mutex<W>>,
     line: &str,
 ) -> Result<()> {
     let mut out = stdout.lock().await;
@@ -683,9 +705,9 @@ async fn emit_stdout_line(
     Ok(())
 }
 
-async fn forward_sse_response_to_stdout(
+async fn forward_sse_response_to_stdout<W: tokio::io::AsyncWrite + Unpin>(
     mut body: Incoming,
-    stdout: Arc<Mutex<tokio::io::Stdout>>,
+    stdout: Arc<Mutex<W>>,
     session_state: Arc<Mutex<StdioSessionState>>,
     preview: Option<Arc<ScrcpyPreviewManager>>,
 ) -> Result<()> {
@@ -719,9 +741,9 @@ async fn forward_sse_response_to_stdout(
     Ok(())
 }
 
-async fn spawn_background_get_sse(
+async fn spawn_background_get_sse<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
     client: Arc<PqcMtlsClient>,
-    stdout: Arc<Mutex<tokio::io::Stdout>>,
+    stdout: Arc<Mutex<W>>,
     session_state: Arc<Mutex<StdioSessionState>>,
     preview: Option<Arc<ScrcpyPreviewManager>>,
     sid: String,
@@ -775,134 +797,327 @@ async fn spawn_background_get_sse(
     });
 }
 
-async fn dispatch_stdio_line(
-    client: Arc<PqcMtlsClient>,
-    stdout: Arc<Mutex<tokio::io::Stdout>>,
-    session_state: Arc<Mutex<StdioSessionState>>,
-    preview: Option<Arc<ScrcpyPreviewManager>>,
-    line: String,
-) {
-    let endpoint = client.endpoint_path();
-    let (sid_opt, pv_opt) = {
+/// Transparently replays cached `initialize` + `notifications/initialized` when an idle MCP
+/// session expires on the daemon (`HTTP 404: Session not found`), acquiring a fresh
+/// `Mcp-Session-Id` without emitting a duplicate `initialize` response to `stdout`.
+async fn recover_stdio_session<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
+    client: &Arc<PqcMtlsClient>,
+    stdout: &Arc<Mutex<W>>,
+    session_state: &Arc<Mutex<StdioSessionState>>,
+    preview: &Option<Arc<ScrcpyPreviewManager>>,
+    stale_sid: &str,
+) -> Result<String> {
+    let reinit_lock = session_state.lock().await.reinit_lock.clone();
+    let _reinit_guard = reinit_lock.lock().await;
+
+    // Double-checked under lock: another concurrent request may have already refreshed the session.
+    let (init_line, init_notif_line, prev_pv) = {
         let st = session_state.lock().await;
-        (st.session_id.clone(), st.protocol_version.clone())
+        if let Some(ref current_sid) = st.session_id {
+            if current_sid != stale_sid {
+                return Ok(current_sid.clone());
+            }
+        }
+        let init = st
+            .cached_init_request
+            .clone()
+            .ok_or_else(|| anyhow!("cannot auto-recover expired session: no cached initialize request"))?;
+        let notif = st
+            .cached_initialized_notif
+            .clone()
+            .unwrap_or_else(|| r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string());
+        (init, notif, st.protocol_version.clone())
     };
 
-    let mut headers = HeaderMap::new();
-    headers.insert(
+    let endpoint = client.endpoint_path();
+    let mut init_headers = HeaderMap::new();
+    init_headers.insert(
         http::header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    headers.insert(
+    init_headers.insert(
         http::header::ACCEPT,
         HeaderValue::from_static("application/json, text/event-stream"),
     );
-    if let Some(ref sid) = sid_opt {
-        if let Ok(v) = HeaderValue::from_str(sid) {
-            headers.insert("mcp-session-id", v);
-        }
-    }
-    if let Some(ref pv) = pv_opt {
+    if let Some(ref pv) = prev_pv {
         if let Ok(v) = HeaderValue::from_str(pv) {
-            headers.insert("mcp-protocol-version", v);
+            init_headers.insert("mcp-protocol-version", v);
         }
     }
 
-    let resp = match client
+    info!(stale_sid, endpoint, "MCP session expired (404); transparently re-initializing session");
+    let init_resp = client
         .send_streaming(
             Method::POST,
             endpoint,
-            &headers,
-            Bytes::from(line.as_bytes().to_vec()),
+            &init_headers,
+            Bytes::from(init_line.into_bytes()),
         )
         .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            warn!(error = %e, "upstream request error in stdio bridge");
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-                // Only send JSON-RPC error back if the incoming message was a request (has both `id` and `method`)
-                if v.get("method").is_some() {
-                    if let Some(id) = v.get("id") {
-                        let err_resp = serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "error": { "code": -32000, "message": format!("PQC upstream error: {e}") }
-                        });
-                        let _ = emit_stdout_line(&stdout, &err_resp.to_string()).await;
-                    }
-                }
-            }
-            return;
-        }
-    };
+        .context("session recovery initialize request failed")?;
+    if !init_resp.status().is_success() {
+        bail!(
+            "session recovery initialize returned HTTP {}",
+            init_resp.status().as_u16()
+        );
+    }
 
-    let status = resp.status();
-    if let Some(sid) = resp
+    let new_sid = init_resp
         .headers()
         .get("mcp-session-id")
         .and_then(|v| v.to_str().ok())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        let mut st = session_state.lock().await;
-        st.session_id = Some(sid.to_string());
-    }
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("session recovery initialize response missing Mcp-Session-Id"))?;
 
-    if status == StatusCode::ACCEPTED || status == StatusCode::NO_CONTENT {
-        return;
-    }
-
-    if !status.is_success() {
-        let err_body = resp
-            .into_body()
-            .collect()
-            .await
-            .map(|c| String::from_utf8_lossy(&c.to_bytes()).into_owned())
-            .unwrap_or_default();
-        warn!(status = %status, body = %err_body.trim(), "non-2xx HTTP error from upstream in stdio bridge");
-        if let Some(jsonrpc_err) = format_stdio_http_error(&line, status, &err_body) {
-            let _ = emit_stdout_line(&stdout, &jsonrpc_err).await;
-        }
-        return;
-    }
-
-    let ct = resp
+    let ct = init_resp
         .headers()
         .get(http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json")
         .to_string();
-
-    if ct.to_ascii_lowercase().contains("text/event-stream") {
-        if let Err(e) = forward_sse_response_to_stdout(
-            resp.into_body(),
-            stdout.clone(),
-            session_state.clone(),
-            preview,
-        )
-        .await
-        {
-            warn!(error = %e, "SSE stream error in stdio bridge");
-        }
-    } else if let Ok(collected) = resp.into_body().collect().await {
-        let bytes = collected.to_bytes();
-        let text = String::from_utf8_lossy(&bytes);
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+    let mut negotiated_pv = prev_pv;
+    if let Ok(collected) = init_resp.into_body().collect().await {
+        for msg in extract_jsonrpc_messages(&ct, &collected.to_bytes()) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg) {
                 if let Some(pv) = v
                     .get("result")
                     .and_then(|r| r.get("protocolVersion"))
                     .and_then(|s| s.as_str())
                 {
-                    session_state.lock().await.protocol_version = Some(pv.to_string());
+                    negotiated_pv = Some(pv.to_string());
                 }
             }
-            if let Some(ref mgr) = preview {
-                mgr.observe_mcp_json(trimmed).await;
-            }
-            let _ = emit_stdout_line(&stdout, trimmed).await;
         }
+    }
+
+    // Replay `notifications/initialized` bound to the fresh `Mcp-Session-Id` & active `tls_exporter`.
+    let mut notif_headers = HeaderMap::new();
+    notif_headers.insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    notif_headers.insert(
+        http::header::ACCEPT,
+        HeaderValue::from_static("application/json, text/event-stream"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&new_sid) {
+        notif_headers.insert("mcp-session-id", v);
+    }
+    if let Some(ref pv) = negotiated_pv {
+        if let Ok(v) = HeaderValue::from_str(pv) {
+            notif_headers.insert("mcp-protocol-version", v);
+        }
+    }
+    let notif_resp = client
+        .send_streaming(
+            Method::POST,
+            endpoint,
+            &notif_headers,
+            Bytes::from(init_notif_line.into_bytes()),
+        )
+        .await
+        .context("session recovery notifications/initialized failed")?;
+    if !notif_resp.status().is_success() {
+        bail!(
+            "session recovery notifications/initialized returned HTTP {}",
+            notif_resp.status().as_u16()
+        );
+    }
+    let _ = notif_resp.into_body().collect().await;
+
+    let should_restart_sse = {
+        let mut st = session_state.lock().await;
+        st.session_id = Some(new_sid.clone());
+        st.protocol_version = negotiated_pv.clone();
+        st.get_sse_started
+    };
+    if should_restart_sse {
+        spawn_background_get_sse(
+            client.clone(),
+            stdout.clone(),
+            session_state.clone(),
+            preview.clone(),
+            new_sid.clone(),
+            negotiated_pv,
+        )
+        .await;
+    }
+
+    info!(stale_sid, new_sid = %new_sid, "MCP session recovered transparently");
+    Ok(new_sid)
+}
+
+async fn dispatch_stdio_line<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
+    client: Arc<PqcMtlsClient>,
+    stdout: Arc<Mutex<W>>,
+    session_state: Arc<Mutex<StdioSessionState>>,
+    preview: Option<Arc<ScrcpyPreviewManager>>,
+    line: String,
+) {
+    let endpoint = client.endpoint_path();
+    let mut is_init_req = false;
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+        match v.get("method").and_then(|m| m.as_str()) {
+            Some("initialize") => {
+                is_init_req = true;
+                let mut st = session_state.lock().await;
+                st.cached_init_request = Some(line.clone());
+                if let Some(pv) = v
+                    .get("params")
+                    .and_then(|p| p.get("protocolVersion"))
+                    .and_then(|s| s.as_str())
+                {
+                    st.protocol_version = Some(pv.to_string());
+                }
+            }
+            Some("notifications/initialized") => {
+                session_state.lock().await.cached_initialized_notif = Some(line.clone());
+            }
+            _ => {}
+        }
+    }
+
+    for attempt in 0..2 {
+        let (sid_opt, pv_opt) = {
+            let st = session_state.lock().await;
+            (st.session_id.clone(), st.protocol_version.clone())
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        headers.insert(
+            http::header::ACCEPT,
+            HeaderValue::from_static("application/json, text/event-stream"),
+        );
+        if !is_init_req {
+            if let Some(ref sid) = sid_opt {
+                if let Ok(v) = HeaderValue::from_str(sid) {
+                    headers.insert("mcp-session-id", v);
+                }
+            }
+        }
+        if let Some(ref pv) = pv_opt {
+            if let Ok(v) = HeaderValue::from_str(pv) {
+                headers.insert("mcp-protocol-version", v);
+            }
+        }
+
+        let resp = match client
+            .send_streaming(
+                Method::POST,
+                endpoint,
+                &headers,
+                Bytes::from(line.as_bytes().to_vec()),
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(error = %e, "upstream request error in stdio bridge");
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                    // Only send JSON-RPC error back if the incoming message was a request (has both `id` and `method`)
+                    if v.get("method").is_some() {
+                        if let Some(id) = v.get("id") {
+                            let err_resp = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32000, "message": format!("PQC upstream error: {e}") }
+                            });
+                            let _ = emit_stdout_line(&stdout, &err_resp.to_string()).await;
+                        }
+                    }
+                }
+                return;
+            }
+        };
+
+        let status = resp.status();
+        if let Some(sid) = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+        {
+            let mut st = session_state.lock().await;
+            st.session_id = Some(sid.to_string());
+        }
+
+        if status == StatusCode::ACCEPTED || status == StatusCode::NO_CONTENT {
+            return;
+        }
+
+        if !status.is_success() {
+            let err_body = resp
+                .into_body()
+                .collect()
+                .await
+                .map(|c| String::from_utf8_lossy(&c.to_bytes()).into_owned())
+                .unwrap_or_default();
+
+            if attempt == 0 && !is_init_req && is_session_not_found_404(status, &err_body) {
+                if let Some(ref stale_sid) = sid_opt {
+                    match recover_stdio_session(&client, &stdout, &session_state, &preview, stale_sid)
+                        .await
+                    {
+                        Ok(_) => continue,
+                        Err(e) => {
+                            warn!(error = %e, "transparent 404 session recovery failed");
+                        }
+                    }
+                }
+            }
+
+            warn!(status = %status, body = %err_body.trim(), "non-2xx HTTP error from upstream in stdio bridge");
+            if let Some(jsonrpc_err) = format_stdio_http_error(&line, status, &err_body) {
+                let _ = emit_stdout_line(&stdout, &jsonrpc_err).await;
+            }
+            return;
+        }
+
+        let ct = resp
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/json")
+            .to_string();
+
+        if ct.to_ascii_lowercase().contains("text/event-stream") {
+            if let Err(e) = forward_sse_response_to_stdout(
+                resp.into_body(),
+                stdout.clone(),
+                session_state.clone(),
+                preview,
+            )
+            .await
+            {
+                warn!(error = %e, "SSE stream error in stdio bridge");
+            }
+        } else if let Ok(collected) = resp.into_body().collect().await {
+            let bytes = collected.to_bytes();
+            let text = String::from_utf8_lossy(&bytes);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    if let Some(pv) = v
+                        .get("result")
+                        .and_then(|r| r.get("protocolVersion"))
+                        .and_then(|s| s.as_str())
+                    {
+                        session_state.lock().await.protocol_version = Some(pv.to_string());
+                    }
+                }
+                if let Some(ref mgr) = preview {
+                    mgr.observe_mcp_json(trimmed).await;
+                }
+                let _ = emit_stdout_line(&stdout, trimmed).await;
+            }
+        }
+        return;
     }
 }
 
@@ -928,16 +1143,19 @@ async fn run_stdio(
             match v.get("method").and_then(|m| m.as_str()) {
                 Some("initialize") => {
                     is_initialize = true;
+                    let mut st = session_state.lock().await;
+                    st.cached_init_request = Some(trimmed.to_string());
                     if let Some(pv) = v
                         .get("params")
                         .and_then(|p| p.get("protocolVersion"))
                         .and_then(|s| s.as_str())
                     {
-                        session_state.lock().await.protocol_version = Some(pv.to_string());
+                        st.protocol_version = Some(pv.to_string());
                     }
                 }
                 Some("notifications/initialized") => {
                     is_initialized_notif = true;
+                    session_state.lock().await.cached_initialized_notif = Some(trimmed.to_string());
                 }
                 _ => {}
             }
@@ -1965,5 +2183,282 @@ mod tests {
             guard.as_mut().unwrap().exporter_key[0] ^= 0xff;
         }
         assert!(client.send_emergency_pause().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn stdio_auto_recovers_expired_404_session_and_resigns_mldsa87_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ca = generate_root_ca("Stdio 404 Recovery CA", 365).unwrap();
+        let (srv_key, csr) = generate_server_key_and_csr(
+            "cas.phone-mcp.internal",
+            &["cas.phone-mcp.internal".into()],
+        )
+        .unwrap();
+        let (srv_cert, srv_fp_hex) =
+            verify_and_sign_server_csr(&csr, &ca.ca_key_pem, &ca.ca_meta, 180).unwrap();
+        let (act_cert, act_key, act_fp_hex) =
+            issue_client_cert("client-act", ClientRole::Act, &ca.ca_key_pem, &ca.ca_meta, 30)
+                .unwrap();
+
+        let mut allowlist = AllowedClients::default();
+        allowlist.add_or_update("client-act", &act_fp_hex, ClientRole::Act);
+
+        let srv_cfg = build_server_tls_config(
+            ca.ca_cert_pem.as_bytes(),
+            srv_cert.as_bytes(),
+            srv_key.as_bytes(),
+        )
+        .unwrap();
+        let cli_cfg = build_client_tls_config(
+            ca.ca_cert_pem.as_bytes(),
+            act_cert.as_bytes(),
+            act_key.as_bytes(),
+            Some(parse_sha384_hex(&srv_fp_hex).unwrap()),
+        )
+        .unwrap();
+
+        let init_count = Arc::new(AtomicUsize::new(0));
+        let initialized_count = Arc::new(AtomicUsize::new(0));
+        let valid_sid = Arc::new(Mutex::new(String::new()));
+        let seen_nonces = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+
+        let init_count_srv = init_count.clone();
+        let initialized_count_srv = initialized_count.clone();
+        let valid_sid_srv = valid_sid.clone();
+        let seen_nonces_srv = seen_nonces.clone();
+
+        let (s_io, c_io) = tokio::io::duplex(128 * 1024);
+        let acc = TlsAcceptor::from(srv_cfg);
+        let _srv = tokio::spawn(async move {
+            let tls = acc.accept(s_io).await.unwrap();
+            let auth = Arc::new(extract_server_session_auth(tls.get_ref().1, &allowlist).unwrap());
+            let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                let auth = auth.clone();
+                let init_count_srv = init_count_srv.clone();
+                let initialized_count_srv = initialized_count_srv.clone();
+                let valid_sid_srv = valid_sid_srv.clone();
+                let seen_nonces_srv = seen_nonces_srv.clone();
+                async move {
+                    let method = req.method().as_str().to_string();
+                    let path = req.uri().path().to_string();
+                    let query = req.uri().query().unwrap_or("").to_string();
+                    let sid = req
+                        .headers()
+                        .get("mcp-session-id")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let ts: i64 = req
+                        .headers()
+                        .get(HEADER_ACT_TS)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    let nonce = req
+                        .headers()
+                        .get(HEADER_ACT_NONCE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let sig = req
+                        .headers()
+                        .get(HEADER_ACT_SIG)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+
+                    // Enforce full channel-bound ML-DSA-87 + Mcp-Session-Id verification on every call!
+                    let fresh_nonce = seen_nonces_srv.lock().await.insert(nonce.clone());
+                    let transcript = build_act_transcript(
+                        &method,
+                        &path,
+                        &query,
+                        &sid,
+                        ts,
+                        &nonce,
+                        &auth.exporter_key,
+                        &sha384(&body),
+                    );
+                    if !fresh_nonce
+                        || verify_act_request(&auth.client_cert_der, &transcript, &sig).is_err()
+                    {
+                        return Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::UNAUTHORIZED)
+                                .body(full_box_body(Bytes::from_static(b"invalid act sig")))
+                                .unwrap(),
+                        );
+                    }
+
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    match v.get("method").and_then(|m| m.as_str()) {
+                        Some("initialize") => {
+                            let n = init_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                            let assigned = format!("sid-{n}");
+                            *valid_sid_srv.lock().await = assigned.clone();
+                            let resp_json = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": v["id"],
+                                "result": { "protocolVersion": "2025-03-26" }
+                            });
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header(http::header::CONTENT_TYPE, "application/json")
+                                .header("mcp-session-id", assigned)
+                                .body(full_box_body(Bytes::from(resp_json.to_string())))
+                                .unwrap())
+                        }
+                        Some("notifications/initialized") => {
+                            let expected = valid_sid_srv.lock().await.clone();
+                            if sid != expected {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(full_box_body(Bytes::from_static(
+                                        b"Not Found: Session not found",
+                                    )))
+                                    .unwrap());
+                            }
+                            initialized_count_srv.fetch_add(1, Ordering::SeqCst);
+                            Ok(Response::builder()
+                                .status(StatusCode::ACCEPTED)
+                                .body(full_box_body(Bytes::new()))
+                                .unwrap())
+                        }
+                        _ => {
+                            let expected = valid_sid_srv.lock().await.clone();
+                            if sid != expected {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(full_box_body(Bytes::from_static(
+                                        b"Not Found: Session not found",
+                                    )))
+                                    .unwrap());
+                            }
+                            let resp_json = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": v["id"],
+                                "result": { "ok": true, "session": sid }
+                            });
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header(http::header::CONTENT_TYPE, "application/json")
+                                .body(full_box_body(Bytes::from(resp_json.to_string())))
+                                .unwrap())
+                        }
+                    }
+                }
+            });
+            let _ = AutoServerBuilder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls), svc)
+                .await;
+        });
+
+        let cli_tls = TlsConnector::from(cli_cfg.clone())
+            .connect(ServerName::try_from("cas.phone-mcp.internal").unwrap(), c_io)
+            .await
+            .unwrap();
+        let cli_exporter = export_client_keying_material(cli_tls.get_ref().1).unwrap();
+        let (h2_sender, driver) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(cli_tls))
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ = driver.await;
+        });
+
+        let client = Arc::new(PqcMtlsClient {
+            config: ProxyConfig {
+                target_addr: "127.0.0.1:0".into(),
+                server_name: "cas.phone-mcp.internal".into(),
+                server_cert_sha384: srv_fp_hex,
+                ca_cert_path: PathBuf::new(),
+                readonly_cert_path: PathBuf::new(),
+                readonly_key_path: PathBuf::new(),
+                act_cert_path: None,
+                act_key_path: None,
+                adb_serial: None,
+                adb_port: 8765,
+            },
+            role: ClientRole::Act,
+            connector: TlsConnector::from(cli_cfg),
+            act_signer: Some(Arc::new(ActRequestSigner::from_pem(&act_key).unwrap())),
+            biometric: Arc::new(BiometricGate::new(false, Duration::from_secs(600))),
+            auto_adb_forward: false,
+            conn: Mutex::new(Some(ActiveUpstream {
+                sender: UpstreamSender::Http2(h2_sender),
+                exporter_key: cli_exporter,
+                alpn: "h2".into(),
+            })),
+        });
+
+        let out_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let st = Arc::new(Mutex::new(StdioSessionState::default()));
+
+        // 1) Initial handshake establishes `sid-1`
+        dispatch_stdio_line(
+            client.clone(),
+            out_buf.clone(),
+            st.clone(),
+            None,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#.into(),
+        )
+        .await;
+        dispatch_stdio_line(
+            client.clone(),
+            out_buf.clone(),
+            st.clone(),
+            None,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.into(),
+        )
+        .await;
+        assert_eq!(st.lock().await.session_id.as_deref(), Some("sid-1"));
+        assert_eq!(init_count.load(Ordering::SeqCst), 1);
+        assert_eq!(initialized_count.load(Ordering::SeqCst), 1);
+        out_buf.lock().await.clear();
+
+        // 2) Simulate 3h idle session expiration / daemon restart: invalidate `sid-1`!
+        *valid_sid.lock().await = "expired".to_string();
+
+        // 3) Fire TWO concurrent tools/call requests: both hit 404, proxy replays initialize ONLY ONCE,
+        //    re-signs both with `sid-2` + tls_exporter, and emits ONLY their two replies to stdout!
+        let f1 = dispatch_stdio_line(
+            client.clone(),
+            out_buf.clone(),
+            st.clone(),
+            None,
+            r#"{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"tap"}}"#.into(),
+        );
+        let f2 = dispatch_stdio_line(
+            client.clone(),
+            out_buf.clone(),
+            st.clone(),
+            None,
+            r#"{"jsonrpc":"2.0","id":43,"method":"tools/call","params":{"name":"press_key"}}"#.into(),
+        );
+        tokio::join!(f1, f2);
+
+        assert_eq!(init_count.load(Ordering::SeqCst), 2, "must replay initialize exactly once");
+        assert_eq!(
+            initialized_count.load(Ordering::SeqCst),
+            2,
+            "must replay notifications/initialized exactly once"
+        );
+        assert_eq!(st.lock().await.session_id.as_deref(), Some("sid-2"));
+
+        let emitted = String::from_utf8(out_buf.lock().await.clone()).unwrap();
+        let lines: Vec<serde_json::Value> = emitted
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        // Exactly 2 responses (id=42 and id=43); ZERO leaked duplicate id=1 initialize response or 404 error!
+        assert_eq!(lines.len(), 2, "unexpected stdout lines: {emitted}");
+        let ids: Vec<i64> = lines.iter().map(|v| v["id"].as_i64().unwrap()).collect();
+        assert!(ids.contains(&42) && ids.contains(&43));
+        for resp in &lines {
+            assert_eq!(resp["result"]["ok"], true);
+            assert_eq!(resp["result"]["session"], "sid-2");
+        }
     }
 }
