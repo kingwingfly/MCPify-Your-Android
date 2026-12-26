@@ -711,6 +711,10 @@ struct StdioSessionState {
     session_id: Option<String>,
     protocol_version: Option<String>,
     get_sse_started: bool,
+    /// Monotonic generation for background GET SSE loops; bumping supersedes any older loop.
+    get_sse_generation: u64,
+    /// Set once `stdin` hits EOF so any background GET SSE reconnect loop exits cleanly.
+    stdio_closed: bool,
     cached_init_request: Option<String>,
     cached_initialized_notif: Option<String>,
     /// Canonical JSON IDs of non-elicitation server-to-client requests actually forwarded to
@@ -729,6 +733,8 @@ impl Default for StdioSessionState {
             session_id: None,
             protocol_version: None,
             get_sse_started: false,
+            get_sse_generation: 0,
+            stdio_closed: false,
             cached_init_request: None,
             cached_initialized_notif: None,
             forwarded_server_req_ids: std::collections::HashSet::new(),
@@ -1072,6 +1078,18 @@ fn spawn_local_elicitation_handler(
     });
 }
 
+fn try_extract_vd_state_notification(msg: &str) -> Option<serde_json::Value> {
+    let v = serde_json::from_str::<serde_json::Value>(msg).ok()?;
+    if v.get("method").and_then(|m| m.as_str()) != Some("notifications/message") {
+        return None;
+    }
+    let params = v.get("params")?;
+    if params.get("logger").and_then(|l| l.as_str()) != Some("phone_mcp.vd_state") {
+        return None;
+    }
+    Some(params.get("data").cloned().unwrap_or(serde_json::Value::Null))
+}
+
 async fn handle_upstream_stdio_message<W: tokio::io::AsyncWrite + Unpin>(
     msg: &str,
     client: &Arc<PqcMtlsClient>,
@@ -1080,6 +1098,14 @@ async fn handle_upstream_stdio_message<W: tokio::io::AsyncWrite + Unpin>(
     preview: &Option<Arc<ScrcpyPreviewManager>>,
     elicitation_mode: ElicitationMode,
 ) -> Result<()> {
+    // Consume internal `phone_mcp.vd_state` SSE pushes locally to sync host `scrcpy` windows
+    // without emitting to stdout (zero LLM tokens, zero host noise).
+    if let Some(vd_data) = try_extract_vd_state_notification(msg) {
+        if let Some(mgr) = preview {
+            mgr.sync_from_vd_state_json(&vd_data).await;
+        }
+        return Ok(());
+    }
     if elicitation_mode == ElicitationMode::LocalBiometric {
         if let Some((req_id, params)) = try_extract_elicitation_request(msg) {
             spawn_local_elicitation_handler(
@@ -1156,61 +1182,148 @@ async fn forward_sse_response_to_stdout<W: tokio::io::AsyncWrite + Unpin>(
     Ok(())
 }
 
-async fn spawn_background_get_sse<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
+const GET_SSE_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+const GET_SSE_MAX_BACKOFF: Duration = Duration::from_secs(10);
+const GET_SSE_STABLE_RESET_SECS: u64 = 5;
+
+fn spawn_background_get_sse<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
     client: Arc<PqcMtlsClient>,
     stdout: Arc<Mutex<W>>,
     session_state: Arc<Mutex<StdioSessionState>>,
     preview: Option<Arc<ScrcpyPreviewManager>>,
     elicitation_mode: ElicitationMode,
+    generation: u64,
     sid: String,
     pv: Option<String>,
 ) {
     let endpoint = client.endpoint_path().to_string();
     tokio::spawn(async move {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            http::header::ACCEPT,
-            HeaderValue::from_static("text/event-stream"),
-        );
-        if let Ok(v) = HeaderValue::from_str(&sid) {
-            headers.insert("mcp-session-id", v);
-        }
-        if let Some(ref p) = pv {
-            if let Ok(v) = HeaderValue::from_str(p) {
-                headers.insert("mcp-protocol-version", v);
-            }
-        }
-        match client
-            .send_streaming(Method::GET, &endpoint, &headers, Bytes::new())
-            .await
-        {
-            Ok(resp) if resp.status() == StatusCode::OK => {
-                let ct = resp
-                    .headers()
-                    .get(http::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                if ct.to_ascii_lowercase().contains("text/event-stream") {
-                    if let Err(e) = forward_sse_response_to_stdout(
-                        resp.into_body(),
-                        client.clone(),
-                        stdout,
-                        session_state,
-                        preview,
-                        elicitation_mode,
-                    )
-                    .await
-                    {
-                        warn!(error = %e, "background GET SSE stream closed");
-                    }
+        let mut backoff = GET_SSE_INITIAL_BACKOFF;
+        loop {
+            {
+                let st = session_state.lock().await;
+                if st.stdio_closed
+                    || st.get_sse_generation != generation
+                    || st.session_id.as_deref() != Some(sid.as_str())
+                {
+                    break;
                 }
             }
-            Ok(resp) => {
-                info!(status = %resp.status(), "server does not keep background GET SSE open (normal for stateless/POST-only)");
+
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                http::header::ACCEPT,
+                HeaderValue::from_static("text/event-stream"),
+            );
+            if let Ok(v) = HeaderValue::from_str(&sid) {
+                headers.insert("mcp-session-id", v);
             }
-            Err(e) => {
-                warn!(error = %e, "background GET SSE connect skipped");
+            if let Some(ref p) = pv {
+                if let Ok(v) = HeaderValue::from_str(p) {
+                    headers.insert("mcp-protocol-version", v);
+                }
             }
+
+            match client
+                .send_streaming(Method::GET, &endpoint, &headers, Bytes::new())
+                .await
+            {
+                Ok(resp) if resp.status() == StatusCode::OK => {
+                    let ct = resp
+                        .headers()
+                        .get(http::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if ct.to_ascii_lowercase().contains("text/event-stream") {
+                        let started = std::time::Instant::now();
+                        match forward_sse_response_to_stdout(
+                            resp.into_body(),
+                            client.clone(),
+                            stdout.clone(),
+                            session_state.clone(),
+                            preview.clone(),
+                            elicitation_mode,
+                        )
+                        .await
+                        {
+                            Ok(()) => info!(sid = %sid, "background GET SSE stream ended cleanly; scheduling bounded reconnect"),
+                            Err(e) => warn!(sid = %sid, error = %e, "background GET SSE stream closed; scheduling bounded reconnect"),
+                        }
+                        if started.elapsed() >= Duration::from_secs(GET_SSE_STABLE_RESET_SECS) {
+                            backoff = GET_SSE_INITIAL_BACKOFF;
+                        }
+                    } else {
+                        info!(ct, "background GET did not return text/event-stream; stopping loop");
+                        break;
+                    }
+                }
+                Ok(resp)
+                    if resp.status() == StatusCode::METHOD_NOT_ALLOWED
+                        || resp.status() == StatusCode::NOT_IMPLEMENTED =>
+                {
+                    info!(status = %resp.status(), "server does not keep background GET SSE open (normal for stateless/POST-only)");
+                    break;
+                }
+                Ok(resp)
+                    if resp.status() == StatusCode::UNAUTHORIZED
+                        || resp.status() == StatusCode::FORBIDDEN =>
+                {
+                    warn!(status = %resp.status(), "background GET SSE unauthorized; stopping loop");
+                    break;
+                }
+                Ok(resp) if resp.status() == StatusCode::NOT_FOUND => {
+                    let status = resp.status();
+                    let err_body = resp
+                        .into_body()
+                        .collect()
+                        .await
+                        .map(|c| String::from_utf8_lossy(&c.to_bytes()).into_owned())
+                        .unwrap_or_default();
+                    if is_session_not_found_404(status, &err_body) {
+                        match recover_stdio_session(
+                            &client,
+                            &stdout,
+                            &session_state,
+                            &preview,
+                            elicitation_mode,
+                            &sid,
+                        )
+                        .await
+                        {
+                            Ok(_) => {
+                                // `recover_stdio_session` bumped `get_sse_generation` and spawned the replacement loop.
+                                break;
+                            }
+                            Err(e) => {
+                                warn!(error = %e, "background GET SSE 404 session recovery failed; backing off");
+                            }
+                        }
+                    } else {
+                        warn!(status = %status, body = %err_body.trim(), "background GET SSE returned 404; stopping loop");
+                        break;
+                    }
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let _ = resp.into_body().collect().await;
+                    warn!(status = %status, backoff_ms = backoff.as_millis() as u64, "background GET SSE returned non-200; backing off");
+                }
+                Err(e) => {
+                    warn!(error = %e, backoff_ms = backoff.as_millis() as u64, "background GET SSE connect error; backing off");
+                }
+            }
+
+            {
+                let st = session_state.lock().await;
+                if st.stdio_closed
+                    || st.get_sse_generation != generation
+                    || st.session_id.as_deref() != Some(sid.as_str())
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(GET_SSE_MAX_BACKOFF);
         }
     });
 }
@@ -1346,24 +1459,29 @@ async fn recover_stdio_session<W: tokio::io::AsyncWrite + Unpin + Send + 'static
     }
     let _ = notif_resp.into_body().collect().await;
 
-    let should_restart_sse = {
+    let sse_restart_gen = {
         let mut st = session_state.lock().await;
         st.session_id = Some(new_sid.clone());
         st.protocol_version = negotiated_pv.clone();
         st.forwarded_server_req_ids.clear();
-        st.get_sse_started
+        if st.get_sse_started && !st.stdio_closed {
+            st.get_sse_generation = st.get_sse_generation.wrapping_add(1);
+            Some(st.get_sse_generation)
+        } else {
+            None
+        }
     };
-    if should_restart_sse {
+    if let Some(generation) = sse_restart_gen {
         spawn_background_get_sse(
             client.clone(),
             stdout.clone(),
             session_state.clone(),
             preview.clone(),
             elicitation_mode,
+            generation,
             new_sid.clone(),
             negotiated_pv,
-        )
-        .await;
+        );
     }
 
     info!(stale_sid, new_sid = %new_sid, "MCP session recovered transparently");
@@ -1640,6 +1758,8 @@ async fn run_stdio(
                 if !st.get_sse_started {
                     if let Some(sid) = st.session_id.clone() {
                         st.get_sse_started = true;
+                        st.get_sse_generation = st.get_sse_generation.wrapping_add(1);
+                        let generation = st.get_sse_generation;
                         let pv = st.protocol_version.clone();
                         drop(st);
                         spawn_background_get_sse(
@@ -1648,10 +1768,10 @@ async fn run_stdio(
                             session_state.clone(),
                             preview.clone(),
                             elicitation_mode,
+                            generation,
                             sid,
                             pv,
-                        )
-                        .await;
+                        );
                     }
                 }
             }
@@ -1660,6 +1780,7 @@ async fn run_stdio(
         inflight.retain(|h: &tokio::task::JoinHandle<()>| !h.is_finished());
     }
 
+    session_state.lock().await.stdio_closed = true;
     for h in inflight {
         let _ = h.await;
     }
@@ -3516,6 +3637,316 @@ mod tests {
             msg.starts_with("BIOMETRIC_SESSION_TIMEOUT:"),
             "expected BIOMETRIC_SESSION_TIMEOUT prefix, got: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn vd_state_sse_push_syncs_scrcpy_silently_without_stdout_and_reconnects() {
+        use hyper::body::{Body, Frame};
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context as TaskContext, Poll};
+
+        struct ChannelBody(tokio::sync::mpsc::Receiver<Frame<Bytes>>);
+        impl Body for ChannelBody {
+            type Data = Bytes;
+            type Error = std::convert::Infallible;
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+            ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+                self.0.poll_recv(cx).map(|opt| opt.map(Ok))
+            }
+        }
+
+        // Create harmless fake scrcpy binary (`sleep 30`) so we verify real child spawn + instant kill
+        let script_path = std::env::temp_dir().join(format!(
+            "pmcp_h2_fake_scrcpy_{}_{}.sh",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::write(&script_path, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let ca = generate_root_ca("VD State SSE CA", 365).unwrap();
+        let (srv_key, csr) = generate_server_key_and_csr(
+            "cas.phone-mcp.internal",
+            &["cas.phone-mcp.internal".into()],
+        )
+        .unwrap();
+        let (srv_cert, srv_fp_hex) =
+            verify_and_sign_server_csr(&csr, &ca.ca_key_pem, &ca.ca_meta, 180).unwrap();
+        let (act_cert, act_key, act_fp_hex) =
+            issue_client_cert("client-act", ClientRole::Act, &ca.ca_key_pem, &ca.ca_meta, 30)
+                .unwrap();
+
+        let mut allowlist = AllowedClients::default();
+        allowlist.add_or_update("client-act", &act_fp_hex, ClientRole::Act);
+
+        let srv_cfg = build_server_tls_config(
+            ca.ca_cert_pem.as_bytes(),
+            srv_cert.as_bytes(),
+            srv_key.as_bytes(),
+        )
+        .unwrap();
+        let cli_cfg = build_client_tls_config(
+            ca.ca_cert_pem.as_bytes(),
+            act_cert.as_bytes(),
+            act_key.as_bytes(),
+            Some(parse_sha384_hex(&srv_fp_hex).unwrap()),
+        )
+        .unwrap();
+
+        let get_connects = Arc::new(AtomicUsize::new(0));
+        let (push_tx, push_rx) = tokio::sync::mpsc::channel::<String>(16);
+        let push_rx = Arc::new(Mutex::new(Some(push_rx)));
+        let get_connects_srv = get_connects.clone();
+        let push_rx_srv = push_rx.clone();
+
+        let (s_io, c_io) = tokio::io::duplex(256 * 1024);
+        let acc = TlsAcceptor::from(srv_cfg);
+        let _srv = tokio::spawn(async move {
+            let tls = acc.accept(s_io).await.unwrap();
+            let _auth = extract_server_session_auth(tls.get_ref().1, &allowlist).unwrap();
+            let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                let get_connects_srv = get_connects_srv.clone();
+                let push_rx_srv = push_rx_srv.clone();
+                async move {
+                    if *req.method() == Method::GET {
+                        let n = get_connects_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        let (sse_tx, sse_rx) = tokio::sync::mpsc::channel::<Frame<Bytes>>(16);
+                        if n == 1 {
+                            // First GET SSE emits an empty VD (must NOT spawn scrcpy) and then closes cleanly
+                            // to verify bounded reconnect!
+                            tokio::spawn(async move {
+                                let empty_vd = serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "notifications/message",
+                                    "params": {
+                                        "level": "info",
+                                        "logger": "phone_mcp.vd_state",
+                                        "data": {
+                                            "active_displays": [
+                                                {"active": true, "display_id": 84, "name": "work"}
+                                            ],
+                                            "act_paused": false
+                                        }
+                                    }
+                                });
+                                let _ = sse_tx
+                                    .send(Frame::data(Bytes::from(format!("data: {empty_vd}\n\n"))))
+                                    .await;
+                                // Close stream cleanly -> client must reconnect!
+                            });
+                        } else {
+                            // Second GET SSE stays open and streams live events from `push_tx`
+                            let rx_opt = push_rx_srv.lock().await.take();
+                            tokio::spawn(async move {
+                                if let Some(mut rx) = rx_opt {
+                                    while let Some(ev) = rx.recv().await {
+                                        if sse_tx
+                                            .send(Frame::data(Bytes::from(format!("data: {ev}\n\n"))))
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        return Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(http::header::CONTENT_TYPE, "text/event-stream")
+                                .body(ChannelBody(sse_rx).map_err(|never| match never {}).boxed())
+                                .unwrap(),
+                        );
+                    }
+                    Ok(Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(full_box_body(Bytes::new()))
+                        .unwrap())
+                }
+            });
+            let _ = AutoServerBuilder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls), svc)
+                .await;
+        });
+
+        let cli_tls = TlsConnector::from(cli_cfg.clone())
+            .connect(ServerName::try_from("cas.phone-mcp.internal").unwrap(), c_io)
+            .await
+            .unwrap();
+        let cli_exporter = export_client_keying_material(cli_tls.get_ref().1).unwrap();
+        let (h2_sender, driver) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(cli_tls))
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ = driver.await;
+        });
+
+        let client = Arc::new(PqcMtlsClient {
+            config: ProxyConfig {
+                target_addr: "127.0.0.1:0".into(),
+                server_name: "cas.phone-mcp.internal".into(),
+                server_cert_sha384: srv_fp_hex,
+                ca_cert_path: PathBuf::new(),
+                readonly_cert_path: PathBuf::new(),
+                readonly_key_path: PathBuf::new(),
+                act_cert_path: None,
+                act_key_path: None,
+                adb_serial: None,
+                adb_port: 8765,
+                elicitation: Some(ElicitationMode::LocalBiometric),
+            },
+            role: ClientRole::Act,
+            connector: TlsConnector::from(cli_cfg),
+            act_signer: Some(Arc::new(ActRequestSigner::from_pem(&act_key).unwrap())),
+            biometric: Arc::new(BiometricGate::new(false, Duration::from_secs(600))),
+            auto_adb_forward: false,
+            conn: Mutex::new(Some(ActiveUpstream {
+                sender: UpstreamSender::Http2(h2_sender),
+                exporter_key: cli_exporter,
+                alpn: "h2".into(),
+            })),
+        });
+
+        let preview = ScrcpyPreviewManager::new_with_binary(
+            script_path.clone(),
+            "fake-serial".into(),
+            false,
+            Arc::new(|| Box::pin(async { Ok(()) })),
+        );
+        let out_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let st = Arc::new(Mutex::new(StdioSessionState {
+            session_id: Some("sid-vd-sse-1".into()),
+            protocol_version: Some("2025-03-26".into()),
+            get_sse_started: true,
+            get_sse_generation: 1,
+            ..Default::default()
+        }));
+
+        spawn_background_get_sse(
+            client,
+            out_buf.clone(),
+            st.clone(),
+            Some(preview.clone()),
+            ElicitationMode::LocalBiometric,
+            1,
+            "sid-vd-sse-1".into(),
+            Some("2025-03-26".into()),
+        );
+
+        // Wait until background GET SSE has connected once, processed empty VD, and reconnected!
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if get_connects.load(Ordering::SeqCst) >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("background GET SSE did not reconnect after clean close");
+
+        // Empty VD must NOT have spawned scrcpy and must NOT have leaked to stdout!
+        assert!(preview.running_display_ids().await.is_empty());
+        assert!(out_buf.lock().await.is_empty());
+
+        // 1) Push `phone_mcp.vd_state` with foreground_pkg ready -> spawns scrcpy, 0 bytes on stdout!
+        let ready_ev = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {
+                "level": "info",
+                "logger": "phone_mcp.vd_state",
+                "data": {
+                    "active_displays": [
+                        {"active": true, "display_id": 84, "name": "work", "foreground_pkg": "com.android.settings", "app_label": "设置"}
+                    ],
+                    "act_paused": false
+                }
+            }
+        });
+        push_tx.send(ready_ev.to_string()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if preview.running_display_ids().await == vec![84] {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("scrcpy did not spawn on ready phone_mcp.vd_state push");
+        assert!(
+            out_buf.lock().await.is_empty(),
+            "phone_mcp.vd_state leaked to stdout!"
+        );
+
+        // 2) Push empty `active_displays` (Bubble dismiss / handoff) -> kills scrcpy immediately!
+        let closed_ev = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {
+                "level": "info",
+                "logger": "phone_mcp.vd_state",
+                "data": {
+                    "active_displays": [],
+                    "act_paused": false
+                }
+            }
+        });
+        push_tx.send(closed_ev.to_string()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if preview.running_display_ids().await.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("scrcpy did not close immediately on empty phone_mcp.vd_state push");
+        assert!(
+            out_buf.lock().await.is_empty(),
+            "phone_mcp.vd_state leaked to stdout on teardown!"
+        );
+
+        // 3) Unrelated MCP notification still forwards to stdout cleanly
+        let other_ev = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": { "level": "info", "logger": "other", "data": "hello" }
+        });
+        push_tx.send(other_ev.to_string()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !out_buf.lock().await.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("non-vd_state notification should pass through to stdout");
+        let emitted = String::from_utf8(out_buf.lock().await.clone()).unwrap();
+        assert!(emitted.contains("\"logger\":\"other\""));
+        assert!(!emitted.contains("phone_mcp.vd_state"));
+
+        // Shut down background loop & clean up temp script
+        st.lock().await.stdio_closed = true;
+        drop(push_tx);
+        preview.shutdown_all().await;
+        let _ = std::fs::remove_file(&script_path);
     }
 
     #[tokio::test]

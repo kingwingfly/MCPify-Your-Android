@@ -256,6 +256,10 @@ pub enum ShellHelperEvent {
         height: u32,
         dpi: u32,
     },
+    VdAppReady {
+        display_id: u32,
+        package: String,
+    },
     #[serde(skip)]
     WorkerStarted {
         worker_gen: u64,
@@ -1854,6 +1858,15 @@ mod tests {
             })
         );
         assert_eq!(
+            classify_worker_stdout_line(
+                r#"{"event":"vd_app_ready","display_id":84,"package":"tv.danmaku.bili"}"#
+            ),
+            WorkerStdoutLine::Event(ShellHelperEvent::VdAppReady {
+                display_id: 84,
+                package: "tv.danmaku.bili".into(),
+            })
+        );
+        assert_eq!(
             classify_worker_stdout_line(r#"{"event":"future_unknown","x":1}"#),
             WorkerStdoutLine::UnknownEvent("future_unknown".into())
         );
@@ -1922,6 +1935,7 @@ mod tests {
         writer
             .write_all(
                 b"{\"event\":\"vd_resized\",\"display_id\":5,\"width\":992,\"height\":1748,\"dpi\":440}\n\
+                  {\"event\":\"vd_app_ready\",\"display_id\":5,\"package\":\"tv.danmaku.bili\"}\n\
                   {\"event\":\"vd_task_handoff\",\"display_id\":5,\"task_id\":99,\"new_display_id\":0}\n\
                   {\"ok\":true,\"registered\":true,\"vdhost_uid\":10235}\n",
             )
@@ -1937,6 +1951,13 @@ mod tests {
                 width: 992,
                 height: 1748,
                 dpi: 440,
+            }
+        );
+        assert_eq!(
+            ev_rx.recv().await.unwrap(),
+            ShellHelperEvent::VdAppReady {
+                display_id: 5,
+                package: "tv.danmaku.bili".into(),
             }
         );
         assert_eq!(

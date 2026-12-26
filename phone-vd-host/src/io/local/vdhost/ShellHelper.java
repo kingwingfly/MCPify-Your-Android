@@ -163,6 +163,7 @@ public final class ShellHelper {
         Surface attachedSurface = null;
         long currentAttachToken = 0L;
         long lastHumanInputEventMs = 0L;
+        String lastReportedPkg = null;
         final Object imgLock = new Object();
         Image latestImage = null;
         Bitmap cachedBitmap = null;
@@ -1299,6 +1300,96 @@ public final class ShellHelper {
         return def;
     }
 
+    private static Object readObjectField(Object obj, String fieldName) {
+        if (obj == null) return null;
+        try {
+            Field f = obj.getClass().getField(fieldName);
+            return f.get(obj);
+        } catch (Throwable ignored) {}
+        Class<?> c = obj.getClass();
+        while (c != null) {
+            try {
+                Field f = c.getDeclaredField(fieldName);
+                f.setAccessible(true);
+                return f.get(obj);
+            } catch (Throwable ignored) {
+                c = c.getSuperclass();
+            }
+        }
+        return null;
+    }
+
+    private static String extractPackageFromTaskInfo(Object info) {
+        if (info == null) return null;
+        String[] fields = new String[] { "topActivity", "baseActivity", "realActivity", "origActivity" };
+        for (int i = 0; i < fields.length; i++) {
+            Object val = readObjectField(info, fields[i]);
+            if (val instanceof ComponentName) {
+                String pkg = ((ComponentName) val).getPackageName();
+                if (pkg != null && !pkg.isEmpty()) {
+                    return pkg;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String getTopPackageOnDisplay(int displayId, int preferredTaskId) {
+        if (displayId <= 0) return null;
+        try {
+            Object atm = getActivityTaskManagerService();
+            if (atm == null) return null;
+            Method m = atm.getClass().getMethod("getAllRootTaskInfosOnDisplay", int.class);
+            Object res = m.invoke(atm, Integer.valueOf(displayId));
+            if (!(res instanceof List)) return null;
+            List<?> list = (List<?>) res;
+            String firstPkg = null;
+            for (int i = 0; i < list.size(); i++) {
+                Object info = list.get(i);
+                String pkg = extractPackageFromTaskInfo(info);
+                if (pkg == null || pkg.isEmpty()) continue;
+                if (firstPkg == null) {
+                    firstPkg = pkg;
+                }
+                if (preferredTaskId > 0 && readIntField(info, "taskId", -1) == preferredTaskId) {
+                    return pkg;
+                }
+            }
+            return firstPkg;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void maybeEmitVdAppReady(int displayId, String pkg) {
+        if (displayId <= 0 || pkg == null || pkg.isEmpty()) return;
+        boolean shouldEmit = false;
+        synchronized (VD_LOCK) {
+            VdEntry e = sVds.get(Integer.valueOf(displayId));
+            if (e != null && !e.closed && !e.destroying) {
+                if (!pkg.equals(e.lastReportedPkg)) {
+                    e.lastReportedPkg = pkg;
+                    shouldEmit = true;
+                }
+            }
+        }
+        // Strictly emit outside VD_LOCK (OUT_LOCK only) to maintain lock DAG
+        if (shouldEmit) {
+            emitEvent("{\"event\":\"vd_app_ready\",\"display_id\":" + displayId
+                    + ",\"package\":" + MiniJson.quote(pkg) + "}");
+        }
+    }
+
+    private static void clearLastReportedPkg(int displayId) {
+        if (displayId <= 0) return;
+        synchronized (VD_LOCK) {
+            VdEntry e = sVds.get(Integer.valueOf(displayId));
+            if (e != null) {
+                e.lastReportedPkg = null;
+            }
+        }
+    }
+
     private static List<Integer> getRootTaskIdsOnDisplay(int displayId) {
         List<Integer> ids = new ArrayList<Integer>();
         if (displayId <= 0) return ids;
@@ -1370,6 +1461,7 @@ public final class ShellHelper {
         if (!isActiveVd(vdDisplayId)) return;
         List<Integer> remaining = getRootTaskIdsOnDisplay(vdDisplayId);
         if (remaining.isEmpty()) {
+            clearLastReportedPkg(vdDisplayId);
             emitEvent("{\"event\":\"vd_task_handoff\",\"display_id\":" + vdDisplayId
                     + ",\"task_id\":" + taskId
                     + ",\"new_display_id\":0}");
@@ -1386,6 +1478,14 @@ public final class ShellHelper {
                 public void onTaskCreated(int taskId, ComponentName componentName) {
                     try {
                         syncTasksForAllActiveVds();
+                        Integer vid = sTaskToVd.get(Integer.valueOf(taskId));
+                        if (vid != null && isActiveVd(vid.intValue())) {
+                            String pkg = componentName != null ? componentName.getPackageName() : null;
+                            if (pkg == null || pkg.isEmpty()) {
+                                pkg = getTopPackageOnDisplay(vid.intValue(), taskId);
+                            }
+                            maybeEmitVdAppReady(vid.intValue(), pkg);
+                        }
                     } catch (Throwable ignored) {}
                 }
 
@@ -1393,14 +1493,26 @@ public final class ShellHelper {
                 public void onTaskDisplayChanged(int taskId, int newDisplayId) {
                     try {
                         if (newDisplayId > 0 && isActiveVd(newDisplayId)) {
-                            sTaskToVd.put(Integer.valueOf(taskId), Integer.valueOf(newDisplayId));
+                            Integer prevVd = sTaskToVd.put(Integer.valueOf(taskId), Integer.valueOf(newDisplayId));
+                            if (prevVd != null && prevVd.intValue() != newDisplayId && isActiveVd(prevVd.intValue())) {
+                                if (getRootTaskIdsOnDisplay(prevVd.intValue()).isEmpty()) {
+                                    clearLastReportedPkg(prevVd.intValue());
+                                }
+                            }
+                            String pkg = getTopPackageOnDisplay(newDisplayId, taskId);
+                            maybeEmitVdAppReady(newDisplayId, pkg);
                         } else if (newDisplayId == 0) {
                             Integer prevVd = sTaskToVd.remove(Integer.valueOf(taskId));
                             if (prevVd != null) {
                                 maybeEmitTaskHandoff(prevVd.intValue(), taskId, 0);
                             }
                         } else {
-                            sTaskToVd.remove(Integer.valueOf(taskId));
+                            Integer prevVd = sTaskToVd.remove(Integer.valueOf(taskId));
+                            if (prevVd != null && isActiveVd(prevVd.intValue())) {
+                                if (getRootTaskIdsOnDisplay(prevVd.intValue()).isEmpty()) {
+                                    clearLastReportedPkg(prevVd.intValue());
+                                }
+                            }
                         }
                     } catch (Throwable ignored) {}
                 }
@@ -1413,7 +1525,17 @@ public final class ShellHelper {
                         int did = readIntField(taskInfo, "displayId", -1);
                         if (tid <= 0) return;
                         if (did > 0 && isActiveVd(did)) {
-                            sTaskToVd.put(Integer.valueOf(tid), Integer.valueOf(did));
+                            Integer prevVd = sTaskToVd.put(Integer.valueOf(tid), Integer.valueOf(did));
+                            if (prevVd != null && prevVd.intValue() != did && isActiveVd(prevVd.intValue())) {
+                                if (getRootTaskIdsOnDisplay(prevVd.intValue()).isEmpty()) {
+                                    clearLastReportedPkg(prevVd.intValue());
+                                }
+                            }
+                            String pkg = extractPackageFromTaskInfo(taskInfo);
+                            if (pkg == null || pkg.isEmpty()) {
+                                pkg = getTopPackageOnDisplay(did, tid);
+                            }
+                            maybeEmitVdAppReady(did, pkg);
                         } else if (did == 0) {
                             Integer prevVd = sTaskToVd.remove(Integer.valueOf(tid));
                             if (prevVd != null) {
@@ -1425,7 +1547,14 @@ public final class ShellHelper {
 
                 @Override
                 public void onTaskRemoved(int taskId) {
-                    sTaskToVd.remove(Integer.valueOf(taskId));
+                    try {
+                        Integer prevVd = sTaskToVd.remove(Integer.valueOf(taskId));
+                        if (prevVd != null && isActiveVd(prevVd.intValue())) {
+                            if (getRootTaskIdsOnDisplay(prevVd.intValue()).isEmpty()) {
+                                clearLastReportedPkg(prevVd.intValue());
+                            }
+                        }
+                    } catch (Throwable ignored) {}
                 }
             };
             Method reg = atm.getClass().getMethod("registerTaskStackListener", ITaskStackListener.class);

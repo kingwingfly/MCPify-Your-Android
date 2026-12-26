@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use phone_mcp_core::config::{DaemonConfig, ModePaths, RulesFile};
@@ -15,6 +15,9 @@ use phone_mcp_core::types::{
     CaptureRule, HealthStatus, KillSwitch, PeerRole, RuleAction, RuntimeMode, VirtualDisplayInfo,
 };
 use regex::Regex;
+#[allow(deprecated)]
+use rmcp::model::{LoggingLevel, LoggingMessageNotificationParam};
+use rmcp::service::{Peer, RoleServer};
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc::UnboundedSender};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -33,6 +36,8 @@ pub const DEFAULT_VD_NAME: &str = "default";
 pub const DEFAULT_VD_WIDTH: u32 = 1080;
 pub const DEFAULT_VD_HEIGHT: u32 = 2340;
 pub const DEFAULT_VD_DPI: u32 = 440;
+pub const MCP_VD_STATE_LOGGER: &str = "phone_mcp.vd_state";
+const MAX_ACT_MCP_PEERS: usize = 32;
 
 /// Exact teardown cause recorded in the bounded recent-VD tombstone ring buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,7 +144,10 @@ pub struct DaemonState {
     bridge_push_tx: Arc<RwLock<Option<UnboundedSender<IpcMessage>>>>,
     vdhost_push_tx: Arc<RwLock<Option<UnboundedSender<IpcMessage>>>>,
     vdhost_sent_icons: Arc<StdMutex<HashSet<String>>>,
+    act_mcp_peers: Arc<StdMutex<Vec<(u64, Peer<RoleServer>)>>>,
+    act_peer_seq: Arc<AtomicU64>,
     pub vdhost_wake_notify: Arc<Notify>,
+    pub vd_ready_notify: Arc<Notify>,
     pub started_at_ms: i64,
     #[cfg(test)]
     pub test_vd_input_log: Arc<StdMutex<Option<Vec<(u32, String)>>>>,
@@ -218,7 +226,10 @@ impl DaemonState {
             bridge_push_tx: Arc::new(RwLock::new(None)),
             vdhost_push_tx: Arc::new(RwLock::new(None)),
             vdhost_sent_icons: Arc::new(StdMutex::new(HashSet::new())),
+            act_mcp_peers: Arc::new(StdMutex::new(Vec::new())),
+            act_peer_seq: Arc::new(AtomicU64::new(1)),
             vdhost_wake_notify: Arc::new(Notify::new()),
+            vd_ready_notify: Arc::new(Notify::new()),
             started_at_ms: now_ms,
             #[cfg(test)]
             test_vd_input_log: Arc::new(StdMutex::new(None)),
@@ -547,6 +558,161 @@ impl DaemonState {
         self.vdhost_wake_notify.notify_one();
     }
 
+    /// Register an initialized `/mcp/act` MCP peer to receive real-time `phone_mcp.vd_state`
+    /// SSE notifications (`notifications/message` consumed silently by `phone-mcp-proxy`).
+    pub fn register_act_mcp_peer(&self, peer: Peer<RoleServer>) -> u64 {
+        let peer_id = self.act_peer_seq.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self
+            .act_mcp_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(_, p)| !p.is_transport_closed());
+        while guard.len() >= MAX_ACT_MCP_PEERS {
+            guard.remove(0);
+        }
+        guard.push((peer_id, peer));
+        peer_id
+    }
+
+    /// Check in-memory tracked VirtualDisplays for a single-instance app conflict before creating/launching.
+    pub fn check_tracked_vd_app_conflict(
+        &self,
+        target_pkg: &str,
+        exclude_display_id: Option<u32>,
+    ) -> Result<()> {
+        let pkg = target_pkg.trim();
+        if pkg.is_empty() {
+            return Ok(());
+        }
+        for vd in self.active_vds() {
+            if Some(vd.display_id) == exclude_display_id {
+                continue;
+            }
+            if vd.foreground_pkg.as_deref() == Some(pkg) {
+                bail!(
+                    "VD_APP_CONFLICT: package '{pkg}' is already active on virtual display {} ('{}')",
+                    vd.display_id,
+                    vd.name
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Event-driven wait for `ShellHelperEvent::VdAppReady` matching `(display_id, expected_pkg)`.
+    /// Registers the `Notify` waiter BEFORE inspecting state so an already-arrived or racing
+    /// `VdAppReady` can never be missed. Returns `false` cleanly on timeout or if the VD closes.
+    pub async fn wait_for_vd_app_ready(
+        &self,
+        display_id: u32,
+        expected_pkg: &str,
+        timeout: Duration,
+    ) -> bool {
+        let pkg = expected_pkg.trim();
+        if display_id == 0 || pkg.is_empty() {
+            return false;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.vd_ready_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            match self.active_vd(display_id) {
+                Some(vd) if vd.foreground_pkg.as_deref() == Some(pkg) => return true,
+                Some(_) => {}
+                None => return false,
+            }
+
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return false;
+            }
+        }
+    }
+
+    #[allow(deprecated)]
+    fn build_vd_state_logging_param(
+        active_displays: &[VirtualDisplayInfo],
+        act_paused: bool,
+    ) -> LoggingMessageNotificationParam {
+        LoggingMessageNotificationParam::new(
+            LoggingLevel::Info,
+            serde_json::json!({
+                "active_displays": active_displays,
+                "act_paused": act_paused,
+            }),
+        )
+        .with_logger(MCP_VD_STATE_LOGGER)
+    }
+
+    /// Push a single non-blocking `phone_mcp.vd_state` MCP `notifications/message` to one `/mcp/act` peer
+    /// (pruning the peer automatically if sending fails).
+    #[allow(deprecated)]
+    pub fn push_vd_state_to_single_act_peer(
+        &self,
+        peer_id: u64,
+        peer: Peer<RoleServer>,
+        active_displays: Vec<VirtualDisplayInfo>,
+        act_paused: bool,
+    ) {
+        if peer.is_transport_closed() {
+            self.act_mcp_peers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(id, _)| *id != peer_id);
+            return;
+        }
+        let param = Self::build_vd_state_logging_param(&active_displays, act_paused);
+        let registry = self.act_mcp_peers.clone();
+        tokio::spawn(async move {
+            match tokio::time::timeout(Duration::from_secs(2), peer.notify_logging_message(param))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::debug!(peer_id, error = %e, "pruning failed /mcp/act SSE peer");
+                    registry
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain(|(id, _)| *id != peer_id);
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        peer_id,
+                        "timed out pushing phone_mcp.vd_state notification to /mcp/act peer"
+                    );
+                }
+            }
+        });
+    }
+
+    /// Non-blocking broadcast of `phone_mcp.vd_state` to all active `/mcp/act` MCP peers.
+    pub fn broadcast_vd_state_to_act_peers(
+        &self,
+        active_displays: Vec<VirtualDisplayInfo>,
+        act_paused: bool,
+    ) {
+        let peers: Vec<(u64, Peer<RoleServer>)> = {
+            let mut guard = self
+                .act_mcp_peers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.retain(|(_, p)| !p.is_transport_closed());
+            guard.clone()
+        };
+        if peers.is_empty() {
+            return;
+        }
+        for (peer_id, peer) in peers {
+            self.push_vd_state_to_single_act_peer(
+                peer_id,
+                peer,
+                active_displays.clone(),
+                act_paused,
+            );
+        }
+    }
+
     /// Populate/refresh localized app label & adaptive icon PNG for `display_id` (cached by package).
     /// Never fetches icons for Layer 1 hard-denied packages.
     /// Returns `true` if foreground package, app label, or icon metadata changed on `display_id`.
@@ -681,7 +847,7 @@ impl DaemonState {
             .collect()
     }
 
-    async fn collect_vd_state_snapshot(&self) -> (Vec<ManagedVdEntry>, HashMap<u32, String>) {
+    pub async fn collect_vd_state_snapshot(&self) -> (Vec<ManagedVdEntry>, HashMap<u32, String>) {
         let entries = self.active_vds();
         let ids: Vec<u32> = entries.iter().map(|e| e.display_id).collect();
         let fg_map = if ids.is_empty() {
@@ -770,8 +936,9 @@ impl DaemonState {
         self.send_vd_state_event_to_role(role, &entries, &fg_map);
     }
 
-    /// Proactively fan out `VdStateEvent` to BOTH connected peers (`Bridge` without icons,
-    /// `VdHost` with per-connection deduplicated icons).
+    /// Proactively fan out `VdStateEvent` to connected IPC peers (`Bridge` without icons,
+    /// `VdHost` with per-connection deduplicated icons) AND push `phone_mcp.vd_state`
+    /// SSE notifications to all initialized `/mcp/act` MCP peers (non-blocking).
     pub async fn notify_vd_state_changed(&self) {
         let has_bridge = self
             .bridge_push_tx
@@ -783,7 +950,15 @@ impl DaemonState {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .is_some();
-        if !has_bridge && !has_vdhost {
+        let has_act_peers = {
+            let mut guard = self
+                .act_mcp_peers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.retain(|(_, p)| !p.is_transport_closed());
+            !guard.is_empty()
+        };
+        if !has_bridge && !has_vdhost && !has_act_peers {
             return;
         }
         let (entries, fg_map) = self.collect_vd_state_snapshot().await;
@@ -792,6 +967,14 @@ impl DaemonState {
         }
         if has_vdhost {
             self.send_vd_state_event_to_role(PeerRole::VdHost, &entries, &fg_map);
+        }
+        if has_act_peers {
+            let active_displays: Vec<VirtualDisplayInfo> = entries
+                .iter()
+                .map(|e| self.entry_to_vd_info(e, fg_map.get(&e.display_id).cloned()))
+                .collect();
+            let act_paused = self.kill_switch().act_paused;
+            self.broadcast_vd_state_to_act_peers(active_displays, act_paused);
         }
     }
 
@@ -1035,6 +1218,7 @@ impl DaemonState {
         }
         let had_local = removed_entry.is_some();
         self.snapshots.clear_display(target_id);
+        self.vd_ready_notify.notify_waiters();
 
         #[cfg(test)]
         {
@@ -1087,6 +1271,7 @@ impl DaemonState {
             self.record_vd_tombstone(entry, reason);
         }
         self.snapshots.clear_non_primary_displays();
+        self.vd_ready_notify.notify_waiters();
 
         #[cfg(test)]
         {
@@ -1270,6 +1455,39 @@ impl DaemonState {
                     tracing::debug!(display_id, width, height, dpi, "updated VD dimensions from SurfaceView resize");
                     let _ = self.write_health_file().await;
                     self.notify_vd_state_changed().await;
+                }
+            }
+            ShellHelperEvent::VdAppReady {
+                display_id,
+                package,
+            } => {
+                let pkg = package.trim();
+                if display_id > 0 && !pkg.is_empty() && self.is_active_vd(display_id) {
+                    let prev_pkg = self
+                        .active_vd(display_id)
+                        .and_then(|vd| vd.foreground_pkg);
+                    let pkg_changed = prev_pkg.as_deref() != Some(pkg);
+                    if pkg_changed {
+                        self.snapshots.clear_display(display_id);
+                    }
+                    let meta_changed = self.refresh_vd_app_metadata(display_id, pkg).await;
+                    {
+                        let mut guard = self.vds.write().unwrap_or_else(|e| e.into_inner());
+                        if let Some(vd) = guard.get_mut(&display_id) {
+                            vd.foreground_pkg = Some(pkg.to_string());
+                            vd.last_used_ms = now_epoch_ms();
+                        }
+                    }
+                    self.vd_ready_notify.notify_waiters();
+                    if pkg_changed || meta_changed {
+                        tracing::debug!(
+                            display_id,
+                            package = pkg,
+                            "VD app ready; refreshed metadata and pushed state"
+                        );
+                        let _ = self.write_health_file().await;
+                        self.notify_vd_state_changed().await;
+                    }
                 }
             }
             ShellHelperEvent::WorkerStarted { worker_gen } => {
@@ -1956,6 +2174,154 @@ mod tests {
             );
             assert!(state.format_inactive_vd_error(did).starts_with("VD_DISMISSED_BY_USER:"));
         }
+
+        state.store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn vd_app_ready_wakes_waiter_clears_snapshots_and_handles_timeout_or_destroy() {
+        let dir = tempdir().unwrap();
+        let paths = ModePaths::for_mode(RuntimeMode::Shell, Some(dir.path()));
+        paths.ensure_dirs().unwrap();
+        let state = DaemonState::new(
+            RuntimeMode::Shell,
+            paths,
+            DaemonConfig::default(),
+            Zeroizing::new([0x35u8; 32]),
+            vec![],
+        )
+        .unwrap();
+        let wgen = state.android.worker_generation();
+
+        state
+            .insert_vd_entry(ManagedVdEntry {
+                display_id: 84,
+                name: "bili".into(),
+                width: 1080,
+                height: 2340,
+                dpi: 440,
+                allow_lockscreen_vd: false,
+                foreground_pkg: None,
+                app_label: None,
+                icon_sha256: None,
+                icon_png_b64: None,
+                human_yield_until_ms: 0,
+                human_locked: false,
+                last_used_ms: now_epoch_ms(),
+                worker_gen: wgen,
+                created_seq: 0,
+            })
+            .unwrap();
+        state
+            .insert_vd_entry(ManagedVdEntry {
+                display_id: 85,
+                name: "other".into(),
+                width: 1080,
+                height: 2340,
+                dpi: 440,
+                allow_lockscreen_vd: false,
+                foreground_pkg: Some("com.android.settings".into()),
+                app_label: Some("Settings".into()),
+                icon_sha256: None,
+                icon_png_b64: None,
+                human_yield_until_ms: 0,
+                human_locked: false,
+                last_used_ms: now_epoch_ms(),
+                worker_gen: wgen,
+                created_seq: 0,
+            })
+            .unwrap();
+        state.snapshots.insert(crate::screen_tree::make_snapshot(
+            "s84".into(),
+            1000,
+            84,
+            "com.old.pkg".into(),
+            1080,
+            2340,
+            vec![],
+        ));
+        state.snapshots.insert(crate::screen_tree::make_snapshot(
+            "s85".into(),
+            1000,
+            85,
+            "com.android.settings".into(),
+            1080,
+            2340,
+            vec![],
+        ));
+
+        // 1. Concurrent VdAppReady wakes waiter well before 1500ms timeout (ignores intermediate pkg first)
+        let st_bg = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            st_bg
+                .handle_shell_event(ShellHelperEvent::VdAppReady {
+                    display_id: 84,
+                    package: "com.android.launcher3".into(),
+                })
+                .await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            st_bg
+                .handle_shell_event(ShellHelperEvent::VdAppReady {
+                    display_id: 84,
+                    package: "tv.danmaku.bili".into(),
+                })
+                .await;
+        });
+        let started = tokio::time::Instant::now();
+        assert!(
+            state
+                .wait_for_vd_app_ready(84, "tv.danmaku.bili", Duration::from_millis(1500))
+                .await
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(
+            state.active_vd(84).unwrap().foreground_pkg.as_deref(),
+            Some("tv.danmaku.bili")
+        );
+        // Cleared ONLY VD 84 snapshots, preserved sibling VD 85 snapshots!
+        assert!(state.snapshots.latest_for_display(84).is_none());
+        assert!(state.snapshots.latest_for_display(85).is_some());
+
+        // 2. Already-ready package returns immediately without waiting (zero lost-wakeup)
+        let t0 = tokio::time::Instant::now();
+        assert!(
+            state
+                .wait_for_vd_app_ready(84, "tv.danmaku.bili", Duration::from_millis(1500))
+                .await
+        );
+        assert!(t0.elapsed() < Duration::from_millis(50));
+
+        // 3. Tracked VD conflict check detects conflict on other VD, ignores excluded VD
+        assert!(state.check_tracked_vd_app_conflict("tv.danmaku.bili", Some(84)).is_ok());
+        let conf = state
+            .check_tracked_vd_app_conflict("tv.danmaku.bili", Some(85))
+            .unwrap_err()
+            .to_string();
+        assert!(conf.contains("VD_APP_CONFLICT"), "got: {conf}");
+
+        // 4. Timeout returns false gracefully
+        assert!(
+            !state
+                .wait_for_vd_app_ready(84, "com.never.arrives", Duration::from_millis(40))
+                .await
+        );
+
+        // 5. Destroying VD while waiter is parked wakes it immediately with false
+        let st_destroy = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = st_destroy
+                .destroy_vd_by_id(Some(84), true, VdCloseReason::DismissedByUser)
+                .await;
+        });
+        let t1 = tokio::time::Instant::now();
+        assert!(
+            !state
+                .wait_for_vd_app_ready(84, "com.still.loading", Duration::from_millis(1500))
+                .await
+        );
+        assert!(t1.elapsed() < Duration::from_millis(500));
 
         state.store.shutdown();
     }

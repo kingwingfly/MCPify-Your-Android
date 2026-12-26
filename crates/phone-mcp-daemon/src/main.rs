@@ -2306,4 +2306,536 @@ mod tests {
         assert!(decode_noroot_secret_bytes("deadbeef").is_err());
         assert!(decode_noroot_secret_bytes("not-valid-secret!!!").is_err());
     }
+
+    /// Read the next `data: {...}` JSON object from a live HTTP/2 SSE `Incoming` stream with timeout.
+    async fn read_next_sse_json(
+        body: &mut Incoming,
+        buf: &mut String,
+        timeout: Duration,
+    ) -> serde_json::Value {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            while let Some(pos) = buf.find('\n') {
+                let line = buf[..pos].trim_end_matches('\r').to_string();
+                buf.drain(..=pos);
+                if let Some(data) = line.strip_prefix("data:") {
+                    let payload = data.trim();
+                    if !payload.is_empty()
+                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(payload)
+                    {
+                        return val;
+                    }
+                }
+            }
+            let frame_opt = tokio::time::timeout_at(deadline, body.frame())
+                .await
+                .expect("timed out waiting for SSE event");
+            let frame = frame_opt
+                .expect("SSE stream closed unexpectedly")
+                .expect("SSE frame read error");
+            if let Ok(bytes) = frame.into_data() {
+                buf.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn end_to_end_act_sse_vd_state_broadcast_and_create_package_conflict_precheck() {
+        let dir = tempdir().unwrap();
+        let paths = ModePaths::for_mode(RuntimeMode::Shell, Some(dir.path()));
+        paths.ensure_dirs().unwrap();
+
+        let ca = generate_root_ca("Test SSE VD State CA", 365).unwrap();
+        let (srv_key_pem, csr) = generate_server_key_and_csr(
+            "cas.phone-mcp.internal",
+            &["cas.phone-mcp.internal".into(), "localhost".into()],
+        )
+        .unwrap();
+        let (srv_cert_pem, srv_fp_hex) =
+            verify_and_sign_server_csr(&csr, &ca.ca_key_pem, &ca.ca_meta, 180).unwrap();
+        let (act_cert_pem, act_key_pem, act_fp_hex) = issue_client_cert(
+            "mac-act-sse",
+            ClientRole::Act,
+            &ca.ca_key_pem,
+            &ca.ca_meta,
+            30,
+        )
+        .unwrap();
+
+        let mut allowlist = AllowedClients::default();
+        allowlist.add_or_update("mac-act-sse", &act_fp_hex, ClientRole::Act);
+
+        let state = DaemonState::new(
+            RuntimeMode::Shell,
+            paths,
+            DaemonConfig::default(),
+            Zeroizing::new([0x89u8; 32]),
+            vec![],
+        )
+        .unwrap();
+
+        let srv_cfg = build_server_tls_config(
+            ca.ca_cert_pem.as_bytes(),
+            srv_cert_pem.as_bytes(),
+            srv_key_pem.as_bytes(),
+        )
+        .unwrap();
+        let act_cli_cfg = build_client_tls_config(
+            ca.ca_cert_pem.as_bytes(),
+            act_cert_pem.as_bytes(),
+            act_key_pem.as_bytes(),
+            Some(parse_sha384_hex(&srv_fp_hex).unwrap()),
+        )
+        .unwrap();
+
+        let cancel = CancellationToken::new();
+        let app = build_dual_mcp_router(
+            state.clone(),
+            vec![
+                "cas.phone-mcp.internal".into(),
+                "localhost".into(),
+                "127.0.0.1".into(),
+            ],
+            &cancel,
+        );
+        let act_guard = ActAuthGuard::new(600.0, 60.0);
+        let acceptor = TlsAcceptor::from(srv_cfg);
+
+        let (srv_io, cli_io) = tokio::io::duplex(512 * 1024);
+        let acc = acceptor.clone();
+        let al = allowlist.clone();
+        let router = app.clone();
+        let st = state.clone();
+        let guard = act_guard.clone();
+        let srv = tokio::spawn(async move {
+            let tls = acc.accept(srv_io).await.unwrap();
+            let auth = extract_server_session_auth(tls.get_ref().1, &al).unwrap();
+            let svc = tower::service_fn(move |req: Request<Incoming>| {
+                dispatch_authed_http(
+                    req,
+                    router.clone(),
+                    st.clone(),
+                    auth.clone(),
+                    guard.clone(),
+                )
+            });
+            let _ = AutoServerBuilder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls), TowerToHyperService::new(svc))
+                .await;
+        });
+
+        let cli_tls = TlsConnector::from(act_cli_cfg.clone())
+            .connect(ServerName::try_from("cas.phone-mcp.internal").unwrap(), cli_io)
+            .await
+            .unwrap();
+        let cli_exporter = export_client_keying_material(cli_tls.get_ref().1).unwrap();
+        let (mut sender, drv) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(cli_tls))
+                .await
+                .unwrap();
+        let drv_h = tokio::spawn(async move {
+            let _ = drv.await;
+        });
+
+        let now_ts = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
+        };
+        let act_uri = "https://cas.phone-mcp.internal/mcp/act";
+
+        // 1. Initialize & notifications/initialized (registers /mcp/act peer via on_initialized)
+        let init_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "test-sse-proxy", "version": "0.1.0" }
+            }
+        })
+        .to_string();
+        let init_resp = sender
+            .send_request(sign_http_req(
+                "POST",
+                act_uri,
+                "",
+                now_ts(),
+                &generate_act_nonce().unwrap(),
+                &cli_exporter,
+                init_body.as_bytes(),
+                &act_key_pem,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(init_resp.status(), StatusCode::OK);
+        let sid = init_resp
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let _ = init_resp.into_body().collect().await.unwrap();
+
+        let notif_resp = sender
+            .send_request(sign_http_req(
+                "POST",
+                act_uri,
+                &sid,
+                now_ts(),
+                &generate_act_nonce().unwrap(),
+                &cli_exporter,
+                br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                &act_key_pem,
+            ))
+            .await
+            .unwrap();
+        assert!(notif_resp.status().is_success());
+        let _ = notif_resp.into_body().collect().await.unwrap();
+
+        // 2. Open signed GET /mcp/act standalone SSE stream
+        let sse_nonce = generate_act_nonce().unwrap();
+        let sse_ts = now_ts();
+        let sse_transcript = build_act_transcript(
+            "GET",
+            "/mcp/act",
+            "",
+            &sid,
+            sse_ts,
+            &sse_nonce,
+            &cli_exporter,
+            &sha384(b""),
+        );
+        let sse_sig = sign_act_request(&act_key_pem, &sse_transcript).unwrap();
+        let sse_req = Request::builder()
+            .method("GET")
+            .uri(act_uri)
+            .header("accept", "text/event-stream")
+            .header("mcp-session-id", &sid)
+            .header(HEADER_ACT_TS, sse_ts.to_string())
+            .header(HEADER_ACT_NONCE, sse_nonce)
+            .header(HEADER_ACT_SIG, sse_sig)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let sse_resp = sender.send_request(sse_req).await.unwrap();
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        let mut sse_body = sse_resp.into_body();
+        let mut sse_buf = String::new();
+
+        // 3. Create empty VD 84 -> SSE broadcasts phone_mcp.vd_state with foreground_pkg=null
+        let wgen = state.android.worker_generation();
+        state
+            .insert_vd_entry(crate::state::ManagedVdEntry {
+                display_id: 84,
+                name: "bili".into(),
+                width: 1080,
+                height: 2340,
+                dpi: 440,
+                allow_lockscreen_vd: false,
+                foreground_pkg: None,
+                app_label: None,
+                icon_sha256: None,
+                icon_png_b64: None,
+                human_yield_until_ms: 0,
+                human_locked: false,
+                last_used_ms: now_epoch_ms(),
+                worker_gen: wgen,
+                created_seq: 0,
+            })
+            .unwrap();
+        state.notify_vd_state_changed().await;
+
+        let ev_created = read_next_sse_json(&mut sse_body, &mut sse_buf, Duration::from_secs(3)).await;
+        assert_eq!(ev_created["method"], "notifications/message");
+        assert_eq!(ev_created["params"]["logger"], "phone_mcp.vd_state");
+        assert_eq!(ev_created["params"]["level"], "info");
+        assert_eq!(ev_created["params"]["data"]["act_paused"], false);
+        assert_eq!(
+            ev_created["params"]["data"]["active_displays"][0]["display_id"],
+            84
+        );
+        assert!(ev_created["params"]["data"]["active_displays"][0]["foreground_pkg"].is_null());
+
+        // 4. VdAppReady fires for VD 84 -> SSE immediately pushes foreground_pkg="tv.danmaku.bili"
+        state
+            .handle_shell_event(crate::android::ShellHelperEvent::VdAppReady {
+                display_id: 84,
+                package: "tv.danmaku.bili".into(),
+            })
+            .await;
+        let ev_ready = read_next_sse_json(&mut sse_body, &mut sse_buf, Duration::from_secs(3)).await;
+        assert_eq!(ev_ready["params"]["logger"], "phone_mcp.vd_state");
+        assert_eq!(
+            ev_ready["params"]["data"]["active_displays"][0]["foreground_pkg"],
+            "tv.danmaku.bili"
+        );
+
+        // 5. manage_virtual_display(op=create, package=...) pre-checks Layer 1 & VD_APP_CONFLICT
+        //    BEFORE creating any VD (zero orphan VDs!)
+        let conflict_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "manage_virtual_display",
+                "arguments": {
+                    "op": "create",
+                    "name": "second_bili",
+                    "package": "tv.danmaku.bili"
+                }
+            }
+        })
+        .to_string();
+        let conflict_resp = sender
+            .send_request(sign_http_req(
+                "POST",
+                act_uri,
+                &sid,
+                now_ts(),
+                &generate_act_nonce().unwrap(),
+                &cli_exporter,
+                conflict_body.as_bytes(),
+                &act_key_pem,
+            ))
+            .await
+            .unwrap();
+        let conflict_txt = String::from_utf8(
+            conflict_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            conflict_txt.contains("VD_APP_CONFLICT"),
+            "expected VD_APP_CONFLICT before VD create, got: {conflict_txt}"
+        );
+        assert_eq!(state.active_vd_ids(), vec![84]);
+
+        let bank_vd_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "manage_virtual_display",
+                "arguments": {
+                    "op": "create",
+                    "name": "bank_vd",
+                    "package": "com.chinamworld.bocmbci"
+                }
+            }
+        })
+        .to_string();
+        let bank_vd_resp = sender
+            .send_request(sign_http_req(
+                "POST",
+                act_uri,
+                &sid,
+                now_ts(),
+                &generate_act_nonce().unwrap(),
+                &cli_exporter,
+                bank_vd_body.as_bytes(),
+                &act_key_pem,
+            ))
+            .await
+            .unwrap();
+        let bank_vd_txt = String::from_utf8(
+            bank_vd_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            bank_vd_txt.contains("BLOCKED_SENSITIVE_CONTEXT"),
+            "expected BLOCKED_SENSITIVE_CONTEXT before VD create, got: {bank_vd_txt}"
+        );
+        assert_eq!(state.active_vd_ids(), vec![84]);
+
+        // 6. VdTaskHandoff tears down VD 84 -> SSE immediately broadcasts empty active_displays!
+        state
+            .handle_shell_event(crate::android::ShellHelperEvent::VdTaskHandoff {
+                display_id: 84,
+                task_id: 404,
+                new_display_id: 0,
+            })
+            .await;
+        let ev_handoff =
+            read_next_sse_json(&mut sse_body, &mut sse_buf, Duration::from_secs(3)).await;
+        assert_eq!(ev_handoff["params"]["logger"], "phone_mcp.vd_state");
+        assert_eq!(
+            ev_handoff["params"]["data"]["active_displays"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // 7. Re-seed VD 85 and destroy via MCP manage_virtual_display(destroy) -> SSE broadcasts empty!
+        state
+            .insert_vd_entry(crate::state::ManagedVdEntry {
+                display_id: 85,
+                name: "settings".into(),
+                width: 1080,
+                height: 2340,
+                dpi: 440,
+                allow_lockscreen_vd: false,
+                foreground_pkg: Some("com.android.settings".into()),
+                app_label: Some("Settings".into()),
+                icon_sha256: None,
+                icon_png_b64: None,
+                human_yield_until_ms: 0,
+                human_locked: false,
+                last_used_ms: now_epoch_ms(),
+                worker_gen: wgen,
+                created_seq: 0,
+            })
+            .unwrap();
+        let destroy_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "manage_virtual_display",
+                "arguments": { "op": "destroy", "display_id": 85 }
+            }
+        })
+        .to_string();
+        let destroy_resp = sender
+            .send_request(sign_http_req(
+                "POST",
+                act_uri,
+                &sid,
+                now_ts(),
+                &generate_act_nonce().unwrap(),
+                &cli_exporter,
+                destroy_body.as_bytes(),
+                &act_key_pem,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(destroy_resp.status(), StatusCode::OK);
+        let _ = destroy_resp.into_body().collect().await.unwrap();
+
+        let ev_destroyed =
+            read_next_sse_json(&mut sse_body, &mut sse_buf, Duration::from_secs(3)).await;
+        assert_eq!(ev_destroyed["params"]["logger"], "phone_mcp.vd_state");
+        assert_eq!(
+            ev_destroyed["params"]["data"]["active_displays"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // 8. Re-seed VD 86, connect a BRAND-NEW session -> on_initialized pushes initial phone_mcp.vd_state!
+        state
+            .insert_vd_entry(crate::state::ManagedVdEntry {
+                display_id: 86,
+                name: "reconn".into(),
+                width: 1080,
+                height: 2340,
+                dpi: 440,
+                allow_lockscreen_vd: false,
+                foreground_pkg: Some("com.android.settings".into()),
+                app_label: Some("Settings".into()),
+                icon_sha256: None,
+                icon_png_b64: None,
+                human_yield_until_ms: 0,
+                human_locked: false,
+                last_used_ms: now_epoch_ms(),
+                worker_gen: wgen,
+                created_seq: 0,
+            })
+            .unwrap();
+        let init2_resp = sender
+            .send_request(sign_http_req(
+                "POST",
+                act_uri,
+                "",
+                now_ts(),
+                &generate_act_nonce().unwrap(),
+                &cli_exporter,
+                init_body.as_bytes(),
+                &act_key_pem,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(init2_resp.status(), StatusCode::OK);
+        let sid2 = init2_resp
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let _ = init2_resp.into_body().collect().await.unwrap();
+        let notif2_resp = sender
+            .send_request(sign_http_req(
+                "POST",
+                act_uri,
+                &sid2,
+                now_ts(),
+                &generate_act_nonce().unwrap(),
+                &cli_exporter,
+                br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                &act_key_pem,
+            ))
+            .await
+            .unwrap();
+        assert!(notif2_resp.status().is_success());
+        let _ = notif2_resp.into_body().collect().await.unwrap();
+
+        let sse2_nonce = generate_act_nonce().unwrap();
+        let sse2_ts = now_ts();
+        let sse2_transcript = build_act_transcript(
+            "GET",
+            "/mcp/act",
+            "",
+            &sid2,
+            sse2_ts,
+            &sse2_nonce,
+            &cli_exporter,
+            &sha384(b""),
+        );
+        let sse2_sig = sign_act_request(&act_key_pem, &sse2_transcript).unwrap();
+        let sse2_req = Request::builder()
+            .method("GET")
+            .uri(act_uri)
+            .header("accept", "text/event-stream")
+            .header("mcp-session-id", &sid2)
+            .header(HEADER_ACT_TS, sse2_ts.to_string())
+            .header(HEADER_ACT_NONCE, sse2_nonce)
+            .header(HEADER_ACT_SIG, sse2_sig)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let sse2_resp = sender.send_request(sse2_req).await.unwrap();
+        assert_eq!(sse2_resp.status(), StatusCode::OK);
+        let mut sse2_body = sse2_resp.into_body();
+        let mut sse2_buf = String::new();
+        let ev_init_push =
+            read_next_sse_json(&mut sse2_body, &mut sse2_buf, Duration::from_secs(3)).await;
+        assert_eq!(ev_init_push["params"]["logger"], "phone_mcp.vd_state");
+        assert_eq!(
+            ev_init_push["params"]["data"]["active_displays"][0]["display_id"],
+            86
+        );
+
+        drop(sse2_body);
+        drop(sse_body);
+        drop(sender);
+        drv_h.abort();
+        srv.abort();
+        cancel.cancel();
+        state.store.shutdown();
+    }
 }

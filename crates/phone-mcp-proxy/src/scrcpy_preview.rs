@@ -34,9 +34,18 @@ pub struct ActiveVdSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VdSyncUpdate {
-    /// Authoritative snapshot of all currently active VDs (from `manage_virtual_display`).
-    FullList(Vec<ActiveVdSpec>),
-    /// Incremental notification that a specific VD is active (from `launch_app`/actuation with `display_id > 0`).
+    /// Authoritative snapshot of all currently active VDs (from `phone_mcp.vd_state` SSE push
+    /// or `manage_virtual_display`).
+    /// - `existing_ids`: every active `display_id > 0` (including empty VDs); any running
+    ///   `scrcpy` not in this set is killed immediately, and `silenced_ids` is pruned to it.
+    /// - `ready`: active VDs with a non-empty `foreground_pkg` eligible to spawn `scrcpy`
+    ///   (deferring launch until an app is actually rendering eliminates the 5s black screen).
+    FullSnapshot {
+        existing_ids: HashSet<u32>,
+        ready: Vec<ActiveVdSpec>,
+    },
+    /// Incremental notification that a specific VD has a ready foreground app (from `launch_app`
+    /// or actuation targeting `display_id > 0` with a non-empty `foreground_pkg`).
     EnsureSingle(ActiveVdSpec),
 }
 
@@ -49,6 +58,7 @@ struct RunningScrcpy {
 #[derive(Default)]
 struct ManagerState {
     running: HashMap<u32, RunningScrcpy>,
+    known_active_ids: HashSet<u32>,
     silenced_ids: HashSet<u32>,
     next_gen: u64,
     warned_no_scrcpy: bool,
@@ -91,6 +101,41 @@ impl ScrcpyPreviewManager {
         })
     }
 
+    #[cfg(test)]
+    pub fn new_with_binary(
+        scrcpy_bin: PathBuf,
+        configured_serial: String,
+        pause_on_preview_close: bool,
+        pause_cb: PauseCallback,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            mode: PreviewMode::Scrcpy,
+            pause_on_preview_close,
+            configured_serial: Some(configured_serial),
+            scrcpy_bin: Some(scrcpy_bin),
+            pause_cb,
+            state: Arc::new(Mutex::new(ManagerState::default())),
+        })
+    }
+
+    #[cfg(test)]
+    pub async fn running_display_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.state.lock().await.running.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Synchronizes host `scrcpy` windows from a real-time `phone_mcp.vd_state` SSE push payload
+    /// (`{"active_displays": [...], "act_paused": bool}`).
+    pub async fn sync_from_vd_state_json(self: &Arc<Self>, data: &serde_json::Value) {
+        if self.mode != PreviewMode::Scrcpy {
+            return;
+        }
+        if let Some(update) = parse_vd_state_push_value(data) {
+            self.apply_update(update).await;
+        }
+    }
+
     pub async fn observe_mcp_json(self: &Arc<Self>, raw_json: &str) {
         if self.mode != PreviewMode::Scrcpy {
             return;
@@ -122,14 +167,17 @@ impl ScrcpyPreviewManager {
                 return;
             }
             match update {
-                VdSyncUpdate::FullList(active) => {
-                    let active_ids: HashSet<u32> = active.iter().map(|v| v.display_id).collect();
-                    // Tear down any running scrcpy whose VD was destroyed.
+                VdSyncUpdate::FullSnapshot {
+                    existing_ids,
+                    ready,
+                } => {
+                    st.known_active_ids = existing_ids.clone();
+                    // Tear down any running scrcpy whose VD was destroyed or paused.
                     let stale_ids: Vec<u32> = st
                         .running
                         .keys()
                         .copied()
-                        .filter(|id| !active_ids.contains(id))
+                        .filter(|id| !existing_ids.contains(id))
                         .collect();
                     for id in stale_ids {
                         if let Some(mut entry) = st.running.remove(&id) {
@@ -139,9 +187,9 @@ impl ScrcpyPreviewManager {
                         }
                     }
                     // Clear silenced status for VDs that no longer exist.
-                    st.silenced_ids.retain(|id| active_ids.contains(id));
+                    st.silenced_ids.retain(|id| existing_ids.contains(id));
 
-                    for spec in active {
+                    for spec in ready {
                         if spec.display_id == 0
                             || st.running.contains_key(&spec.display_id)
                             || st.silenced_ids.contains(&spec.display_id)
@@ -155,14 +203,16 @@ impl ScrcpyPreviewManager {
                     }
                 }
                 VdSyncUpdate::EnsureSingle(spec) => {
-                    if spec.display_id > 0
-                        && !st.running.contains_key(&spec.display_id)
-                        && !st.silenced_ids.contains(&spec.display_id)
-                    {
-                        let slot = allocate_slot(&st.running);
-                        st.next_gen = st.next_gen.wrapping_add(1);
-                        let generation = st.next_gen;
-                        to_spawn.push((spec, slot, generation));
+                    if spec.display_id > 0 {
+                        st.known_active_ids.insert(spec.display_id);
+                        if !st.running.contains_key(&spec.display_id)
+                            && !st.silenced_ids.contains(&spec.display_id)
+                        {
+                            let slot = allocate_slot(&st.running);
+                            st.next_gen = st.next_gen.wrapping_add(1);
+                            let generation = st.next_gen;
+                            to_spawn.push((spec, slot, generation));
+                        }
                     }
                 }
             }
@@ -192,6 +242,18 @@ impl ScrcpyPreviewManager {
         };
 
         for (spec, slot, generation) in to_spawn {
+            // Re-check before spawning in case a concurrent destroy/pause arrived while resolving ADB serial.
+            {
+                let st = self.state.lock().await;
+                if st.shutting_down
+                    || !st.known_active_ids.contains(&spec.display_id)
+                    || st.running.contains_key(&spec.display_id)
+                    || st.silenced_ids.contains(&spec.display_id)
+                {
+                    continue;
+                }
+            }
+
             let args = build_scrcpy_args(&serial, spec.display_id, &spec.label, slot);
             let mut cmd = Command::new(&scrcpy_bin);
             cmd.args(&args)
@@ -206,6 +268,7 @@ impl ScrcpyPreviewManager {
                     let inserted = {
                         let mut st = self.state.lock().await;
                         if st.shutting_down
+                            || !st.known_active_ids.contains(&spec.display_id)
                             || st.running.contains_key(&spec.display_id)
                             || st.silenced_ids.contains(&spec.display_id)
                         {
@@ -453,6 +516,13 @@ pub fn find_in_path(bin: &str) -> Option<PathBuf> {
     None
 }
 
+fn has_ready_foreground_app(v: &serde_json::Value) -> bool {
+    v.get("foreground_pkg")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+}
+
 fn label_from_vd_json(v: &serde_json::Value) -> String {
     for key in ["app_label", "foreground_pkg", "name"] {
         if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
@@ -465,49 +535,81 @@ fn label_from_vd_json(v: &serde_json::Value) -> String {
     "VirtualDisplay".to_string()
 }
 
+fn collect_vd_entry(
+    item: &serde_json::Value,
+    default_active: bool,
+    existing_ids: &mut HashSet<u32>,
+    ready: &mut Vec<ActiveVdSpec>,
+) {
+    if !item
+        .get("active")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(default_active)
+    {
+        return;
+    }
+    let Some(id) = item
+        .get("display_id")
+        .and_then(|d| d.as_u64())
+        .and_then(|d| u32::try_from(d).ok())
+        .filter(|&d| d > 0)
+    else {
+        return;
+    };
+    existing_ids.insert(id);
+    if has_ready_foreground_app(item) {
+        ready.push(ActiveVdSpec {
+            display_id: id,
+            label: label_from_vd_json(item),
+        });
+    }
+}
+
+/// Parses a `phone_mcp.vd_state` SSE `params.data` payload (`{"active_displays": [...], "act_paused": bool}`).
+pub fn parse_vd_state_push_value(data: &serde_json::Value) -> Option<VdSyncUpdate> {
+    if data.get("act_paused").and_then(|b| b.as_bool()) == Some(true) {
+        return Some(VdSyncUpdate::FullSnapshot {
+            existing_ids: HashSet::new(),
+            ready: Vec::new(),
+        });
+    }
+    let arr = data.get("active_displays")?.as_array()?;
+    let mut existing_ids = HashSet::new();
+    let mut ready = Vec::new();
+    for item in arr {
+        collect_vd_entry(item, true, &mut existing_ids, &mut ready);
+    }
+    Some(VdSyncUpdate::FullSnapshot {
+        existing_ids,
+        ready,
+    })
+}
+
 fn parse_vd_payload_value(payload: &serde_json::Value) -> Option<VdSyncUpdate> {
     // 1. `McpManageVirtualDisplayResponse` (has `virtual_displays` and/or `virtual_display`)
     if payload.get("virtual_displays").is_some() || payload.get("virtual_display").is_some() {
-        let mut active = Vec::new();
+        let mut existing_ids = HashSet::new();
+        let mut ready = Vec::new();
         if let Some(arr) = payload.get("virtual_displays").and_then(|x| x.as_array()) {
             for item in arr {
-                if item.get("active").and_then(|b| b.as_bool()) == Some(true) {
-                    if let Some(id) = item
-                        .get("display_id")
-                        .and_then(|d| d.as_u64())
-                        .and_then(|d| u32::try_from(d).ok())
-                        .filter(|&d| d > 0)
-                    {
-                        active.push(ActiveVdSpec {
-                            display_id: id,
-                            label: label_from_vd_json(item),
-                        });
-                    }
-                }
+                collect_vd_entry(item, false, &mut existing_ids, &mut ready);
             }
         }
-        if active.is_empty() {
+        if existing_ids.is_empty() {
             if let Some(single) = payload.get("virtual_display") {
-                if single.get("active").and_then(|b| b.as_bool()) == Some(true) {
-                    if let Some(id) = single
-                        .get("display_id")
-                        .and_then(|d| d.as_u64())
-                        .and_then(|d| u32::try_from(d).ok())
-                        .filter(|&d| d > 0)
-                    {
-                        active.push(ActiveVdSpec {
-                            display_id: id,
-                            label: label_from_vd_json(single),
-                        });
-                    }
-                }
+                collect_vd_entry(single, false, &mut existing_ids, &mut ready);
             }
         }
-        return Some(VdSyncUpdate::FullList(active));
+        return Some(VdSyncUpdate::FullSnapshot {
+            existing_ids,
+            ready,
+        });
     }
 
-    // 2. `McpActExecResponse` (`launch_app` / actuation targeting `display_id > 0`)
-    if payload.get("executed").and_then(|b| b.as_bool()) == Some(true) {
+    // 2. `McpActExecResponse` (`launch_app` / actuation targeting `display_id > 0` with ready app)
+    if payload.get("executed").and_then(|b| b.as_bool()) == Some(true)
+        && has_ready_foreground_app(payload)
+    {
         if let Some(id) = payload
             .get("display_id")
             .and_then(|d| d.as_u64())
@@ -524,9 +626,17 @@ fn parse_vd_payload_value(payload: &serde_json::Value) -> Option<VdSyncUpdate> {
     None
 }
 
-/// Extracts VirtualDisplay lifecycle updates from a JSON-RPC 2.0 MCP tool response.
+/// Extracts VirtualDisplay lifecycle updates from a JSON-RPC 2.0 MCP message (either a
+/// `phone_mcp.vd_state` SSE `notifications/message` push or a tool response).
 pub fn extract_vd_updates_from_mcp_json(raw_json: &str) -> Option<VdSyncUpdate> {
     let v: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    if v.get("method").and_then(|m| m.as_str()) == Some("notifications/message") {
+        let params = v.get("params")?;
+        if params.get("logger").and_then(|l| l.as_str()) == Some("phone_mcp.vd_state") {
+            return parse_vd_state_push_value(params.get("data")?);
+        }
+        return None;
+    }
     let result = v.get("result")?;
     if result.get("isError").and_then(|b| b.as_bool()) == Some(true) {
         return None;
@@ -623,6 +733,8 @@ unauth_dev\tunauthorized
 
     #[test]
     fn extracts_vd_updates_from_mcp_tool_responses() {
+        // VD #7 has foreground_pkg + app_label (ready); VD #8 has foreground_pkg (ready);
+        // VD #9 is empty (foreground_pkg omitted -> tracked in existing_ids, NOT in ready!).
         let create_resp = r#"{
             "jsonrpc": "2.0",
             "id": 3,
@@ -630,23 +742,26 @@ unauth_dev\tunauthorized
                 "content": [
                     {
                         "type": "text",
-                        "text": "{\"virtual_display\":{\"active\":true,\"name\":\"bili\",\"display_id\":7,\"app_label\":\"哔哩哔哩\",\"idle_timeout_secs\":600},\"virtual_displays\":[{\"active\":true,\"name\":\"bili\",\"display_id\":7,\"app_label\":\"哔哩哔哩\",\"idle_timeout_secs\":600},{\"active\":true,\"name\":\"set\",\"display_id\":8,\"foreground_pkg\":\"com.android.settings\",\"idle_timeout_secs\":600}],\"changed\":true}"
+                        "text": "{\"virtual_display\":{\"active\":true,\"name\":\"bili\",\"display_id\":7,\"foreground_pkg\":\"tv.danmaku.bili\",\"app_label\":\"哔哩哔哩\",\"idle_timeout_secs\":600},\"virtual_displays\":[{\"active\":true,\"name\":\"bili\",\"display_id\":7,\"foreground_pkg\":\"tv.danmaku.bili\",\"app_label\":\"哔哩哔哩\",\"idle_timeout_secs\":600},{\"active\":true,\"name\":\"set\",\"display_id\":8,\"foreground_pkg\":\"com.android.settings\",\"idle_timeout_secs\":600},{\"active\":true,\"name\":\"blank\",\"display_id\":9,\"idle_timeout_secs\":600}],\"changed\":true}"
                     }
                 ]
             }
         }"#;
         assert_eq!(
             extract_vd_updates_from_mcp_json(create_resp),
-            Some(VdSyncUpdate::FullList(vec![
-                ActiveVdSpec {
-                    display_id: 7,
-                    label: "哔哩哔哩".into()
-                },
-                ActiveVdSpec {
-                    display_id: 8,
-                    label: "com.android.settings".into()
-                }
-            ]))
+            Some(VdSyncUpdate::FullSnapshot {
+                existing_ids: HashSet::from([7, 8, 9]),
+                ready: vec![
+                    ActiveVdSpec {
+                        display_id: 7,
+                        label: "哔哩哔哩".into()
+                    },
+                    ActiveVdSpec {
+                        display_id: 8,
+                        label: "com.android.settings".into()
+                    }
+                ],
+            })
         );
 
         let destroy_all_resp = r#"{
@@ -663,7 +778,10 @@ unauth_dev\tunauthorized
         }"#;
         assert_eq!(
             extract_vd_updates_from_mcp_json(destroy_all_resp),
-            Some(VdSyncUpdate::FullList(vec![]))
+            Some(VdSyncUpdate::FullSnapshot {
+                existing_ids: HashSet::new(),
+                ready: vec![],
+            })
         );
 
         let launch_resp = r#"{
@@ -686,6 +804,21 @@ unauth_dev\tunauthorized
             }))
         );
 
+        // Actuation response with empty foreground_pkg must NOT spawn a blank scrcpy window
+        let blank_exec = r#"{
+            "jsonrpc": "2.0",
+            "id": 51,
+            "result": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "{\"executed\":true,\"action\":\"press_key\",\"foreground_pkg\":\"\",\"display_id\":7}"
+                    }
+                ]
+            }
+        }"#;
+        assert_eq!(extract_vd_updates_from_mcp_json(blank_exec), None);
+
         // Primary display 0 launch must NOT spawn scrcpy
         let main_launch = r#"{
             "jsonrpc": "2.0",
@@ -700,6 +833,38 @@ unauth_dev\tunauthorized
             }
         }"#;
         assert_eq!(extract_vd_updates_from_mcp_json(main_launch), None);
+
+        // Real-time `phone_mcp.vd_state` SSE push parsing (including act_paused teardown)
+        let vd_push = serde_json::json!({
+            "active_displays": [
+                {"active": true, "display_id": 84, "name": "work"},
+                {"active": true, "display_id": 85, "name": "set", "foreground_pkg": "com.android.settings", "app_label": "设置"}
+            ],
+            "act_paused": false
+        });
+        assert_eq!(
+            parse_vd_state_push_value(&vd_push),
+            Some(VdSyncUpdate::FullSnapshot {
+                existing_ids: HashSet::from([84, 85]),
+                ready: vec![ActiveVdSpec {
+                    display_id: 85,
+                    label: "设置".into(),
+                }],
+            })
+        );
+        let paused_push = serde_json::json!({
+            "active_displays": [
+                {"active": true, "display_id": 85, "foreground_pkg": "com.android.settings"}
+            ],
+            "act_paused": true
+        });
+        assert_eq!(
+            parse_vd_state_push_value(&paused_push),
+            Some(VdSyncUpdate::FullSnapshot {
+                existing_ids: HashSet::new(),
+                ready: vec![],
+            })
+        );
     }
 
     #[tokio::test]
@@ -710,13 +875,72 @@ unauth_dev\tunauthorized
             Some("127.0.0.1:5555".into()),
             Arc::new(|| Box::pin(async { Ok(()) })),
         );
-        mgr.apply_update(VdSyncUpdate::FullList(vec![ActiveVdSpec {
-            display_id: 7,
-            label: "Test".into(),
-        }]))
+        mgr.apply_update(VdSyncUpdate::FullSnapshot {
+            existing_ids: HashSet::from([7]),
+            ready: vec![ActiveVdSpec {
+                display_id: 7,
+                label: "Test".into(),
+            }],
+        })
         .await;
         assert!(mgr.state.lock().await.running.is_empty());
         mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn defers_scrcpy_until_foreground_pkg_ready_and_kills_instantly_on_dismiss() {
+        let script_path = std::env::temp_dir().join(format!(
+            "pmcp_fake_scrcpy_{}_{}.sh",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::write(&script_path, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mgr = ScrcpyPreviewManager::new_with_binary(
+            script_path.clone(),
+            "fake-serial".into(),
+            false,
+            Arc::new(|| Box::pin(async { Ok(()) })),
+        );
+
+        // 1) Empty VD (no foreground_pkg) MUST NOT spawn scrcpy (zero 5s black screen!)
+        mgr.sync_from_vd_state_json(&serde_json::json!({
+            "active_displays": [
+                {"active": true, "display_id": 84, "name": "work", "foreground_pkg": null}
+            ],
+            "act_paused": false
+        }))
+        .await;
+        assert!(mgr.running_display_ids().await.is_empty());
+
+        // 2) App becomes ready (foreground_pkg populated) -> spawns scrcpy immediately!
+        mgr.sync_from_vd_state_json(&serde_json::json!({
+            "active_displays": [
+                {"active": true, "display_id": 84, "name": "work", "foreground_pkg": "com.android.settings", "app_label": "设置"}
+            ],
+            "act_paused": false
+        }))
+        .await;
+        assert_eq!(mgr.running_display_ids().await, vec![84]);
+
+        // 3) Phone-side dismiss / handoff pushes empty active_displays -> kills scrcpy immediately!
+        mgr.sync_from_vd_state_json(&serde_json::json!({
+            "active_displays": [],
+            "act_paused": false
+        }))
+        .await;
+        assert!(mgr.running_display_ids().await.is_empty());
+
+        mgr.shutdown_all().await;
+        let _ = std::fs::remove_file(&script_path);
     }
 
     #[tokio::test]
@@ -746,10 +970,13 @@ unauth_dev\tunauthorized
             state: Arc::new(Mutex::new(ManagerState::default())),
         });
 
-        mgr.apply_update(VdSyncUpdate::FullList(vec![ActiveVdSpec {
-            display_id: 7,
-            label: "Settings".into(),
-        }]))
+        mgr.apply_update(VdSyncUpdate::FullSnapshot {
+            existing_ids: HashSet::from([7]),
+            ready: vec![ActiveVdSpec {
+                display_id: 7,
+                label: "Settings".into(),
+            }],
+        })
         .await;
 
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -773,8 +1000,12 @@ unauth_dev\tunauthorized
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(pauses.load(Ordering::SeqCst), 1);
 
-        // FullList without 7 clears silence!
-        mgr.apply_update(VdSyncUpdate::FullList(vec![])).await;
+        // FullSnapshot without 7 clears silence!
+        mgr.apply_update(VdSyncUpdate::FullSnapshot {
+            existing_ids: HashSet::new(),
+            ready: vec![],
+        })
+        .await;
         assert!(!mgr.state.lock().await.silenced_ids.contains(&7));
     }
 }

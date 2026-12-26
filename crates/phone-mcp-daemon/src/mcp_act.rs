@@ -3,7 +3,7 @@ use std::time::Duration;
 use phone_mcp_core::types::{
     AndroidKey, CaptureRule, ConsumeInboxAction, ManageRuleOp, McpActExecResponse,
     McpManageRulesResponse, McpManageVirtualDisplayResponse, RuleAction, ScrollDirection,
-    VirtualDisplayOp,
+    VirtualDisplayInfo, VirtualDisplayOp,
 };
 use rmcp::{
     ErrorData as McpError, ServerHandler, elicit_safe,
@@ -12,7 +12,7 @@ use rmcp::{
         CallToolResult, ContentBlock, ErrorCode, ProgressNotificationParam, ServerCapabilities,
         ServerConfig as McpServerConfig,
     },
-    service::{ElicitationError, RequestContext, RoleServer, ServiceError},
+    service::{ElicitationError, NotificationContext, RequestContext, RoleServer, ServiceError},
     tool, tool_handler, tool_router,
 };
 use schemars::JsonSchema;
@@ -24,10 +24,11 @@ use crate::actuation::{
     run_read_scroll_feed, tap_requires_elicitation, validate_launch_target,
 };
 use crate::gate;
-use crate::state::{DaemonState, VdCloseReason};
+use crate::state::{DaemonState, VdCloseReason, sanitize_vd_name};
 use crate::storage::ConsumeInboxRequest;
 
 const ELICITATION_TIMEOUT: Duration = Duration::from_secs(60);
+const VD_APP_READY_TIMEOUT: Duration = Duration::from_millis(1_500);
 const RPC_ERR_ELICITATION_TIMED_OUT: i32 = -32001;
 const RPC_ERR_ELICITATION_UNAVAILABLE: i32 = -32002;
 
@@ -104,6 +105,12 @@ pub struct ManageVirtualDisplayParams {
     /// Virtual display density in DPI for op="create" (default 440 for new VDs; omits to keep existing VD's live dimensions; range 120..=640).
     #[serde(default)]
     pub dpi: Option<u32>,
+    /// Optional Android package name to launch immediately on op="create" (1-call create + launch + wait-for-ready; pre-validates Layer 1 & FOREGROUND_CONFLICT/VD_APP_CONFLICT before creating VD).
+    #[serde(default)]
+    pub package: Option<String>,
+    /// Optional Android activity component paired with `package` on op="create".
+    #[serde(default)]
+    pub activity: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -455,7 +462,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "manage_virtual_display",
-        description = "Create, list/query, or destroy off-screen managed VirtualDisplays (up to 3 concurrent named VDs; per-VD 600s idle auto-reaper; immediate all-VD teardown on act_paused or allow_lockscreen_vd change; lockscreen disabled by default until enabled in 棱镜 -> 总览). Blocked when act_paused=true.",
+        description = "Create (optionally launching `package` + waiting for app-ready in 1 call with fail-closed pre-create conflict checks), list/query, or destroy off-screen managed VirtualDisplays (up to 3 concurrent named VDs; per-VD 600s idle auto-reaper; immediate all-VD teardown on act_paused or allow_lockscreen_vd change; lockscreen disabled by default until enabled in 棱镜 -> 总览). Blocked when act_paused=true.",
         annotations(
             title = "Manage Off-Screen VirtualDisplays (Pool up to 3)",
             read_only_hint = false,
@@ -478,6 +485,58 @@ impl ActMcpServer {
 
         let (virtual_display, virtual_displays, changed) = match p.op {
             VirtualDisplayOp::Create => {
+                let clean_pkg = p
+                    .package
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let clean_activity = p
+                    .activity
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if clean_activity.is_some() && clean_pkg.is_none() {
+                    return Err(McpError::invalid_params(
+                        "activity requires package to be specified for manage_virtual_display(op=create)",
+                        None,
+                    ));
+                }
+
+                // Fail-closed pre-create validation when `package` is requested (zero orphan VDs!)
+                if let Some(pkg) = clean_pkg {
+                    validate_launch_target(ks.act_paused, pkg, clean_activity)
+                        .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+
+                    let clean_name = sanitize_vd_name(p.name.as_deref());
+                    let existing_same_name_id = self
+                        .state
+                        .active_vds()
+                        .into_iter()
+                        .find(|e| e.name == clean_name)
+                        .map(|e| e.display_id);
+                    if let Some(same_id) = existing_same_name_id {
+                        self.state
+                            .check_vd_human_control(same_id)
+                            .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+                    }
+                    self.state
+                        .check_tracked_vd_app_conflict(pkg, existing_same_name_id)
+                        .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+                    let other_vd_ids: Vec<u32> = self
+                        .state
+                        .active_vd_ids()
+                        .into_iter()
+                        .filter(|&id| Some(id) != existing_same_name_id)
+                        .collect();
+                    gate::probe_and_check_launch_conflicts(
+                        pkg,
+                        existing_same_name_id.unwrap_or(0),
+                        &other_vd_ids,
+                    )
+                    .await
+                    .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+                }
+
                 if gate::probe_keyguard_locked().await && !ks.allow_lockscreen_vd {
                     return Err(McpError::invalid_request(
                         gate::LOCKSCREEN_VD_DISABLED_MSG,
@@ -490,7 +549,8 @@ impl ActMcpServer {
                         None,
                     ));
                 }
-                self.state
+                let (mut target, mut all, mut changed) = self
+                    .state
                     .create_or_get_vd(p.name.as_deref(), p.width, p.height, p.dpi)
                     .await
                     .map_err(|e| {
@@ -503,7 +563,54 @@ impl ActMcpServer {
                         } else {
                             McpError::internal_error(msg, None)
                         }
-                    })?
+                    })?;
+
+                if let Some(pkg) = clean_pkg {
+                    let display_id = target.display_id.ok_or_else(|| {
+                        McpError::internal_error(
+                            "VirtualDisplay created without valid display_id",
+                            None,
+                        )
+                    })?;
+                    if let Err(e) = self
+                        .state
+                        .android
+                        .launch_app(pkg, clean_activity, display_id)
+                        .await
+                    {
+                        if changed {
+                            let _ = self
+                                .state
+                                .destroy_vd_by_id(
+                                    Some(display_id),
+                                    true,
+                                    VdCloseReason::ExplicitDestroy,
+                                )
+                                .await;
+                        }
+                        return Err(McpError::internal_error(e.to_string(), None));
+                    }
+                    let ready = self
+                        .state
+                        .wait_for_vd_app_ready(display_id, pkg, VD_APP_READY_TIMEOUT)
+                        .await;
+                    let meta_changed = self.state.refresh_vd_app_metadata(display_id, pkg).await;
+                    if !ready || meta_changed {
+                        let _ = self.state.write_health_file().await;
+                        self.state.notify_vd_state_changed().await;
+                    }
+                    let ids = self.state.active_vd_ids();
+                    let fg_map = gate::probe_foreground_pkgs_for_displays(&ids).await;
+                    all = self.state.virtual_displays_snapshot(&fg_map);
+                    target = all
+                        .iter()
+                        .find(|v| v.display_id == Some(display_id))
+                        .cloned()
+                        .unwrap_or_else(|| self.state.inactive_vd_info());
+                    changed = true;
+                }
+
+                (target, all, changed)
             }
             VirtualDisplayOp::Status | VirtualDisplayOp::List => {
                 let list = self.state.sync_vd_list().await;
@@ -961,6 +1068,9 @@ impl ActMcpServer {
             .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
         if display_id > 0 {
+            self.state
+                .check_tracked_vd_app_conflict(&p.package, Some(display_id))
+                .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
             let other_vd_ids: Vec<u32> = self
                 .state
                 .active_vd_ids()
@@ -972,6 +1082,13 @@ impl ActMcpServer {
                 .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
         }
 
+        let prev_fg = if display_id > 0 {
+            self.state
+                .active_vd(display_id)
+                .and_then(|vd| vd.foreground_pkg)
+        } else {
+            None
+        };
         let launched = self
             .state
             .android
@@ -980,10 +1097,19 @@ impl ActMcpServer {
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
         if display_id > 0 {
-            self.state
-                .refresh_vd_app_metadata(display_id, &p.package)
+            let pkg_trimmed = p.package.trim();
+            let ready = self
+                .state
+                .wait_for_vd_app_ready(display_id, pkg_trimmed, VD_APP_READY_TIMEOUT)
                 .await;
-            self.state.notify_vd_state_changed().await;
+            let meta_changed = self
+                .state
+                .refresh_vd_app_metadata(display_id, pkg_trimmed)
+                .await;
+            if !ready || meta_changed || prev_fg.as_deref() == Some(pkg_trimmed) {
+                let _ = self.state.write_health_file().await;
+                self.state.notify_vd_state_changed().await;
+            }
         }
 
         let resp = McpActExecResponse {
@@ -1002,10 +1128,40 @@ impl ActMcpServer {
 
 #[tool_handler]
 impl ServerHandler for ActMcpServer {
+    #[allow(deprecated)]
     fn get_info(&self) -> McpServerConfig {
-        McpServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
+        McpServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_logging()
+                .build(),
+        )
+        .with_instructions(
             "phone-mcpd gated actuation endpoint (/mcp/act). Enforces ML-DSA-87 channel-bound request signatures, kill-switch, per-display Layer 1/2 sensitive-app blocking, managed VirtualDisplay lifecycle, foreground anti-steal guard, TOCTOU guards, and fail-closed MCP Elicitation for high-risk actions.",
         )
+    }
+
+    async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
+        let peer = context.peer.clone();
+        let peer_id = self.state.register_act_mcp_peer(peer.clone());
+        tracing::debug!(
+            peer_id,
+            "/mcp/act peer initialized and registered for phone_mcp.vd_state SSE"
+        );
+        if !self.state.active_vds().is_empty() {
+            let state = self.state.clone();
+            tokio::spawn(async move {
+                let (entries, fg_map) = state.collect_vd_state_snapshot().await;
+                if !entries.is_empty() {
+                    let displays: Vec<VirtualDisplayInfo> = entries
+                        .iter()
+                        .map(|e| state.entry_to_vd_info(e, fg_map.get(&e.display_id).cloned()))
+                        .collect();
+                    let act_paused = state.kill_switch().act_paused;
+                    state.push_vd_state_to_single_act_peer(peer_id, peer, displays, act_paused);
+                }
+            });
+        }
     }
 }
 
