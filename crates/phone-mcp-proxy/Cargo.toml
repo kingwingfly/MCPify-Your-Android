@@ -6,12 +6,15 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+bon.workspace = true
 clap.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 libc.workspace = true
+mimalloc.workspace = true
+parking_lot.workspace = true
 phone-mcp-core = { path = "../phone-mcp-core" }
 rustls.workspace = true
 rustls-pki-types.workspace = true

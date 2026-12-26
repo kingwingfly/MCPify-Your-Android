@@ -373,17 +373,19 @@ impl ReadonlyMcpServer {
         let res = self
             .state
             .store
-            .query_notifications(EventQuery {
-                after_id: p.after_id,
-                before_id: p.before_id,
-                package: p.package,
-                conv_key: p.conv_key,
-                fts_query: p.fts_query,
-                include_consumed: p.include_consumed,
-                since_ms: p.since_ms,
-                until_ms: p.until_ms,
-                limit: p.limit,
-            })
+            .query_notifications(
+                EventQuery::builder()
+                    .maybe_after_id(p.after_id)
+                    .maybe_before_id(p.before_id)
+                    .maybe_package(p.package)
+                    .maybe_conv_key(p.conv_key)
+                    .maybe_fts_query(p.fts_query)
+                    .include_consumed(p.include_consumed)
+                    .maybe_since_ms(p.since_ms)
+                    .maybe_until_ms(p.until_ms)
+                    .limit(p.limit)
+                    .build(),
+            )
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 

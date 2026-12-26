@@ -6,10 +6,16 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
 use crate::pqc::{aes256_gcm_open, aes256_gcm_seal};
-use crate::types::{PeerRole, RuleAction, RuntimeMode, VdInputEvent, VirtualDisplayInfo};
+use crate::types::{
+    EventSource, PeerRole, RuleAction, RuntimeMode, VdInputEvent, VirtualDisplayInfo,
+};
 
 fn default_true() -> bool {
     true
+}
+
+fn default_inbox_limit() -> u32 {
+    80
 }
 
 pub const IPC_VERSION: u8 = 0x01;
@@ -60,13 +66,16 @@ pub enum UiRpcCmd {
     VdHumanRelease,
     OpenDesktopPreview,
     RelaunchVdApp,
+    ListInbox,
+    DeleteEvent,
+    ClearInbox,
 }
 
 impl UiRpcCmd {
     /// Strict fail-closed per-peer IPC command allowlist:
     /// - `PeerRole::VdHost` (`io.local.vdhost`): VD input/lock/release/destroy/desktop-preview/relaunch + read status only
-    ///   (Bubble & PiP render at 60 FPS via zero-copy GPU `SurfaceView` over 1-hop Binder).
-    /// - `PeerRole::Bridge` (`io.local.phonebridge`): config/kill-switch/rules/inbox/destroy/desktop-preview/relaunch + status only.
+    ///   (Bubble & PiP render at 60 FPS via zero-copy GPU `SurfaceView` over 1-hop Binder; NEVER allowed inbox access!).
+    /// - `PeerRole::Bridge` (`io.local.phonebridge`): config/kill-switch/rules/inbox-management/destroy/desktop-preview/relaunch + status.
     pub const fn allowed_for(self, role: PeerRole) -> bool {
         match role {
             PeerRole::VdHost => matches!(
@@ -90,9 +99,61 @@ impl UiRpcCmd {
                     | Self::DestroyVd
                     | Self::OpenDesktopPreview
                     | Self::RelaunchVdApp
+                    | Self::ListInbox
+                    | Self::DeleteEvent
+                    | Self::ClearInbox
             ),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListInboxPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<EventSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default = "default_true")]
+    pub include_consumed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_id: Option<i64>,
+    #[serde(default = "default_inbox_limit")]
+    pub limit: u32,
+}
+
+impl Default for ListInboxPayload {
+    fn default() -> Self {
+        Self {
+            package: None,
+            source: None,
+            query: None,
+            include_consumed: true,
+            before_id: None,
+            limit: default_inbox_limit(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteEventPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ids: Option<Vec<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conv_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conv_keys: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearInboxPayload {
+    #[serde(default)]
+    pub only_consumed: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -408,6 +469,44 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<RelaunchVdAppPayload>(r#"{"display_id":84}"#).unwrap(),
             RelaunchVdAppPayload { display_id: 84 }
+        );
+        // Phase 5 captured inbox management RPCs: Bridge-only (VdHost MUST be denied!)
+        for cmd in [
+            UiRpcCmd::ListInbox,
+            UiRpcCmd::DeleteEvent,
+            UiRpcCmd::ClearInbox,
+        ] {
+            assert!(cmd.allowed_for(PeerRole::Bridge));
+            assert!(!cmd.allowed_for(PeerRole::VdHost));
+        }
+        assert_eq!(
+            serde_json::to_string(&UiRpcCmd::ListInbox).unwrap(),
+            "\"list_inbox\""
+        );
+        assert_eq!(
+            serde_json::to_string(&UiRpcCmd::DeleteEvent).unwrap(),
+            "\"delete_event\""
+        );
+        assert_eq!(
+            serde_json::to_string(&UiRpcCmd::ClearInbox).unwrap(),
+            "\"clear_inbox\""
+        );
+        let list_def: ListInboxPayload = serde_json::from_str("{}").unwrap();
+        assert!(list_def.include_consumed);
+        assert_eq!(list_def.limit, 80);
+        let clear_def: ClearInboxPayload = serde_json::from_str("{}").unwrap();
+        assert!(!clear_def.only_consumed);
+        let del_conv: DeleteEventPayload = serde_json::from_str(
+            r#"{"conv_key":"com.tencent.mobileqq:Dev 交流群","conv_keys":["com.tencent.mobileqq:Dev 交流群(2条新消息)"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            del_conv.conv_key.as_deref(),
+            Some("com.tencent.mobileqq:Dev 交流群")
+        );
+        assert_eq!(
+            del_conv.conv_keys,
+            Some(vec!["com.tencent.mobileqq:Dev 交流群(2条新消息)".into()])
         );
         assert_eq!(
             serde_json::from_str::<OpenDesktopPreviewPayload>("{}").unwrap(),

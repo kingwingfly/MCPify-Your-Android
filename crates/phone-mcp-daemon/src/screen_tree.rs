@@ -1,8 +1,9 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use parking_lot::Mutex;
 use phone_mcp_core::types::UiElement;
 use serde::{Deserialize, Serialize};
 
@@ -82,7 +83,7 @@ pub struct SnapshotCache {
 
 impl SnapshotCache {
     pub fn insert(&self, snapshot: CachedSnapshot) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock();
         let now = Instant::now();
         guard.retain(|s| now.duration_since(s.created_at) <= SNAPSHOT_TTL);
         while guard.len() >= MAX_CACHED_SNAPSHOTS {
@@ -92,33 +93,33 @@ impl SnapshotCache {
     }
 
     pub fn get(&self, snapshot_id: &str) -> Option<CachedSnapshot> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock();
         let now = Instant::now();
         guard.retain(|s| now.duration_since(s.created_at) <= SNAPSHOT_TTL);
         guard.iter().find(|s| s.snapshot_id == snapshot_id).cloned()
     }
 
     pub fn latest(&self) -> Option<CachedSnapshot> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock();
         let now = Instant::now();
         guard.retain(|s| now.duration_since(s.created_at) <= SNAPSHOT_TTL);
         guard.back().cloned()
     }
 
     pub fn latest_for_display(&self, display_id: u32) -> Option<CachedSnapshot> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock();
         let now = Instant::now();
         guard.retain(|s| now.duration_since(s.created_at) <= SNAPSHOT_TTL);
         guard.iter().rev().find(|s| s.display_id == display_id).cloned()
     }
 
     pub fn clear_display(&self, display_id: u32) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock();
         guard.retain(|s| s.display_id != display_id);
     }
 
     pub fn clear_non_primary_displays(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock();
         guard.retain(|s| s.display_id == 0);
     }
 }

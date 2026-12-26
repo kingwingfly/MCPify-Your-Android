@@ -1,6 +1,8 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
 
 use axum::body::Body;
 use axum::response::Response;
@@ -86,7 +88,7 @@ impl ActAuthGuard {
     }
 
     fn check_rate_limit(&self, cert_fp: [u8; 48]) -> bool {
-        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.buckets.lock();
         let now = Instant::now();
         let b = map.entry(cert_fp).or_insert_with(|| TokenBucket {
             tokens: self.burst,
@@ -104,14 +106,14 @@ impl ActAuthGuard {
     }
 
     fn is_nonce_replayed(&self, cert_fp: [u8; 48], nonce: &str) -> bool {
-        let mut map = self.nonces.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.nonces.lock();
         let now = Instant::now();
         map.get_mut(&cert_fp)
             .is_some_and(|cache| cache.contains(nonce, now))
     }
 
     fn record_nonce(&self, cert_fp: [u8; 48], nonce: String) -> bool {
-        let mut map = self.nonces.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.nonces.lock();
         let now = Instant::now();
         map.entry(cert_fp).or_default().insert(nonce, now)
     }

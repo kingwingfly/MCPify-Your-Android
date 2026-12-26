@@ -1,14 +1,18 @@
 package android.content;
 import android.content.pm.PackageManager;
 import android.content.res.AssetManager;
+import android.content.res.Resources;
 import java.io.File;
 public class Context {
+    public static final int MODE_PRIVATE = 0;
     public static final String NOTIFICATION_SERVICE = "notification";
     public static final String SHORTCUT_SERVICE = "shortcut";
     public static final String POWER_SERVICE = "power";
     public static final String CLIPBOARD_SERVICE = "clipboard";
     public File getFilesDir() { return null; }
     public AssetManager getAssets() { return null; }
+    public Resources getResources() { return null; }
+    public SharedPreferences getSharedPreferences(String name, int mode) { return null; }
     public PackageManager getPackageManager() { return null; }
     public Object getSystemService(String name) { return null; }
     public String getPackageName() { return ""; }

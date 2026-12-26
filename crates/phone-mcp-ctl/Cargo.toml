@@ -12,6 +12,7 @@ http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+mimalloc.workspace = true
 phone-mcp-core = { path = "../phone-mcp-core" }
 rustls.workspace = true
 rustls-pki-types.workspace = true

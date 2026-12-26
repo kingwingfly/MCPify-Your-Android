@@ -1,16 +1,19 @@
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use phone_mcp_core::ipc::{
-    DestroyVdPayload, IpcCodec, IpcMessage, OpenDesktopPreviewPayload, RelaunchVdAppPayload,
-    SetVdHumanLockPayload, UiRpcCmd, VdHumanReleasePayload, VdInputPayload,
+    ClearInboxPayload, DeleteEventPayload, DestroyVdPayload, IpcCodec, IpcMessage,
+    ListInboxPayload, OpenDesktopPreviewPayload, RelaunchVdAppPayload, SetVdHumanLockPayload,
+    UiRpcCmd, VdHumanReleasePayload, VdInputPayload,
 };
 use phone_mcp_core::pqc::{hex_decode, hex_encode, random_bytes};
-use phone_mcp_core::safety::{is_hard_denied_package, pseudonymize_sender, redact_sensitive_text};
+use phone_mcp_core::safety::{is_hard_denied_package, redact_sensitive_text};
 use phone_mcp_core::types::{
     CaptureRule, EventSource, KillSwitch, PeerRole, RuleAction, RuntimeMode, VdInputEvent,
 };
+use regex::Regex;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, UnixStream};
@@ -22,10 +25,63 @@ use crate::state::{
     BridgeConnInfo, DAEMON_VERSION, DaemonState, HUMAN_YIELD_DURATION_MS, VdCloseReason,
     now_epoch_ms,
 };
-use crate::storage::{InsertOutcome, NewEvent};
+use crate::storage::{InboxDeleteRequest, InboxListRequest, InsertOutcome, NewEvent};
 use crate::sys_unix;
 
 const PACKAGES_LIST_PATH: &str = "/data/system/packages.list";
+
+fn notif_title_unread_suffix_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\s*[\(\[（【]\s*\d+\s*(?:条(?:新|未读)?(?:消息)?|new(?:\s+messages?)?|unread(?:\s+messages?)?|messages?)\s*[\)\]）】]\s*$",
+        )
+        .expect("valid notification unread suffix regex")
+    })
+}
+
+/// Strip trailing unread-count badges appended by QQ / WeChat / chat apps to notification titles
+/// (e.g. `"Dev 交流群(2条新消息)"`, `"Dev 交流群（3条消息）"`, `"Dev 交流群[4条]"`,
+/// `"Team Chat (5 new messages)"`) while never producing an empty title.
+pub fn normalize_notif_title(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let re = notif_title_unread_suffix_re();
+    let mut cur = trimmed;
+    while let Some(m) = re.find(cur) {
+        let candidate = cur[..m.start()].trim_end();
+        if candidate.is_empty() || candidate.len() == cur.len() {
+            break;
+        }
+        cur = candidate;
+    }
+    cur.to_string()
+}
+
+/// Normalize `conv_key` when it embeds a raw notification title with a trailing unread badge
+/// (`"{package}:{raw_title}"` -> `"{package}:{normalized_title}"`), leaving opaque IDs untouched.
+pub fn normalize_notif_conv_key(
+    package: &str,
+    raw_title: &str,
+    normalized_title: &str,
+    raw_conv_key: &str,
+) -> String {
+    let pkg_prefix = format!("{package}:");
+    if raw_conv_key == format!("{pkg_prefix}{raw_title}")
+        || raw_conv_key == format!("{pkg_prefix}{}", raw_title.trim())
+    {
+        return format!("{pkg_prefix}{normalized_title}");
+    }
+    if let Some(rest) = raw_conv_key.strip_prefix(&pkg_prefix) {
+        let norm_rest = normalize_notif_title(rest);
+        if norm_rest != rest {
+            return format!("{pkg_prefix}{norm_rest}");
+        }
+    }
+    raw_conv_key.to_string()
+}
 
 /// Spawn BOTH independent dual-mode IPC supervisors (`PeerRole::Bridge` and `PeerRole::VdHost`).
 pub fn spawn_peer_supervisors(state: DaemonState, cancel: CancellationToken) {
@@ -346,7 +402,10 @@ pub async fn handle_peer_message(
                     .join("\n")
             };
 
-            let matched = state.evaluate_notification(&package, &title, &body_for_match);
+            let norm_title = normalize_notif_title(&title);
+            let norm_conv_key = normalize_notif_conv_key(&package, &title, &norm_title, &conv_key);
+
+            let matched = state.evaluate_notification(&package, &norm_title, &body_for_match);
             if matched.action == RuleAction::Ignore {
                 return Some(IpcMessage::NotifDecision {
                     req_id,
@@ -357,59 +416,53 @@ pub async fn handle_peer_message(
 
             let silently_dismissed = matched.action == RuleAction::CaptureAndDismiss;
             let captured_at_ms = now_epoch_ms();
-            let clean_title = redact_sensitive_text(&title);
+            let clean_title = redact_sensitive_text(&norm_title);
 
             if !messages.is_empty() {
                 for sub in messages {
                     let raw_sender = sub.sender.unwrap_or_else(|| sender.clone());
-                    let stored_sender = if matched.pseudonymize {
-                        pseudonymize_sender(&state.anon_key, &conv_key, &raw_sender)
-                    } else {
-                        redact_sensitive_text(&raw_sender)
-                    };
+                    let stored_sender = redact_sensitive_text(&raw_sender);
                     let clean_text = redact_sensitive_text(&sub.text);
-                    let ev = NewEvent {
-                        source: EventSource::Notification,
-                        package: package.clone(),
-                        app_label: app_label.clone(),
-                        conv_key: conv_key.clone(),
-                        title: clean_title.clone(),
-                        sender: stored_sender,
-                        text: clean_text,
-                        category: category.clone(),
-                        is_group,
-                        posted_at_ms: if sub.timestamp_ms > 0 {
+                    let ev = NewEvent::builder()
+                        .source(EventSource::Notification)
+                        .package(package.clone())
+                        .app_label(app_label.clone())
+                        .conv_key(norm_conv_key.clone())
+                        .title(clean_title.clone())
+                        .sender(stored_sender)
+                        .text(clean_text)
+                        .maybe_category(category.clone())
+                        .is_group(is_group)
+                        .posted_at_ms(if sub.timestamp_ms > 0 {
                             sub.timestamp_ms
                         } else {
                             posted_at_ms
-                        },
-                        captured_at_ms,
-                        silently_dismissed,
-                    };
+                        })
+                        .captured_at_ms(captured_at_ms)
+                        .silently_dismissed(silently_dismissed)
+                        .pseudonymize(matched.pseudonymize)
+                        .build();
                     if let Err(e) = state.store.insert_event(ev).await {
                         tracing::error!(error = %e, "failed to store MessagingStyle sub-event");
                     }
                 }
             } else {
-                let stored_sender = if matched.pseudonymize {
-                    pseudonymize_sender(&state.anon_key, &conv_key, &sender)
-                } else {
-                    redact_sensitive_text(&sender)
-                };
-                let ev = NewEvent {
-                    source: EventSource::Notification,
-                    package,
-                    app_label,
-                    conv_key,
-                    title: clean_title,
-                    sender: stored_sender,
-                    text: redact_sensitive_text(&text),
-                    category,
-                    is_group,
-                    posted_at_ms,
-                    captured_at_ms,
-                    silently_dismissed,
-                };
+                let stored_sender = redact_sensitive_text(&sender);
+                let ev = NewEvent::builder()
+                    .source(EventSource::Notification)
+                    .package(package)
+                    .app_label(app_label)
+                    .conv_key(norm_conv_key)
+                    .title(clean_title)
+                    .sender(stored_sender)
+                    .text(redact_sensitive_text(&text))
+                    .maybe_category(category)
+                    .is_group(is_group)
+                    .posted_at_ms(posted_at_ms)
+                    .captured_at_ms(captured_at_ms)
+                    .silently_dismissed(silently_dismissed)
+                    .pseudonymize(matched.pseudonymize)
+                    .build();
                 if let Err(e) = state.store.insert_event(ev).await {
                     tracing::error!(error = %e, "failed to store notification event");
                 }
@@ -459,24 +512,22 @@ pub async fn handle_peer_message(
             } else {
                 source_pkg
             };
-            let ev = NewEvent {
-                source: EventSource::ShareIntent,
-                package: pkg.clone(),
-                app_label: "Share".to_string(),
-                conv_key: format!("share:{pkg}"),
-                title: clean_title,
-                sender: "self".to_string(),
-                text: clean_text,
-                category: Some("share".to_string()),
-                is_group: false,
-                posted_at_ms: if shared_at_ms > 0 {
+            let ev = NewEvent::builder()
+                .source(EventSource::ShareIntent)
+                .package(pkg.clone())
+                .app_label("Share".to_string())
+                .conv_key(format!("share:{pkg}"))
+                .title(clean_title)
+                .sender("self".to_string())
+                .text(clean_text)
+                .category("share".to_string())
+                .posted_at_ms(if shared_at_ms > 0 {
                     shared_at_ms
                 } else {
                     now_epoch_ms()
-                },
-                captured_at_ms: now_epoch_ms(),
-                silently_dismissed: false,
-            };
+                })
+                .captured_at_ms(now_epoch_ms())
+                .build();
             match state.store.insert_event(ev).await {
                 Ok(InsertOutcome::Inserted(id) | InsertOutcome::Duplicate(id)) => {
                     let _ = state.write_health_file().await;
@@ -568,7 +619,9 @@ struct SetKillSwitchPayload {
     vd_bubble_enabled: Option<bool>,
 }
 
-/// Strictly restricted WebView & Bubble/PiP UI RPC surface: NEVER returns historical DB rows.
+/// Restricted WebView (`PeerRole::Bridge`) & Bubble/PiP (`PeerRole::VdHost`) UI RPC surface.
+/// Captured inbox management (`ListInbox`/`DeleteEvent`/`ClearInbox`) is strictly restricted
+/// to `PeerRole::Bridge` via `UiRpcCmd::allowed_for` (NEVER allowed on `PeerRole::VdHost`).
 async fn handle_ui_rpc(
     state: &DaemonState,
     role: PeerRole,
@@ -653,10 +706,7 @@ async fn handle_ui_rpc(
                 let handled_by_test = {
                     #[cfg(test)]
                     {
-                        let mut guard = state
-                            .test_vd_input_log
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
+                        let mut guard = state.test_vd_input_log.lock();
                         if let Some(ref mut log) = *guard {
                             let tag = match &p.event {
                                 VdInputEvent::Touch { action, x, y } => {
@@ -828,29 +878,72 @@ async fn handle_ui_rpc(
                     return Err(anyhow!("note text must not be empty"));
                 }
                 let now = now_epoch_ms();
-                let ev = NewEvent {
-                    source: EventSource::ManualNote,
-                    package: "manual".to_string(),
-                    app_label: "Local Note".to_string(),
-                    conv_key: "manual:inbox".to_string(),
-                    title: redact_sensitive_text(if p.title.trim().is_empty() {
+                let ev = NewEvent::builder()
+                    .source(EventSource::ManualNote)
+                    .package("manual".to_string())
+                    .app_label("Local Note".to_string())
+                    .conv_key("manual:inbox".to_string())
+                    .title(redact_sensitive_text(if p.title.trim().is_empty() {
                         "Quick Note"
                     } else {
                         p.title.trim()
-                    }),
-                    sender: "self".to_string(),
-                    text: redact_sensitive_text(trimmed),
-                    category: Some("note".to_string()),
-                    is_group: false,
-                    posted_at_ms: now,
-                    captured_at_ms: now,
-                    silently_dismissed: false,
-                };
+                    }))
+                    .sender("self".to_string())
+                    .text(redact_sensitive_text(trimmed))
+                    .category("note".to_string())
+                    .posted_at_ms(now)
+                    .captured_at_ms(now)
+                    .build();
                 let id = match state.store.insert_event(ev).await? {
                     InsertOutcome::Inserted(id) | InsertOutcome::Duplicate(id) => id,
                 };
                 let _ = state.write_health_file().await;
                 Ok(serde_json::json!({ "event_id": id }))
+            }
+            UiRpcCmd::ListInbox => {
+                let p: ListInboxPayload = if payload.is_null() {
+                    ListInboxPayload::default()
+                } else {
+                    serde_json::from_value(payload).context("invalid list_inbox payload")?
+                };
+                let res = state
+                    .store
+                    .list_inbox(InboxListRequest {
+                        package: p.package,
+                        source: p.source,
+                        query: p.query,
+                        include_consumed: p.include_consumed,
+                        before_id: p.before_id,
+                        limit: p.limit,
+                    })
+                    .await?;
+                Ok(serde_json::to_value(res)?)
+            }
+            UiRpcCmd::DeleteEvent => {
+                let p: DeleteEventPayload =
+                    serde_json::from_value(payload).context("invalid delete_event payload")?;
+                let res = state
+                    .store
+                    .delete_events(InboxDeleteRequest {
+                        id: p.id,
+                        ids: p.ids,
+                        package: p.package,
+                        conv_key: p.conv_key,
+                        conv_keys: p.conv_keys,
+                    })
+                    .await?;
+                let _ = state.write_health_file().await;
+                Ok(serde_json::to_value(res)?)
+            }
+            UiRpcCmd::ClearInbox => {
+                let p: ClearInboxPayload = if payload.is_null() {
+                    ClearInboxPayload::default()
+                } else {
+                    serde_json::from_value(payload).context("invalid clear_inbox payload")?
+                };
+                let res = state.store.clear_inbox(p.only_consumed).await?;
+                let _ = state.write_health_file().await;
+                Ok(serde_json::to_value(res)?)
             }
         }
     }
@@ -1296,9 +1389,9 @@ mod tests {
             vec![],
         )
         .unwrap();
-        *state.test_vd_input_log.lock().unwrap() = Some(Vec::new());
-        *state.test_destroy_log.lock().unwrap() = Some(Vec::new());
-        *state.test_register_surface_calls.lock().unwrap() = Some(Vec::new());
+        *state.test_vd_input_log.lock() = Some(Vec::new());
+        *state.test_destroy_log.lock() = Some(Vec::new());
+        *state.test_register_surface_calls.lock() = Some(Vec::new());
 
         let wgen = state.android.worker_generation();
         let mut vd3 = sample_vd(3, "bili", wgen, false);
@@ -1350,7 +1443,7 @@ mod tests {
         }
         assert!(state.health_status().await.vdhost_connected);
         assert_eq!(
-            state.test_register_surface_calls.lock().unwrap().as_ref().unwrap().len(),
+            state.test_register_surface_calls.lock().as_ref().unwrap().len(),
             1,
             "VdHost handshake with active VDs must bootstrap register-surface-host before initial VdStateEvent"
         );
@@ -1383,6 +1476,12 @@ mod tests {
             (
                 UiRpcCmd::SubmitInboxNote,
                 serde_json::json!({ "text": "spoof" }),
+            ),
+            (UiRpcCmd::ListInbox, serde_json::json!({})),
+            (UiRpcCmd::DeleteEvent, serde_json::json!({ "id": 1 })),
+            (
+                UiRpcCmd::ClearInbox,
+                serde_json::json!({ "only_consumed": false }),
             ),
         ]
         .into_iter()
@@ -1474,7 +1573,7 @@ mod tests {
         }
         assert!(matches!(evs_dst4[0], IpcMessage::VdStateEvent { .. }));
         assert_eq!(
-            *state.test_destroy_log.lock().unwrap(),
+            *state.test_destroy_log.lock(),
             Some(vec![(Some(4), true)])
         );
         // VdHost DestroyVd (Bubble dismiss / Disable_Bubble) records DismissedByUser tombstone!
@@ -1606,7 +1705,7 @@ mod tests {
         let (rin4, _) = read_rpc_resp(&mut vh, &mut vdhost_io).await;
         assert!(matches!(rin4, IpcMessage::UiRpcResp { ok: true, .. }));
 
-        let recorded = state.test_vd_input_log.lock().unwrap().clone().unwrap();
+        let recorded = state.test_vd_input_log.lock().clone().unwrap();
         assert_eq!(recorded.len(), 4);
         assert_eq!(recorded[0].0, 3);
         assert!(recorded[2].1.contains("key:4"));
@@ -1695,9 +1794,9 @@ mod tests {
                     flag_secure: false,
                 },
             );
-            *state.test_window_states.lock().unwrap() = Some(win_map);
+            *state.test_window_states.lock() = Some(win_map);
         }
-        *state.test_relaunch_log.lock().unwrap() = Some(Vec::new());
+        *state.test_relaunch_log.lock() = Some(Vec::new());
         assert!(state.mark_vd_app_exited(3));
         assert!(state.active_vd(3).unwrap().app_exited);
         vh.write_message(
@@ -1724,7 +1823,7 @@ mod tests {
         }
         assert!(!state.active_vd(3).unwrap().app_exited);
         assert_eq!(
-            *state.test_relaunch_log.lock().unwrap(),
+            *state.test_relaunch_log.lock(),
             Some(vec![(3, "tv.danmaku.bili".into())])
         );
         let vh_relaunch_ev: serde_json::Value =
@@ -1774,7 +1873,7 @@ mod tests {
             other => panic!("expected reconnect VdStateEvent, got: {other:?}"),
         }
         assert_eq!(
-            state.test_register_surface_calls.lock().unwrap().as_ref().unwrap().len(),
+            state.test_register_surface_calls.lock().as_ref().unwrap().len(),
             2,
             "fresh VdHost reconnect must re-register IVdSurface IBinder"
         );
@@ -1882,6 +1981,503 @@ mod tests {
         drop(b_write);
         drop(b_read);
         let _ = srv_task.await;
+        state.store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn bridge_peer_inbox_management_list_delete_clear_roundtrip() {
+        let dir = tempdir().unwrap();
+        let paths = ModePaths::for_mode(RuntimeMode::Shell, Some(dir.path()));
+        paths.ensure_dirs().unwrap();
+        let state = DaemonState::new(
+            RuntimeMode::Shell,
+            paths,
+            DaemonConfig::default(),
+            Zeroizing::new([0x68u8; 32]),
+            vec![],
+        )
+        .unwrap();
+
+        let id1 = match state
+            .store
+            .insert_event(
+                NewEvent::builder()
+                    .source(EventSource::Notification)
+                    .package("com.tencent.mm".into())
+                    .app_label("WeChat".into())
+                    .conv_key("com.tencent.mm:g1".into())
+                    .title("研发群".into())
+                    .sender("User_1".into())
+                    .text("Rust 架构升级完成".into())
+                    .posted_at_ms(1_700_000_001_000)
+                    .captured_at_ms(1_700_000_001_100)
+                    .build(),
+            )
+            .await
+            .unwrap()
+        {
+            InsertOutcome::Inserted(id) | InsertOutcome::Duplicate(id) => id,
+        };
+        let id2 = match state
+            .store
+            .insert_event(
+                NewEvent::builder()
+                    .source(EventSource::ShareIntent)
+                    .package("com.android.chrome".into())
+                    .app_label("Chrome".into())
+                    .conv_key("share:com.android.chrome".into())
+                    .title("收藏网页".into())
+                    .sender("self".into())
+                    .text("mimalloc 性能测试报告".into())
+                    .posted_at_ms(1_700_000_002_000)
+                    .captured_at_ms(1_700_000_002_100)
+                    .build(),
+            )
+            .await
+            .unwrap()
+        {
+            InsertOutcome::Inserted(id) | InsertOutcome::Duplicate(id) => id,
+        };
+        let id3 = match state
+            .store
+            .insert_event(
+                NewEvent::builder()
+                    .source(EventSource::ManualNote)
+                    .package("manual".into())
+                    .app_label("Local Note".into())
+                    .conv_key("manual:inbox".into())
+                    .title("随手记".into())
+                    .sender("self".into())
+                    .text("明早十点开会".into())
+                    .posted_at_ms(1_700_000_003_000)
+                    .captured_at_ms(1_700_000_003_100)
+                    .build(),
+            )
+            .await
+            .unwrap()
+        {
+            InsertOutcome::Inserted(id) | InsertOutcome::Duplicate(id) => id,
+        };
+        let id4 = match state
+            .store
+            .insert_event(
+                NewEvent::builder()
+                    .source(EventSource::Notification)
+                    .package("com.tencent.mm".into())
+                    .app_label("WeChat".into())
+                    .conv_key("com.tencent.mm:g2".into())
+                    .title("运维群".into())
+                    .sender("User_2".into())
+                    .text("镜像已推送".into())
+                    .posted_at_ms(1_700_000_004_000)
+                    .captured_at_ms(1_700_000_004_100)
+                    .build(),
+            )
+            .await
+            .unwrap()
+        {
+            InsertOutcome::Inserted(id) | InsertOutcome::Duplicate(id) => id,
+        };
+        // Mark id1 as consumed so include_consumed & clear_inbox(only_consumed=true) can be tested
+        state
+            .store
+            .consume_inbox(crate::storage::ConsumeInboxRequest {
+                up_to_id: None,
+                ids: Some(vec![id1]),
+                package: None,
+                conv_key: None,
+                action: phone_mcp_core::types::ConsumeInboxAction::MarkRead,
+            })
+            .await
+            .unwrap();
+
+        let secret = [0x88u8; 32];
+        let (daemon_io, mut bridge_io) = tokio::io::duplex(64 * 1024);
+        let cancel = CancellationToken::new();
+        let srv_state = state.clone();
+        let srv_cancel = cancel.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ =
+                run_peer_ipc_session(daemon_io, secret, PeerRole::Bridge, &srv_state, &srv_cancel)
+                    .await;
+        });
+
+        let mut bridge = IpcCodec::new_bridge(secret);
+        let _ = bridge.read_message(&mut bridge_io).await.unwrap();
+        bridge
+            .write_message(
+                &mut bridge_io,
+                &IpcMessage::HelloAck {
+                    app_ver: "0.1.0".into(),
+                    flavor: "root".into(),
+                    bridge_uid: 10228,
+                },
+            )
+            .await
+            .unwrap();
+        let _ = bridge.read_message(&mut bridge_io).await.unwrap(); // initial VdStateEvent
+
+        // 1. ListInbox with null payload returns newest-first all 4 events (include_consumed defaults true!)
+        bridge
+            .write_message(
+                &mut bridge_io,
+                &IpcMessage::UiRpc {
+                    req_id: "li1".into(),
+                    cmd: UiRpcCmd::ListInbox,
+                    payload: serde_json::Value::Null,
+                },
+            )
+            .await
+            .unwrap();
+        let (r_all, _) = read_rpc_resp(&mut bridge, &mut bridge_io).await;
+        match r_all {
+            IpcMessage::UiRpcResp {
+                ok: true,
+                data: Some(data),
+                ..
+            } => {
+                let ids: Vec<i64> = data["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v["id"].as_i64().unwrap())
+                    .collect();
+                assert_eq!(ids, vec![id4, id3, id2, id1]);
+                assert_eq!(data["has_more"], false);
+                assert_eq!(data["total_events"], 4);
+                assert_eq!(data["unread_events"], 3);
+                assert_eq!(data["latest_id"], id4);
+            }
+            other => panic!("expected ok ListInbox resp, got: {other:?}"),
+        }
+
+        // 2. ListInbox with source + query + before_id + limit filters
+        bridge
+            .write_message(
+                &mut bridge_io,
+                &IpcMessage::UiRpc {
+                    req_id: "li2".into(),
+                    cmd: UiRpcCmd::ListInbox,
+                    payload: serde_json::json!({
+                        "source": "share_intent",
+                        "query": "性能测试",
+                        "include_consumed": false,
+                        "limit": 10
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let (r_filt, _) = read_rpc_resp(&mut bridge, &mut bridge_io).await;
+        match r_filt {
+            IpcMessage::UiRpcResp {
+                ok: true,
+                data: Some(data),
+                ..
+            } => {
+                let items = data["items"].as_array().unwrap();
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0]["id"].as_i64().unwrap(), id2);
+            }
+            other => panic!("expected filtered ListInbox resp, got: {other:?}"),
+        }
+
+        // 3. DeleteEvent with empty selectors fails cleanly
+        bridge
+            .write_message(
+                &mut bridge_io,
+                &IpcMessage::UiRpc {
+                    req_id: "de_bad".into(),
+                    cmd: UiRpcCmd::DeleteEvent,
+                    payload: serde_json::json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        let (r_bad, _) = read_rpc_resp(&mut bridge, &mut bridge_io).await;
+        assert!(matches!(r_bad, IpcMessage::UiRpcResp { ok: false, .. }));
+
+        // 4. DeleteEvent single id removes id3 and updates event_count
+        bridge
+            .write_message(
+                &mut bridge_io,
+                &IpcMessage::UiRpc {
+                    req_id: "de1".into(),
+                    cmd: UiRpcCmd::DeleteEvent,
+                    payload: serde_json::json!({ "id": id3 }),
+                },
+            )
+            .await
+            .unwrap();
+        let (r_de1, _) = read_rpc_resp(&mut bridge, &mut bridge_io).await;
+        match r_de1 {
+            IpcMessage::UiRpcResp {
+                ok: true,
+                data: Some(data),
+                ..
+            } => {
+                assert_eq!(data["deleted"], 1);
+                assert_eq!(data["total_events"], 3);
+                assert_eq!(data["unread_events"], 2);
+            }
+            other => panic!("expected ok DeleteEvent resp, got: {other:?}"),
+        }
+        assert_eq!(state.health_status().await.event_count, 3);
+
+        // 5. ClearInbox with only_consumed=true deletes only consumed id1
+        bridge
+            .write_message(
+                &mut bridge_io,
+                &IpcMessage::UiRpc {
+                    req_id: "ci1".into(),
+                    cmd: UiRpcCmd::ClearInbox,
+                    payload: serde_json::json!({ "only_consumed": true }),
+                },
+            )
+            .await
+            .unwrap();
+        let (r_ci1, _) = read_rpc_resp(&mut bridge, &mut bridge_io).await;
+        match r_ci1 {
+            IpcMessage::UiRpcResp {
+                ok: true,
+                data: Some(data),
+                ..
+            } => {
+                assert_eq!(data["deleted"], 1);
+                assert_eq!(data["total_events"], 2);
+                assert_eq!(data["unread_events"], 2);
+            }
+            other => panic!("expected ok ClearInbox(only_consumed) resp, got: {other:?}"),
+        }
+
+        // 6. ClearInbox with null payload clears all remaining rows
+        bridge
+            .write_message(
+                &mut bridge_io,
+                &IpcMessage::UiRpc {
+                    req_id: "ci2".into(),
+                    cmd: UiRpcCmd::ClearInbox,
+                    payload: serde_json::Value::Null,
+                },
+            )
+            .await
+            .unwrap();
+        let (r_ci2, _) = read_rpc_resp(&mut bridge, &mut bridge_io).await;
+        match r_ci2 {
+            IpcMessage::UiRpcResp {
+                ok: true,
+                data: Some(data),
+                ..
+            } => {
+                assert_eq!(data["deleted"], 2);
+                assert_eq!(data["total_events"], 0);
+                assert_eq!(data["unread_events"], 0);
+            }
+            other => panic!("expected ok ClearInbox(all) resp, got: {other:?}"),
+        }
+        assert_eq!(state.health_status().await.event_count, 0);
+
+        cancel.cancel();
+        let _ = srv_task.await;
+        state.store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn notif_title_and_conv_key_normalization_merges_unread_badges_and_supports_conv_keys_delete() {
+        assert_eq!(normalize_notif_title("Dev 交流群"), "Dev 交流群");
+        assert_eq!(normalize_notif_title("Dev 交流群(2条新消息)"), "Dev 交流群");
+        assert_eq!(normalize_notif_title("Dev 交流群（3条消息）"), "Dev 交流群");
+        assert_eq!(normalize_notif_title("Dev 交流群[4条]"), "Dev 交流群");
+        assert_eq!(normalize_notif_title("Dev 交流群【12条未读消息】"), "Dev 交流群");
+        assert_eq!(
+            normalize_notif_title("Team Chat (5 new messages)"),
+            "Team Chat"
+        );
+        assert_eq!(normalize_notif_title("Team Chat (1 new message)"), "Team Chat");
+        assert_eq!(normalize_notif_title("Dev 交流群 (2026)"), "Dev 交流群 (2026)");
+        assert_eq!(normalize_notif_title("(2条新消息)"), "(2条新消息)");
+        assert_eq!(
+            normalize_notif_conv_key(
+                "com.tencent.mobileqq",
+                "Dev 交流群(2条新消息)",
+                "Dev 交流群",
+                "com.tencent.mobileqq:Dev 交流群(2条新消息)",
+            ),
+            "com.tencent.mobileqq:Dev 交流群"
+        );
+        assert_eq!(
+            normalize_notif_conv_key(
+                "com.tencent.mm",
+                "群聊",
+                "群聊",
+                "com.tencent.mm:wxid_opaque_123",
+            ),
+            "com.tencent.mm:wxid_opaque_123"
+        );
+
+        let dir = tempdir().unwrap();
+        let paths = ModePaths::for_mode(RuntimeMode::Shell, Some(dir.path()));
+        paths.ensure_dirs().unwrap();
+        let state = DaemonState::new(
+            RuntimeMode::Shell,
+            paths,
+            DaemonConfig::default(),
+            Zeroizing::new([0x69u8; 32]),
+            vec![CaptureRule {
+                id: "qq_hpc".into(),
+                package: "com.tencent.mobileqq".into(),
+                title_regex: Some("^Dev 交流群$".into()),
+                body_regex: None,
+                action: RuleAction::CaptureOnly,
+                pseudonymize: true,
+                enabled: true,
+            }],
+        )
+        .unwrap();
+
+        // Post 3 QQ notifications with unread-badge suffixes -> all merge into ONE conv_key & clean title
+        for (idx, (raw_title, body)) in [
+            ("Dev 交流群", "消息一"),
+            ("Dev 交流群(2条新消息)", "消息二"),
+            ("Dev 交流群（3条消息）", "消息三"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp = handle_peer_message(
+                &state,
+                PeerRole::Bridge,
+                IpcMessage::NotifPosted {
+                    req_id: format!("qq_{idx}"),
+                    key: format!("0|com.tencent.mobileqq|{idx}"),
+                    package: "com.tencent.mobileqq".into(),
+                    app_label: "QQ".into(),
+                    conv_key: format!("com.tencent.mobileqq:{raw_title}"),
+                    title: raw_title.into(),
+                    sender: "小陈".into(),
+                    text: body.into(),
+                    category: Some("msg".into()),
+                    is_group: true,
+                    posted_at_ms: 1_700_000_000_000 + idx as i64 * 1000,
+                    messages: vec![],
+                },
+            )
+            .await;
+            assert!(matches!(
+                resp,
+                Some(IpcMessage::NotifDecision {
+                    action: RuleAction::CaptureOnly,
+                    ..
+                })
+            ));
+        }
+
+        // Also seed a legacy fragmented row directly in storage to test multi-conv_keys deletion
+        state
+            .store
+            .insert_event(
+                NewEvent::builder()
+                    .source(EventSource::Notification)
+                    .package("com.tencent.mobileqq".into())
+                    .app_label("QQ".into())
+                    .conv_key("com.tencent.mobileqq:Dev 交流群(4条新消息)".into())
+                    .title("Dev 交流群(4条新消息)".into())
+                    .sender("User_legacy".into())
+                    .text("旧版未归并消息".into())
+                    .posted_at_ms(1_700_000_005_000)
+                    .captured_at_ms(1_700_000_005_100)
+                    .build(),
+            )
+            .await
+            .unwrap();
+
+        let listed = state
+            .store
+            .list_inbox(InboxListRequest {
+                package: Some("com.tencent.mobileqq".into()),
+                source: None,
+                query: None,
+                include_consumed: true,
+                before_id: None,
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(listed.items.len(), 4);
+        let normalized_items: Vec<_> = listed
+            .items
+            .iter()
+            .filter(|e| e.conv_key == "com.tencent.mobileqq:Dev 交流群")
+            .collect();
+        assert_eq!(normalized_items.len(), 3);
+        assert!(normalized_items.iter().all(|e| e.title == "Dev 交流群"));
+        // Offline Prism list_inbox preserves real speaker name "小陈"!
+        assert!(normalized_items.iter().all(|e| e.sender == "小陈"));
+
+        // MCP read paths (query_notifications, list_conversations, get_conversation) MUST
+        // pseudonymize to a single deterministic `User_xxxxxxxx` across the normalized conv_key
+        // and NEVER expose "小陈"!
+        let mcp_q = state
+            .store
+            .query_notifications(
+                crate::storage::EventQuery::builder()
+                    .conv_key("com.tencent.mobileqq:Dev 交流群".into())
+                    .include_consumed(true)
+                    .build(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mcp_q.items.len(), 3);
+        let pseudo = mcp_q.items[0].sender.clone();
+        assert!(pseudo.starts_with("User_") && pseudo.len() == 13);
+        assert!(mcp_q.items.iter().all(|e| e.sender == pseudo));
+        let mcp_convs = state
+            .store
+            .list_conversations(Some("com.tencent.mobileqq".into()), true, None, 10)
+            .await
+            .unwrap();
+        let hpc_conv = mcp_convs
+            .iter()
+            .find(|c| c.conv_key == "com.tencent.mobileqq:Dev 交流群")
+            .unwrap();
+        assert_eq!(hpc_conv.last_sender, pseudo);
+        let mcp_thread = state
+            .store
+            .get_conversation("com.tencent.mobileqq:Dev 交流群".into(), 10)
+            .await
+            .unwrap();
+        assert_eq!(mcp_thread.len(), 3);
+        assert!(mcp_thread.iter().all(|e| e.sender == pseudo));
+
+        // Delete normalized + legacy fragmented conv_keys in a single Bridge UiRpc DeleteEvent!
+        let del_resp = handle_peer_message(
+            &state,
+            PeerRole::Bridge,
+            IpcMessage::UiRpc {
+                req_id: "del_conv_keys".into(),
+                cmd: UiRpcCmd::DeleteEvent,
+                payload: serde_json::json!({
+                    "conv_keys": [
+                        "com.tencent.mobileqq:Dev 交流群",
+                        "com.tencent.mobileqq:Dev 交流群(4条新消息)"
+                    ]
+                }),
+            },
+        )
+        .await;
+        match del_resp {
+            Some(IpcMessage::UiRpcResp {
+                ok: true,
+                data: Some(data),
+                ..
+            }) => {
+                assert_eq!(data["deleted"], 4);
+                assert_eq!(data["total_events"], 0);
+                assert_eq!(data["unread_events"], 0);
+            }
+            other => panic!("expected ok DeleteEvent(conv_keys) resp, got: {other:?}"),
+        }
+
         state.store.shutdown();
     }
 }

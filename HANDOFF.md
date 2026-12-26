@@ -1,0 +1,42 @@
+# HANDOFF.md — Project State & Roadmap (`v0.1.0` / Phase 5.2)
+
+This document captures the verified state of `MCPify-Your-Phone` at the completion of **Phase 5.2**, component inventory, verification baselines, and the prioritized roadmap for upcoming milestones.
+
+---
+
+## 1. Current Milestone Summary (`v0.1.0` — Phase 5.2 Complete)
+
+`MCPify-Your-Phone` is a live-verified, end-to-end **CNSA 2.0 Post-Quantum (PQC) mTLS** Android Phone MCP platform delivering:
+- Zero external `scrcpy`, zero desktop `adb` preview, zero Xposed/LSPosed, zero persistent `AccessibilityService`, and zero host Android SDK/NDK/JDK build dependencies.
+- Full dual-mode deployment (`--mode=root` and `--mode=shell` non-root ADB/Shizuku), verified live on **Android 17 (SDK 37, Linux 4.19 SM8250, Android WebView 159)** and **macOS Apple Silicon (arm64)**.
+- **Test & Audit Baseline**: **104/104 automated tests PASS, 0 compiler warnings** (`88` workspace tests: `phone-mcp-core` 8, `phone-mcp-ctl` 6, `phone-mcp-daemon` 52, `phone-mcp-proxy` 22; plus `16` standalone `phone-mcp-view` tests), with every Phase 1–5.2 security, XSS, APK-permission, and Rust systems audit passing with zero P0/P1 findings.
+
+---
+
+## 2. Component Inventory & Status
+
+| Component | Version / Binary | Status | Key Capabilities Delivered through Phase 5.2 |
+| :--- | :--- | :--- | :--- |
+| **`phone-mcp-core`** | `0.1.0` (`lib`) | Verified (`8` tests) | CNSA 2.0 `rustls` provider (`SECP384R1MLKEM1024` + `TLS13_AES_256_GCM_SHA384` + RFC 9881 `ML-DSA-87` + SHA-384 leaf pinning), offline CA/CSR & channel-bound detached signing, FIPS 203 `ML-KEM-1024` master-key backup, Wire v1 AES-256-GCM IPC, `PeerRole::{Bridge, VdHost}` fail-closed command allowlists, Layer 1 financial deny-list, CJK-safe PII/OTP redactor, keyed HMAC-SHA384 pseudonymizer, backward-compatible VD DTOs (`app_exited`). |
+| **`phone-mcp-daemon`** (`phone-mcpd`) | `0.1.0` (`12 MB` static ARM64 musl) | Verified (`52` tests) | `mimalloc` global allocator + `parking_lot` + `bon` + `crossbeam-channel` on tuned `tokio` `epoll`; dual isolated `rmcp` Streamable HTTP servers (`/mcp/readonly` & `/mcp/act`); `PeerRole::Act`-only `/internal/vd/{events,{id}/icon,{id}/stream,{id}/input,pause,resume}`; 600ms linked `FLAG_SECURE`/Layer-1 watcher + 1500ms input gate cache; `open_desktop_preview` (`preview_open_seq`/`focus`); `relaunch_vd_app` (FBE/lockscreen/Layer-1/conflict + monotonic `app_epoch` guard); encrypted SQLite + `:memory:` FTS5 `trigram` with **read-time MCP pseudonymization** (zero FTS5 oracle leak) and **`PeerRole::Bridge`-only** chat inbox management (`list_inbox`, `delete_event` by `id`/`ids`/`package`/`conv_key`/`conv_keys`, `clear_inbox`); notification unread-badge title/`conv_key` normalization; 3-VD pool + 10-entry tombstones + 10-min idle reaper. |
+| **`phone-mcp-proxy`** | `0.1.0` (`5.1 MB` macOS arm64) | Verified (`22` tests) | 100% headless (`otool -L` strictly `LocalAuthentication` + `Foundation`, **0 `AppKit`/`gpui`/`ffmpeg`**); `mimalloc` + `parking_lot` + `bon`; multiplexed `hyper` `h2` PQC mTLS; channel-bound `/mcp/act` signing; transparent `404 Session not found` auto-recovery; local native macOS Touch ID MCP Elicitation (`--elicitation=local-biometric\|passthrough`, fresh uncached `LAContext`, forged-stdin guard); silent `/mcp/act` `phone_mcp.vd_state` SSE sync + sibling `phone-mcp-view` lifecycle management (`--preview=native\|silent`, exit code `42` auto-empty handling, phone-triggered `preview_open_seq` auto-reopen). |
+| **`phone-mcp-ctl`** | `0.1.0` (`4.0 MB` macOS arm64) | Verified (`6` tests) | `mimalloc`; offline `ML-DSA-87` Root CA, on-device CSR signing & USB/wireless ADB pairing, one-command `deploy --mode root\|shell`, 15ms channel-bound signed `pause`/`resume`, cert rotation/revocation, `ML-KEM-1024` backup verification, multi-VD status inspection, MCP client config generation. |
+| **`phone-mcp-view`** *(standalone)* | `0.1.0` (`13 MB` macOS arm64, `workspace.exclude`) | Verified (`16` tests) | `gpui 0.3.0` (`runtime_shaders` + `font-kit`) + `ffmpeg-next 9.1.0` + `mimalloc` + `parking_lot` + `bon` + `crossbeam-channel` + `rayon`; direct CNSA 2.0 mTLS HTTP/2 (`TokioTimer` keepalive + adaptive window); macOS VideoToolbox zero-copy `CVPixelBuffer` (`420f`) Metal `gpui::surface` & cross-platform parallel BGRA `RenderImage` (`window.drop_image` hygiene); exact 1:1 aspect-ratio auto-fit window (portrait/landscape/Bubble resizes); live system Day/Night (`window.appearance()`) + `zh`/`en` locale; sunny 5-band rainbow Prism macOS Dock icon (`rayon`); pure-icon `28×28` circular toolbar + real Android app-icon tabs + native tooltips; adaptive Day/Night Privacy Shield & 1-click circular App-Exited Recovery Card; ordered FIFO input worker (120 Hz move coalescing) & full native OS CJK IME (`EntityInputHandler`). |
+| **`phone-vd-host`** (`io.local.vdhost`) | `0.1.0` (`251 KB` root APK + `96 KB` fallback DEX) | Verified (live + audit) | Launcher-invisible companion (**strictly ONLY `POST_NOTIFICATIONS`** in root APK; zero `INTERNET`/`SYSTEM_ALERT_WINDOW`/`<queries>`); `ShellHelper` (UID 2000) with private non-enumerable VDs (`0x0001EDCA` / VDM lockscreen-OFF `PowerGroup >= 1` `0x0001F5CA`), hardware `MediaCodec` H.264/HEVC `PMV1` streaming over `@pmcp_stream_*` abstract-namespace UDS (`SO_PEERCRED` + 32B token) + on-demand `0x8010` VDM mirror for concurrent Bubble+Desktop 60 FPS; `0.33 ms` 1-hop Binder touch + Display 0 live IME proxy + unified 3-tier zero-clipboard text engine; `TaskStackListener` (`vd_app_ready`, `vd_app_exited` with `sDestroyingVds`, `vd_task_handoff`); adaptive Day/Night + `zh`/`en` Google Material 3 **pure-icon** double-tap Bubble pill (`PiP`/`Desktop`/`Lock`), circular App-Exited Recovery overlay, and full-screen GPU-scaled `TextureView` in-place PiP. |
+| **`phone-bridge`** (**棱镜 / Prism**, `io.local.phonebridge`) | `0.1.0` (`307 KB` root APK, `325 KB` noroot APK) | Verified (live + audit) | Optional standalone companion (**literal 0 `<uses-permission>`** in root APK; zero external URLs/CDNs); sunny rainbow Crystal Prism Adaptive Icon; Sunny Day / Starry Night (transparent geometric crescent moon + distributed fireflies) Material 3 Expressive + progressive **HTML-in-Canvas** (WebView 157+) offline UI; collapsible left navigation drawer with scroll-chaining lock & native Android 17 multi-level `OnBackInvokedCallback` Predictive Back; bilingual `zh`/`en` system default; smart notification parsing (unread-badge normalization, `android.textLines` burst safety net, inline speaker extraction); Google Messages/Telegram-style Conversation List -> Chat Bubble Thread manager (`list_inbox`, `delete_event` by thread/message, `clear_inbox`); `noroot` Shizuku v13 Binder launcher. |
+
+---
+
+## 3. Prioritized Next-Phase Roadmap
+
+1. **On-Device Agent & Extensions Hub (Prism Reserved Drawer Slot)**:
+   - Populate the reserved On-Device Extensions slot in Prism's left navigation drawer with local automations, MCP prompt templates, and optional on-device small-model summarization hooks while preserving Prism's zero-network root isolation.
+2. **Cross-Network WAN / Tailscale Transport Hardening & Discovery**:
+   - Streamline non-ADB LAN/Tailscale pairing (`phone-mcp-ctl pair --endpoint https://<tailnet-host>:8765`), automatic mTLS endpoint failover (USB ADB loopback -> Tailscale direct), and explicit WAN connection health indicators in Prism and `phone-mcp-view`.
+3. **Cross-Platform CI & Non-Root (`--mode=shell` + Shizuku) E2E Matrix**:
+   - Add automated CI builds & verification for **Linux (Wayland/X11 + `libav*`)** and **Windows (`vcpkg`/FFmpeg + `clang`)** `phone-mcp-view` and headless `phone-mcp-proxy`/`phone-mcp-ctl`.
+   - Expand live E2E coverage for stock unrooted Android devices running `--mode=shell` with `phone-bridge-noroot` (Shizuku v13) and `phone-vd-host-noroot` (UID 2000 pairing provider).
+4. **Notification Quick-Reply & Optional Transient WebView Accessibility**:
+   - Support safe, Touch-ID-elicited `RemoteInput` direct notification reply from `/mcp/act` without waking the physical screen, and optional short-lived transient UI tree helpers for deeply nested hybrid WebViews (strictly zero persistent `AccessibilityService`).
+5. **Release Packaging (`v0.2.0` / First Tagged Release)**:
+   - macOS `.app` bundle / notarized DMG packaging for `phone-mcp-view` + `phone-mcp-proxy` + `phone-mcp-ctl`, deterministic APK release builds, and reproducible checksum manifests.

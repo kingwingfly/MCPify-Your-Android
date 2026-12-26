@@ -7,17 +7,18 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 
 use gpui::{
-    App, Bounds, Context, ElementInputHandler, EntityInputHandler, FocusHandle, Focusable,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent, SharedString,
-    UTF16Selection, Window, canvas, div, img, point, prelude::*, px, rgb, rgba, size, svg,
+    AnyView, App, AppContext, Bounds, Context, ElementInputHandler, EntityInputHandler,
+    FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Render, RenderImage, ScrollDelta,
+    ScrollEvent, SharedString, UTF16Selection, Window, WindowAppearance, canvas, div, img, point,
+    prelude::*, px, rgb, rgba, size, svg,
 };
 use phone_mcp_core::types::VirtualDisplayInfo;
 
-use crate::client::{ViewerBackendHandle, ViewerCommand, ViewerEvent};
+use crate::client::{ConnState, ViewerBackendHandle, ViewerCommand, ViewerEvent};
 #[cfg(target_os = "macos")]
 use crate::decoder::SendablePixelBuffer;
-use crate::decoder::{DecodedFrame, map_window_point_to_vd};
+use crate::decoder::{DecodedFrame, map_window_point_to_vd, rgba_to_bgra_in_place};
 
 /// Dedicated process exit code when `--auto-exit-when-empty` closes cleanly on an empty VD list.
 /// Distinct from exit `0` (manual window close) so `phone-mcp-proxy --pause-on-preview-close`
@@ -32,37 +33,269 @@ const MIN_WINDOW_WIDTH_PX: f32 = 340.0;
 const DEFAULT_MAX_WINDOW_HEIGHT_PX: f32 = 850.0;
 const MAX_ICON_CACHE_ENTRIES: usize = 24;
 
-// Refined Apple / Linear Obsidian Glass palette matching Prism
-const BG_ROOT: u32 = 0x0B0D12;
-const BG_TOOLBAR: u32 = 0x11151E;
-const BG_SURFACE: u32 = 0x181D29;
-const BG_TAB_ACTIVE: u32 = 0x1D2434;
-const BG_TAB_HOVER: u32 = 0x181F2E;
-const BG_BTN: u32 = 0x19202E;
-const BG_BTN_HOVER: u32 = 0x242E42;
-const BORDER_SUBTLE: u32 = 0x1F2633;
-const BORDER_CONTROL: u32 = 0x2A3448;
-const BORDER_TAB_ACTIVE: u32 = 0x334155;
-const ACCENT_CYAN: u32 = 0x22D3EE;
-const ACCENT_INDIGO_BG: u32 = 0x4F46E5;
-const ACCENT_INDIGO_HOVER: u32 = 0x6366F1;
-const ACCENT_INDIGO_BORDER: u32 = 0x818CF8;
-const AMBER_BG: u32 = 0x2D2111;
-const AMBER_BG_HOVER: u32 = 0x3D2D16;
-const AMBER_BORDER: u32 = 0x854D0E;
-const AMBER_TEXT: u32 = 0xFBBF24;
-const ROSE_BG_HOVER: u32 = 0x331B23;
-const ROSE_BORDER_HOVER: u32 = 0x7F1D1D;
-const CRIMSON_BG: u32 = 0x991B1B;
-const CRIMSON_BG_HOVER: u32 = 0xB91C1C;
-const CRIMSON_BORDER: u32 = 0xDC2626;
-const EMERALD_BG: u32 = 0x065F46;
-const EMERALD_BG_HOVER: u32 = 0x047857;
-const EMERALD_BORDER: u32 = 0x10B981;
-const SOFT_ROSE: u32 = 0xFCA5A5;
-const TEXT_PRIMARY: u32 = 0xF1F5F9;
-const TEXT_SECONDARY: u32 = 0xCBD5E1;
-const TEXT_MUTED: u32 = 0x94A3B8;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiLocale {
+    Zh,
+    En,
+}
+
+impl UiLocale {
+    fn conn_status(self, state: ConnState) -> String {
+        match (self, state) {
+            (Self::Zh, ConnState::Connecting) => "正在连接…".into(),
+            (Self::Zh, ConnState::Connected) => "已连接 · CNSA 2.0".into(),
+            (Self::Zh, ConnState::WaitingForPhone) => "等待手机连接…".into(),
+            (Self::Zh, ConnState::Rejected(code)) => format!("连接被拒 (HTTP {code})"),
+            (Self::En, ConnState::Connecting) => "Connecting…".into(),
+            (Self::En, ConnState::Connected) => "Connected · CNSA 2.0".into(),
+            (Self::En, ConnState::WaitingForPhone) => "Waiting for phone…".into(),
+            (Self::En, ConnState::Rejected(code)) => format!("Rejected (HTTP {code})"),
+        }
+    }
+
+    fn fallback_vd_name(self) -> &'static str {
+        match self {
+            Self::Zh => "副屏",
+            Self::En => "Display",
+        }
+    }
+
+    fn tip_back(self) -> &'static str {
+        match self {
+            Self::Zh => "返回",
+            Self::En => "Back",
+        }
+    }
+
+    fn tip_lock(self, locked: bool) -> &'static str {
+        match (self, locked) {
+            (Self::Zh, true) => "解锁副屏",
+            (Self::Zh, false) => "锁定副屏",
+            (Self::En, true) => "Unlock Display",
+            (Self::En, false) => "Lock Display",
+        }
+    }
+
+    fn tip_close(self) -> &'static str {
+        match self {
+            Self::Zh => "关闭副屏",
+            Self::En => "Close Display",
+        }
+    }
+
+    fn tip_pause_resume(self, paused: bool) -> &'static str {
+        match (self, paused) {
+            (Self::Zh, true) => "恢复远程操控",
+            (Self::Zh, false) => "紧急熔断",
+            (Self::En, true) => "Resume Control",
+            (Self::En, false) => "Emergency Stop",
+        }
+    }
+
+    fn tip_relaunch(self) -> &'static str {
+        match self {
+            Self::Zh => "重新打开",
+            Self::En => "Relaunch App",
+        }
+    }
+
+    fn exited_heading(self, label: &str) -> String {
+        match self {
+            Self::Zh => format!("{label} 已退出"),
+            Self::En => format!("{label} exited"),
+        }
+    }
+
+    fn exited_subtitle(self) -> &'static str {
+        match self {
+            Self::Zh => "虚拟副屏无系统桌面，按返回键已退出当前应用",
+            Self::En => "Virtual displays have no launcher; Back exited the app",
+        }
+    }
+
+    fn paused_card(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Zh => (
+                "远程操控已熔断暂停",
+                "所有后台副屏已销毁，点击右上角恢复图标重新启用",
+            ),
+            Self::En => (
+                "Remote Control Paused",
+                "All virtual displays were closed. Click Resume in the toolbar.",
+            ),
+        }
+    }
+
+    fn privacy_card(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Zh => (
+                "隐私保护盾已触发",
+                "检测到金融 / FLAG_SECURE 敏感页面，视频流与操控已阻断",
+            ),
+            Self::En => (
+                "Privacy Shield Active",
+                "Sensitive or FLAG_SECURE window detected; stream and input paused",
+            ),
+        }
+    }
+
+    fn waiting_msg(self, empty: bool) -> &'static str {
+        match (self, empty) {
+            (Self::Zh, true) => "等待后台虚拟副屏启动…",
+            (Self::Zh, false) => "正在建立 CNSA 2.0 硬件视频流…",
+            (Self::En, true) => "Waiting for virtual display…",
+            (Self::En, false) => "Starting CNSA 2.0 hardware stream…",
+        }
+    }
+}
+
+/// Adaptive Day/Night Google Material 3 + Apple macOS surface palette driven by `window.appearance()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ThemePalette {
+    is_dark: bool,
+    bg_root: u32,
+    bg_toolbar: u32,
+    bg_surface: u32,
+    bg_tab_active: u32,
+    bg_tab_hover: u32,
+    bg_btn_hover: u32,
+    border_subtle: u32,
+    border_control: u32,
+    accent_primary: u32,
+    accent_primary_hover: u32,
+    accent_dot: u32,
+    amber_bg: u32,
+    amber_bg_hover: u32,
+    amber_border: u32,
+    amber_fg: u32,
+    rose_bg_hover: u32,
+    rose_fg: u32,
+    stop_bg: u32,
+    stop_bg_hover: u32,
+    stop_border: u32,
+    stop_fg: u32,
+    play_bg: u32,
+    play_bg_hover: u32,
+    play_border: u32,
+    play_fg: u32,
+    icon_primary: u32,
+    text_primary: u32,
+    text_muted: u32,
+}
+
+impl ThemePalette {
+    fn from_appearance(appearance: WindowAppearance) -> Self {
+        match appearance {
+            WindowAppearance::Light | WindowAppearance::VibrantLight => Self {
+                is_dark: false,
+                bg_root: 0xF1F5F9,
+                bg_toolbar: 0xF7F9FC,
+                bg_surface: 0xFFFFFF,
+                bg_tab_active: 0xE6EEF8,
+                bg_tab_hover: 0xEEF2F8,
+                bg_btn_hover: 0xE5ECF6,
+                border_subtle: 0xE2E8F0,
+                border_control: 0xCBD5E1,
+                accent_primary: 0x1A73E8,
+                accent_primary_hover: 0x1557B0,
+                accent_dot: 0x1A73E8,
+                amber_bg: 0xFEF3C7,
+                amber_bg_hover: 0xFDE68A,
+                amber_border: 0xF59E0B,
+                amber_fg: 0xB45309,
+                rose_bg_hover: 0xFEE2E2,
+                rose_fg: 0xDC2626,
+                stop_bg: 0xFEE2E2,
+                stop_bg_hover: 0xFECACA,
+                stop_border: 0xFCA5A5,
+                stop_fg: 0xDC2626,
+                play_bg: 0xDCFCE7,
+                play_bg_hover: 0xBBF7D0,
+                play_border: 0x86EFAC,
+                play_fg: 0x15803D,
+                icon_primary: 0x1E293B,
+                text_primary: 0x0F172A,
+                text_muted: 0x64748B,
+            },
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => Self {
+                is_dark: true,
+                bg_root: 0x0B0D12,
+                bg_toolbar: 0x11151E,
+                bg_surface: 0x181D29,
+                bg_tab_active: 0x1E2534,
+                bg_tab_hover: 0x19202E,
+                bg_btn_hover: 0x252F42,
+                border_subtle: 0x222B3B,
+                border_control: 0x2F3B52,
+                accent_primary: 0x4F46E5,
+                accent_primary_hover: 0x6366F1,
+                accent_dot: 0x22D3EE,
+                amber_bg: 0x2D2111,
+                amber_bg_hover: 0x3D2D16,
+                amber_border: 0x854D0E,
+                amber_fg: 0xFBBF24,
+                rose_bg_hover: 0x331B23,
+                rose_fg: 0xFCA5A5,
+                stop_bg: 0x3B181E,
+                stop_bg_hover: 0x4F1D24,
+                stop_border: 0x7F1D1D,
+                stop_fg: 0xF87171,
+                play_bg: 0x123326,
+                play_bg_hover: 0x164634,
+                play_border: 0x059669,
+                play_fg: 0x34D399,
+                icon_primary: 0xE2E8F0,
+                text_primary: 0xF1F5F9,
+                text_muted: 0x94A3B8,
+            },
+        }
+    }
+}
+
+struct TooltipPill {
+    text: SharedString,
+    font_family: SharedString,
+    is_dark: bool,
+}
+
+impl Render for TooltipPill {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let (bg, border, fg) = if self.is_dark {
+            (0x1E2534, 0x334155, 0xF1F5F9)
+        } else {
+            (0x0F172A, 0x334155, 0xF8FAFC)
+        };
+        div()
+            .font_family(self.font_family.clone())
+            .px(px(9.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(rgb(bg))
+            .border_1()
+            .border_color(rgb(border))
+            .text_size(px(11.0))
+            .text_color(rgb(fg))
+            .whitespace_nowrap()
+            .child(self.text.clone())
+    }
+}
+
+fn make_tooltip(
+    label: &'static str,
+    font_family: SharedString,
+    is_dark: bool,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |_window, cx| {
+        let text = SharedString::from(label);
+        let ff = font_family.clone();
+        cx.new(move |_| TooltipPill {
+            text,
+            font_family: ff,
+            is_dark,
+        })
+        .into()
+    }
+}
 
 /// Computes exact 1:1 aspect-ratio window content size `(win_w, win_h)` matching
 /// `frame_w / frame_h` plus `TOOLBAR_HEIGHT_PX`, clamped within display bounds so portrait,
@@ -106,10 +339,8 @@ fn decode_png_to_render_image(png_bytes: &[u8]) -> Option<Arc<RenderImage>> {
         return None;
     }
     let mut rgba = decoded.into_rgba8();
-    // GPUI RenderImage expects BGRA pixel layout
-    for px in rgba.chunks_exact_mut(4) {
-        px.swap(0, 2);
-    }
+    // GPUI RenderImage expects BGRA pixel layout (parallelized via rayon for large textures)
+    rgba_to_bgra_in_place(rgba.as_mut());
     let frame = image::Frame::new(rgba);
     Some(Arc::new(RenderImage::new(smallvec::smallvec![frame])))
 }
@@ -198,8 +429,9 @@ pub struct PhoneViewerApp {
     auto_exit_when_empty: bool,
     exit_code: Arc<AtomicI32>,
     font_family: SharedString,
+    locale: UiLocale,
     focus_handle: FocusHandle,
-    status_text: String,
+    conn_state: ConnState,
     error_banner: Option<String>,
     displays: Vec<VirtualDisplayInfo>,
     selected_id: Option<u32>,
@@ -232,11 +464,14 @@ impl PhoneViewerApp {
         auto_exit_when_empty: bool,
         exit_code: Arc<AtomicI32>,
         font_family: SharedString,
+        locale: UiLocale,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        cx.observe_window_appearance(window, |_this, _window, cx| cx.notify())
+            .detach();
 
         // Background 8ms (~120 Hz) wake loop: only calls `cx.notify()` when a new frame or event arrived.
         let weak_self = cx.entity().downgrade();
@@ -268,8 +503,9 @@ impl PhoneViewerApp {
             auto_exit_when_empty,
             exit_code,
             font_family,
+            locale,
             focus_handle,
-            status_text: "正在连接…".into(),
+            conn_state: ConnState::Connecting,
             error_banner: None,
             displays: Vec::new(),
             selected_id: None,
@@ -359,8 +595,8 @@ impl PhoneViewerApp {
 
         while let Ok(ev) = self.backend.event_rx.try_recv() {
             match ev {
-                ViewerEvent::ConnectionStatus(s) => {
-                    self.status_text = s;
+                ViewerEvent::ConnectionStatus(state) => {
+                    self.conn_state = state;
                     changed = true;
                 }
                 ViewerEvent::ErrorBanner(msg) => {
@@ -837,19 +1073,21 @@ impl EntityInputHandler for PhoneViewerApp {
 }
 
 impl Render for PhoneViewerApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = ThemePalette::from_appearance(window.appearance());
+        let locale = self.locale;
+        let ff = self.font_family.clone();
         let selected_id = self.selected_id;
         let selected_locked = self.selected_vd().map(|v| v.human_locked).unwrap_or(false);
         let act_paused = self.act_paused;
         let sensitive_paused = self.sensitive_paused;
 
-        // Top toolbar: sleek Apple/Linear Obsidian Glass bar with real Android app-icon tabs
-        // and refined macOS tonal/ghost controls
+        // Top toolbar: adaptive Day/Night Google Material 3 + Apple pure-icon toolbar
         let tab_titles = build_tab_titles(&self.displays);
         let mut tab_strip = div()
             .flex()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(5.0))
             .flex_1()
             .min_w_0()
             .overflow_hidden();
@@ -864,19 +1102,19 @@ impl Render for PhoneViewerApp {
                     .child(
                         svg()
                             .path("icons/phone.svg")
-                            .w(px(14.0))
-                            .h(px(14.0))
+                            .w(px(15.0))
+                            .h(px(15.0))
                             .flex_shrink_0()
-                            .text_color(rgb(ACCENT_CYAN)),
+                            .text_color(rgb(theme.accent_dot)),
                     )
                     .child(
                         div()
                             .text_size(px(12.0))
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(theme.text_muted))
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .text_ellipsis()
-                            .child(SharedString::from(self.status_text.clone())),
+                            .child(SharedString::from(locale.conn_status(self.conn_state))),
                     ),
             );
         } else {
@@ -888,7 +1126,7 @@ impl Render for PhoneViewerApp {
                 let tab_title = tab_titles
                     .get(&vid)
                     .cloned()
-                    .unwrap_or_else(|| "副屏".to_string());
+                    .unwrap_or_else(|| locale.fallback_vd_name().to_string());
                 let cached_icon = vd
                     .icon_sha256
                     .as_deref()
@@ -896,37 +1134,37 @@ impl Render for PhoneViewerApp {
 
                 let mut tab_el = div()
                     .id(("vd-tab", vid))
-                    .h(px(28.0))
+                    .h(px(30.0))
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
-                    .px(px(7.0))
-                    .rounded(px(7.0))
+                    .gap(px(6.0))
+                    .px(px(9.0))
+                    .rounded(px(9.0))
                     .min_w_0()
                     .overflow_hidden()
                     .cursor_pointer()
                     .border_1()
                     .bg(if is_sel {
-                        rgb(BG_TAB_ACTIVE)
+                        rgb(theme.bg_tab_active)
                     } else {
                         rgba(0x00000000)
                     })
                     .border_color(if is_sel {
-                        rgb(BORDER_TAB_ACTIVE)
+                        rgb(theme.border_subtle)
                     } else {
                         rgba(0x00000000)
                     })
                     .hover(move |s| {
                         if is_sel {
-                            s.bg(rgb(BG_BTN_HOVER))
+                            s.bg(rgb(theme.bg_btn_hover))
                         } else {
-                            s.bg(rgb(BG_TAB_HOVER)).border_color(rgb(BORDER_SUBTLE))
+                            s.bg(rgb(theme.bg_tab_hover))
                         }
                     })
                     .text_color(if is_sel {
-                        rgb(TEXT_PRIMARY)
+                        rgb(theme.text_primary)
                     } else {
-                        rgb(TEXT_MUTED)
+                        rgb(theme.text_muted)
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_tab(vid, window, cx);
@@ -939,7 +1177,7 @@ impl Render for PhoneViewerApp {
                             .h(px(5.0))
                             .rounded_full()
                             .flex_shrink_0()
-                            .bg(rgb(ACCENT_CYAN)),
+                            .bg(rgb(theme.accent_dot)),
                     );
                 }
 
@@ -948,7 +1186,7 @@ impl Render for PhoneViewerApp {
                         img(icon_img)
                             .w(px(18.0))
                             .h(px(18.0))
-                            .rounded(px(4.0))
+                            .rounded(px(4.5))
                             .flex_shrink_0()
                             .object_fit(ObjectFit::Cover),
                     );
@@ -956,13 +1194,13 @@ impl Render for PhoneViewerApp {
                     tab_el = tab_el.child(
                         svg()
                             .path("icons/phone.svg")
-                            .w(px(14.0))
-                            .h(px(14.0))
+                            .w(px(15.0))
+                            .h(px(15.0))
                             .flex_shrink_0()
                             .text_color(if is_sel {
-                                rgb(ACCENT_CYAN)
+                                rgb(theme.accent_dot)
                             } else {
-                                rgb(TEXT_MUTED)
+                                rgb(theme.text_muted)
                             }),
                     );
                 }
@@ -971,16 +1209,16 @@ impl Render for PhoneViewerApp {
                     tab_el = tab_el.child(
                         svg()
                             .path("icons/lock.svg")
-                            .w(px(11.0))
-                            .h(px(11.0))
+                            .w(px(12.0))
+                            .h(px(12.0))
                             .flex_shrink_0()
-                            .text_color(rgb(AMBER_TEXT)),
+                            .text_color(rgb(theme.amber_fg)),
                     );
                 }
 
                 tab_el = tab_el.child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(12.5))
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
@@ -991,17 +1229,18 @@ impl Render for PhoneViewerApp {
             }
         }
 
+        // Right controls: 4 crisp 28×28 pure-icon circular buttons with native tooltips
         let toolbar = div()
             .w_full()
             .h(px(TOOLBAR_HEIGHT_PX))
-            .px(px(8.0))
+            .px(px(10.0))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(6.0))
-            .bg(rgb(BG_TOOLBAR))
+            .gap(px(8.0))
+            .bg(rgb(theme.bg_toolbar))
             .border_b_1()
-            .border_color(rgb(BORDER_SUBTLE))
+            .border_color(rgb(theme.border_subtle))
             .child(tab_strip)
             .child(
                 div()
@@ -1012,21 +1251,16 @@ impl Render for PhoneViewerApp {
                     .child(
                         div()
                             .id("btn-back")
+                            .w(px(28.0))
                             .h(px(28.0))
+                            .rounded_full()
                             .flex()
                             .items_center()
-                            .gap(px(3.0))
-                            .px(px(7.0))
-                            .rounded(px(7.0))
-                            .text_size(px(12.0))
-                            .whitespace_nowrap()
+                            .justify_center()
                             .flex_shrink_0()
                             .cursor_pointer()
-                            .bg(rgb(BG_BTN))
-                            .border_1()
-                            .border_color(rgb(BORDER_CONTROL))
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .hover(|s| s.bg(rgb(BG_BTN_HOVER)))
+                            .hover(move |s| s.bg(rgb(theme.bg_btn_hover)))
+                            .tooltip(make_tooltip(locale.tip_back(), ff.clone(), theme.is_dark))
                             .on_click(cx.listener(|this, _, _, _| {
                                 if let Some(id) = this.selected_id {
                                     this.backend.send(ViewerCommand::Key {
@@ -1038,49 +1272,45 @@ impl Render for PhoneViewerApp {
                             .child(
                                 svg()
                                     .path("icons/back.svg")
-                                    .w(px(13.0))
-                                    .h(px(13.0))
-                                    .flex_shrink_0()
-                                    .text_color(rgb(TEXT_SECONDARY)),
-                            )
-                            .child("返回"),
+                                    .w(px(15.0))
+                                    .h(px(15.0))
+                                    .text_color(rgb(theme.icon_primary)),
+                            ),
                     )
                     .child(
                         div()
                             .id("btn-lock")
+                            .w(px(28.0))
                             .h(px(28.0))
+                            .rounded_full()
                             .flex()
                             .items_center()
-                            .gap(px(3.0))
-                            .px(px(7.0))
-                            .rounded(px(7.0))
-                            .text_size(px(12.0))
-                            .whitespace_nowrap()
+                            .justify_center()
                             .flex_shrink_0()
                             .cursor_pointer()
-                            .bg(if selected_locked {
-                                rgb(AMBER_BG)
-                            } else {
-                                rgb(BG_BTN)
-                            })
                             .border_1()
-                            .border_color(if selected_locked {
-                                rgb(AMBER_BORDER)
+                            .bg(if selected_locked {
+                                rgb(theme.amber_bg)
                             } else {
-                                rgb(BORDER_CONTROL)
+                                rgba(0x00000000)
                             })
-                            .text_color(if selected_locked {
-                                rgb(AMBER_TEXT)
+                            .border_color(if selected_locked {
+                                rgb(theme.amber_border)
                             } else {
-                                rgb(TEXT_PRIMARY)
+                                rgba(0x00000000)
                             })
                             .hover(move |s| {
                                 if selected_locked {
-                                    s.bg(rgb(AMBER_BG_HOVER))
+                                    s.bg(rgb(theme.amber_bg_hover))
                                 } else {
-                                    s.bg(rgb(BG_BTN_HOVER))
+                                    s.bg(rgb(theme.bg_btn_hover))
                                 }
                             })
+                            .tooltip(make_tooltip(
+                                locale.tip_lock(selected_locked),
+                                ff.clone(),
+                                theme.is_dark,
+                            ))
                             .on_click(cx.listener(|this, _, _, _| {
                                 if let Some(id) = this.selected_id {
                                     let currently_locked =
@@ -1098,38 +1328,28 @@ impl Render for PhoneViewerApp {
                                     } else {
                                         "icons/lock.svg"
                                     })
-                                    .w(px(13.0))
-                                    .h(px(13.0))
-                                    .flex_shrink_0()
+                                    .w(px(15.0))
+                                    .h(px(15.0))
                                     .text_color(if selected_locked {
-                                        rgb(AMBER_TEXT)
+                                        rgb(theme.amber_fg)
                                     } else {
-                                        rgb(TEXT_SECONDARY)
+                                        rgb(theme.icon_primary)
                                     }),
-                            )
-                            .child(if selected_locked { "解锁" } else { "锁定" }),
+                            ),
                     )
                     .child(
                         div()
                             .id("btn-close-vd")
+                            .w(px(28.0))
                             .h(px(28.0))
+                            .rounded_full()
                             .flex()
                             .items_center()
-                            .gap(px(3.0))
-                            .px(px(7.0))
-                            .rounded(px(7.0))
-                            .text_size(px(12.0))
-                            .whitespace_nowrap()
+                            .justify_center()
                             .flex_shrink_0()
                             .cursor_pointer()
-                            .bg(rgb(BG_BTN))
-                            .border_1()
-                            .border_color(rgb(BORDER_CONTROL))
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .hover(|s| {
-                                s.bg(rgb(ROSE_BG_HOVER))
-                                    .border_color(rgb(ROSE_BORDER_HOVER))
-                            })
+                            .hover(move |s| s.bg(rgb(theme.rose_bg_hover)))
+                            .tooltip(make_tooltip(locale.tip_close(), ff.clone(), theme.is_dark))
                             .on_click(cx.listener(|this, _, _, _| {
                                 if let Some(id) = this.selected_id {
                                     this.backend.send(ViewerCommand::DestroyVd { display_id: id });
@@ -1138,45 +1358,45 @@ impl Render for PhoneViewerApp {
                             .child(
                                 svg()
                                     .path("icons/close.svg")
-                                    .w(px(13.0))
-                                    .h(px(13.0))
-                                    .flex_shrink_0()
-                                    .text_color(rgb(SOFT_ROSE)),
-                            )
-                            .child("关闭"),
+                                    .w(px(15.0))
+                                    .h(px(15.0))
+                                    .text_color(rgb(theme.icon_primary)),
+                            ),
                     )
                     .child(
                         div()
                             .id("btn-pause-resume")
+                            .w(px(28.0))
                             .h(px(28.0))
+                            .rounded_full()
                             .flex()
                             .items_center()
-                            .gap(px(3.0))
-                            .px(px(7.0))
-                            .rounded(px(7.0))
-                            .text_size(px(12.0))
-                            .whitespace_nowrap()
+                            .justify_center()
                             .flex_shrink_0()
                             .cursor_pointer()
-                            .bg(if act_paused {
-                                rgb(EMERALD_BG)
-                            } else {
-                                rgb(CRIMSON_BG)
-                            })
                             .border_1()
-                            .border_color(if act_paused {
-                                rgb(EMERALD_BORDER)
+                            .bg(if act_paused {
+                                rgb(theme.play_bg)
                             } else {
-                                rgb(CRIMSON_BORDER)
+                                rgb(theme.stop_bg)
                             })
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .border_color(if act_paused {
+                                rgb(theme.play_border)
+                            } else {
+                                rgb(theme.stop_border)
+                            })
                             .hover(move |s| {
                                 if act_paused {
-                                    s.bg(rgb(EMERALD_BG_HOVER))
+                                    s.bg(rgb(theme.play_bg_hover))
                                 } else {
-                                    s.bg(rgb(CRIMSON_BG_HOVER))
+                                    s.bg(rgb(theme.stop_bg_hover))
                                 }
                             })
+                            .tooltip(make_tooltip(
+                                locale.tip_pause_resume(act_paused),
+                                ff.clone(),
+                                theme.is_dark,
+                            ))
                             .on_click(cx.listener(|this, _, _, _| {
                                 if this.act_paused {
                                     this.backend.send(ViewerCommand::EmergencyResume);
@@ -1191,12 +1411,14 @@ impl Render for PhoneViewerApp {
                                     } else {
                                         "icons/stop.svg"
                                     })
-                                    .w(px(13.0))
-                                    .h(px(13.0))
-                                    .flex_shrink_0()
-                                    .text_color(rgb(TEXT_PRIMARY)),
-                            )
-                            .child(if act_paused { "恢复" } else { "熔断" }),
+                                    .w(px(14.5))
+                                    .h(px(14.5))
+                                    .text_color(if act_paused {
+                                        rgb(theme.play_fg)
+                                    } else {
+                                        rgb(theme.stop_fg)
+                                    }),
+                            ),
                     ),
             );
 
@@ -1228,7 +1450,7 @@ impl Render for PhoneViewerApp {
             .flex_1()
             .w_full()
             .overflow_hidden()
-            .bg(rgb(BG_ROOT))
+            .bg(rgb(theme.bg_root))
             .flex()
             .items_center()
             .justify_center()
@@ -1244,7 +1466,7 @@ impl Render for PhoneViewerApp {
         let selected_label = self
             .selected_vd()
             .map(base_vd_label)
-            .unwrap_or("当前应用")
+            .unwrap_or_else(|| locale.fallback_vd_name())
             .to_string();
         let selected_icon = self
             .selected_vd()
@@ -1253,32 +1475,62 @@ impl Render for PhoneViewerApp {
 
         if act_paused || sensitive_paused {
             let (headline, detail) = if act_paused {
-                ("远程操控已熔断暂停", "所有后台副屏已销毁，点击右上角「恢复」重新启用")
+                locale.paused_card()
             } else {
-                ("隐私保护盾已触发", "检测到金融 / FLAG_SECURE 敏感页面，视频流与远程操控已自动阻断")
+                locale.privacy_card()
             };
             viewport = viewport.child(
                 div()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap_2()
-                    .px_6()
-                    .py_4()
-                    .rounded_xl()
-                    .bg(rgb(BG_SURFACE))
+                    .gap(px(8.0))
+                    .px(px(24.0))
+                    .py(px(20.0))
+                    .mx(px(20.0))
+                    .rounded(px(16.0))
+                    .bg(rgb(theme.bg_surface))
                     .border_1()
-                    .border_color(rgb(BORDER_SUBTLE))
+                    .border_color(rgb(theme.border_subtle))
                     .child(
                         div()
-                            .text_base()
-                            .text_color(rgb(ACCENT_CYAN))
+                            .w(px(40.0))
+                            .h(px(40.0))
+                            .rounded_full()
+                            .bg(rgb(if act_paused {
+                                theme.stop_bg
+                            } else {
+                                theme.amber_bg
+                            }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                svg()
+                                    .path(if act_paused {
+                                        "icons/stop.svg"
+                                    } else {
+                                        "icons/lock.svg"
+                                    })
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .text_color(rgb(if act_paused {
+                                        theme.stop_fg
+                                    } else {
+                                        theme.amber_fg
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.5))
+                            .text_color(rgb(theme.text_primary))
                             .child(headline),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_size(px(12.0))
+                            .text_color(rgb(theme.text_muted))
                             .child(detail),
                     ),
             );
@@ -1288,40 +1540,40 @@ impl Render for PhoneViewerApp {
                 .flex_col()
                 .items_center()
                 .gap(px(10.0))
-                .px(px(24.0))
-                .py(px(22.0))
+                .px(px(26.0))
+                .py(px(24.0))
                 .mx(px(20.0))
-                .rounded(px(14.0))
-                .bg(rgb(BG_SURFACE))
+                .rounded(px(20.0))
+                .bg(rgb(theme.bg_surface))
                 .border_1()
-                .border_color(rgb(BORDER_CONTROL));
+                .border_color(rgb(theme.border_subtle));
 
             if let Some(icon_img) = selected_icon {
                 card = card.child(
                     img(icon_img)
-                        .w(px(44.0))
-                        .h(px(44.0))
-                        .rounded(px(10.0))
+                        .w(px(48.0))
+                        .h(px(48.0))
+                        .rounded(px(12.0))
                         .object_fit(ObjectFit::Cover),
                 );
             } else {
                 card = card.child(
                     div()
-                        .w(px(44.0))
-                        .h(px(44.0))
-                        .rounded(px(10.0))
-                        .bg(rgb(BG_TAB_ACTIVE))
+                        .w(px(48.0))
+                        .h(px(48.0))
+                        .rounded(px(12.0))
+                        .bg(rgb(theme.bg_tab_active))
                         .border_1()
-                        .border_color(rgb(BORDER_TAB_ACTIVE))
+                        .border_color(rgb(theme.border_subtle))
                         .flex()
                         .items_center()
                         .justify_center()
                         .child(
                             svg()
                                 .path("icons/phone.svg")
-                                .w(px(22.0))
-                                .h(px(22.0))
-                                .text_color(rgb(ACCENT_CYAN)),
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .text_color(rgb(theme.accent_dot)),
                         ),
                 );
             }
@@ -1330,38 +1582,38 @@ impl Render for PhoneViewerApp {
                 .child(
                     div()
                         .text_size(px(15.0))
-                        .text_color(rgb(TEXT_PRIMARY))
-                        .child(format!("{selected_label} 已退出")),
+                        .text_color(rgb(theme.text_primary))
+                        .child(locale.exited_heading(&selected_label)),
                 )
                 .child(
                     div()
                         .text_size(px(12.0))
-                        .text_color(rgb(TEXT_MUTED))
-                        .child("虚拟副屏无系统桌面，按返回键已退出当前应用"),
+                        .text_color(rgb(theme.text_muted))
+                        .child(locale.exited_subtitle()),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(10.0))
-                        .pt(px(6.0))
+                        .gap(px(16.0))
+                        .pt(px(8.0))
                         .child(
                             div()
                                 .id("btn-recovery-relaunch")
-                                .h(px(34.0))
+                                .w(px(44.0))
+                                .h(px(44.0))
+                                .rounded_full()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
-                                .px(px(14.0))
-                                .rounded(px(8.0))
-                                .text_size(px(13.0))
-                                .whitespace_nowrap()
+                                .justify_center()
                                 .cursor_pointer()
-                                .bg(rgb(ACCENT_INDIGO_BG))
-                                .border_1()
-                                .border_color(rgb(ACCENT_INDIGO_BORDER))
-                                .text_color(rgb(TEXT_PRIMARY))
-                                .hover(|s| s.bg(rgb(ACCENT_INDIGO_HOVER)))
+                                .bg(rgb(theme.accent_primary))
+                                .hover(move |s| s.bg(rgb(theme.accent_primary_hover)))
+                                .tooltip(make_tooltip(
+                                    locale.tip_relaunch(),
+                                    ff.clone(),
+                                    theme.is_dark,
+                                ))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     if let Some(id) = this.selected_id {
@@ -1373,33 +1625,30 @@ impl Render for PhoneViewerApp {
                                 .child(
                                     svg()
                                         .path("icons/refresh.svg")
-                                        .w(px(14.0))
-                                        .h(px(14.0))
-                                        .flex_shrink_0()
-                                        .text_color(rgb(TEXT_PRIMARY)),
-                                )
-                                .child("重新打开"),
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .text_color(rgb(0xFFFFFF)),
+                                ),
                         )
                         .child(
                             div()
                                 .id("btn-recovery-close")
-                                .h(px(34.0))
+                                .w(px(44.0))
+                                .h(px(44.0))
+                                .rounded_full()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
-                                .px(px(14.0))
-                                .rounded(px(8.0))
-                                .text_size(px(13.0))
-                                .whitespace_nowrap()
+                                .justify_center()
                                 .cursor_pointer()
-                                .bg(rgb(BG_BTN))
+                                .bg(rgb(theme.bg_tab_active))
                                 .border_1()
-                                .border_color(rgb(BORDER_CONTROL))
-                                .text_color(rgb(TEXT_PRIMARY))
-                                .hover(|s| {
-                                    s.bg(rgb(ROSE_BG_HOVER))
-                                        .border_color(rgb(ROSE_BORDER_HOVER))
-                                })
+                                .border_color(rgb(theme.border_control))
+                                .hover(move |s| s.bg(rgb(theme.rose_bg_hover)))
+                                .tooltip(make_tooltip(
+                                    locale.tip_close(),
+                                    ff.clone(),
+                                    theme.is_dark,
+                                ))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     if let Some(id) = this.selected_id {
@@ -1411,12 +1660,10 @@ impl Render for PhoneViewerApp {
                                 .child(
                                     svg()
                                         .path("icons/close.svg")
-                                        .w(px(14.0))
-                                        .h(px(14.0))
-                                        .flex_shrink_0()
-                                        .text_color(rgb(SOFT_ROSE)),
-                                )
-                                .child("关闭副屏"),
+                                        .w(px(19.0))
+                                        .h(px(19.0))
+                                        .text_color(rgb(theme.rose_fg)),
+                                ),
                         ),
                 );
 
@@ -1440,15 +1687,11 @@ impl Render for PhoneViewerApp {
                 }
             }
         } else {
-            let msg = if self.displays.is_empty() {
-                "等待后台虚拟副屏启动…"
-            } else {
-                "正在建立 CNSA 2.0 硬件视频流…"
-            };
+            let msg = locale.waiting_msg(self.displays.is_empty());
             viewport = viewport.child(
                 div()
-                    .text_sm()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_size(px(13.0))
+                    .text_color(rgb(theme.text_muted))
                     .child(msg),
             );
         }
@@ -1462,9 +1705,9 @@ impl Render for PhoneViewerApp {
                     .px_3()
                     .py_1()
                     .rounded_md()
-                    .bg(rgba(0x7F1D1DE8))
+                    .bg(rgba(0xB91C1CE8))
                     .text_xs()
-                    .text_color(rgb(TEXT_PRIMARY))
+                    .text_color(rgb(0xFFFFFF))
                     .child(SharedString::from(err.clone())),
             );
         }
@@ -1477,8 +1720,8 @@ impl Render for PhoneViewerApp {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(BG_ROOT))
-            .text_color(rgb(TEXT_PRIMARY))
+            .bg(rgb(theme.bg_root))
+            .text_color(rgb(theme.text_primary))
             .child(toolbar)
             .child(viewport)
     }
@@ -1555,5 +1798,24 @@ mod tests {
         let render_img = decode_png_to_render_image(&png_bytes).expect("valid png must decode");
         assert_eq!(render_img.frame_count(), 1);
         assert!(decode_png_to_render_image(b"not a png").is_none());
+    }
+
+    #[test]
+    fn adaptive_theme_palette_distinguishes_light_and_dark_appearances() {
+        let light = ThemePalette::from_appearance(WindowAppearance::Light);
+        let dark = ThemePalette::from_appearance(WindowAppearance::Dark);
+        assert!(!light.is_dark && dark.is_dark);
+        assert_eq!(light.bg_toolbar, 0xF7F9FC);
+        assert_eq!(dark.bg_toolbar, 0x11151E);
+        assert_eq!(
+            ThemePalette::from_appearance(WindowAppearance::VibrantLight),
+            light
+        );
+        assert_eq!(
+            ThemePalette::from_appearance(WindowAppearance::VibrantDark),
+            dark
+        );
+        assert_eq!(UiLocale::Zh.tip_back(), "返回");
+        assert_eq!(UiLocale::En.tip_back(), "Back");
     }
 }

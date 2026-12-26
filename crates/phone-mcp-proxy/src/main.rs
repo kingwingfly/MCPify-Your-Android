@@ -43,6 +43,9 @@ use crate::native_preview::{
     NativePreviewManager, NativeViewerLaunchSpec, PreviewMode, is_env_silent_preview,
 };
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum CliElicitationMode {
     #[value(name = "local-biometric")]
@@ -2059,13 +2062,13 @@ fn build_preview_manager(
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
         .to_path_buf();
-    let launch_spec = NativeViewerLaunchSpec {
-        config_path: Some(config_path.to_path_buf()),
-        endpoint_url: format!("https://{}", client.config.target_addr),
-        pki_dir,
-        ca_pin: client.config.server_cert_sha384.clone(),
-        server_name: client.config.server_name.clone(),
-    };
+    let launch_spec = NativeViewerLaunchSpec::builder()
+        .config_path(config_path.to_path_buf())
+        .endpoint_url(format!("https://{}", client.config.target_addr))
+        .pki_dir(pki_dir)
+        .ca_pin(client.config.server_cert_sha384.clone())
+        .server_name(client.config.server_name.clone())
+        .build();
     let client_c = client.clone();
     Some(NativePreviewManager::new(
         effective_mode,
@@ -3424,8 +3427,8 @@ mod tests {
             let _ = driver.await;
         });
 
-        let elicit_prompts: Arc<std::sync::Mutex<Vec<String>>> =
-            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let elicit_prompts: Arc<parking_lot::Mutex<Vec<String>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
         let elicit_calls = Arc::new(AtomicUsize::new(0));
         let ep_c = elicit_prompts.clone();
         let ec_c = elicit_calls.clone();
@@ -3436,7 +3439,7 @@ mod tests {
             Arc::new(|_| Ok(())),
             Arc::new(move |prompt| {
                 ec_c.fetch_add(1, Ordering::SeqCst);
-                ep_c.lock().unwrap().push(prompt.to_string());
+                ep_c.lock().push(prompt.to_string());
                 if prompt.contains("case=decline") {
                     Ok(ElicitationDecision::Decline)
                 } else if prompt.contains("case=cancel") {
@@ -3517,7 +3520,7 @@ mod tests {
         }
 
         assert_eq!(elicit_calls.load(Ordering::SeqCst), 5);
-        let prompts = elicit_prompts.lock().unwrap().clone();
+        let prompts = elicit_prompts.lock().clone();
         assert_eq!(prompts.len(), 5);
         for p in &prompts {
             assert!(!p.chars().any(|c| c.is_control()), "unsanitized prompt: {p:?}");
@@ -3831,13 +3834,12 @@ mod tests {
 
         let preview = NativePreviewManager::new_with_binary(
             script_path.clone(),
-            NativeViewerLaunchSpec {
-                config_path: None,
-                endpoint_url: "https://127.0.0.1:8765".into(),
-                pki_dir: PathBuf::from("/tmp/pki"),
-                ca_pin: srv_fp_hex,
-                server_name: "cas.phone-mcp.internal".into(),
-            },
+            NativeViewerLaunchSpec::builder()
+                .endpoint_url("https://127.0.0.1:8765".into())
+                .pki_dir(PathBuf::from("/tmp/pki"))
+                .ca_pin(srv_fp_hex)
+                .server_name("cas.phone-mcp.internal".into())
+                .build(),
             false,
             Arc::new(|| Box::pin(async { Ok(()) })),
         );
@@ -4224,18 +4226,17 @@ mod tests {
 
         let (bio_started_tx, bio_started_rx) = std::sync::mpsc::channel::<()>();
         let (bio_release_tx, bio_release_rx) = std::sync::mpsc::channel::<()>();
-        let bio_started_tx = Arc::new(std::sync::Mutex::new(bio_started_tx));
-        let bio_release_rx = Arc::new(std::sync::Mutex::new(bio_release_rx));
+        let bio_started_tx = Arc::new(parking_lot::Mutex::new(bio_started_tx));
+        let bio_release_rx = Arc::new(parking_lot::Mutex::new(bio_release_rx));
 
         let bio = Arc::new(BiometricGate::with_verifiers(
             false,
             Duration::from_secs(600),
             Arc::new(|_| Ok(())),
             Arc::new(move |_| {
-                let _ = bio_started_tx.lock().unwrap().send(());
+                let _ = bio_started_tx.lock().send(());
                 let _ = bio_release_rx
                     .lock()
-                    .unwrap()
                     .recv_timeout(Duration::from_secs(3));
                 Ok(ElicitationDecision::Decline)
             }),

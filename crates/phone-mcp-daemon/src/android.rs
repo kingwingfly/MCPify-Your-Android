@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
+use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -582,16 +583,13 @@ async fn await_worker_reply_with_timeout(
         Ok(Ok(reply_res)) => reply_res,
         Ok(Err(_)) => bail!("ShellHelper reply channel dropped"),
         Err(_) => {
-            let _ = pending_reply
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
+            let _ = pending_reply.lock().take();
             bail!("{}", format_shell_helper_timeout(cmd_name, timeout))
         }
     }
 }
 
-type PendingReplySlot = Arc<StdMutex<Option<oneshot::Sender<Result<String>>>>>;
+type PendingReplySlot = Arc<SyncMutex<Option<oneshot::Sender<Result<String>>>>>;
 
 struct WorkerProcess {
     child: Child,
@@ -608,12 +606,7 @@ impl WorkerProcess {
         let _ = self.child.start_kill();
         let _ = self.child.wait().await;
         self.reader_handle.abort();
-        if let Some(tx) = self
-            .pending_reply
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(tx) = self.pending_reply.lock().take() {
             let _ = tx.send(Err(anyhow!("ShellHelper worker terminated")));
         }
     }
@@ -625,18 +618,14 @@ impl WorkerProcess {
 async fn run_worker_stdout_loop<R: AsyncBufRead + Unpin>(
     mut reader: R,
     pending_reply: PendingReplySlot,
-    event_tx: Arc<StdMutex<Option<UnboundedSender<ShellHelperEvent>>>>,
+    event_tx: Arc<SyncMutex<Option<UnboundedSender<ShellHelperEvent>>>>,
 ) {
     let mut line = String::new();
     loop {
         line.clear();
         match reader.read_line(&mut line).await {
             Ok(0) => {
-                if let Some(tx) = pending_reply
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                {
+                if let Some(tx) = pending_reply.lock().take() {
                     let _ = tx.send(Err(anyhow!("ShellHelper EOF")));
                 }
                 break;
@@ -648,10 +637,7 @@ async fn run_worker_stdout_loop<R: AsyncBufRead + Unpin>(
                 }
                 match classify_worker_stdout_line(trimmed) {
                     WorkerStdoutLine::Event(ev) => {
-                        let tx_opt = event_tx
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone();
+                        let tx_opt = event_tx.lock().clone();
                         if let Some(tx) = tx_opt {
                             let _ = tx.send(ev);
                         }
@@ -660,10 +646,7 @@ async fn run_worker_stdout_loop<R: AsyncBufRead + Unpin>(
                         tracing::debug!(event = %name, "ignoring unknown ShellHelper async event");
                     }
                     WorkerStdoutLine::Reply(reply) => {
-                        let tx_opt = pending_reply
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .take();
+                        let tx_opt = pending_reply.lock().take();
                         if let Some(tx) = tx_opt {
                             let _ = tx.send(Ok(reply));
                         } else {
@@ -676,11 +659,7 @@ async fn run_worker_stdout_loop<R: AsyncBufRead + Unpin>(
                 }
             }
             Err(e) => {
-                if let Some(tx) = pending_reply
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                {
+                if let Some(tx) = pending_reply.lock().take() {
                     let _ = tx.send(Err(anyhow!("ShellHelper stdout read error: {e}")));
                 }
                 break;
@@ -721,7 +700,7 @@ pub struct AndroidBridge {
     shell_helper_dex_fallback: PathBuf,
     worker: Arc<Mutex<Option<WorkerProcess>>>,
     worker_gen: Arc<AtomicU64>,
-    event_tx: Arc<StdMutex<Option<UnboundedSender<ShellHelperEvent>>>>,
+    event_tx: Arc<SyncMutex<Option<UnboundedSender<ShellHelperEvent>>>>,
     /// Global clipboard paste lock so concurrent VirtualDisplays never clobber
     /// each other's save/set/paste/restore clipboard sequence.
     clip_mutex: Arc<Mutex<()>>,
@@ -748,14 +727,14 @@ impl AndroidBridge {
             shell_helper_dex_fallback,
             worker: Arc::new(Mutex::new(None)),
             worker_gen: Arc::new(AtomicU64::new(0)),
-            event_tx: Arc::new(StdMutex::new(None)),
+            event_tx: Arc::new(SyncMutex::new(None)),
             clip_mutex: Arc::new(Mutex::new(())),
         }
     }
 
     /// Attach or detach the unsolicited `ShellHelperEvent` receiver channel.
     pub fn set_event_sender(&self, tx: Option<UnboundedSender<ShellHelperEvent>>) {
-        *self.event_tx.lock().unwrap_or_else(|e| e.into_inner()) = tx;
+        *self.event_tx.lock() = tx;
     }
 
     pub fn worker_generation(&self) -> u64 {
@@ -940,18 +919,14 @@ impl AndroidBridge {
         }
 
         let new_gen = self.worker_gen.fetch_add(1, Ordering::Release) + 1;
-        let pending_reply: PendingReplySlot = Arc::new(StdMutex::new(None));
+        let pending_reply: PendingReplySlot = Arc::new(SyncMutex::new(None));
         let reader_handle = tokio::spawn(run_worker_stdout_loop(
             reader,
             pending_reply.clone(),
             self.event_tx.clone(),
         ));
 
-        let tx_opt = self
-            .event_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let tx_opt = self.event_tx.lock().clone();
         if let Some(tx) = tx_opt {
             let _ = tx.send(ShellHelperEvent::WorkerStarted {
                 worker_gen: new_gen,
@@ -984,10 +959,7 @@ impl AndroidBridge {
             let res: Result<String> = async {
                 let (tx, rx) = oneshot::channel();
                 {
-                    let mut slot = proc
-                        .pending_reply
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
+                    let mut slot = proc.pending_reply.lock();
                     *slot = Some(tx);
                 }
                 if let Err(e) = async {
@@ -998,11 +970,7 @@ impl AndroidBridge {
                 }
                 .await
                 {
-                    let _ = proc
-                        .pending_reply
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take();
+                    let _ = proc.pending_reply.lock().take();
                     return Err(e.into());
                 }
                 await_worker_reply_with_timeout(
@@ -2112,9 +2080,9 @@ mod tests {
     #[tokio::test]
     async fn stdout_demux_loop_interleaves_async_events_and_fifo_command_replies() {
         let (mut writer, reader) = tokio::io::duplex(4096);
-        let pending_reply: PendingReplySlot = Arc::new(StdMutex::new(None));
+        let pending_reply: PendingReplySlot = Arc::new(SyncMutex::new(None));
         let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
-        let event_slot = Arc::new(StdMutex::new(Some(ev_tx)));
+        let event_slot = Arc::new(SyncMutex::new(Some(ev_tx)));
 
         let task = tokio::spawn(run_worker_stdout_loop(
             BufReader::new(reader),
@@ -2134,7 +2102,7 @@ mod tests {
 
         // 2. Interleaved events DURING a pending command never hijack the oneshot reply
         let (tx1, rx1) = oneshot::channel();
-        *pending_reply.lock().unwrap() = Some(tx1);
+        *pending_reply.lock() = Some(tx1);
         writer
             .write_all(
                 b"{\"event\":\"vd_resized\",\"display_id\":5,\"width\":992,\"height\":1748,\"dpi\":440}\n\
@@ -2174,7 +2142,7 @@ mod tests {
 
         // 3. EOF cleanly fails any in-flight pending reply
         let (tx2, rx2) = oneshot::channel();
-        *pending_reply.lock().unwrap() = Some(tx2);
+        *pending_reply.lock() = Some(tx2);
         drop(writer);
         assert!(rx2.await.unwrap().is_err());
         let _ = task.await;
@@ -2243,9 +2211,9 @@ mod tests {
         );
 
         // Live async timeout clears pending_reply slot and returns exact SHELL_HELPER_TIMEOUT prefix
-        let pending_reply: PendingReplySlot = Arc::new(StdMutex::new(None));
+        let pending_reply: PendingReplySlot = Arc::new(SyncMutex::new(None));
         let (tx, rx) = oneshot::channel();
-        *pending_reply.lock().unwrap() = Some(tx);
+        *pending_reply.lock() = Some(tx);
         let err = await_worker_reply_with_timeout(
             "dump",
             Duration::from_millis(20),
@@ -2259,7 +2227,7 @@ mod tests {
             err,
             "SHELL_HELPER_TIMEOUT: command 'dump' timed out after 0s"
         );
-        assert!(pending_reply.lock().unwrap().is_none());
+        assert!(pending_reply.lock().is_none());
     }
 
     #[test]

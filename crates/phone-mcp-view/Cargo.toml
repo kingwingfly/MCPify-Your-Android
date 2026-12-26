@@ -8,7 +8,9 @@ license = "MIT"
 
 [dependencies]
 anyhow = "1"
+bon = "3"
 clap = { version = "4.5", features = ["derive"] }
+crossbeam-channel = "0.5"
 ffmpeg-next = "9.1.0"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "font-kit"] }
@@ -18,7 +20,10 @@ hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1", "http2"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 libc = "0.2"
+mimalloc = { version = "0.1", default-features = false }
+parking_lot = "0.12"
 phone-mcp-core = { path = "../phone-mcp-core" }
+rayon = "1"
 rustls = "0.23.49"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -34,7 +39,7 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", features = ["NSApplication", "NSImage"] }
 objc2-core-foundation = "0.3.2"
 objc2-core-video = { version = "0.3.2", features = ["CVBuffer", "CVImageBuffer", "CVPixelBuffer"] }
-objc2-foundation = { version = "0.3.2", features = ["NSData"] }
+objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSData", "NSLocale", "NSString"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }

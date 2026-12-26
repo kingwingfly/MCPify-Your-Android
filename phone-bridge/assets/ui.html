@@ -1,904 +1,2048 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
-<title>棱镜</title>
+<title>棱镜 · Prism</title>
 <style>
-  html {
-    --bg: #090d16;
-    --bg2: #0f1627;
-    --glass: rgba(19, 27, 46, 0.84);
-    --glass-hi: rgba(28, 39, 66, 0.88);
-    --border: rgba(148, 163, 184, 0.14);
-    --border-hi: rgba(129, 140, 248, 0.36);
-    --text: #f1f5f9;
-    --muted: #94a3b8;
-    --cyan: #38bdf8;
-    --indigo: #818cf8;
-    --violet: #c084fc;
-    --ok: #34d399;
-    --warn: #fbbf24;
-    --danger: #f87171;
-    background: var(--bg);
-    color: var(--text);
-  }
-  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-  body {
-    margin: 0;
-    min-height: 100vh;
-    background:
-      radial-gradient(120% 55% at 88% -8%, rgba(56, 189, 248, 0.12), transparent 55%),
-      radial-gradient(110% 50% at 12% -5%, rgba(192, 132, 252, 0.10), transparent 55%),
-      var(--bg);
-    color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Segoe UI", Roboto, sans-serif;
-    font-size: 14px;
-    line-height: 1.5;
-    padding-top: calc(max(36px, env(safe-area-inset-top)) + 64px);
-    padding-bottom: calc(max(20px, env(safe-area-inset-bottom)) + 86px);
+  :root, html[data-theme="light"] {
+    color-scheme: light;
+    --bg: #f6f9ff;
+    --bg-elevated: #ffffff;
+    --surface: #ffffff;
+    --surface-container: #edf4ff;
+    --surface-container-high: #e1ecff;
+    --surface-tonal: #d7e7ff;
+    --glass: rgba(255, 255, 255, 0.86);
+    --topbar-bg: rgba(246, 249, 255, 0.86);
+    --drawer-bg: #f8fbff;
+    --scrim: rgba(15, 23, 42, 0.34);
+    --border: rgba(26, 115, 232, 0.13);
+    --border-strong: rgba(26, 115, 232, 0.26);
+    --text: #111827;
+    --text-2: #334155;
+    --muted: #5c6c84;
+    --primary: #1a73e8;
+    --primary-ink: #ffffff;
+    --primary-soft: rgba(26, 115, 232, 0.12);
+    --cyan: #0284c7;
+    --ok: #188038;
+    --ok-bg: rgba(24, 128, 56, 0.11);
+    --ok-border: rgba(24, 128, 56, 0.28);
+    --warn: #b06000;
+    --warn-bg: rgba(251, 188, 4, 0.16);
+    --warn-border: rgba(234, 134, 0, 0.34);
+    --danger: #d93025;
+    --danger-bg: rgba(217, 48, 37, 0.10);
+    --danger-border: rgba(217, 48, 37, 0.28);
+    --shadow-sm: 0 2px 10px rgba(26, 115, 232, 0.07), 0 1px 2px rgba(15, 23, 42, 0.04);
+    --shadow-md: 0 10px 28px rgba(26, 115, 232, 0.11), 0 2px 6px rgba(15, 23, 42, 0.05);
+    --shadow-drawer: 0 20px 50px rgba(15, 23, 42, 0.22);
+    --switch-track: #cbd8ee;
+    --switch-thumb: #ffffff;
+    --hero-card-bg: rgba(255, 255, 255, 0.78);
+    --hero-card-border: rgba(255, 255, 255, 0.92);
+    --hero-title: #0f172a;
+    --hero-sub: #334155;
+    --toast-bg: #1e293b;
+    --toast-ink: #f8fafc;
   }
 
-  /* Top Frosted Header */
+  html[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #0e1422;
+    --bg-elevated: #172033;
+    --surface: #172033;
+    --surface-container: #1d2940;
+    --surface-container-high: #253452;
+    --surface-tonal: #24375c;
+    --glass: rgba(23, 32, 51, 0.86);
+    --topbar-bg: rgba(14, 20, 34, 0.84);
+    --drawer-bg: #131b2c;
+    --scrim: rgba(2, 6, 18, 0.62);
+    --border: rgba(148, 163, 184, 0.14);
+    --border-strong: rgba(138, 180, 248, 0.34);
+    --text: #f1f5f9;
+    --text-2: #cbd5e1;
+    --muted: #94a3b8;
+    --primary: #8ab4f8;
+    --primary-ink: #071933;
+    --primary-soft: rgba(138, 180, 248, 0.16);
+    --cyan: #38bdf8;
+    --ok: #34d399;
+    --ok-bg: rgba(52, 211, 153, 0.14);
+    --ok-border: rgba(52, 211, 153, 0.32);
+    --warn: #fbbf24;
+    --warn-bg: rgba(251, 191, 36, 0.14);
+    --warn-border: rgba(251, 191, 36, 0.34);
+    --danger: #f87171;
+    --danger-bg: rgba(248, 113, 113, 0.15);
+    --danger-border: rgba(248, 113, 113, 0.34);
+    --shadow-sm: 0 4px 16px rgba(0, 0, 0, 0.28);
+    --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.42);
+    --shadow-drawer: 0 24px 60px rgba(0, 0, 0, 0.62);
+    --switch-track: #2e3d5c;
+    --switch-thumb: #e2e8f0;
+    --hero-card-bg: rgba(17, 25, 44, 0.72);
+    --hero-card-border: rgba(148, 163, 184, 0.24);
+    --hero-title: #f8fafc;
+    --hero-sub: #cbd5e1;
+    --toast-bg: #f1f5f9;
+    --toast-ink: #0f172a;
+  }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Google Sans", "PingFang SC", "Noto Sans SC", "Segoe UI", Roboto, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    transition: background-color 0.24s ease, color 0.24s ease;
+  }
+  body {
+    min-height: 100vh;
+    padding-top: calc(max(36px, env(safe-area-inset-top)) + 58px);
+    padding-bottom: calc(max(22px, env(safe-area-inset-bottom)) + 26px);
+  }
+  html.drawer-open, body.drawer-open {
+    overflow: hidden !important;
+    overscroll-behavior: none !important;
+  }
+  .hidden { display: none !important; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+  /* Top App Bar (Gemini / Material 3 Expressive) */
   .topbar {
     position: fixed;
     top: 0; left: 0; right: 0;
     z-index: 40;
-    padding: max(36px, env(safe-area-inset-top)) 16px 12px;
-    background: rgba(9, 13, 22, 0.86);
-    backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
+    padding: max(36px, env(safe-area-inset-top)) 14px 10px;
+    background: var(--topbar-bg);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
     border-bottom: 1px solid var(--border);
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: 8px;
   }
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-  .brand-logo {
-    width: 30px;
-    height: 30px;
-    flex-shrink: 0;
-    filter: drop-shadow(0 0 8px rgba(56, 189, 248, 0.32));
-  }
-  .brand-title {
-    display: flex;
-    flex-direction: column;
-    line-height: 1.15;
-  }
-  .brand-name {
-    font-size: 18px;
-    font-weight: 700;
-    letter-spacing: 0.6px;
-    background: linear-gradient(110deg, #f8fafc 20%, #7dd3fc 68%, #c084fc 100%);
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
-  }
-  .brand-sub {
-    font-size: 10px;
-    letter-spacing: 1.8px;
-    color: var(--muted);
-    font-weight: 600;
-  }
-  .header-right {
+  .topbar-left {
     display: flex;
     align-items: center;
     gap: 8px;
+    min-width: 0;
   }
+  .topbar-title {
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: -0.2px;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .icon-btn {
+    width: 38px;
+    height: 38px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-2);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    cursor: pointer;
+    transition: background 0.16s, transform 0.12s, color 0.16s;
+  }
+  .icon-btn.tonal {
+    background: var(--surface-container);
+    border-color: var(--border);
+  }
+  .icon-btn:active { transform: scale(0.92); background: var(--surface-container-high); }
+  .icon-btn svg { width: 20px; height: 20px; stroke-width: 2; }
+
   .status-pill {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 5px 10px;
+    padding: 6px 11px;
     border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-    background: var(--glass);
+    font-size: 11.5px;
+    font-weight: 650;
+    background: var(--surface-container);
     border: 1px solid var(--border);
     color: var(--text);
+    white-space: nowrap;
   }
   .pulse-dot {
     width: 7px;
     height: 7px;
     border-radius: 50%;
     background: var(--muted);
-    position: relative;
+    flex-shrink: 0;
   }
   .pulse-dot.ok {
     background: var(--ok);
-    box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.55);
+    box-shadow: 0 0 0 0 var(--ok-border);
     animation: pulse 2.2s infinite;
   }
   .pulse-dot.warn { background: var(--warn); }
   .pulse-dot.danger { background: var(--danger); }
   @keyframes pulse {
-    0%   { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.55); }
-    70%  { box-shadow: 0 0 0 7px rgba(52, 211, 153, 0); }
-    100% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0); }
+    0%   { box-shadow: 0 0 0 0 var(--ok-border); }
+    70%  { box-shadow: 0 0 0 7px transparent; }
+    100% { box-shadow: 0 0 0 0 transparent; }
   }
-  .icon-btn {
-    width: 32px;
-    height: 32px;
-    border-radius: 10px;
-    border: 1px solid var(--border);
-    background: var(--glass);
+
+  /* Collapsible Left Navigation Drawer (Gemini / ChatGPT style) */
+  .drawer-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    background: var(--scrim);
+    opacity: 0;
+    pointer-events: none;
+    touch-action: none;
+    overscroll-behavior: contain;
+    transition: opacity 0.24s ease;
+  }
+  .drawer-scrim.open { opacity: 1; pointer-events: auto; }
+  .drawer {
+    position: fixed;
+    top: 0; left: 0; bottom: 0;
+    width: min(304px, 84vw);
+    z-index: 70;
+    background: var(--drawer-bg);
+    border-right: 1px solid var(--border);
+    border-radius: 0 28px 28px 0;
+    box-shadow: var(--shadow-drawer);
+    transform: translateX(-104%);
+    transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+    display: flex;
+    flex-direction: column;
+    padding: max(42px, env(safe-area-inset-top)) 14px max(22px, env(safe-area-inset-bottom));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .drawer.open { transform: translateX(0); }
+  .drawer-brand {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 8px 16px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 12px;
+  }
+  .drawer-brand-left {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+  }
+  .drawer-logo {
+    width: 34px;
+    height: 34px;
+    flex-shrink: 0;
+    filter: drop-shadow(0 3px 8px rgba(26, 115, 232, 0.22));
+  }
+  .drawer-name {
+    font-size: 18px;
+    font-weight: 800;
+    letter-spacing: -0.2px;
+    color: var(--text);
+    line-height: 1.15;
+  }
+  .drawer-sub {
+    font-size: 11px;
     color: var(--muted);
+    font-weight: 600;
+    letter-spacing: 0.4px;
+  }
+  .drawer-nav {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    flex: 1;
+  }
+  .drawer-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    width: 100%;
+    border: none;
+    background: transparent;
+    color: var(--text-2);
+    padding: 13px 14px;
+    border-radius: 999px;
+    font-size: 14.5px;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: left;
+    transition: background 0.16s, color 0.16s, transform 0.1s;
+  }
+  .drawer-item:active { transform: scale(0.98); }
+  .drawer-item.active {
+    background: var(--surface-tonal);
+    color: var(--primary);
+    font-weight: 700;
+  }
+  .drawer-item-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+  .drawer-item svg { width: 20px; height: 20px; stroke-width: 2; flex-shrink: 0; }
+  .drawer-badge {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--surface-container-high);
+    color: var(--text-2);
+  }
+  .drawer-badge.accent {
+    background: var(--primary);
+    color: var(--primary-ink);
+  }
+  .drawer-footer {
+    margin-top: 16px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+  }
+  .ext-slot {
+    padding: 11px 13px;
+    border-radius: 18px;
+    border: 1px dashed var(--border-strong);
+    background: var(--surface-container);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .ext-slot-icon {
+    width: 30px;
+    height: 30px;
+    border-radius: 10px;
+    background: var(--primary-soft);
+    color: var(--primary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .ext-slot-title { font-size: 12.5px; font-weight: 700; color: var(--text); }
+  .ext-slot-sub { font-size: 11px; color: var(--muted); }
+
+  /* Main Views */
+  main {
+    padding: 12px 15px 0;
+    max-width: 580px;
+    margin: 0 auto;
+  }
+  .view-panel { display: none; animation: panelIn 0.2s ease-out; }
+  .view-panel.active { display: block; }
+  @keyframes panelIn {
+    from { opacity: 0; transform: translateY(6px); }
+    to   { opacity: 1; transform: translateY(0); }
+  }
+
+  /* Living Hero Stage (HTML-in-Canvas + 60 FPS Animated Sky/Meadow) */
+  .hero-stage {
+    position: relative;
+    width: 100%;
+    height: 226px;
+    border-radius: 28px;
+    overflow: hidden;
+    margin-bottom: 14px;
+    box-shadow: var(--shadow-md);
+    border: 1px solid var(--border);
+    background: var(--surface-container);
+  }
+  #heroCanvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+  .hero-overlay {
+    position: absolute;
+    left: 14px;
+    top: 14px;
+    right: 14px;
+    pointer-events: none;
+  }
+  .hero-card {
+    display: inline-flex;
+    flex-direction: column;
+    gap: 6px;
+    max-width: 78%;
+    padding: 13px 15px;
+    border-radius: 20px;
+    background: var(--hero-card-bg);
+    border: 1px solid var(--hero-card-border);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    box-shadow: 0 8px 20px rgba(15, 23, 42, 0.10);
+    pointer-events: auto;
+  }
+  .hero-eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--primary);
+    letter-spacing: 0.3px;
+  }
+  .hero-greeting {
+    font-size: 17px;
+    font-weight: 800;
+    color: var(--hero-title);
+    line-height: 1.22;
+    letter-spacing: -0.2px;
+  }
+  .hero-stats {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 2px;
+  }
+  .hero-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 4px 9px;
+    border-radius: 999px;
+    background: var(--surface-container);
+    color: var(--text-2);
+    border: 1px solid var(--border);
+    cursor: pointer;
+  }
+
+  /* Expressive Material 3 Cards */
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 24px;
+    padding: 16px;
+    margin-bottom: 13px;
+    box-shadow: var(--shadow-sm);
+  }
+  .card-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .card-header.collapsible {
+    cursor: pointer;
+    margin-bottom: 0;
+    user-select: none;
+  }
+  .card-header.collapsible.expanded { margin-bottom: 12px; }
+  .card-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .card-title {
+    font-size: 15px;
+    font-weight: 750;
+    color: var(--text);
+    letter-spacing: -0.1px;
+  }
+  .chip-pill {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--surface-container);
+    border: 1px solid var(--border);
+    color: var(--primary);
+    white-space: nowrap;
+  }
+  .chip-pill.ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok); }
+  .chip-pill.warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn); }
+  .chip-pill.danger { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger); }
+  .chevron {
+    width: 18px;
+    height: 18px;
+    color: var(--muted);
+    transition: transform 0.2s ease;
+    flex-shrink: 0;
+  }
+  .chevron.open { transform: rotate(180deg); }
+
+  /* Collapsible Environment Check Pill */
+  .health-pill-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 16px;
+    border-radius: 20px;
+    background: var(--ok-bg);
+    border: 1px solid var(--ok-border);
+    color: var(--ok);
+    font-size: 13px;
+    font-weight: 700;
+    margin-bottom: 13px;
+    cursor: pointer;
+  }
+  .check-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 0;
+  }
+  .check-row + .check-row { border-top: 1px solid var(--border); }
+  .check-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .check-name { font-size: 13.5px; font-weight: 650; color: var(--text); }
+  .check-sub { font-size: 11.5px; color: var(--muted); }
+
+  /* Active Virtual Displays Rows (Sleek Pure-Icon Actions) */
+  .vd-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 11px 13px;
+    border-radius: 18px;
+    background: var(--surface-container);
+    border: 1px solid var(--border);
+    margin-bottom: 8px;
+  }
+  .vd-row:last-child { margin-bottom: 0; }
+  .vd-info { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .vd-name {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .vd-meta { font-size: 11.5px; color: var(--muted); }
+  .vd-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .circle-action {
+    width: 38px;
+    height: 38px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text-2);
     display: inline-flex;
     align-items: center;
     justify-content: center;
     padding: 0;
     cursor: pointer;
+    transition: transform 0.12s, background 0.16s;
   }
-  .icon-btn:active { transform: scale(0.94); color: var(--text); }
+  .circle-action:active { transform: scale(0.91); }
+  .circle-action svg { width: 18px; height: 18px; stroke-width: 2; }
+  .circle-action.cast {
+    background: var(--primary-soft);
+    border-color: var(--border-strong);
+    color: var(--primary);
+  }
+  .circle-action.danger {
+    background: var(--danger-bg);
+    border-color: var(--danger-border);
+    color: var(--danger);
+  }
+  .circle-action.sm { width: 32px; height: 32px; }
+  .circle-action.sm svg { width: 15px; height: 15px; }
 
-  /* Main Container */
-  main {
-    padding: 12px 15px 0;
-    max-width: 560px;
-    margin: 0 auto;
-  }
-  .tab-panel { display: none; animation: fadeIn 0.18s ease-out; }
-  .tab-panel.active { display: block; }
-  @keyframes fadeIn {
-    from { opacity: 0; transform: translateY(4px); }
-    to   { opacity: 1; transform: translateY(0); }
-  }
-
-  /* Glass Cards */
-  .card {
-    background: var(--glass);
-    border: 1px solid var(--border);
-    border-radius: 18px;
-    padding: 15px;
-    margin-bottom: 13px;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.04);
-  }
-  .card-title {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin: 0 0 12px;
-    font-size: 14px;
-    font-weight: 650;
-    color: #e2e8f0;
-    letter-spacing: 0.2px;
-  }
-  .mode-chip {
-    font-size: 10px;
-    font-weight: 600;
-    padding: 3px 8px;
-    border-radius: 999px;
-    background: rgba(56, 189, 248, 0.12);
-    border: 1px solid rgba(56, 189, 248, 0.28);
-    color: #7dd3fc;
-    letter-spacing: 0.4px;
-  }
-
-  /* Metrics Grid */
-  .metric-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 10px;
-  }
-  .metric {
-    background: rgba(9, 13, 22, 0.56);
-    border: 1px solid var(--border);
-    border-radius: 13px;
-    padding: 11px 12px;
-  }
-  .metric-label {
-    font-size: 11px;
-    color: var(--muted);
-    margin-bottom: 4px;
-  }
-  .metric-val {
-    font-size: 15px;
-    font-weight: 700;
-    color: var(--text);
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .metric-sub {
-    font-size: 11px;
-    color: var(--muted);
-    margin-top: 2px;
-  }
-
-  /* Permission Banner */
-  .alert-banner {
-    margin-top: 12px;
-    padding: 11px 12px;
-    border-radius: 13px;
-    background: rgba(251, 191, 36, 0.10);
-    border: 1px solid rgba(251, 191, 36, 0.30);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-  }
-  .alert-banner-text { font-size: 12px; color: #fde68a; }
-  .vd-banner {
-    margin-top: 10px;
-    padding: 10px 12px;
-    border-radius: 13px;
-    background: linear-gradient(125deg, rgba(56, 189, 248, 0.12), rgba(192, 132, 252, 0.12));
-    border: 1px solid rgba(56, 189, 248, 0.34);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    font-size: 12px;
-    color: #e0f2fe;
-  }
-  .vd-banner-info {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-  }
-  .vd-banner-left {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    font-weight: 600;
-  }
-  .vd-banner-meta {
-    font-size: 11px;
-    color: #bae6fd;
-    word-break: break-all;
-  }
-  .vd-banner-actions {
-    display: flex;
-    gap: 6px;
-    flex-shrink: 0;
-  }
-  .subtle-link-row {
-    margin-top: 10px;
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  /* Compact Environment Self-Check Card */
-  .selfcheck-pill {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 10px 14px;
-    border-radius: 14px;
-    background: rgba(52, 211, 153, 0.10);
-    border: 1px solid rgba(52, 211, 153, 0.30);
-    color: #a7f3d0;
-    font-size: 12.5px;
-    font-weight: 600;
-    margin-bottom: 13px;
-    cursor: pointer;
-  }
-  .selfcheck-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 8px 0;
-  }
-  .selfcheck-row + .selfcheck-row {
-    border-top: 1px solid var(--border);
-  }
-  .selfcheck-left {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-  }
-  .selfcheck-name { font-size: 13px; font-weight: 600; color: var(--text); }
-  .selfcheck-sub { font-size: 11px; color: var(--muted); }
-
-  /* Tactile Pill Switch Rows */
+  /* Material 3 Expressive Switches */
   .switch-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 10px 0;
+    gap: 14px;
+    padding: 11px 0;
   }
-  .switch-row + .switch-row {
-    border-top: 1px solid var(--border);
-  }
-  .switch-title { font-size: 14px; font-weight: 600; color: var(--text); }
-  .switch-desc { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
-  .pill-switch {
+  .switch-row + .switch-row { border-top: 1px solid var(--border); }
+  .switch-title { font-size: 14px; font-weight: 650; color: var(--text); }
+  .switch-desc { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .m3-switch {
     position: relative;
-    width: 50px;
-    height: 28px;
+    width: 52px;
+    height: 30px;
     border-radius: 999px;
-    border: 1px solid rgba(148, 163, 184, 0.25);
-    background: rgba(30, 41, 59, 0.9);
+    border: 1.5px solid var(--border-strong);
+    background: var(--switch-track);
     cursor: pointer;
     flex-shrink: 0;
     padding: 0;
     transition: background 0.2s, border-color 0.2s;
   }
-  .pill-switch::after {
+  .m3-switch::after {
     content: "";
     position: absolute;
     top: 3px;
     left: 3px;
-    width: 20px;
-    height: 20px;
+    width: 21px;
+    height: 21px;
     border-radius: 50%;
-    background: #e2e8f0;
-    transition: transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1), background 0.2s;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+    background: var(--switch-thumb);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
+    transition: transform 0.22s cubic-bezier(0.34, 1.56, 0.64, 1);
   }
-  .pill-switch.on {
-    background: linear-gradient(135deg, #38bdf8, #818cf8);
-    border-color: rgba(129, 140, 248, 0.6);
+  .m3-switch.on {
+    background: var(--primary);
+    border-color: var(--primary);
   }
-  .pill-switch.on::after { transform: translateX(22px); background: #ffffff; }
-  .pill-switch.danger-on {
-    background: linear-gradient(135deg, #ef4444, #f97316);
-    border-color: rgba(248, 113, 113, 0.7);
+  .m3-switch.on::after { transform: translateX(22px); background: #ffffff; }
+  .m3-switch.danger-on {
+    background: var(--danger);
+    border-color: var(--danger);
   }
-  .pill-switch.danger-on::after { transform: translateX(22px); background: #ffffff; }
+  .m3-switch.danger-on::after { transform: translateX(22px); background: #ffffff; }
 
-  /* Chips */
+  /* Buttons & Segmented Controls */
+  .btn {
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 10px 16px;
+    background: var(--surface-container);
+    color: var(--text);
+    font-size: 13.5px;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    transition: transform 0.12s, background 0.16s, opacity 0.16s;
+  }
+  .btn:active { transform: scale(0.96); }
+  .btn-primary {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: var(--primary-ink);
+    box-shadow: 0 4px 14px var(--primary-soft);
+  }
+  .btn-tonal {
+    background: var(--surface-tonal);
+    border-color: transparent;
+    color: var(--primary);
+  }
+  .btn-danger {
+    background: var(--danger-bg);
+    border-color: var(--danger-border);
+    color: var(--danger);
+  }
+  .btn-ghost { background: transparent; border-color: var(--border); color: var(--muted); }
+  .btn-sm { padding: 6px 12px; font-size: 12px; }
+  .btn-full { width: 100%; }
+  .btn-row { display: flex; gap: 8px; margin-top: 12px; }
+
+  .segmented {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+    padding: 5px;
+    border-radius: 999px;
+    background: var(--surface-container);
+    border: 1px solid var(--border);
+  }
+  .seg-btn {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    padding: 8px 6px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: background 0.16s, color 0.16s, box-shadow 0.16s;
+  }
+  .seg-btn.active {
+    background: var(--surface);
+    color: var(--primary);
+    box-shadow: var(--shadow-sm);
+  }
+
+  /* Search Flex Pill & Single-Row Scrollable Filter Strip */
+  .search-wrap {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 14px;
+    border-radius: 999px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-sm);
+    margin-bottom: 10px;
+    transition: border-color 0.16s;
+  }
+  .search-wrap:focus-within { border-color: var(--primary); }
+  .search-wrap svg {
+    width: 18px;
+    height: 18px;
+    color: var(--muted);
+    flex-shrink: 0;
+  }
+  .search-wrap input.search-input,
+  .search-wrap input.search-input:focus {
+    flex: 1;
+    min-width: 0;
+    border: none !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    border-radius: 0 !important;
+    color: var(--text);
+    padding: 11px 0 !important;
+    font-size: 14px;
+    font-family: inherit;
+    outline: none !important;
+    -webkit-appearance: none;
+    appearance: none;
+  }
   .chip-row {
     display: flex;
     flex-wrap: wrap;
-    gap: 8px;
-    margin-bottom: 11px;
+    gap: 7px;
+    margin-bottom: 12px;
   }
+  .filter-strip {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    gap: 7px;
+    margin-bottom: 11px;
+    padding-bottom: 2px;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .filter-strip::-webkit-scrollbar { display: none; }
   .chip {
-    padding: 6px 11px;
+    padding: 7px 13px;
     border-radius: 999px;
-    font-size: 12px;
-    font-weight: 600;
-    background: rgba(15, 23, 42, 0.8);
+    font-size: 12.5px;
+    font-weight: 650;
+    background: var(--surface);
     border: 1px solid var(--border);
-    color: #cbd5e1;
+    color: var(--text-2);
     cursor: pointer;
-    transition: all 0.16s;
+    flex-shrink: 0;
+    white-space: nowrap;
+    transition: background 0.16s, border-color 0.16s, color 0.16s;
   }
   .chip.active {
-    background: rgba(56, 189, 248, 0.16);
-    border-color: rgba(56, 189, 248, 0.55);
-    color: #e0f2fe;
-    box-shadow: 0 0 12px rgba(56, 189, 248, 0.18);
+    background: var(--surface-tonal);
+    border-color: var(--border-strong);
+    color: var(--primary);
   }
   .chip:active { transform: scale(0.95); }
+
+  /* Google Messages / Telegram Conversation List */
+  .conv-list-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 24px;
+    overflow: hidden;
+    box-shadow: var(--shadow-sm);
+  }
+  .conv-row {
+    display: flex;
+    align-items: center;
+    gap: 13px;
+    padding: 13px 15px;
+    cursor: pointer;
+    transition: background 0.14s;
+    user-select: none;
+  }
+  .conv-row + .conv-row { border-top: 1px solid var(--border); }
+  .conv-row:active { background: var(--surface-container); }
+  .conv-avatar-wrap {
+    position: relative;
+    width: 46px;
+    height: 46px;
+    flex-shrink: 0;
+  }
+  .conv-avatar {
+    width: 46px;
+    height: 46px;
+    border-radius: 50%;
+    font-weight: 800;
+    font-size: 17px;
+    border: 1px solid rgba(128, 128, 128, 0.16);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.30);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .conv-app-badge {
+    position: absolute;
+    right: -3px;
+    bottom: -2px;
+    padding: 1px 5px;
+    border-radius: 999px;
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.2px;
+    border: 1.5px solid var(--surface);
+    line-height: 1.3;
+  }
+  .conv-main { flex: 1; min-width: 0; }
+  .conv-top {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .conv-title {
+    font-size: 15px;
+    font-weight: 750;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .conv-time {
+    font-size: 11.5px;
+    color: var(--muted);
+    flex-shrink: 0;
+  }
+  .conv-bottom {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 3px;
+  }
+  .conv-preview {
+    font-size: 13px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+  .conv-unread {
+    min-width: 20px;
+    height: 20px;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: var(--primary);
+    color: var(--primary-ink);
+    font-size: 11px;
+    font-weight: 800;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .msg-list-dock {
+    margin-top: 14px;
+    padding: 8px;
+    border-radius: 999px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-sm);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .msg-list-dock .btn {
+    flex: 1;
+    padding: 8px 10px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  /* Chat Bubble Thread View */
+  .thread-bar {
+    position: sticky;
+    top: calc(max(36px, env(safe-area-inset-top)) + 56px);
+    z-index: 25;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 10px;
+    margin-bottom: 10px;
+    border-radius: 22px;
+    background: var(--glass);
+    border: 1px solid var(--border);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    box-shadow: var(--shadow-sm);
+  }
+  .thread-bar-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+  }
+  .thread-avatar {
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    font-size: 14px;
+    font-weight: 800;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .thread-meta { min-width: 0; }
+  .thread-title {
+    font-size: 14.5px;
+    font-weight: 750;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .thread-sub {
+    font-size: 11.5px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .chat-stream {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 4px 2px 24px;
+  }
+  .time-divider {
+    align-self: center;
+    margin: 12px 0 8px;
+    padding: 3px 11px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 650;
+    color: var(--muted);
+    background: var(--surface-container);
+    border: 1px solid var(--border);
+  }
+  .chat-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    max-width: 100%;
+  }
+  .chat-row.new-speaker { margin-top: 10px; }
+  .chat-row.outgoing { justify-content: flex-end; }
+  .speaker-avatar-slot {
+    width: 30px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+  }
+  .speaker-avatar-slot.with-header { padding-top: 19px; }
+  .speaker-avatar {
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    font-size: 12px;
+    font-weight: 800;
+    letter-spacing: -0.2px;
+    border: 1px solid rgba(128, 128, 128, 0.18);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.30);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .speaker-avatar.code { font-size: 10.5px; letter-spacing: 0.2px; }
+  .bubble-col {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    max-width: calc(100% - 44px);
+    min-width: 0;
+  }
+  .chat-row.outgoing .bubble-col {
+    align-items: flex-end;
+    max-width: 86%;
+  }
+  .speaker-name {
+    font-size: 11.5px;
+    font-weight: 750;
+    margin: 0 0 3px 10px;
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .bubble {
+    padding: 9px 13px 7px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--text);
+    box-shadow: var(--shadow-sm);
+    max-width: 100%;
+    cursor: pointer;
+    transition: transform 0.1s, border-color 0.16s, background 0.16s;
+  }
+  .bubble:active { transform: scale(0.985); }
+  .bubble.selected { border-color: var(--primary); }
+  .bubble.single { border-radius: 18px 18px 18px 6px; }
+  .bubble.first  { border-radius: 18px 18px 18px 6px; }
+  .bubble.mid    { border-radius: 6px 18px 18px 6px; }
+  .bubble.last   { border-radius: 6px 18px 18px 18px; }
+  .chat-row.outgoing .bubble {
+    background: var(--surface-tonal);
+    border-color: var(--border-strong);
+  }
+  .chat-row.outgoing .bubble.single { border-radius: 18px 18px 6px 18px; }
+  .chat-row.outgoing .bubble.first  { border-radius: 18px 18px 6px 18px; }
+  .chat-row.outgoing .bubble.mid    { border-radius: 18px 6px 6px 18px; }
+  .chat-row.outgoing .bubble.last   { border-radius: 18px 6px 18px 18px; }
+  .bubble-note-title {
+    font-size: 13px;
+    font-weight: 750;
+    color: var(--primary);
+    margin-bottom: 3px;
+    word-break: break-word;
+  }
+  .bubble-text {
+    font-size: 14px;
+    line-height: 1.48;
+    color: var(--text);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .bubble-meta {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 5px;
+    margin-top: 4px;
+    font-size: 10.5px;
+    color: var(--muted);
+  }
+  .bubble-meta svg { width: 11px; height: 11px; opacity: 0.78; flex-shrink: 0; }
+  .bubble-actions-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-top: 5px;
+    padding: 3px 5px;
+    border-radius: 999px;
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-sm);
+    animation: panelIn 0.14s ease-out;
+  }
+  .bubble-act-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-2);
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 4px 10px;
+    border-radius: 999px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .bubble-act-btn:active { background: var(--surface-container); }
+  .bubble-act-btn.danger { color: var(--danger); }
+  .mini-tag {
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--surface-container);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-weight: 600;
+    font-size: 11px;
+  }
 
   /* Form Controls */
   .field-label {
     display: block;
-    font-size: 11.5px;
-    font-weight: 600;
+    font-size: 12px;
+    font-weight: 700;
     color: var(--muted);
-    margin: 8px 0 5px;
+    margin: 10px 0 6px;
   }
-  input[type="text"], textarea, select {
+  input[type="text"]:not(.search-input), textarea, select {
     width: 100%;
-    background: rgba(9, 13, 22, 0.78);
+    background: var(--surface-container);
     color: var(--text);
     border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 10px 12px;
-    font-size: 13.5px;
+    border-radius: 16px;
+    padding: 11px 14px;
+    font-size: 14px;
     font-family: inherit;
     outline: none;
-    transition: border-color 0.18s;
+    transition: border-color 0.16s, background 0.16s;
   }
-  input[type="text"]:focus, textarea:focus, select:focus {
-    border-color: var(--cyan);
+  input[type="text"]:not(.search-input):focus, textarea:focus, select:focus {
+    border-color: var(--primary);
+    background: var(--surface);
   }
-  textarea {
-    min-height: 128px;
-    resize: vertical;
-    line-height: 1.55;
-  }
+  textarea { min-height: 150px; resize: vertical; line-height: 1.55; }
 
-  /* Buttons */
-  .btn {
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 10px 14px;
-    background: var(--glass-hi);
-    color: var(--text);
-    font-size: 13.5px;
-    font-weight: 650;
-    cursor: pointer;
-    transition: transform 0.12s, opacity 0.15s;
-  }
-  .btn:active { transform: scale(0.97); }
-  .btn-primary {
-    background: linear-gradient(125deg, #0284c7 0%, #4f46e5 55%, #7c3aed 100%);
-    border-color: rgba(129, 140, 248, 0.45);
-    color: #ffffff;
-    box-shadow: 0 6px 18px rgba(79, 70, 229, 0.30);
-  }
-  .btn-ghost {
-    background: transparent;
-    border-color: var(--border);
-    color: var(--muted);
-  }
-  .btn-danger {
-    background: rgba(127, 29, 29, 0.48);
-    border-color: rgba(248, 113, 113, 0.42);
-    color: #fecaca;
-  }
-  .btn-cyan {
-    background: rgba(14, 116, 144, 0.44);
-    border-color: rgba(56, 189, 248, 0.48);
-    color: #bae6fd;
-  }
-  .btn-sm { padding: 6px 10px; font-size: 12px; border-radius: 9px; }
-  .btn-full { width: 100%; }
-  .btn-row { display: flex; gap: 8px; margin-top: 10px; }
-
-  /* Rule List Items */
+  /* Rule Cards */
   .rule-card {
-    background: rgba(9, 13, 22, 0.62);
+    background: var(--surface-container);
     border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 12px;
-    margin-bottom: 10px;
+    border-radius: 18px;
+    padding: 12px 13px;
+    margin-bottom: 9px;
   }
+  .rule-card:last-child { margin-bottom: 0; }
   .rule-top {
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
     gap: 8px;
   }
-  .rule-app-row {
+  .rule-pkg { font-size: 12.5px; font-weight: 700; color: var(--text); word-break: break-all; }
+  .rule-badges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .rule-regex { font-size: 11.5px; color: var(--muted); margin-top: 6px; word-break: break-all; }
+  .rule-actions { display: flex; gap: 6px; flex-shrink: 0; }
+
+  /* Modal / Bottom Sheet (Rule Editor & Confirm Dialog) */
+  .sheet-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 80;
+    background: var(--scrim);
     display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 6px;
+    align-items: flex-end;
+    justify-content: center;
+    opacity: 0;
+    pointer-events: none;
+    touch-action: none;
+    overscroll-behavior: contain;
+    transition: opacity 0.2s ease;
   }
-  .app-tag {
-    font-size: 11px;
-    font-weight: 700;
-    padding: 2px 7px;
-    border-radius: 6px;
-    background: rgba(129, 140, 248, 0.18);
-    color: #c7d2fe;
+  .sheet-scrim.open { opacity: 1; pointer-events: auto; }
+  .sheet {
+    width: 100%;
+    max-width: 560px;
+    max-height: 88vh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    background: var(--surface);
+    border-radius: 28px 28px 0 0;
+    border-top: 1px solid var(--border);
+    padding: 12px 18px calc(max(20px, env(safe-area-inset-bottom)) + 10px);
+    box-shadow: var(--shadow-drawer);
+    transform: translateY(24px);
+    transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
   }
-  .rule-pkg {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 12px;
-    color: #e2e8f0;
-    word-break: break-all;
-  }
-  .rule-badges {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-top: 8px;
-  }
-  .mini-pill {
-    font-size: 11px;
-    padding: 2px 8px;
+  .sheet-scrim.open .sheet { transform: translateY(0); }
+  .sheet-handle {
+    width: 38px;
+    height: 4px;
     border-radius: 999px;
-    background: rgba(30, 41, 59, 0.85);
-    border: 1px solid var(--border);
-    color: #cbd5e1;
-  }
-  .mini-pill.silent {
-    background: rgba(56, 189, 248, 0.14);
-    border-color: rgba(56, 189, 248, 0.35);
-    color: #bae6fd;
-  }
-  .mini-pill.dismiss {
-    background: rgba(192, 132, 252, 0.15);
-    border-color: rgba(192, 132, 252, 0.38);
-    color: #e9d5ff;
-  }
-  .mini-pill.off {
-    color: var(--muted);
-    opacity: 0.7;
-  }
-  .rule-regex {
-    font-size: 11.5px;
-    color: var(--muted);
-    margin-top: 6px;
-    word-break: break-all;
-  }
-  .rule-actions {
-    display: flex;
-    gap: 6px;
-    flex-shrink: 0;
-  }
-  .empty-state {
-    text-align: center;
-    padding: 18px 10px;
-    color: var(--muted);
-    font-size: 12.5px;
+    background: var(--border-strong);
+    margin: 0 auto 12px;
   }
 
   /* Pairing Secret */
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   .secret-box {
-    background: rgba(5, 8, 15, 0.85);
-    border: 1px dashed rgba(56, 189, 248, 0.45);
-    border-radius: 12px;
-    padding: 11px;
+    background: var(--surface-container);
+    border: 1px dashed var(--border-strong);
+    border-radius: 16px;
+    padding: 12px;
     margin: 10px 0;
     font-size: 12px;
     word-break: break-all;
     user-select: all;
-    color: #bae6fd;
+    color: var(--primary);
   }
 
-  /* Bottom Frosted 3-Tab Nav */
-  .bottom-nav {
-    position: fixed;
-    left: 0; right: 0; bottom: 0;
-    z-index: 40;
-    padding: 8px 12px max(20px, env(safe-area-inset-bottom));
-    background: rgba(9, 13, 22, 0.88);
-    backdrop-filter: blur(20px);
-    -webkit-backdrop-filter: blur(20px);
-    border-top: 1px solid var(--border);
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 6px;
-  }
-  .nav-btn {
-    border: none;
-    background: transparent;
+  .empty-state {
+    text-align: center;
+    padding: 26px 14px;
     color: var(--muted);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 3px;
-    padding: 6px 4px;
-    border-radius: 12px;
-    font-size: 11px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: all 0.16s;
+    font-size: 13px;
   }
-  .nav-btn svg { width: 20px; height: 20px; stroke-width: 1.9; }
-  .nav-btn.active {
-    color: #e0f2fe;
-    background: rgba(56, 189, 248, 0.12);
-  }
-  .nav-btn.active svg { stroke: var(--cyan); }
+  .hint { font-size: 12px; color: var(--muted); margin: 0 0 10px; }
 
   /* Toast */
   .toast {
     position: fixed;
-    left: 16px;
-    right: 16px;
-    bottom: calc(max(18px, env(safe-area-inset-bottom)) + 74px);
-    z-index: 90;
-    background: rgba(15, 23, 42, 0.96);
-    border: 1px solid rgba(56, 189, 248, 0.45);
-    color: var(--text);
-    padding: 11px 14px;
-    border-radius: 13px;
+    left: 18px;
+    right: 18px;
+    bottom: calc(max(18px, env(safe-area-inset-bottom)) + 70px);
+    z-index: 95;
+    max-width: 440px;
+    margin: 0 auto;
+    background: var(--toast-bg);
+    color: var(--toast-ink);
+    padding: 12px 16px;
+    border-radius: 16px;
     font-size: 13px;
+    font-weight: 600;
     text-align: center;
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+    box-shadow: var(--shadow-md);
     opacity: 0;
     pointer-events: none;
     transform: translateY(8px);
     transition: opacity 0.2s, transform 0.2s;
   }
   .toast.show { opacity: 1; transform: translateY(0); }
-  .hidden { display: none !important; }
-  .note-hint { font-size: 11.5px; color: var(--muted); margin: 0 0 10px; }
 </style>
 </head>
 <body>
+  <!-- Top App Bar -->
   <header class="topbar">
-    <div class="brand">
-      <svg class="brand-logo" viewBox="0 0 64 64" fill="none" aria-hidden="true">
-        <defs>
-          <linearGradient id="pBeam" x1="34" y1="31" x2="60" y2="39" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stop-color="#38BDF8"/>
-            <stop offset="52%" stop-color="#818CF8"/>
-            <stop offset="100%" stop-color="#C084FC"/>
-          </linearGradient>
-          <linearGradient id="pGlass" x1="16" y1="12" x2="46" y2="50" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stop-color="#E2E8F0" stop-opacity="0.34"/>
-            <stop offset="55%" stop-color="#1E293B" stop-opacity="0.72"/>
-            <stop offset="100%" stop-color="#0F172A" stop-opacity="0.92"/>
-          </linearGradient>
-          <linearGradient id="pRim" x1="14" y1="10" x2="50" y2="52" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stop-color="#F8FAFC"/>
-            <stop offset="50%" stop-color="#38BDF8"/>
-            <stop offset="100%" stop-color="#C084FC"/>
-          </linearGradient>
-        </defs>
-        <line x1="4" y1="38" x2="23" y2="31" stroke="#F8FAFC" stroke-width="2.6" stroke-linecap="round"/>
-        <polygon points="39,28 60,21 60,27 41,31" fill="#38BDF8" fill-opacity="0.78"/>
-        <polygon points="41,31 60,29 60,35 43,35" fill="#818CF8" fill-opacity="0.82"/>
-        <polygon points="43,35 60,37 60,44 45,39" fill="#C084FC" fill-opacity="0.78"/>
-        <polygon points="31,11 13,49 49,49" fill="url(#pGlass)" stroke="url(#pRim)" stroke-width="2.2" stroke-linejoin="round"/>
-        <polygon points="31,15 19,44 27,44" fill="#FFFFFF" fill-opacity="0.14"/>
-      </svg>
-      <div class="brand-title">
-        <span class="brand-name">棱镜</span>
-        <span class="brand-sub">PRISM</span>
-      </div>
-    </div>
-    <div class="header-right">
-      <span class="status-pill">
-        <span class="pulse-dot" id="headerDot"></span>
-        <span id="headerState">检查中</span>
-      </span>
-      <button class="icon-btn" onclick="refreshAll()" aria-label="刷新">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
+    <div class="topbar-left">
+      <button class="icon-btn" onclick="openDrawer()" aria-label="Menu">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/>
         </svg>
       </button>
+      <span class="topbar-title" id="topbarTitle">棱镜</span>
+    </div>
+    <div class="topbar-right">
+      <button class="icon-btn tonal" id="btnQuickTheme" onclick="toggleQuickTheme()" aria-label="Theme">
+        <svg id="iconThemeSun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>
+        </svg>
+        <svg id="iconThemeMoon" class="hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+        </svg>
+      </button>
+      <span class="status-pill" onclick="refreshAll()">
+        <span class="pulse-dot" id="headerDot"></span>
+        <span id="headerState">--</span>
+      </span>
     </div>
   </header>
 
+  <!-- Collapsible Left Navigation Drawer -->
+  <div class="drawer-scrim" id="drawerScrim" onclick="closeDrawer()"></div>
+  <aside class="drawer" id="navDrawer" aria-label="Navigation">
+    <div class="drawer-brand">
+      <div class="drawer-brand-left">
+        <svg class="drawer-logo" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <rect width="64" height="64" rx="18" fill="url(#dSky)"/>
+          <defs>
+            <linearGradient id="dSky" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#60B9FF"/>
+              <stop offset="65%" stop-color="#CBEBFF"/>
+              <stop offset="100%" stop-color="#FFF2D2"/>
+            </linearGradient>
+          </defs>
+          <line x1="9" y1="38" x2="24" y2="32" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round"/>
+          <polygon points="36,27 55,19 55,24 37,29" fill="#EA4335" fill-opacity="0.9"/>
+          <polygon points="37,29 55,24 55,29 38,32" fill="#FBBC04" fill-opacity="0.95"/>
+          <polygon points="38,32 55,29 55,34 39,34" fill="#34A853" fill-opacity="0.9"/>
+          <polygon points="39,34 55,34 55,39 40,37" fill="#4285F4" fill-opacity="0.92"/>
+          <polygon points="40,37 55,39 53,44 41,39" fill="#A855F7" fill-opacity="0.9"/>
+          <polygon points="31,14 16,46 46,46" fill="#FFFFFF" fill-opacity="0.82" stroke="#1A73E8" stroke-width="2" stroke-linejoin="round"/>
+        </svg>
+        <div>
+          <div class="drawer-name" id="drawerBrandName">棱镜</div>
+          <div class="drawer-sub" id="drawerModeSub">PRISM · LOCAL</div>
+        </div>
+      </div>
+      <button class="icon-btn" onclick="closeDrawer()" aria-label="Close">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+        </svg>
+      </button>
+    </div>
+
+    <nav class="drawer-nav">
+      <button class="drawer-item active" data-view="overview" onclick="selectView('overview')">
+        <span class="drawer-item-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/>
+            <rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/>
+          </svg>
+          <span data-i18n="nav_overview">总览</span>
+        </span>
+      </button>
+      <button class="drawer-item" data-view="messages" onclick="selectView('messages')">
+        <span class="drawer-item-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+          </svg>
+          <span data-i18n="nav_messages">捕获消息</span>
+        </span>
+        <span class="drawer-badge accent hidden" id="drawerUnreadBadge">0</span>
+      </button>
+      <button class="drawer-item" data-view="note" onclick="selectView('note')">
+        <span class="drawer-item-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>
+          </svg>
+          <span data-i18n="nav_note">随手记</span>
+        </span>
+      </button>
+      <button class="drawer-item" data-view="rules" onclick="selectView('rules')">
+        <span class="drawer-item-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>
+          </svg>
+          <span data-i18n="nav_rules">捕获规则</span>
+        </span>
+        <span class="drawer-badge" id="drawerRuleBadge">0</span>
+      </button>
+      <button class="drawer-item" data-view="system" onclick="selectView('system')">
+        <span class="drawer-item-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>
+          </svg>
+          <span data-i18n="nav_system">外观与系统</span>
+        </span>
+      </button>
+    </nav>
+
+    <div class="drawer-footer">
+      <div class="ext-slot">
+        <span class="ext-slot-icon">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2v4"/><path d="M12 18v4"/><path d="m4.93 4.93 2.83 2.83"/><path d="m16.24 16.24 2.83 2.83"/><path d="M2 12h4"/><path d="M18 12h4"/>
+          </svg>
+        </span>
+        <div>
+          <div class="ext-slot-title" data-i18n="ext_title">端侧扩展插槽</div>
+          <div class="ext-slot-sub" data-i18n="ext_sub">本地插件就绪 · 零云端依赖</div>
+        </div>
+      </div>
+    </div>
+  </aside>
+
   <main>
-    <!-- TAB 1: 总览 -->
-    <section id="tab-overview" class="tab-panel active">
-      <!-- 环境自检（全部通过自动折叠为单行绿胶囊） -->
-      <div class="selfcheck-pill hidden" id="selfCheckCollapsed" onclick="toggleSelfCheckExpand()">
-        <span><span class="pulse-dot ok" style="display:inline-block;margin-right:7px;vertical-align:middle;"></span>环境自检全部通过</span>
-        <span style="font-size:11px;color:#6ee7b7;">展开详情 ▾</span>
+    <!-- VIEW 1: OVERVIEW -->
+    <section id="view-overview" class="view-panel active">
+      <!-- Living Sunny/Starry Sky + HTML-in-Canvas Hero -->
+      <div class="hero-stage" id="heroStage">
+        <canvas id="heroCanvas" content="drawable" layoutsubtree="true">
+          <div id="heroCardDrawable" class="hero-card" drawable>
+            <span class="hero-eyebrow" id="heroEyebrow">PRISM · LOCAL</span>
+            <div class="hero-greeting" id="heroGreeting">晴空在线，随时待命</div>
+            <div class="hero-stats">
+              <span class="hero-chip" onclick="selectView('messages')">
+                <span class="pulse-dot ok" id="heroMsgDot"></span>
+                <span id="heroMsgStat">0 条缓冲</span>
+              </span>
+              <span class="hero-chip" onclick="selectView('rules')">
+                <span id="heroRuleStat">0 条规则</span>
+              </span>
+            </div>
+          </div>
+        </canvas>
+        <div class="hero-overlay hidden" id="heroFallbackSlot"></div>
+      </div>
+
+      <!-- Collapsible Environment Self-Check (Auto-collapsed when all OK) -->
+      <div class="health-pill-bar hidden" id="selfCheckCollapsed" onclick="toggleSelfCheck()">
+        <span style="display:inline-flex;align-items:center;gap:8px;">
+          <span class="pulse-dot ok"></span>
+          <span data-i18n="selfcheck_all_ok">环境自检全部通过</span>
+        </span>
+        <span id="selfCheckExpandLbl" style="font-size:12px;">展开 ▾</span>
       </div>
       <div class="card hidden" id="selfCheckCard">
-        <div class="card-title">
-          <span>环境自检</span>
-          <span class="mode-chip" id="selfCheckBadge" onclick="toggleSelfCheckExpand()" style="cursor:pointer;">检查中</span>
+        <div class="card-header collapsible expanded" onclick="toggleSelfCheck()">
+          <div class="card-title-wrap">
+            <span class="card-title" data-i18n="selfcheck_title">环境自检</span>
+            <span class="chip-pill" id="selfCheckBadge">--</span>
+          </div>
+          <svg class="chevron open" id="selfCheckChev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
         </div>
         <div id="selfCheckList"></div>
       </div>
 
+      <!-- Collapsible Active Virtual Displays Card -->
+      <div class="card hidden" id="vdCard">
+        <div class="card-header collapsible expanded" id="vdHeader" onclick="toggleVdSection()">
+          <div class="card-title-wrap">
+            <span class="card-title" data-i18n="vd_title">活跃后台副屏</span>
+            <span class="chip-pill ok" id="vdCountBadge">0</span>
+          </div>
+          <svg class="chevron open" id="vdChev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+        </div>
+        <div id="vdActiveList"></div>
+      </div>
+
+      <!-- Ergonomic Quick Switches -->
       <div class="card">
-        <div class="card-title">
-          <span>运行总览</span>
-          <span class="mode-chip" id="modeBadge">--</span>
-        </div>
-        <div class="metric-grid">
-          <div class="metric">
-            <div class="metric-label">守护进程通道</div>
-            <div class="metric-val"><span class="pulse-dot" id="ipcDot"></span><span id="ipcText">--</span></div>
-            <div class="metric-sub" id="daemonSub">离线待机</div>
-          </div>
-          <div class="metric">
-            <div class="metric-label">通知监听服务</div>
-            <div class="metric-val"><span class="pulse-dot" id="notifDot"></span><span id="notifText">--</span></div>
-            <div class="metric-sub" id="notifSub">系统通知通道</div>
-          </div>
-          <div class="metric">
-            <div class="metric-label">已缓冲条目</div>
-            <div class="metric-val" id="eventCount">--</div>
-            <div class="metric-sub" id="queueSub">离线暂存: 0</div>
-          </div>
-          <div class="metric">
-            <div class="metric-label">静默捕获规则</div>
-            <div class="metric-val" id="ruleCount">--</div>
-            <div class="metric-sub" id="verSub">v0.1.0</div>
-          </div>
-        </div>
-
-        <div id="vdActiveList" class="hidden"></div>
-
-        <div class="alert-banner hidden" id="notifGrantBanner">
-          <span class="alert-banner-text">尚未授予通知使用权，静默捕获暂不可用</span>
-          <button class="btn btn-primary btn-sm" onclick="openListenerSettings()">前往授权</button>
-        </div>
-        <div class="subtle-link-row" id="notifSettingsRow">
-          <button class="btn btn-ghost btn-sm" onclick="openBatterySettings()">电池优化白名单</button>
-          <button class="btn btn-ghost btn-sm" onclick="openListenerSettings()">通知使用权设置</button>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-title"><span>安全熔断开关</span></div>
-        <div class="switch-row">
-          <div>
-            <div class="switch-title">暂停静默捕获</div>
-            <div class="switch-desc">开启后暂停收录全部通知与自动清除动作</div>
-          </div>
-          <button id="swCapture" class="pill-switch" onclick="toggleKill('capture')" aria-label="暂停静默捕获"></button>
+        <div class="card-header">
+          <span class="card-title" data-i18n="switches_title">快捷控制与熔断</span>
+          <span class="chip-pill" id="overviewQueueBadge">队列 0</span>
         </div>
         <div class="switch-row">
           <div>
-            <div class="switch-title">暂停远程操控</div>
-            <div class="switch-desc">开启后立即阻断所有远程交互操作请求</div>
+            <div class="switch-title" data-i18n="sw_capture_t">暂停静默捕获</div>
+            <div class="switch-desc" data-i18n="sw_capture_d">暂停收录新通知与自动消除动作</div>
           </div>
-          <button id="swAct" class="pill-switch" onclick="toggleKill('act')" aria-label="暂停远程操控"></button>
+          <button id="swCapture" class="m3-switch" onclick="toggleKill('capture')" aria-label="Pause capture"></button>
         </div>
         <div class="switch-row">
           <div>
-            <div class="switch-title">允许锁屏后台副屏</div>
-            <div class="switch-desc">默认关闭；仅需锁屏后台操作时手动开启，关闭立即销毁副屏</div>
+            <div class="switch-title" data-i18n="sw_act_t">暂停远程操控</div>
+            <div class="switch-desc" data-i18n="sw_act_d">立即阻断全部远程交互并销毁副屏</div>
           </div>
-          <button id="swLockVd" class="pill-switch" onclick="toggleKill('lock_vd')" aria-label="允许锁屏后台副屏"></button>
+          <button id="swAct" class="m3-switch" onclick="toggleKill('act')" aria-label="Pause remote act"></button>
         </div>
         <div class="switch-row">
           <div>
-            <div class="switch-title">副屏操作弹出气泡</div>
-            <div class="switch-desc">默认开启；由伴生宿主在后台副屏活跃时按应用独立弹出侧边气泡</div>
+            <div class="switch-title" data-i18n="sw_lockvd_t">允许锁屏后台副屏</div>
+            <div class="switch-desc" data-i18n="sw_lockvd_d">默认关闭；关闭后立即销毁现有副屏</div>
           </div>
-          <button id="swVdBubble" class="pill-switch on" onclick="toggleKill('vd_bubble')" aria-label="副屏操作弹出气泡"></button>
+          <button id="swLockVd" class="m3-switch" onclick="toggleKill('lock_vd')" aria-label="Allow lockscreen VD"></button>
+        </div>
+        <div class="switch-row">
+          <div>
+            <div class="switch-title" data-i18n="sw_bubble_t">副屏操作弹出气泡</div>
+            <div class="switch-desc" data-i18n="sw_bubble_d">副屏活跃时按应用独立弹出侧边气泡</div>
+          </div>
+          <button id="swVdBubble" class="m3-switch on" onclick="toggleKill('vd_bubble')" aria-label="VD Bubbles"></button>
         </div>
       </div>
-
-      <!-- NOROOT_ONLY_START -->
-      <div class="card hidden" id="shizukuCard">
-        <div class="card-title"><span>Shizuku 非 Root 启动器</span><span class="mode-chip" id="shizukuBadge">检测中</span></div>
-        <p class="note-hint" id="shizukuDesc">无需连接电脑，通过 Shizuku v13 以 Shell 权限拉起本地守护进程。</p>
-        <div class="btn-row">
-          <button class="btn btn-ghost btn-sm" style="flex:1;" id="btnShizukuPerm" onclick="requestShizukuPerm()">申请 Shizuku 授权</button>
-          <button class="btn btn-primary btn-sm" style="flex:1;" id="btnShizukuStart" onclick="startViaShizuku()">启动守护进程</button>
-        </div>
-      </div>
-
-      <div class="card hidden" id="pairingCard">
-        <div class="card-title"><span>本地回环配对密钥</span><span class="mode-chip">127.0.0.1:18765</span></div>
-        <p class="note-hint">点击复制后在终端执行 <span class="mono">phone-mcpd import-noroot-key --peer bridge --from-clipboard</span> 即可免手抄配对。</p>
-        <div class="secret-box mono" id="secretBox">••••••••••••••••••••••••••••••••</div>
-        <div class="btn-row">
-          <button class="btn btn-primary btn-sm" style="flex:1;" onclick="copySecret()">复制密钥</button>
-          <button class="btn btn-ghost btn-sm" style="flex:1;" onclick="toggleSecret()">显示 / 隐藏</button>
-          <button class="btn btn-danger btn-sm" style="flex:1;" onclick="regenSecret()">重生成</button>
-        </div>
-      </div>
-      <!-- NOROOT_ONLY_END -->
     </section>
 
-    <!-- TAB 2: 随手记 -->
-    <section id="tab-inbox" class="tab-panel">
+    <!-- VIEW 2: CAPTURED MESSAGES (Conversation List + Chat Bubble Thread) -->
+    <section id="view-messages" class="view-panel">
+      <!-- 2A: Conversation List -->
+      <div id="msgListView">
+        <div class="search-wrap">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+          </svg>
+          <input type="text" id="msgSearch" class="search-input" placeholder="搜索消息、发送者或应用..." oninput="onMsgSearchInput()">
+        </div>
+        <div class="filter-strip" id="msgFilterRow">
+          <button class="chip active" data-filter="all" onclick="setMsgFilter('all')" data-i18n="flt_all">全部</button>
+          <button class="chip" data-filter="unread" onclick="setMsgFilter('unread')" data-i18n="flt_unread">未读</button>
+          <button class="chip" data-filter="notification" onclick="setMsgFilter('notification')" data-i18n="flt_notif">通知</button>
+          <button class="chip" data-filter="manual_note" onclick="setMsgFilter('manual_note')" data-i18n="flt_notes">随手记</button>
+          <button class="chip" data-filter="share_intent" onclick="setMsgFilter('share_intent')" data-i18n="flt_share">分享</button>
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;margin:0 6px 9px;font-size:12px;color:var(--muted);">
+          <span id="msgSummaryText">--</span>
+          <button class="btn btn-tonal btn-sm hidden" id="btnLoadMoreTop" onclick="loadMoreMessages()" data-i18n="btn_load_more">加载更多</button>
+        </div>
+
+        <div id="msgConvContainer"></div>
+
+        <div id="msgLoadMoreWrap" class="hidden" style="text-align:center;margin:12px 0 4px;">
+          <button class="btn btn-tonal" onclick="loadMoreMessages()" data-i18n="btn_load_more">加载更多</button>
+        </div>
+
+        <div class="msg-list-dock">
+          <button class="btn btn-tonal" onclick="clearReadMessages()" data-i18n="btn_clear_read">清理已读</button>
+          <button class="btn btn-danger" onclick="promptClearAllMessages()" data-i18n="btn_clear_all">全部清空</button>
+          <button class="btn btn-ghost" onclick="loadMessages(true)" data-i18n="btn_refresh">刷新</button>
+        </div>
+      </div>
+
+      <!-- 2B: Chat Bubble Thread View -->
+      <div id="msgThreadView" class="hidden">
+        <div class="thread-bar">
+          <div class="thread-bar-left">
+            <button class="icon-btn" onclick="closeMsgThread()" aria-label="Back">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="15 18 9 12 15 6"/>
+              </svg>
+            </button>
+            <span class="thread-avatar" id="threadAvatar">?</span>
+            <div class="thread-meta">
+              <div class="thread-title" id="threadTitle">--</div>
+              <div class="thread-sub" id="threadSub">--</div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+            <button class="btn btn-tonal btn-sm hidden" id="threadLoadOlderBtn" onclick="loadMoreMessages()" data-i18n="btn_load_older">更早消息</button>
+            <button class="circle-action sm danger" onclick="promptDeleteActiveThread()" aria-label="Delete conversation">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div class="chat-stream" id="chatStream" onclick="if(event.target===this)clearBubbleSelection()"></div>
+      </div>
+    </section>
+
+    <!-- VIEW 3: QUICK NOTE -->
+    <section id="view-note" class="view-panel">
       <div class="card">
-        <div class="card-title"><span>随手记</span><span class="mode-chip">加密收件箱</span></div>
-        <p class="note-hint">记录书摘、灵感、待调研问题或网页链接；离线时自动加密暂存，重连后自动同步。</p>
+        <div class="card-header">
+          <span class="card-title" data-i18n="note_title">随手记</span>
+          <span class="chip-pill" id="noteQueueChip">离线暂存 0</span>
+        </div>
+        <p class="hint" data-i18n="note_hint">记录书摘、灵感、待调研问题或网页链接；离线时加密暂存，重连后自动同步。</p>
         <div class="chip-row" id="tagChips">
           <button class="chip" data-tag="#书摘" onclick="toggleNoteTag(this)">#书摘</button>
           <button class="chip" data-tag="#灵感" onclick="toggleNoteTag(this)">#灵感</button>
           <button class="chip" data-tag="#待调研" onclick="toggleNoteTag(this)">#待调研</button>
           <button class="chip" data-tag="#链接" onclick="toggleNoteTag(this)">#链接</button>
         </div>
-        <label class="field-label" for="noteTitle">标题（可选）</label>
+        <label class="field-label" for="noteTitle" data-i18n="note_lbl_title">标题（可选）</label>
         <input id="noteTitle" type="text" placeholder="例如：#书摘 光学与信息架构">
-        <label class="field-label" for="noteText">正文内容</label>
+        <label class="field-label" for="noteText" data-i18n="note_lbl_body">正文内容</label>
         <textarea id="noteText" placeholder="粘贴摘录、灵感或链接..."></textarea>
         <div class="btn-row">
-          <button class="btn btn-primary btn-full" onclick="submitNote()">存入棱镜收件箱</button>
+          <button class="btn btn-primary btn-full" onclick="submitNote()" data-i18n="note_submit">存入棱镜收件箱</button>
         </div>
       </div>
     </section>
 
-    <!-- TAB 3: 捕获规则 -->
-    <section id="tab-rules" class="tab-panel">
-      <div class="card" id="ruleFormCard">
-        <div class="card-title">
-          <span id="formTitle">静默捕获规则</span>
-          <span class="mode-chip">默认拒绝</span>
-        </div>
-        <p class="note-hint">仅捕获下方白名单命中的应用通知；金融、银行与密码管理器受硬编码不可覆写保护。</p>
-
-        <div class="field-label">快捷选择应用</div>
-        <div class="chip-row" id="presetChips">
-          <button class="chip" data-pkg="com.tencent.mobileqq" onclick="selectPreset(this)">QQ</button>
-          <button class="chip" data-pkg="com.tencent.mm" onclick="selectPreset(this)">微信</button>
-          <button class="chip" data-pkg="com.xingin.xhs" onclick="selectPreset(this)">小红书</button>
-          <button class="chip" data-pkg="com.tencent.weread" onclick="selectPreset(this)">微信读书</button>
-          <button class="chip" data-pkg="" onclick="selectPreset(this)">自定义</button>
-        </div>
-
-        <label class="field-label" for="rulePkg">目标应用包名</label>
-        <input id="rulePkg" type="text" class="mono" placeholder="例如 com.tencent.mobileqq" oninput="syncPresetHighlight()">
-
-        <label class="field-label" for="ruleTitleRe">标题匹配正则（可选）</label>
-        <input id="ruleTitleRe" type="text" placeholder="留空表示全部会话，例如：技术交流群|项目组">
-
-        <label class="field-label" for="ruleBodyRe">正文匹配正则（可选）</label>
-        <input id="ruleBodyRe" type="text" placeholder="可选关键词过滤">
-
-        <label class="field-label" for="ruleAction">处理方式</label>
-        <select id="ruleAction">
-          <option value="capture_only">仅静默记录（保留通知栏提示）</option>
-          <option value="capture_and_dismiss">捕获并清除通知（记录后静默消除）</option>
-          <option value="ignore">忽略（明确跳过）</option>
-        </select>
-
-        <div class="switch-row" style="margin-top:6px;">
-          <div>
-            <div class="switch-title" style="font-size:13px;">群友昵称伪匿名化</div>
-            <div class="switch-desc">默认开启，落盘前对发送者昵称执行单向伪匿名映射</div>
+    <!-- VIEW 4: CAPTURE RULES -->
+    <section id="view-rules" class="view-panel">
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title-wrap">
+            <span class="card-title" data-i18n="rules_title">静默捕获规则</span>
+            <span class="chip-pill" id="rulesCountBadge">0</span>
           </div>
-          <button id="swPseudo" class="pill-switch on" onclick="toggleFormBool('pseudo')" aria-label="群友昵称伪匿名化"></button>
+          <button class="btn btn-primary btn-sm" onclick="openRuleSheet(null)" data-i18n="btn_add_rule">+ 新增规则</button>
         </div>
-        <div class="switch-row">
-          <div>
-            <div class="switch-title" style="font-size:13px;">启用此规则</div>
-            <div class="switch-desc">关闭后保留配置但暂不生效</div>
-          </div>
-          <button id="swEnabled" class="pill-switch on" onclick="toggleFormBool('enabled')" aria-label="启用此规则"></button>
+        <p class="hint" data-i18n="rules_hint">默认拒绝全部通知，仅收录下方白名单规则；金融、银行与密码管理器受硬编码保护。</p>
+        <div id="rulesList"></div>
+      </div>
+    </section>
+
+    <!-- VIEW 5: APPEARANCE & SYSTEM -->
+    <section id="view-system" class="view-panel">
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title" data-i18n="sys_appear_title">外观与语言</span>
+          <span class="chip-pill" id="sysThemeChip">--</span>
+        </div>
+        <label class="field-label" data-i18n="sys_theme_lbl">主题外观</label>
+        <div class="segmented" id="themeSeg">
+          <button class="seg-btn" data-theme-mode="system" onclick="setThemeMode('system')" data-i18n="theme_system">跟随系统</button>
+          <button class="seg-btn" data-theme-mode="light" onclick="setThemeMode('light')" data-i18n="theme_light">晴空日间</button>
+          <button class="seg-btn" data-theme-mode="dark" onclick="setThemeMode('dark')" data-i18n="theme_dark">星空夜间</button>
         </div>
 
-        <div class="btn-row">
-          <button id="btnCancelEdit" class="btn btn-ghost hidden" onclick="cancelEdit()">取消编辑</button>
-          <button id="btnSaveRule" class="btn btn-primary" style="flex:1;" onclick="upsertRule()">保存捕获规则</button>
+        <label class="field-label" style="margin-top:14px;" data-i18n="sys_lang_lbl">界面语言</label>
+        <div class="segmented" id="langSeg">
+          <button class="seg-btn" data-lang-mode="system" onclick="setLangMode('system')" data-i18n="lang_system">跟随系统</button>
+          <button class="seg-btn" data-lang-mode="zh" onclick="setLangMode('zh')">中文</button>
+          <button class="seg-btn" data-lang-mode="en" onclick="setLangMode('en')">English</button>
         </div>
       </div>
 
       <div class="card">
-        <div class="card-title">
-          <span>已配置规则</span>
-          <span class="mode-chip" id="rulesListBadge">0 条</span>
+        <div class="card-header">
+          <span class="card-title" data-i18n="sys_cap_title">系统状态与渲染能力</span>
+          <span class="chip-pill ok" id="sysVerBadge">v0.1.0</span>
         </div>
-        <div id="rulesList"></div>
+        <div class="check-row">
+          <div>
+            <div class="check-name" data-i18n="sys_hic_name">HTML-in-Canvas 引擎</div>
+            <div class="check-sub" id="sysHicDesc">--</div>
+          </div>
+          <span class="chip-pill" id="sysHicBadge">--</span>
+        </div>
+        <div class="check-row">
+          <div>
+            <div class="check-name" data-i18n="sys_mode_name">通信通道模式</div>
+            <div class="check-sub" id="sysModeDesc">--</div>
+          </div>
+          <span class="chip-pill" id="sysModeBadge">--</span>
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-tonal btn-sm" style="flex:1;" onclick="openListenerSettings()" data-i18n="btn_notif_perm">通知使用权设置</button>
+          <button class="btn btn-tonal btn-sm" style="flex:1;" onclick="openBatterySettings()" data-i18n="btn_battery_opt">电池优化白名单</button>
+        </div>
       </div>
+
+      <!-- NOROOT_ONLY_START -->
+      <div class="card hidden" id="shizukuCard">
+        <div class="card-header">
+          <span class="card-title">Shizuku</span>
+          <span class="chip-pill" id="shizukuBadge">--</span>
+        </div>
+        <p class="hint" id="shizukuDesc">通过 Shizuku v13 以 Shell 权限拉起本地守护进程。</p>
+        <div class="btn-row">
+          <button class="btn btn-ghost btn-sm" style="flex:1;" onclick="requestShizukuPerm()" data-i18n="btn_shizuku_perm">申请授权</button>
+          <button class="btn btn-primary btn-sm" style="flex:1;" onclick="startViaShizuku()" data-i18n="btn_shizuku_start">启动守护进程</button>
+        </div>
+      </div>
+
+      <div class="card hidden" id="pairingCard">
+        <div class="card-header">
+          <span class="card-title" data-i18n="pair_title">本地回环配对密钥</span>
+          <span class="chip-pill mono">127.0.0.1:18765</span>
+        </div>
+        <p class="hint" data-i18n="pair_hint">复制后在终端执行 phone-mcpd import-noroot-key --peer bridge --from-clipboard 完成配对。</p>
+        <div class="secret-box mono" id="secretBox">••••••••••••••••••••••••••••••••</div>
+        <div class="btn-row">
+          <button class="btn btn-primary btn-sm" style="flex:1;" onclick="copySecret()" data-i18n="btn_copy">复制</button>
+          <button class="btn btn-tonal btn-sm" style="flex:1;" onclick="toggleSecret()" data-i18n="btn_reveal">显示</button>
+          <button class="btn btn-danger btn-sm" style="flex:1;" onclick="regenSecret()" data-i18n="btn_regen">重生成</button>
+        </div>
+      </div>
+      <!-- NOROOT_ONLY_END -->
     </section>
   </main>
 
-  <nav class="bottom-nav" aria-label="主导航">
-    <button class="nav-btn active" data-tab="overview" onclick="switchTab('overview')">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
-        <rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/>
-        <rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/>
-      </svg>
-      <span>总览</span>
-    </button>
-    <button class="nav-btn" data-tab="inbox" onclick="switchTab('inbox')">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>
-      </svg>
-      <span>随手记</span>
-    </button>
-    <button class="nav-btn" data-tab="rules" onclick="switchTab('rules')">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
-        <polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>
-      </svg>
-      <span>捕获规则</span>
-    </button>
-  </nav>
+  <!-- Rule Editor Bottom Sheet -->
+  <div class="sheet-scrim" id="ruleSheetScrim" onclick="if(event.target===this)closeRuleSheet()">
+    <div class="sheet">
+      <div class="sheet-handle"></div>
+      <div class="card-header">
+        <span class="card-title" id="ruleSheetTitle">新增捕获规则</span>
+        <button class="icon-btn" onclick="closeRuleSheet()" aria-label="Close">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+      <div class="chip-row" id="presetChips">
+        <button class="chip" data-pkg="com.tencent.mobileqq" onclick="selectPreset(this)">QQ</button>
+        <button class="chip" data-pkg="com.tencent.mm" onclick="selectPreset(this)">微信</button>
+        <button class="chip" data-pkg="com.xingin.xhs" onclick="selectPreset(this)">小红书</button>
+        <button class="chip" data-pkg="com.tencent.weread" onclick="selectPreset(this)">微信读书</button>
+        <button class="chip" data-pkg="" onclick="selectPreset(this)" data-i18n="preset_custom">自定义</button>
+      </div>
+      <label class="field-label" for="rulePkg" data-i18n="rule_pkg_lbl">目标应用包名</label>
+      <input id="rulePkg" type="text" class="mono" placeholder="com.tencent.mobileqq" oninput="syncPresetHighlight()">
+      <label class="field-label" for="ruleTitleRe" data-i18n="rule_title_lbl">标题匹配正则（可选）</label>
+      <input id="ruleTitleRe" type="text" placeholder="技术交流群|项目组">
+      <label class="field-label" for="ruleBodyRe" data-i18n="rule_body_lbl">正文匹配正则（可选）</label>
+      <input id="ruleBodyRe" type="text" placeholder="">
+      <label class="field-label" for="ruleAction" data-i18n="rule_action_lbl">处理方式</label>
+      <select id="ruleAction">
+        <option value="capture_only" data-i18n="act_capture_only">仅静默记录（保留通知栏）</option>
+        <option value="capture_and_dismiss" data-i18n="act_capture_dismiss">捕获并清除通知</option>
+        <option value="ignore" data-i18n="act_ignore">忽略（明确跳过）</option>
+      </select>
+      <div class="switch-row" style="margin-top:6px;">
+        <div>
+          <div class="switch-title" style="font-size:13.5px;" data-i18n="rule_pseudo_t">群友昵称伪匿名化</div>
+          <div class="switch-desc" data-i18n="rule_pseudo_d">落盘前单向伪匿名映射发送者</div>
+        </div>
+        <button id="swPseudo" class="m3-switch on" onclick="toggleFormBool('pseudo')"></button>
+      </div>
+      <div class="switch-row">
+        <div>
+          <div class="switch-title" style="font-size:13.5px;" data-i18n="rule_enabled_t">启用此规则</div>
+          <div class="switch-desc" data-i18n="rule_enabled_d">停用时保留配置但不生效</div>
+        </div>
+        <button id="swEnabled" class="m3-switch on" onclick="toggleFormBool('enabled')"></button>
+      </div>
+      <div class="btn-row">
+        <button class="btn btn-ghost" style="flex:1;" onclick="closeRuleSheet()" data-i18n="btn_cancel">取消</button>
+        <button class="btn btn-primary" style="flex:2;" id="btnSaveRule" onclick="upsertRule()" data-i18n="btn_save">保存规则</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Confirmation Bottom Sheet -->
+  <div class="sheet-scrim" id="confirmSheetScrim" onclick="if(event.target===this)closeConfirm()">
+    <div class="sheet">
+      <div class="sheet-handle"></div>
+      <div class="card-title" id="confirmTitle" style="margin-bottom:6px;">--</div>
+      <p class="hint" id="confirmDesc">--</p>
+      <div class="btn-row">
+        <button class="btn btn-ghost" style="flex:1;" onclick="closeConfirm()" data-i18n="btn_cancel">取消</button>
+        <button class="btn btn-danger" style="flex:1;" id="confirmOkBtn" onclick="runConfirmAction()" data-i18n="btn_confirm">确认</button>
+      </div>
+    </div>
+  </div>
 
   <div class="toast" id="toast"></div>
 
 <script>
   const APP_LABELS = {
-    'com.tencent.mobileqq': 'QQ',
-    'com.tencent.mm': '微信',
-    'com.xingin.xhs': '小红书',
-    'com.tencent.weread': '微信读书'
-  };
-  const ACTION_LABELS = {
-    'capture_only': '仅静默记录',
-    'capture_and_dismiss': '捕获并清除通知',
-    'ignore': '忽略'
+    'com.tencent.mobileqq': { zh: 'QQ', en: 'QQ' },
+    'com.tencent.mm': { zh: '微信', en: 'WeChat' },
+    'com.xingin.xhs': { zh: '小红书', en: 'REDnote' },
+    'com.tencent.weread': { zh: '微信读书', en: 'WeRead' },
+    'io.local.phonebridge': { zh: '随手记', en: 'Prism Notes' }
   };
 
+  const I18N = {
+    zh: {
+      brand: '棱镜',
+      nav_overview: '总览',
+      nav_messages: '捕获消息',
+      nav_note: '随手记',
+      nav_rules: '捕获规则',
+      nav_system: '外观与系统',
+      ext_title: '端侧扩展插槽',
+      ext_sub: '本地插件就绪 · 零云端依赖',
+      online: '已连接',
+      offline: '重连中',
+      hero_day_ok: '晴空在线，随时待命',
+      hero_night_ok: '星夜静守，安全在线',
+      hero_offline: '守护进程等待连接',
+      hero_paused: '安全熔断已开启',
+      selfcheck_all_ok: '环境自检全部通过',
+      selfcheck_title: '环境自检',
+      expand: '展开 ▾',
+      collapse: '收起 ▴',
+      vd_title: '活跃后台副屏',
+      switches_title: '快捷控制与熔断',
+      sw_capture_t: '暂停静默捕获',
+      sw_capture_d: '暂停收录新通知与自动消除动作',
+      sw_act_t: '暂停远程操控',
+      sw_act_d: '立即阻断全部远程交互并销毁副屏',
+      sw_lockvd_t: '允许锁屏后台副屏',
+      sw_lockvd_d: '默认关闭；关闭后立即销毁现有副屏',
+      sw_bubble_t: '副屏操作弹出气泡',
+      sw_bubble_d: '副屏活跃时按应用独立弹出侧边气泡',
+      flt_all: '全部',
+      flt_unread: '未读',
+      flt_notif: '通知',
+      flt_notes: '随手记',
+      flt_share: '分享',
+      search_ph: '搜索消息、发送者或应用...',
+      btn_load_more: '加载更多',
+      btn_load_older: '更早消息',
+      btn_clear_read: '清理已读',
+      btn_clear_all: '全部清空',
+      btn_refresh: '刷新',
+      btn_copy_msg: '复制',
+      btn_del_msg: '删除',
+      toast_copied: '已复制到剪贴板',
+      today: '今天',
+      notes_thread: '随手记',
+      shares_thread: '分享收集',
+      member_tag: hex => `成员 #${hex}`,
+      thread_sub: (app, n) => `${app} · ${n} 条消息`,
+      note_title: '随手记',
+      note_hint: '记录书摘、灵感、待调研问题或网页链接；离线时加密暂存，重连后自动同步。',
+      note_lbl_title: '标题（可选）',
+      note_lbl_body: '正文内容',
+      note_title_ph: '例如：#书摘 光学与信息架构',
+      note_body_ph: '粘贴摘录、灵感或链接...',
+      note_submit: '存入棱镜收件箱',
+      rules_title: '静默捕获规则',
+      rules_hint: '默认拒绝全部通知，仅收录下方白名单规则；金融、银行与密码管理器受硬编码保护。',
+      btn_add_rule: '+ 新增规则',
+      sys_appear_title: '外观与语言',
+      sys_theme_lbl: '主题外观',
+      sys_lang_lbl: '界面语言',
+      theme_system: '跟随系统',
+      theme_light: '晴空日间',
+      theme_dark: '星空夜间',
+      lang_system: '跟随系统',
+      sys_cap_title: '系统状态与渲染能力',
+      sys_hic_name: 'HTML-in-Canvas 引擎',
+      sys_mode_name: '通信通道模式',
+      btn_notif_perm: '通知使用权设置',
+      btn_battery_opt: '电池优化白名单',
+      /* NOROOT_ONLY_START */
+      btn_shizuku_perm: '申请授权',
+      btn_shizuku_start: '启动守护进程',
+      pair_title: '本地回环配对密钥',
+      pair_hint: '复制后在终端执行 phone-mcpd import-noroot-key --peer bridge --from-clipboard 完成配对。',
+      btn_copy: '复制',
+      btn_reveal: '显示',
+      btn_hide: '隐藏',
+      btn_regen: '重生成',
+      /* NOROOT_ONLY_END */
+      preset_custom: '自定义',
+      rule_pkg_lbl: '目标应用包名',
+      rule_title_lbl: '标题匹配正则（可选）',
+      rule_body_lbl: '正文匹配正则（可选）',
+      rule_action_lbl: '处理方式',
+      act_capture_only: '仅静默记录（保留通知栏）',
+      act_capture_dismiss: '捕获并清除通知',
+      act_ignore: '忽略（明确跳过）',
+      rule_pseudo_t: '群友昵称伪匿名化',
+      rule_pseudo_d: '落盘前单向伪匿名映射发送者',
+      rule_enabled_t: '启用此规则',
+      rule_enabled_d: '停用时保留配置但不生效',
+      btn_cancel: '取消',
+      btn_confirm: '确认',
+      btn_save: '保存规则',
+      rule_new_title: '新增捕获规则',
+      rule_edit_title: '编辑捕获规则',
+      empty_msgs: '暂无匹配的捕获消息',
+      empty_rules: '尚未配置白名单规则（默认拒绝全部通知）',
+      offline_msgs: '守护进程未连接，无法读取加密收件箱',
+      msg_summary: (shown, total, unread) => `已加载 ${shown} / ${total} 条 · 未读 ${unread}`,
+      count_events: n => `${n} 条缓冲`,
+      count_rules: n => `${n} 条规则`,
+      queue_lbl: n => `离线暂存 ${n}`,
+      unread_pill: n => `${n} 未读`,
+      items_pill: n => `${n} 条`,
+      read_tag: '已读',
+      dismissed_tag: '已消除',
+      confirm_clear_all_t: '清空全部捕获消息？',
+      confirm_clear_all_d: '将永久删除收件箱中的全部通知、分享与随手记条目，无法恢复。',
+      confirm_del_group_t: name => `删除「${name}」的全部消息？`,
+      confirm_del_group_d: '将从本地加密库中永久移除该分组的全部消息条目。',
+      toast_preview_ok: '已请求打开桌面投屏',
+      toast_preview_err: e => '桌面投屏失败: ' + e,
+      toast_vd_destroyed: id => `已销毁副屏 #${id}`,
+      toast_deleted: n => `已删除 ${n} 条消息`,
+      toast_cleared: n => `已清理 ${n} 条消息`,
+      toast_note_ok: '已写入棱镜加密收件箱',
+      toast_note_queued: '守护进程离线，已加密暂存本地队列',
+      toast_rule_saved: '捕获规则已保存',
+      toast_rule_del: '规则已删除',
+      toast_kill_ok: '状态已更新',
+      toast_need_text: '请先输入内容',
+      toast_need_pkg: '请输入应用包名',
+      hic_active: '已启用 · Drawable',
+      hic_active_desc: 'Chromium HTML-in-Canvas 原生合成模式',
+      hic_fallback: '分层 Canvas 回退',
+      hic_fallback_desc: '60 FPS 动画画布 + 玻璃叠加层',
+      mode_root: '本地零权限 UDS',
+      mode_noroot: '回环 127.0.0.1',
+      sc_notif: '通知使用权',
+      sc_notif_ok: '已绑定系统通知监听',
+      sc_notif_wait: '已授权，等待系统恢复',
+      sc_notif_no: '未开启，静默捕获暂不可用',
+      sc_bat: '电池优化白名单',
+      sc_bat_ok: '已忽略电池优化',
+      sc_bat_no: '建议设为不受限制防止断连',
+      sc_ipc: '守护进程加密通道',
+      sc_ipc_ok: '本地加密守护服务在线',
+      sc_ipc_no: '等待守护进程握手',
+      sc_vd: '伴生副屏宿主 (vdhost)',
+      sc_vd_ok: 'io.local.vdhost 已连接就绪',
+      sc_vd_inst: '已安装，建屏时自动唤醒',
+      sc_vd_no: '未检测到连接（可无头运行）',
+      go_enable: '去开启',
+      go_setup: '去设置',
+      recheck: '重检',
+      locked_lbl: '已锁定',
+      yield_lbl: '礼让中',
+      running_lbl: '运行中',
+      edit: '编辑',
+      del: '删除',
+      pseudo_on: '伪匿名: 开',
+      pseudo_off: '伪匿名: 关',
+      enabled_on: '启用',
+      enabled_off: '停用'
+    },
+    en: {
+      brand: 'Prism',
+      nav_overview: 'Overview',
+      nav_messages: 'Messages',
+      nav_note: 'Quick Note',
+      nav_rules: 'Capture Rules',
+      nav_system: 'Appearance & System',
+      ext_title: 'On-Device Extensions',
+      ext_sub: 'Local plugin slot · Zero cloud',
+      online: 'Connected',
+      offline: 'Reconnecting',
+      hero_day_ok: 'Sunny & ready on-device',
+      hero_night_ok: 'Starry guard · Securely online',
+      hero_offline: 'Waiting for local daemon',
+      hero_paused: 'Emergency pause active',
+      selfcheck_all_ok: 'All environment checks passed',
+      selfcheck_title: 'Environment Check',
+      expand: 'Expand ▾',
+      collapse: 'Collapse ▴',
+      vd_title: 'Active Virtual Displays',
+      switches_title: 'Controls & Kill Switches',
+      sw_capture_t: 'Pause Silent Capture',
+      sw_capture_d: 'Pause new notification ingestion & dismissal',
+      sw_act_t: 'Pause Remote Control',
+      sw_act_d: 'Block remote actions & destroy active displays',
+      sw_lockvd_t: 'Allow Lockscreen Displays',
+      sw_lockvd_d: 'Off by default; turning off destroys active VDs',
+      sw_bubble_t: 'Bubble Popups for VDs',
+      sw_bubble_d: 'Show per-app native Bubbles when VDs run',
+      flt_all: 'All',
+      flt_unread: 'Unread',
+      flt_notif: 'Notifications',
+      flt_notes: 'Notes',
+      flt_share: 'Shared',
+      search_ph: 'Search messages, sender, or app...',
+      btn_load_more: 'Load More',
+      btn_load_older: 'Older',
+      btn_clear_read: 'Clear Read',
+      btn_clear_all: 'Clear All',
+      btn_refresh: 'Refresh',
+      btn_copy_msg: 'Copy',
+      btn_del_msg: 'Delete',
+      toast_copied: 'Copied to clipboard',
+      today: 'Today',
+      notes_thread: 'Quick Notes',
+      shares_thread: 'Shared Items',
+      member_tag: hex => `Member #${hex}`,
+      thread_sub: (app, n) => `${app} · ${n} messages`,
+      note_title: 'Quick Note',
+      note_hint: 'Save quotes, ideas, or links. Queued encrypted offline and synced automatically.',
+      note_lbl_title: 'Title (Optional)',
+      note_lbl_body: 'Content',
+      note_title_ph: 'e.g. #Idea Optics & layout',
+      note_body_ph: 'Paste quote, thought, or link...',
+      note_submit: 'Save to Prism Inbox',
+      rules_title: 'Silent Capture Rules',
+      rules_hint: 'Default-deny. Only allowlisted rules capture; banking & password managers are hard-blocked.',
+      btn_add_rule: '+ Add Rule',
+      sys_appear_title: 'Appearance & Language',
+      sys_theme_lbl: 'Theme',
+      sys_lang_lbl: 'Language',
+      theme_system: 'System',
+      theme_light: 'Sunny Day',
+      theme_dark: 'Starry Night',
+      lang_system: 'System',
+      sys_cap_title: 'System & Rendering',
+      sys_hic_name: 'HTML-in-Canvas Engine',
+      sys_mode_name: 'IPC Transport',
+      btn_notif_perm: 'Notification Access',
+      btn_battery_opt: 'Battery Whitelist',
+      /* NOROOT_ONLY_START */
+      btn_shizuku_perm: 'Grant Shizuku',
+      btn_shizuku_start: 'Start Daemon',
+      pair_title: 'Loopback Pairing Key',
+      pair_hint: 'Copy then run phone-mcpd import-noroot-key --peer bridge --from-clipboard.',
+      btn_copy: 'Copy',
+      btn_reveal: 'Show',
+      btn_hide: 'Hide',
+      btn_regen: 'Rotate',
+      /* NOROOT_ONLY_END */
+      preset_custom: 'Custom',
+      rule_pkg_lbl: 'Target Package Name',
+      rule_title_lbl: 'Title Regex (Optional)',
+      rule_body_lbl: 'Body Regex (Optional)',
+      rule_action_lbl: 'Action',
+      act_capture_only: 'Capture only (keep in shade)',
+      act_capture_dismiss: 'Capture & dismiss silently',
+      act_ignore: 'Ignore explicitly',
+      rule_pseudo_t: 'Pseudonymize Senders',
+      rule_pseudo_d: 'One-way alias before encrypted storage',
+      rule_enabled_t: 'Rule Enabled',
+      rule_enabled_d: 'Keep saved while disabled',
+      btn_cancel: 'Cancel',
+      btn_confirm: 'Confirm',
+      btn_save: 'Save Rule',
+      rule_new_title: 'New Capture Rule',
+      rule_edit_title: 'Edit Capture Rule',
+      empty_msgs: 'No captured messages match this filter',
+      empty_rules: 'No capture rules yet (default-deny active)',
+      offline_msgs: 'Daemon offline — encrypted inbox unavailable',
+      msg_summary: (shown, total, unread) => `Showing ${shown} / ${total} · ${unread} unread`,
+      count_events: n => `${n} stored`,
+      count_rules: n => `${n} rules`,
+      queue_lbl: n => `Queued ${n}`,
+      unread_pill: n => `${n} unread`,
+      items_pill: n => `${n}`,
+      read_tag: 'Read',
+      dismissed_tag: 'Dismissed',
+      confirm_clear_all_t: 'Clear all captured messages?',
+      confirm_clear_all_d: 'Permanently deletes all notifications, shared items, and notes in the local inbox.',
+      confirm_del_group_t: name => `Delete all messages from "${name}"?`,
+      confirm_del_group_d: 'Permanently removes every stored event in this app group.',
+      toast_preview_ok: 'Requested desktop preview',
+      toast_preview_err: e => 'Preview failed: ' + e,
+      toast_vd_destroyed: id => `Destroyed VD #${id}`,
+      toast_deleted: n => `Deleted ${n} item(s)`,
+      toast_cleared: n => `Cleared ${n} item(s)`,
+      toast_note_ok: 'Saved to Prism encrypted inbox',
+      toast_note_queued: 'Daemon offline — queued locally',
+      toast_rule_saved: 'Capture rule saved',
+      toast_rule_del: 'Rule deleted',
+      toast_kill_ok: 'Updated',
+      toast_need_text: 'Please enter content first',
+      toast_need_pkg: 'Please enter a package name',
+      hic_active: 'Active · Drawable',
+      hic_active_desc: 'Native Chromium HTML-in-Canvas compositing',
+      hic_fallback: 'Layered Canvas Fallback',
+      hic_fallback_desc: '60 FPS animated canvas + glass overlay',
+      mode_root: 'Local Zero-Perm UDS',
+      mode_noroot: 'Loopback 127.0.0.1',
+      sc_notif: 'Notification Access',
+      sc_notif_ok: 'Bound to system notification listener',
+      sc_notif_wait: 'Granted, waiting for system rebind',
+      sc_notif_no: 'Not granted — silent capture paused',
+      sc_bat: 'Battery Unrestricted',
+      sc_bat_ok: 'Ignoring battery optimizations',
+      sc_bat_no: 'Recommended to avoid background kills',
+      sc_ipc: 'Encrypted Daemon IPC',
+      sc_ipc_ok: 'Local daemon channel active',
+      sc_ipc_no: 'Waiting for daemon handshake',
+      sc_vd: 'Virtual Display Host (vdhost)',
+      sc_vd_ok: 'io.local.vdhost connected',
+      sc_vd_inst: 'Installed, wakes on demand',
+      sc_vd_no: 'Not connected (headless fallback ready)',
+      go_enable: 'Enable',
+      go_setup: 'Setup',
+      recheck: 'Retry',
+      locked_lbl: 'Locked',
+      yield_lbl: 'Yielding',
+      running_lbl: 'Running',
+      edit: 'Edit',
+      del: 'Delete',
+      pseudo_on: 'Alias: On',
+      pseudo_off: 'Alias: Off',
+      enabled_on: 'Active',
+      enabled_off: 'Paused'
+    }
+  };
+
+  // App State
   const pendingRpcs = {};
   let rpcCounter = 1;
+  let currentView = 'overview';
+  let systemDark = false;
+  let systemLang = 'zh';
+  let themeMode = 'system'; // system | light | dark
+  let langMode = 'system';  // system | zh | en
+  let resolvedDark = false;
+  let resolvedLang = 'zh';
+  let lastMeta = { ipc_connected: false, local_uds: true, app_ver: '0.1.0', queued_shares: 0 };
   let currentKill = { capture_paused: false, act_paused: false, allow_lockscreen_vd: false, vd_bubble_enabled: true };
   let cachedRules = [];
+  let cachedEventCount = 0;
+  let cachedUnreadCount = 0;
   let editingRuleId = null;
   let formPseudo = true;
   let formEnabled = true;
   let secretVisible = false;
   let selfCheckExpanded = false;
   let lastSelfCheckAllOk = false;
+  let vdSectionExpanded = true;
+  let pendingConfirmFn = null;
+
+  // Messages state (Conversation List <-> Chat Bubble Thread)
+  let msgFilter = 'all'; // all | unread | notification | manual_note | share_intent
+  let msgItems = [];
+  let msgHasMore = false;
+  let msgTotal = 0;
+  let msgUnread = 0;
+  let msgSearchTimer = null;
+  let activeThreadKey = null;
+  let selectedBubbleId = null;
+  let cachedThreads = [];
+
+  function tr(key) {
+    const dict = I18N[resolvedLang] || I18N.zh;
+    return dict[key] !== undefined ? dict[key] : (I18N.zh[key] || key);
+  }
+
+  function appLabelFor(pkg, fallbackLabel) {
+    if (pkg && APP_LABELS[pkg]) return APP_LABELS[pkg][resolvedLang] || APP_LABELS[pkg].zh;
+    if (fallbackLabel) return fallbackLabel;
+    return pkg || (resolvedLang === 'zh' ? '未分组' : 'Other');
+  }
+
+  function escapeHtml(s) {
+    return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
 
   function showToast(msg) {
     const el = document.getElementById('toast');
     el.textContent = msg;
     el.classList.add('show');
     clearTimeout(el._t);
-    el._t = setTimeout(() => { el.classList.remove('show'); }, 2400);
-  }
-
-  function switchTab(tab) {
-    document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + tab));
-    document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+    el._t = setTimeout(() => el.classList.remove('show'), 2400);
   }
 
   window.__bridgeRpcCallback = function(callId, respJson) {
@@ -921,55 +2065,704 @@
     });
   }
 
-  function escapeHtml(s) {
-    return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  // ---------------------------------------------------------------------------
+  // Theme, Locale & Native System Bars
+  // ---------------------------------------------------------------------------
+  function applyThemeAndLocale(syncNativeBars) {
+    resolvedDark = (themeMode === 'dark') || (themeMode === 'system' && systemDark);
+    resolvedLang = (langMode === 'zh' || langMode === 'en') ? langMode : (systemLang === 'zh' ? 'zh' : 'en');
+    document.documentElement.setAttribute('data-theme', resolvedDark ? 'dark' : 'light');
+    document.documentElement.lang = resolvedLang === 'zh' ? 'zh-CN' : 'en';
+
+    document.getElementById('iconThemeSun').classList.toggle('hidden', !resolvedDark);
+    document.getElementById('iconThemeMoon').classList.toggle('hidden', resolvedDark);
+
+    if (syncNativeBars && window.LocalBridge && window.LocalBridge.setSystemBarStyle) {
+      const isLight = !resolvedDark;
+      const bgArgb = isLight ? (0xFFF6F9FF | 0) : (0xFF0E1422 | 0);
+      try { window.LocalBridge.setSystemBarStyle(isLight, bgArgb, bgArgb); } catch (e) {}
+    }
+
+    // Update all static i18n text
+    document.querySelectorAll('[data-i18n]').forEach(el => {
+      const k = el.getAttribute('data-i18n');
+      const v = tr(k);
+      if (typeof v === 'string') el.textContent = v;
+    });
+    document.getElementById('drawerBrandName').textContent = tr('brand');
+    document.getElementById('msgSearch').placeholder = tr('search_ph');
+    document.getElementById('noteTitle').placeholder = tr('note_title_ph');
+    document.getElementById('noteText').placeholder = tr('note_body_ph');
+
+    updateTopbarTitle();
+    updateSegmentedControls();
+    updateHeroCopy();
+    updateCapabilityCard();
   }
 
-  function renderKillSwitches() {
-    const sc = document.getElementById('swCapture');
-    sc.classList.toggle('danger-on', !!currentKill.capture_paused);
-    const sa = document.getElementById('swAct');
-    sa.classList.toggle('danger-on', !!currentKill.act_paused);
-    const sl = document.getElementById('swLockVd');
-    sl.classList.toggle('on', !!currentKill.allow_lockscreen_vd);
-    const sb = document.getElementById('swVdBubble');
-    sb.classList.toggle('on', currentKill.vd_bubble_enabled !== false);
+  function updateSegmentedControls() {
+    document.querySelectorAll('#themeSeg .seg-btn').forEach(b => {
+      b.classList.toggle('active', b.dataset.themeMode === themeMode);
+    });
+    document.querySelectorAll('#langSeg .seg-btn').forEach(b => {
+      b.classList.toggle('active', b.dataset.langMode === langMode);
+    });
+    const chip = document.getElementById('sysThemeChip');
+    if (chip) chip.textContent = resolvedDark ? tr('theme_dark') : tr('theme_light');
   }
 
-  function renderVdList(displays) {
-    const box = document.getElementById('vdActiveList');
-    const activeList = (Array.isArray(displays) ? displays : []).filter(v => v && v.active && v.display_id != null);
-    if (!activeList.length) {
-      box.innerHTML = '';
-      box.classList.add('hidden');
+  function setThemeMode(mode) {
+    themeMode = mode;
+    if (window.LocalBridge && window.LocalBridge.saveUiPrefs) {
+      window.LocalBridge.saveUiPrefs(themeMode, langMode);
+    }
+    applyThemeAndLocale(true);
+    drawHeroScene(performance.now());
+  }
+
+  function setLangMode(mode) {
+    langMode = mode;
+    if (window.LocalBridge && window.LocalBridge.saveUiPrefs) {
+      window.LocalBridge.saveUiPrefs(themeMode, langMode);
+    }
+    applyThemeAndLocale(false);
+    renderRules(cachedRules);
+    renderMessagesView(false);
+  }
+
+  function toggleQuickTheme() {
+    setThemeMode(resolvedDark ? 'light' : 'dark');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Collapsible Left Navigation Drawer + Scroll-Chaining Lock + Edge Swipes
+  // ---------------------------------------------------------------------------
+  function syncCanGoBack() {
+    const canGoBack =
+      document.getElementById('confirmSheetScrim').classList.contains('open') ||
+      document.getElementById('ruleSheetScrim').classList.contains('open') ||
+      document.getElementById('navDrawer').classList.contains('open') ||
+      (currentView === 'messages' && activeThreadKey != null) ||
+      currentView !== 'overview';
+    if (window.LocalBridge && window.LocalBridge.setCanGoBack) {
+      try { window.LocalBridge.setCanGoBack(!!canGoBack); } catch (e) {}
+    }
+  }
+
+  window.__bridgeHandleBack = function() {
+    if (document.getElementById('confirmSheetScrim').classList.contains('open')) {
+      closeConfirm();
       return;
     }
-    box.innerHTML = activeList.map(vd => {
-      const titleStr = vd.app_label || (vd.foreground_pkg ? (APP_LABELS[vd.foreground_pkg] || vd.foreground_pkg) : (vd.name || '副屏'));
-      const metaParts = [];
-      if (vd.width && vd.height) metaParts.push(vd.width + '×' + vd.height);
-      if (vd.human_locked) metaParts.push('已锁定接管');
-      else if (vd.human_yield_remaining_ms > 0) metaParts.push('人工操作礼让中');
-      return `
-        <div class="vd-banner">
-          <div class="vd-banner-info">
-            <span class="vd-banner-left">
-              <span class="pulse-dot ok"></span>
-              <span>#${escapeHtml(String(vd.display_id))} · ${escapeHtml(titleStr)}</span>
-            </span>
-            <span class="vd-banner-meta mono">${escapeHtml(metaParts.join(' · ') || '运行中')}</span>
-          </div>
-          <div class="vd-banner-actions">
-            <button class="btn btn-cyan btn-sm" data-vd-id="${escapeHtml(String(vd.display_id))}" onclick="openDesktopPreview(Number(this.dataset.vdId))">桌面投屏</button>
-            <button class="btn btn-danger btn-sm" data-vd-id="${escapeHtml(String(vd.display_id))}" onclick="destroyVd(Number(this.dataset.vdId))">销毁</button>
-          </div>
-        </div>
-      `;
-    }).join('');
-    box.classList.remove('hidden');
+    if (document.getElementById('ruleSheetScrim').classList.contains('open')) {
+      closeRuleSheet();
+      return;
+    }
+    if (document.getElementById('navDrawer').classList.contains('open')) {
+      closeDrawer();
+      return;
+    }
+    if (currentView === 'messages' && activeThreadKey != null) {
+      closeMsgThread();
+      return;
+    }
+    if (currentView !== 'overview') {
+      selectView('overview');
+      return;
+    }
+    syncCanGoBack();
+  };
+
+  function syncScrollLock() {
+    const locked =
+      document.getElementById('navDrawer').classList.contains('open') ||
+      document.getElementById('ruleSheetScrim').classList.contains('open') ||
+      document.getElementById('confirmSheetScrim').classList.contains('open');
+    document.documentElement.classList.toggle('drawer-open', locked);
+    document.body.classList.toggle('drawer-open', locked);
+    syncCanGoBack();
   }
 
-  function toggleSelfCheckExpand() {
+  function openDrawer() {
+    document.getElementById('navDrawer').classList.add('open');
+    document.getElementById('drawerScrim').classList.add('open');
+    syncScrollLock();
+  }
+  function closeDrawer() {
+    document.getElementById('navDrawer').classList.remove('open');
+    document.getElementById('drawerScrim').classList.remove('open');
+    syncScrollLock();
+  }
+
+  // Strictly block vertical scroll-chaining through dimmed scrims & non-overflowing drawer
+  ['drawerScrim', 'ruleSheetScrim', 'confirmSheetScrim'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.addEventListener('touchmove', (e) => {
+        if (e.target === el) e.preventDefault();
+      }, { passive: false });
+    }
+  });
+  const navDrawerEl = document.getElementById('navDrawer');
+  if (navDrawerEl) {
+    navDrawerEl.addEventListener('touchmove', (e) => {
+      if (navDrawerEl.scrollHeight <= navDrawerEl.clientHeight + 1) {
+        e.preventDefault();
+      }
+    }, { passive: false });
+  }
+
+  let touchStartX = 0, touchStartY = 0, touchTrack = false;
+  document.addEventListener('touchstart', (e) => {
+    if (!e.touches || e.touches.length !== 1) return;
+    touchStartX = e.touches[0].clientX;
+    touchStartY = e.touches[0].clientY;
+    const isOpen = document.getElementById('navDrawer').classList.contains('open');
+    touchTrack = isOpen || touchStartX <= 28;
+  }, { passive: true });
+  document.addEventListener('touchend', (e) => {
+    if (!touchTrack || !e.changedTouches || !e.changedTouches.length) return;
+    touchTrack = false;
+    const dx = e.changedTouches[0].clientX - touchStartX;
+    const dy = Math.abs(e.changedTouches[0].clientY - touchStartY);
+    if (dy > 70) return;
+    const isOpen = document.getElementById('navDrawer').classList.contains('open');
+    if (!isOpen && touchStartX <= 28 && dx > 48) openDrawer();
+    else if (isOpen && dx < -48) closeDrawer();
+  }, { passive: true });
+
+  function updateTopbarTitle() {
+    const map = {
+      overview: tr('brand'),
+      messages: tr('nav_messages'),
+      note: tr('nav_note'),
+      rules: tr('nav_rules'),
+      system: tr('nav_system')
+    };
+    document.getElementById('topbarTitle').textContent = map[currentView] || tr('brand');
+  }
+
+  function selectView(view) {
+    currentView = view;
+    closeDrawer();
+    document.querySelectorAll('.view-panel').forEach(p => p.classList.toggle('active', p.id === 'view-' + view));
+    document.querySelectorAll('.drawer-item').forEach(b => b.classList.toggle('active', b.dataset.view === view));
+    updateTopbarTitle();
+    syncCanGoBack();
+    if (view === 'messages') {
+      loadMessages(true);
+    }
+    if (view === 'overview') {
+      ensureHeroLoop();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Google HTML-in-Canvas + 60 FPS Sunny/Starry Living Hero Canvas
+  // ---------------------------------------------------------------------------
+  const heroCanvas = document.getElementById('heroCanvas');
+  const heroCtx = heroCanvas.getContext('2d');
+  const heroCardEl = document.getElementById('heroCardDrawable');
+  const heroFallbackSlot = document.getElementById('heroFallbackSlot');
+  const supportsDrawElementImage =
+    typeof CanvasRenderingContext2D !== 'undefined' &&
+    typeof CanvasRenderingContext2D.prototype.drawElementImage === 'function';
+
+  let htmlInCanvasMode = supportsDrawElementImage;
+  let htmlInCanvasPainted = false;
+  let heroRafId = 0;
+  let heroDpr = Math.min(window.devicePixelRatio || 2, 3);
+  let heroCssW = 360;
+  let heroCssH = 226;
+
+  // Deterministic twinkling starfield & fireflies for Starry Night
+  const STARS = Array.from({ length: 42 }, (_, i) => ({
+    x: ((i * 73 + 19) % 100) / 100,
+    y: ((i * 41 + 7) % 62) / 100,
+    r: 0.9 + (i % 3) * 0.55,
+    ph: i * 0.87,
+    sp: 1.4 + (i % 5) * 0.45
+  }));
+  const FIREFLIES = Array.from({ length: 9 }, (_, i) => ({
+    bx: 0.12 + (i / 8) * 0.76,
+    by: 0.58 + ((i * 37 + 11) % 30) / 100,
+    ax: 0.025 + (i % 3) * 0.01,
+    ay: 0.022 + (i % 3) * 0.008,
+    r: 4.6 + (i % 3) * 1.3,
+    ph: i * 1.65,
+    sp: 0.42 + (i % 4) * 0.16
+  }));
+
+  function fallbackHeroToDom() {
+    if (!htmlInCanvasMode && heroCardEl.parentNode === heroFallbackSlot) return;
+    htmlInCanvasMode = false;
+    htmlInCanvasPainted = false;
+    heroFallbackSlot.appendChild(heroCardEl);
+    heroFallbackSlot.classList.remove('hidden');
+    updateCapabilityCard();
+  }
+
+  function resizeHeroCanvas() {
+    const stage = document.getElementById('heroStage');
+    if (!stage) return;
+    const rect = stage.getBoundingClientRect();
+    heroCssW = Math.max(260, Math.round(rect.width || 360));
+    heroCssH = Math.max(180, Math.round(rect.height || 226));
+    heroDpr = Math.min(window.devicePixelRatio || 2, 3);
+    const pw = Math.round(heroCssW * heroDpr);
+    const ph = Math.round(heroCssH * heroDpr);
+    if (heroCanvas.width !== pw || heroCanvas.height !== ph) {
+      heroCanvas.width = pw;
+      heroCanvas.height = ph;
+    }
+  }
+
+  function drawCloud(ctx, cx, cy, s, alpha) {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(cx - 22 * s, cy + 4 * s, 14 * s, 0, Math.PI * 2);
+    ctx.arc(cx - 6 * s, cy - 5 * s, 19 * s, 0, Math.PI * 2);
+    ctx.arc(cx + 14 * s, cy - 2 * s, 16 * s, 0, Math.PI * 2);
+    ctx.arc(cx + 27 * s, cy + 6 * s, 12 * s, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawSwirledLollipop(ctx, x, baseY, stickH, r, c1, c2, sway, night) {
+    ctx.save();
+    ctx.translate(x, baseY);
+    ctx.rotate(sway);
+    // Stick
+    ctx.strokeStyle = night ? 'rgba(226,232,240,0.45)' : 'rgba(255,255,255,0.94)';
+    ctx.lineWidth = 2.6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(0, -stickH);
+    ctx.stroke();
+    // Candy head
+    const cy = -stickH - r + 2;
+    ctx.save();
+    ctx.globalAlpha = night ? 0.58 : 0.96;
+    ctx.beginPath();
+    ctx.arc(0, cy, r, 0, Math.PI * 2);
+    ctx.fillStyle = c1;
+    ctx.fill();
+    // Swirl spiral
+    ctx.strokeStyle = c2;
+    ctx.lineWidth = Math.max(1.8, r * 0.22);
+    ctx.beginPath();
+    for (let a = 0; a < Math.PI * 4.2; a += 0.25) {
+      const sr = (a / (Math.PI * 4.2)) * (r * 0.82);
+      const sx = Math.cos(a) * sr;
+      const sy = cy + Math.sin(a) * sr;
+      if (a === 0) ctx.moveTo(sx, sy);
+      else ctx.lineTo(sx, sy);
+    }
+    ctx.stroke();
+    // Glossy sheen
+    ctx.fillStyle = 'rgba(255,255,255,0.45)';
+    ctx.beginPath();
+    ctx.ellipse(-r * 0.3, cy - r * 0.3, r * 0.28, r * 0.16, -0.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+    ctx.restore();
+  }
+
+  function drawBugdroid(ctx, x, y, scale, t, night) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(scale, scale);
+    const bodyCol = night ? '#279960' : '#3DDC84';
+    const hiCol = night ? '#34D399' : '#6FF2AA';
+    const bob = Math.sin(t * 2.4) * 1.4;
+    ctx.translate(0, bob);
+
+    // Shadow
+    ctx.fillStyle = night ? 'rgba(0,0,0,0.28)' : 'rgba(24,128,56,0.22)';
+    ctx.beginPath();
+    ctx.ellipse(0, 26, 20, 4.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Legs
+    ctx.fillStyle = bodyCol;
+    ctx.beginPath();
+    ctx.roundRect(-10, 11, 7, 14, 3.5);
+    ctx.roundRect(3, 11, 7, 14, 3.5);
+    ctx.fill();
+
+    // Left resting arm
+    ctx.beginPath();
+    ctx.roundRect(-22, -7, 6.5, 17, 3.2);
+    ctx.fill();
+
+    // Right cheerful waving arm!
+    const wave = night ? -0.35 + Math.sin(t * 1.5) * 0.08 : -2.35 + Math.sin(t * 5.2) * 0.38;
+    ctx.save();
+    ctx.translate(18, -4);
+    ctx.rotate(wave);
+    ctx.beginPath();
+    ctx.roundRect(-3.2, -2, 6.5, 17, 3.2);
+    ctx.fill();
+    ctx.restore();
+
+    // Rounded Torso
+    ctx.beginPath();
+    ctx.roundRect(-15, -8, 30, 22, [4, 4, 8, 8]);
+    ctx.fill();
+
+    // Dome Head
+    ctx.beginPath();
+    ctx.arc(0, -11, 15, Math.PI, 0, false);
+    ctx.closePath();
+    ctx.fill();
+
+    // Antennae
+    ctx.strokeStyle = bodyCol;
+    ctx.lineWidth = 2.6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-7, -23); ctx.lineTo(-11, -30);
+    ctx.moveTo(7, -23); ctx.lineTo(11, -30);
+    ctx.stroke();
+
+    // Eyes (periodic joyful blink)
+    const blink = (t % 4.6) > 4.46;
+    ctx.fillStyle = '#ffffff';
+    if (blink) {
+      ctx.fillRect(-7.5, -17.5, 4, 1.4);
+      ctx.fillRect(3.5, -17.5, 4, 1.4);
+    } else {
+      ctx.beginPath();
+      ctx.arc(-5.6, -17.2, 2.0, 0, Math.PI * 2);
+      ctx.arc(5.6, -17.2, 2.0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Subtle dome highlight
+    ctx.strokeStyle = hiCol;
+    ctx.globalAlpha = 0.55;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.arc(0, -11, 12.2, Math.PI * 1.15, Math.PI * 1.55);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawHeroScene(nowMs) {
+    resizeHeroCanvas();
+    const w = heroCssW;
+    const h = heroCssH;
+    const t = nowMs * 0.001;
+    const ctx = heroCtx;
+    ctx.save();
+    ctx.scale(heroDpr, heroDpr);
+
+    if (!resolvedDark) {
+      // --- SUNNY DAY SCENE ---
+      const sky = ctx.createLinearGradient(0, 0, w * 0.3, h);
+      sky.addColorStop(0, '#58B9FF');
+      sky.addColorStop(0.54, '#BBE8FF');
+      sky.addColorStop(1, '#FFF7DB');
+      ctx.fillStyle = sky;
+      ctx.fillRect(0, 0, w, h);
+
+      // Radiant sun + rotating sunbeams
+      const sunX = w - 48;
+      const sunY = 44;
+      const halo = ctx.createRadialGradient(sunX, sunY, 6, sunX, sunY, 92);
+      halo.addColorStop(0, 'rgba(255, 251, 214, 0.96)');
+      halo.addColorStop(0.4, 'rgba(253, 224, 71, 0.42)');
+      halo.addColorStop(1, 'rgba(253, 224, 71, 0)');
+      ctx.fillStyle = halo;
+      ctx.beginPath();
+      ctx.arc(sunX, sunY, 92, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.save();
+      ctx.translate(sunX, sunY);
+      ctx.rotate(t * 0.14);
+      for (let i = 0; i < 10; i++) {
+        ctx.rotate((Math.PI * 2) / 10);
+        ctx.fillStyle = 'rgba(255, 250, 210, 0.22)';
+        ctx.beginPath();
+        ctx.moveTo(-4, 22);
+        ctx.lineTo(4, 22);
+        ctx.lineTo(10, 86);
+        ctx.lineTo(-10, 86);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+
+      ctx.fillStyle = '#FEF08A';
+      ctx.beginPath();
+      ctx.arc(sunX, sunY, 20, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#FFFDF0';
+      ctx.beginPath();
+      ctx.arc(sunX - 3, sunY - 3, 14, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Parallax drifting fluffy clouds
+      const c1x = ((t * 11 + 40) % (w + 130)) - 65;
+      const c2x = ((t * 7.5 + w * 0.55) % (w + 140)) - 70;
+      const c3x = ((t * 14 + w * 0.85) % (w + 120)) - 60;
+      drawCloud(ctx, c1x, 42, 0.92, 0.88);
+      drawCloud(ctx, c2x, 78, 0.72, 0.76);
+      drawCloud(ctx, c3x, 30, 0.62, 0.68);
+
+      // Back rolling meadow hill
+      ctx.fillStyle = '#86DF9B';
+      ctx.beginPath();
+      ctx.moveTo(0, h);
+      ctx.lineTo(0, h - 62);
+      ctx.quadraticCurveTo(w * 0.34, h - 106, w * 0.72, h - 68);
+      ctx.quadraticCurveTo(w * 0.88, h - 54, w, h - 68);
+      ctx.lineTo(w, h);
+      ctx.closePath();
+      ctx.fill();
+
+      // Swirled colorful lollipops planted in the sunlit meadow
+      drawSwirledLollipop(ctx, w * 0.16, h - 38, 28, 11, '#EA4335', '#FFF5F5', Math.sin(t * 1.8) * 0.05, false);
+      drawSwirledLollipop(ctx, w * 0.31, h - 46, 22, 9, '#FBBC04', '#FFFFFF', Math.sin(t * 2.1 + 1) * 0.06, false);
+      drawSwirledLollipop(ctx, w * 0.56, h - 44, 26, 10, '#4285F4', '#E0F2FE', Math.sin(t * 1.6 + 2) * 0.05, false);
+      drawSwirledLollipop(ctx, w * 0.66, h - 38, 20, 8.5, '#A855F7', '#FAF5FF', Math.sin(t * 2.3 + 3) * 0.06, false);
+
+      // Front sunlit meadow hill
+      const hillGrad = ctx.createLinearGradient(0, h - 64, 0, h);
+      hillGrad.addColorStop(0, '#5AD27A');
+      hillGrad.addColorStop(1, '#34A853');
+      ctx.fillStyle = hillGrad;
+      ctx.beginPath();
+      ctx.moveTo(0, h);
+      ctx.lineTo(0, h - 42);
+      ctx.quadraticCurveTo(w * 0.28, h - 60, w * 0.58, h - 38);
+      ctx.quadraticCurveTo(w * 0.82, h - 22, w, h - 48);
+      ctx.lineTo(w, h);
+      ctx.closePath();
+      ctx.fill();
+
+      // Cheerful waving Bugdroid mascot!
+      drawBugdroid(ctx, w - 54, h - 56, 1.02, t, false);
+    } else {
+      // --- STARRY NIGHT SCENE ---
+      const nightSky = ctx.createLinearGradient(0, 0, 0, h);
+      nightSky.addColorStop(0, '#090F24');
+      nightSky.addColorStop(0.55, '#132042');
+      nightSky.addColorStop(1, '#1A2D54');
+      ctx.fillStyle = nightSky;
+      ctx.fillRect(0, 0, w, h);
+
+      // Twinkling stars
+      for (let i = 0; i < STARS.length; i++) {
+        const s = STARS[i];
+        const alpha = 0.25 + 0.72 * (0.5 + 0.5 * Math.sin(t * s.sp + s.ph));
+        ctx.fillStyle = `rgba(224, 242, 254, ${alpha.toFixed(2)})`;
+        ctx.beginPath();
+        ctx.arc(s.x * w, s.y * h, s.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Periodic gentle shooting star
+      const shootCycle = t % 6.5;
+      if (shootCycle < 1.1) {
+        const p = shootCycle / 1.1;
+        const sx = w * (0.25 + p * 0.42);
+        const sy = h * (0.10 + p * 0.22);
+        const tail = ctx.createLinearGradient(sx, sy, sx - 58, sy - 28);
+        tail.addColorStop(0, `rgba(255, 255, 255, ${(1 - p) * 0.9})`);
+        tail.addColorStop(1, 'rgba(125, 211, 252, 0)');
+        ctx.strokeStyle = tail;
+        ctx.lineWidth = 2;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(sx - 58, sy - 28);
+        ctx.stroke();
+      }
+
+      // Glowing true transparent geometric crescent moon (2-arc intersection, zero dark cutout disc)
+      const mx = w - 52;
+      const my = 46;
+      const mGlow = ctx.createRadialGradient(mx, my, 4, mx, my, 66);
+      mGlow.addColorStop(0, 'rgba(254, 243, 199, 0.34)');
+      mGlow.addColorStop(0.55, 'rgba(253, 230, 138, 0.11)');
+      mGlow.addColorStop(1, 'rgba(254, 243, 199, 0)');
+      ctx.fillStyle = mGlow;
+      ctx.beginPath();
+      ctx.arc(mx, my, 66, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.save();
+      ctx.translate(mx, my);
+      ctx.rotate(-0.42);
+      const mR = 17;
+      const mr = 14.5;
+      const mdx = 8.2;
+      const mAlpha = Math.acos((mR * mR + mdx * mdx - mr * mr) / (2 * mR * mdx));
+      const mBeta = Math.atan2(mR * Math.sin(mAlpha), mR * Math.cos(mAlpha) - mdx);
+      const moonGrad = ctx.createLinearGradient(-mR, -mR, mR * 0.6, mR);
+      moonGrad.addColorStop(0, '#FFFBEB');
+      moonGrad.addColorStop(1, '#FDE68A');
+      ctx.shadowColor = 'rgba(254, 240, 138, 0.55)';
+      ctx.shadowBlur = 12;
+      ctx.fillStyle = moonGrad;
+      ctx.beginPath();
+      ctx.arc(0, 0, mR, mAlpha, Math.PI * 2 - mAlpha, false);
+      ctx.arc(mdx, 0, mr, -mBeta, mBeta, true);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+
+      // Moonlit rolling hills
+      ctx.fillStyle = '#142644';
+      ctx.beginPath();
+      ctx.moveTo(0, h);
+      ctx.lineTo(0, h - 60);
+      ctx.quadraticCurveTo(w * 0.36, h - 102, w * 0.72, h - 66);
+      ctx.quadraticCurveTo(w * 0.88, h - 52, w, h - 66);
+      ctx.lineTo(w, h);
+      ctx.closePath();
+      ctx.fill();
+
+      drawSwirledLollipop(ctx, w * 0.16, h - 38, 26, 10, '#EA4335', '#FDE8E8', Math.sin(t * 1.1) * 0.03, true);
+      drawSwirledLollipop(ctx, w * 0.56, h - 42, 24, 9.5, '#4285F4', '#DBEAFE', Math.sin(t * 1.2 + 1) * 0.03, true);
+
+      const nHill = ctx.createLinearGradient(0, h - 56, 0, h);
+      nHill.addColorStop(0, '#12314A');
+      nHill.addColorStop(1, '#0C1E33');
+      ctx.fillStyle = nHill;
+      ctx.beginPath();
+      ctx.moveTo(0, h);
+      ctx.lineTo(0, h - 40);
+      ctx.quadraticCurveTo(w * 0.28, h - 58, w * 0.58, h - 36);
+      ctx.quadraticCurveTo(w * 0.82, h - 22, w, h - 46);
+      ctx.lineTo(w, h);
+      ctx.closePath();
+      ctx.fill();
+
+      // Stargazing Bugdroid
+      drawBugdroid(ctx, w - 54, h - 56, 1.0, t, true);
+
+      // Drifting warm golden fireflies distributed gracefully across meadow
+      for (let i = 0; i < FIREFLIES.length; i++) {
+        const f = FIREFLIES[i];
+        const fx = (f.bx + Math.sin(t * f.sp + f.ph) * f.ax) * w;
+        const fy = (f.by + Math.cos(t * f.sp * 1.3 + f.ph) * f.ay) * h;
+        const glow = 0.28 + 0.62 * (0.5 + 0.5 * Math.sin(t * 2.0 + f.ph));
+        const fr = f.r;
+        const fg = ctx.createRadialGradient(fx, fy, 0.4, fx, fy, fr);
+        fg.addColorStop(0, `rgba(255, 251, 214, ${glow.toFixed(2)})`);
+        fg.addColorStop(0.45, `rgba(253, 224, 71, ${(glow * 0.42).toFixed(2)})`);
+        fg.addColorStop(1, 'rgba(251, 191, 36, 0)');
+        ctx.fillStyle = fg;
+        ctx.beginPath();
+        ctx.arc(fx, fy, fr, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Progressive Google HTML-in-Canvas compositing when active
+    if (htmlInCanvasMode && heroCardEl && heroCardEl.parentNode === heroCanvas) {
+      const cw = heroCardEl.offsetWidth;
+      const ch = heroCardEl.offsetHeight;
+      if (cw > 10 && ch > 10) {
+        try {
+          ctx.drawElementImage(heroCardEl, 14, 14, cw, ch);
+          htmlInCanvasPainted = true;
+        } catch (e) {
+          ctx.restore();
+          fallbackHeroToDom();
+          return;
+        }
+      }
+    }
+    ctx.restore();
+  }
+
+  function heroTick(nowMs) {
+    heroRafId = 0;
+    if (document.hidden || currentView !== 'overview') return;
+    drawHeroScene(nowMs);
+    heroRafId = requestAnimationFrame(heroTick);
+  }
+
+  function ensureHeroLoop() {
+    if (!heroRafId && !document.hidden && currentView === 'overview') {
+      heroRafId = requestAnimationFrame(heroTick);
+    }
+  }
+
+  if (supportsDrawElementImage) {
+    heroCanvas.addEventListener('paint', () => {
+      drawHeroScene(performance.now());
+      updateCapabilityCard();
+    });
+    // Safety watchdog: if WebView exposes prototype but layoutsubtree paint does not fire, smoothly fall back
+    setTimeout(() => {
+      if (htmlInCanvasMode && !htmlInCanvasPainted) {
+        fallbackHeroToDom();
+      }
+    }, 450);
+  } else {
+    fallbackHeroToDom();
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && currentView === 'overview') ensureHeroLoop();
+  });
+  window.addEventListener('resize', () => drawHeroScene(performance.now()));
+
+  function updateHeroCopy() {
+    const eyebrow = document.getElementById('heroEyebrow');
+    const greeting = document.getElementById('heroGreeting');
+    const msgStat = document.getElementById('heroMsgStat');
+    const ruleStat = document.getElementById('heroRuleStat');
+    const msgDot = document.getElementById('heroMsgDot');
+    if (eyebrow) {
+      eyebrow.textContent = (lastMeta.local_uds ? 'PRISM · LOCAL UDS' : 'PRISM · LOOPBACK')
+        + (lastMeta.daemon_ver ? (' · v' + lastMeta.daemon_ver) : '');
+    }
+    if (greeting) {
+      if (!lastMeta.ipc_connected) greeting.textContent = tr('hero_offline');
+      else if (currentKill.act_paused || currentKill.capture_paused) greeting.textContent = tr('hero_paused');
+      else greeting.textContent = resolvedDark ? tr('hero_night_ok') : tr('hero_day_ok');
+    }
+    if (msgStat) msgStat.textContent = tr('count_events')(cachedEventCount);
+    if (ruleStat) ruleStat.textContent = tr('count_rules')(cachedRules.length);
+    if (msgDot) msgDot.className = 'pulse-dot ' + (lastMeta.ipc_connected ? 'ok' : 'warn');
+  }
+
+  function updateCapabilityCard() {
+    const badge = document.getElementById('sysHicBadge');
+    const desc = document.getElementById('sysHicDesc');
+    if (!badge || !desc) return;
+    if (htmlInCanvasMode && htmlInCanvasPainted) {
+      badge.className = 'chip-pill ok';
+      badge.textContent = tr('hic_active');
+      desc.textContent = tr('hic_active_desc');
+    } else {
+      badge.className = 'chip-pill';
+      badge.textContent = tr('hic_fallback');
+      desc.textContent = tr('hic_fallback_desc');
+    }
+    const mb = document.getElementById('sysModeBadge');
+    const md = document.getElementById('sysModeDesc');
+    if (mb && md) {
+      mb.textContent = lastMeta.local_uds ? tr('mode_root') : tr('mode_noroot');
+      md.textContent = lastMeta.daemon_ver
+        ? (`daemon v${lastMeta.daemon_ver} (${lastMeta.daemon_mode || 'root'})`)
+        : (lastMeta.local_uds ? 'bridge.sock (0600)' : '127.0.0.1:18765');
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Overview Sections (Collapsible VDs, Self-Check, Quick Switches)
+  // ---------------------------------------------------------------------------
+  function toggleSelfCheck() {
     selfCheckExpanded = !selfCheckExpanded;
     const collapsed = document.getElementById('selfCheckCollapsed');
     const card = document.getElementById('selfCheckCard');
@@ -979,56 +2772,66 @@
     }
   }
 
+  function toggleVdSection() {
+    vdSectionExpanded = !vdSectionExpanded;
+    document.getElementById('vdActiveList').classList.toggle('hidden', !vdSectionExpanded);
+    document.getElementById('vdHeader').classList.toggle('expanded', vdSectionExpanded);
+    document.getElementById('vdChev').classList.toggle('open', vdSectionExpanded);
+  }
+
   function renderSelfCheck(meta, vdhostConnected) {
     const vdOk = !!vdhostConnected || !!meta.vdhost_installed;
     const items = [
       {
-        name: '通知使用权',
+        name: tr('sc_notif'),
         ok: !!meta.listener_connected,
         warn: !!meta.listener_granted && !meta.listener_connected,
-        sub: meta.listener_connected ? '已绑定系统通知监听' : (meta.listener_granted ? '已授权，等待系统恢复' : '未开启，静默捕获暂不可用'),
-        btn: meta.listener_connected ? '' : '<button class="btn btn-primary btn-sm" onclick="openListenerSettings()">去开启</button>'
+        sub: meta.listener_connected ? tr('sc_notif_ok') : (meta.listener_granted ? tr('sc_notif_wait') : tr('sc_notif_no')),
+        btn: meta.listener_connected ? '' : `<button class="btn btn-primary btn-sm" onclick="openListenerSettings()">${escapeHtml(tr('go_enable'))}</button>`
       },
       {
-        name: '电池优化白名单',
+        name: tr('sc_bat'),
         ok: !!meta.battery_opt_ignored,
         warn: false,
-        sub: meta.battery_opt_ignored ? '已忽略电池优化' : '建议设为不受限制防止后台断开',
-        btn: meta.battery_opt_ignored ? '' : '<button class="btn btn-ghost btn-sm" onclick="openBatterySettings()">去设置</button>'
+        sub: meta.battery_opt_ignored ? tr('sc_bat_ok') : tr('sc_bat_no'),
+        btn: meta.battery_opt_ignored ? '' : `<button class="btn btn-tonal btn-sm" onclick="openBatterySettings()">${escapeHtml(tr('go_setup'))}</button>`
       },
       {
-        name: '守护进程加密通道',
+        name: tr('sc_ipc'),
         ok: !!meta.ipc_connected,
         warn: false,
-        sub: meta.ipc_connected ? '本地加密守护服务在线' : '未连接，等待守护进程启动',
-        btn: meta.ipc_connected ? '' : '<button class="btn btn-ghost btn-sm" onclick="refreshAll()">重检</button>'
+        sub: meta.ipc_connected ? tr('sc_ipc_ok') : tr('sc_ipc_no'),
+        btn: meta.ipc_connected ? '' : `<button class="btn btn-tonal btn-sm" onclick="refreshAll()">${escapeHtml(tr('recheck'))}</button>`
       },
       {
-        name: '伴生副屏宿主 (vdhost)',
+        name: tr('sc_vd'),
         ok: vdOk,
         warn: false,
-        sub: vdhostConnected ? 'io.local.vdhost 已连接就绪' : (meta.vdhost_installed ? '已安装，创建副屏时自动唤醒' : '未检测到活跃连接（可无头兜底）'),
+        sub: vdhostConnected ? tr('sc_vd_ok') : (meta.vdhost_installed ? tr('sc_vd_inst') : tr('sc_vd_no')),
         btn: ''
       }
     ];
     const okCount = items.filter(i => i.ok).length;
     lastSelfCheckAllOk = (okCount === items.length);
-    document.getElementById('selfCheckBadge').textContent = lastSelfCheckAllOk ? '全部通过 ▴' : (okCount + '/' + items.length + ' 项通过');
+    document.getElementById('selfCheckExpandLbl').textContent = tr('expand');
+    const badge = document.getElementById('selfCheckBadge');
+    badge.className = 'chip-pill ' + (lastSelfCheckAllOk ? 'ok' : 'warn');
+    badge.textContent = `${okCount}/${items.length}`;
     document.getElementById('selfCheckList').innerHTML = items.map(it => {
       const dotCls = it.ok ? 'ok' : (it.warn ? 'warn' : 'danger');
       return `
-        <div class="selfcheck-row">
-          <div class="selfcheck-left">
+        <div class="check-row">
+          <div class="check-left">
             <span class="pulse-dot ${dotCls}"></span>
             <div>
-              <div class="selfcheck-name">${escapeHtml(it.name)}</div>
-              <div class="selfcheck-sub">${escapeHtml(it.sub)}</div>
+              <div class="check-name">${escapeHtml(it.name)}</div>
+              <div class="check-sub">${escapeHtml(it.sub)}</div>
             </div>
           </div>
           ${it.btn}
-        </div>
-      `;
+        </div>`;
     }).join('');
+
     const collapsed = document.getElementById('selfCheckCollapsed');
     const card = document.getElementById('selfCheckCard');
     if (lastSelfCheckAllOk && !selfCheckExpanded) {
@@ -1040,64 +2843,664 @@
     }
   }
 
-  /* NOROOT_ONLY_START */
-  function renderExternalStarterCard(localUds) {
-    const card = document.getElementById('shizukuCard');
-    if (!card || localUds || !window.LocalBridge || !window.LocalBridge.getExternalStarterStatus) {
-      if (card) card.classList.add('hidden');
-      return;
-    }
-    let st = { supported: false };
-    try { st = JSON.parse(window.LocalBridge.getExternalStarterStatus()); } catch (e) {}
-    if (!st.supported) {
+  function renderVdList(displays) {
+    const card = document.getElementById('vdCard');
+    const box = document.getElementById('vdActiveList');
+    const activeList = (Array.isArray(displays) ? displays : []).filter(v => v && v.active && v.display_id != null);
+    if (!activeList.length) {
       card.classList.add('hidden');
+      box.innerHTML = '';
       return;
     }
     card.classList.remove('hidden');
-    const badge = document.getElementById('shizukuBadge');
-    const desc = document.getElementById('shizukuDesc');
-    if (!st.binder_alive) {
-      badge.textContent = '未运行';
-      desc.textContent = '未检测到 Shizuku 服务，请先在 Shizuku App 中通过无线调试启动。';
-    } else if (!st.permission_granted) {
-      badge.textContent = '待授权 · v' + (st.server_version || '?');
-      desc.textContent = '已发现 Shizuku (UID ' + st.server_uid + ')，请先授予棱镜调用权限。';
+    document.getElementById('vdCountBadge').textContent = String(activeList.length);
+    box.innerHTML = activeList.map(vd => {
+      const titleStr = vd.app_label || appLabelFor(vd.foreground_pkg, vd.name || ('VD #' + vd.display_id));
+      const metaParts = [];
+      if (vd.width && vd.height) metaParts.push(vd.width + '×' + vd.height);
+      if (vd.human_locked) metaParts.push(tr('locked_lbl'));
+      else if (vd.human_yield_remaining_ms > 0) metaParts.push(tr('yield_lbl'));
+      const did = escapeHtml(String(vd.display_id));
+      return `
+        <div class="vd-row">
+          <div class="vd-info">
+            <span class="vd-name">
+              <span class="pulse-dot ok"></span>
+              <span>#${did} · ${escapeHtml(titleStr)}</span>
+            </span>
+            <span class="vd-meta mono">${escapeHtml(metaParts.join(' · ') || tr('running_lbl'))}</span>
+          </div>
+          <div class="vd-actions">
+            <button class="circle-action cast" data-vd-id="${did}" onclick="openDesktopPreview(Number(this.dataset.vdId))" title="Desktop Preview" aria-label="Desktop Preview">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="4" width="20" height="13" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>
+              </svg>
+            </button>
+            <button class="circle-action danger" data-vd-id="${did}" onclick="destroyVd(Number(this.dataset.vdId))" title="Destroy VD" aria-label="Destroy VD">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+              </svg>
+            </button>
+          </div>
+        </div>`;
+    }).join('');
+  }
+
+  function renderKillSwitches() {
+    document.getElementById('swCapture').classList.toggle('danger-on', !!currentKill.capture_paused);
+    document.getElementById('swAct').classList.toggle('danger-on', !!currentKill.act_paused);
+    document.getElementById('swLockVd').classList.toggle('on', !!currentKill.allow_lockscreen_vd);
+    document.getElementById('swVdBubble').classList.toggle('on', currentKill.vd_bubble_enabled !== false);
+  }
+
+  async function toggleKill(which) {
+    const next = {
+      capture_paused: which === 'capture' ? !currentKill.capture_paused : currentKill.capture_paused,
+      act_paused: which === 'act' ? !currentKill.act_paused : currentKill.act_paused,
+      allow_lockscreen_vd: which === 'lock_vd' ? !currentKill.allow_lockscreen_vd : currentKill.allow_lockscreen_vd,
+      vd_bubble_enabled: which === 'vd_bubble' ? !currentKill.vd_bubble_enabled : currentKill.vd_bubble_enabled
+    };
+    const res = await callRpc('set_kill_switch', next);
+    if (res.ok) {
+      currentKill = next;
+      renderKillSwitches();
+      updateHeroCopy();
+      showToast(tr('toast_kill_ok'));
+      if (which === 'lock_vd' || which === 'vd_bubble' || (which === 'act' && next.act_paused)) {
+        refreshAll();
+      }
     } else {
-      badge.textContent = '已授权 · UID ' + st.server_uid;
-      desc.textContent = 'Shizuku v' + st.server_version + ' 就绪，可一键拉起非 Root 守护进程。';
+      showToast((res.error || 'offline'));
     }
   }
-  /* NOROOT_ONLY_END */
 
-  function renderFormSwitches() {
-    document.getElementById('swPseudo').classList.toggle('on', !!formPseudo);
-    document.getElementById('swEnabled').classList.toggle('on', !!formEnabled);
+  async function openDesktopPreview(displayId) {
+    const res = await callRpc('open_desktop_preview', { display_id: displayId });
+    if (res.ok) showToast(tr('toast_preview_ok'));
+    else showToast(tr('toast_preview_err')(res.error || 'offline'));
   }
 
-  function toggleFormBool(which) {
-    if (which === 'pseudo') formPseudo = !formPseudo;
-    if (which === 'enabled') formEnabled = !formEnabled;
-    renderFormSwitches();
+  async function destroyVd(displayId) {
+    const res = await callRpc('destroy_vd', { display_id: displayId });
+    if (res.ok) {
+      showToast(tr('toast_vd_destroyed')(displayId));
+      refreshAll();
+    } else {
+      showToast(res.error || 'error');
+    }
   }
 
-  function selectPreset(btn) {
-    const pkg = btn.dataset.pkg || '';
-    const input = document.getElementById('rulePkg');
-    input.value = pkg;
-    syncPresetHighlight();
-    if (!pkg) input.focus();
+  // ---------------------------------------------------------------------------
+  // Google Messages / Telegram-Style Chat Inbox (Conversation List + Thread)
+  // ---------------------------------------------------------------------------
+  const UNREAD_SUFFIX_RE = /(?:\s*[(\[（【]\s*\d+\s*(?:条(?:新?消息)?|个?未读|(?:new\s+)?messages?|unread)\s*[)\]）】])+$/i;
+  const LEADING_COUNT_RE = /^\s*[[\[【]\s*\d+\s*条\s*[\]】]\s*/;
+  const PSEUDO_USER_RE = /^User_([0-9a-f]{4})[0-9a-f]*$/i;
+  const INVISIBLE_FILLER_RE = /[\u0000-\u0020\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\u2800\u3164\uFEFF\uFFA0]+/g;
+
+  function firstVisibleGlyph(raw, fallback) {
+    const cleaned = String(raw || '').replace(INVISIBLE_FILLER_RE, '');
+    const chars = Array.from(cleaned);
+    if (chars.length > 0) return chars[0].toUpperCase();
+    const fb = Array.from(String(fallback || '?').replace(INVISIBLE_FILLER_RE, ''));
+    return fb.length > 0 ? fb[0].toUpperCase() : '?';
   }
 
-  function syncPresetHighlight() {
-    const cur = document.getElementById('rulePkg').value.trim();
-    const isKnown = Object.prototype.hasOwnProperty.call(APP_LABELS, cur);
-    document.querySelectorAll('#presetChips .chip').forEach(btn => {
-      const p = btn.dataset.pkg || '';
-      const active = p ? (p === cur) : (!isKnown && cur.length > 0);
-      btn.classList.toggle('active', active);
+  const AVATAR_PALETTES_LIGHT = [
+    { bg: '#DBEAFE', fg: '#1D4ED8' },
+    { bg: '#DCFCE7', fg: '#15803D' },
+    { bg: '#FEF3C7', fg: '#B45309' },
+    { bg: '#FCE7F3', fg: '#BE185D' },
+    { bg: '#EDE9FE', fg: '#6D28D9' },
+    { bg: '#CFFAFE', fg: '#0E7490' },
+    { bg: '#FFEDD5', fg: '#C2410C' }
+  ];
+  const AVATAR_PALETTES_DARK = [
+    { bg: '#1E3A5F', fg: '#93C5FD' },
+    { bg: '#14432C', fg: '#6EE7B7' },
+    { bg: '#4A3410', fg: '#FCD34D' },
+    { bg: '#4C1D3D', fg: '#F9A8D4' },
+    { bg: '#32225A', fg: '#C4B5FD' },
+    { bg: '#123D4A', fg: '#67E8F9' },
+    { bg: '#4A2511', fg: '#FDBA74' }
+  ];
+
+  function hashStr(s) {
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0);
+  }
+
+  function avatarColors(seed) {
+    const list = resolvedDark ? AVATAR_PALETTES_DARK : AVATAR_PALETTES_LIGHT;
+    return list[hashStr(String(seed || '?')) % list.length];
+  }
+
+  function stripUnreadSuffix(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    const cleaned = s.replace(UNREAD_SUFFIX_RE, '').trim();
+    return cleaned || s;
+  }
+
+  function stripLeadingCount(raw) {
+    return String(raw || '').trim().replace(LEADING_COUNT_RE, '').trim();
+  }
+
+  function extractInlineSpeaker(rawText, cleanTitle) {
+    const t = String(rawText || '').trim();
+    if (t.length < 3) return null;
+    let idx = -1;
+    const lim = Math.min(t.length, 52);
+    for (let i = 1; i < lim; i++) {
+      const ch = t[i];
+      if (ch === '\n' || ch === '\r') return null;
+      if (ch === ':' || ch === '：') { idx = i; break; }
+    }
+    if (idx <= 0) return null;
+    const cand = t.slice(0, idx).trim();
+    if (!cand || cand.length > 48) return null;
+    const low = cand.toLowerCase();
+    if (low === 'http' || low === 'https' || low === 'ftp' || low === 'mailto') return null;
+    if (/^\d+$/.test(cand)) return null;
+    if (cleanTitle && cand === cleanTitle) return null;
+    const body = t.slice(idx + 1).trim();
+    if (!body) return null;
+    return { speaker: cand, body };
+  }
+
+  function appBadgeInfo(pkg, source) {
+    if (source === 'manual_note') return { text: resolvedLang === 'zh' ? '笔记' : 'Note', bg: '#6366F1', fg: '#FFFFFF' };
+    if (source === 'share_intent') return { text: resolvedLang === 'zh' ? '分享' : 'Share', bg: '#0EA5E9', fg: '#FFFFFF' };
+    if (pkg === 'com.tencent.mobileqq') return { text: 'QQ', bg: '#1D9BF0', fg: '#FFFFFF' };
+    if (pkg === 'com.tencent.mm') return { text: resolvedLang === 'zh' ? '微信' : 'WC', bg: '#07C160', fg: '#FFFFFF' };
+    if (pkg === 'com.xingin.xhs') return { text: resolvedLang === 'zh' ? '红书' : 'XHS', bg: '#FF2442', fg: '#FFFFFF' };
+    if (pkg === 'com.tencent.weread') return { text: resolvedLang === 'zh' ? '读书' : 'WR', bg: '#2563EB', fg: '#FFFFFF' };
+    const lbl = appLabelFor(pkg, '');
+    return { text: lbl.slice(0, 3), bg: '#64748B', fg: '#FFFFFF' };
+  }
+
+  function parseEventView(ev) {
+    const isNote = ev.source === 'manual_note';
+    const isShare = ev.source === 'share_intent';
+    const cleanTitle = stripUnreadSuffix(ev.title || '');
+    let body = stripLeadingCount(ev.text || '');
+    let speaker = '';
+    let speakerKey = '';
+    let speakerAvatarText = '';
+    let speakerAvatarIsCode = false;
+
+    if (!isNote && !isShare) {
+      const parsed = extractInlineSpeaker(body, cleanTitle);
+      if (parsed) {
+        speaker = parsed.speaker;
+        speakerKey = parsed.speaker;
+        body = parsed.body;
+        speakerAvatarText = firstVisibleGlyph(speaker, cleanTitle);
+      } else {
+        const rawSender = stripUnreadSuffix(ev.sender || '');
+        const pseudoMatch = rawSender.match(PSEUDO_USER_RE);
+        if (pseudoMatch) {
+          const hex4 = pseudoMatch[1].toLowerCase();
+          speaker = tr('member_tag')(hex4);
+          speakerKey = rawSender;
+          speakerAvatarText = hex4.slice(0, 2).toUpperCase();
+          speakerAvatarIsCode = true;
+        } else if (rawSender && rawSender !== cleanTitle) {
+          speaker = rawSender;
+          speakerKey = rawSender;
+          speakerAvatarText = firstVisibleGlyph(speaker, cleanTitle);
+        }
+      }
+    }
+
+    const threadKey = isNote
+      ? 'saved:manual_note'
+      : (isShare
+        ? 'saved:share_intent'
+        : `${ev.package || 'unknown'}::${cleanTitle || stripUnreadSuffix(ev.conv_key || '') || ev.id}`);
+
+    const threadTitle = isNote
+      ? tr('notes_thread')
+      : (isShare
+        ? tr('shares_thread')
+        : (cleanTitle || appLabelFor(ev.package, ev.app_label)));
+
+    return {
+      ev,
+      id: Number(ev.id),
+      isOutgoing: isNote || isShare,
+      threadKey,
+      threadTitle,
+      noteTitle: (isNote || isShare) ? cleanTitle : '',
+      speaker,
+      speakerKey,
+      speakerAvatarText,
+      speakerAvatarIsCode,
+      body,
+      ts: Number(ev.captured_at_ms || ev.posted_at_ms || 0)
+    };
+  }
+
+  function buildThreadsFromItems() {
+    const map = new Map();
+    for (const raw of msgItems) {
+      const p = parseEventView(raw);
+      if (!map.has(p.threadKey)) {
+        map.set(p.threadKey, {
+          key: p.threadKey,
+          title: p.threadTitle,
+          pkg: raw.package || '',
+          source: raw.source || 'notification',
+          appLabel: appLabelFor(raw.package, raw.app_label),
+          badge: appBadgeInfo(raw.package, raw.source),
+          rawConvKeys: new Set(),
+          messages: [],
+          unread: 0,
+          latestTs: 0,
+          latestMsg: null
+        });
+      }
+      const th = map.get(p.threadKey);
+      if (raw.conv_key) th.rawConvKeys.add(raw.conv_key);
+      th.messages.push(p);
+      if (!raw.consumed) th.unread++;
+      if (p.ts >= th.latestTs) {
+        th.latestTs = p.ts;
+        th.latestMsg = p;
+      }
+    }
+    const threads = Array.from(map.values());
+    threads.sort((a, b) => b.latestTs - a.latestTs);
+    for (const th of threads) {
+      // Chronological order (oldest -> newest) inside thread
+      th.messages.sort((a, b) => (a.ts - b.ts) || (a.id - b.id));
+    }
+    cachedThreads = threads;
+    return threads;
+  }
+
+  function setMsgFilter(f) {
+    msgFilter = f;
+    activeThreadKey = null;
+    selectedBubbleId = null;
+    document.querySelectorAll('#msgFilterRow .chip').forEach(c => {
+      c.classList.toggle('active', c.dataset.filter === f);
+    });
+    loadMessages(true);
+  }
+
+  function onMsgSearchInput() {
+    clearTimeout(msgSearchTimer);
+    msgSearchTimer = setTimeout(() => {
+      activeThreadKey = null;
+      selectedBubbleId = null;
+      loadMessages(true);
+    }, 260);
+  }
+
+  function buildInboxQuery(beforeId) {
+    const q = document.getElementById('msgSearch').value.trim();
+    const payload = { limit: 120, include_consumed: msgFilter !== 'unread' };
+    if (q) payload.query = q;
+    if (msgFilter === 'notification' || msgFilter === 'manual_note' || msgFilter === 'share_intent') {
+      payload.source = msgFilter;
+    }
+    if (beforeId != null) payload.before_id = beforeId;
+    return payload;
+  }
+
+  async function loadMessages(reset) {
+    if (!lastMeta.ipc_connected) {
+      activeThreadKey = null;
+      document.getElementById('msgThreadView').classList.add('hidden');
+      document.getElementById('msgListView').classList.remove('hidden');
+      document.getElementById('msgConvContainer').innerHTML = `<div class="empty-state">${escapeHtml(tr('offline_msgs'))}</div>`;
+      document.getElementById('msgSummaryText').textContent = '--';
+      document.getElementById('msgLoadMoreWrap').classList.add('hidden');
+      return;
+    }
+    const beforeId = (!reset && msgItems.length) ? msgItems[msgItems.length - 1].id : null;
+    const res = await callRpc('list_inbox', buildInboxQuery(beforeId));
+    if (!res.ok || !res.data) {
+      document.getElementById('msgConvContainer').innerHTML = `<div class="empty-state">${escapeHtml(res.error || tr('offline_msgs'))}</div>`;
+      return;
+    }
+    const d = res.data;
+    const incoming = Array.isArray(d.items) ? d.items : [];
+    if (reset) {
+      msgItems = incoming;
+    } else {
+      const seen = new Set(msgItems.map(x => x.id));
+      for (const it of incoming) {
+        if (!seen.has(it.id)) msgItems.push(it);
+      }
+    }
+    msgHasMore = !!d.has_more;
+    msgTotal = Number(d.total_events || 0);
+    msgUnread = Number(d.unread_events || 0);
+    cachedEventCount = msgTotal;
+    cachedUnreadCount = msgUnread;
+    updateUnreadBadges();
+    updateHeroCopy();
+    renderMessagesView(false);
+  }
+
+  function loadMoreMessages() {
+    if (msgHasMore) loadMessages(false);
+  }
+
+  function formatMsgTime(ms) {
+    if (!ms) return '';
+    const d = new Date(ms);
+    const pad = n => String(n).padStart(2, '0');
+    const now = new Date();
+    const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+    if (sameDay) return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function formatDividerTime(ms) {
+    if (!ms) return '';
+    const d = new Date(ms);
+    const pad = n => String(n).padStart(2, '0');
+    const now = new Date();
+    const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+    if (sameDay) return `${tr('today')} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function formatClockOnly(ms) {
+    if (!ms) return '';
+    const d = new Date(ms);
+    const pad = n => String(n).padStart(2, '0');
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function openMsgThread(tKey) {
+    activeThreadKey = tKey;
+    selectedBubbleId = null;
+    renderMessagesView(true);
+  }
+
+  function closeMsgThread() {
+    activeThreadKey = null;
+    selectedBubbleId = null;
+    renderMessagesView(false);
+  }
+
+  function toggleBubbleSelection(id) {
+    selectedBubbleId = (selectedBubbleId === id) ? null : id;
+    renderMessagesView(false);
+  }
+
+  function clearBubbleSelection() {
+    if (selectedBubbleId != null) {
+      selectedBubbleId = null;
+      renderMessagesView(false);
+    }
+  }
+
+  function copyBubbleText(id) {
+    const raw = msgItems.find(it => Number(it.id) === Number(id));
+    if (!raw) return;
+    const p = parseEventView(raw);
+    const text = p.noteTitle ? (p.noteTitle + '\n' + p.body) : (p.body || p.threadTitle);
+    let copied = false;
+    if (window.LocalBridge && window.LocalBridge.copyTextToClipboard) {
+      copied = !!window.LocalBridge.copyTextToClipboard(text);
+    } else if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).catch(() => {});
+      copied = true;
+    }
+    selectedBubbleId = null;
+    renderMessagesView(false);
+    if (copied) showToast(tr('toast_copied'));
+  }
+
+  function renderMessagesView(scrollToBottom) {
+    const threads = buildThreadsFromItems();
+    const listView = document.getElementById('msgListView');
+    const threadView = document.getElementById('msgThreadView');
+
+    const activeThread = activeThreadKey ? threads.find(t => t.key === activeThreadKey) : null;
+    if (activeThread) {
+      listView.classList.add('hidden');
+      threadView.classList.remove('hidden');
+      renderChatThread(activeThread, scrollToBottom);
+      syncCanGoBack();
+      return;
+    }
+
+    activeThreadKey = null;
+    threadView.classList.add('hidden');
+    listView.classList.remove('hidden');
+    renderConversationList(threads);
+    syncCanGoBack();
+  }
+
+  function renderConversationList(threads) {
+    const box = document.getElementById('msgConvContainer');
+    const summaryEl = document.getElementById('msgSummaryText');
+    const loadWrap = document.getElementById('msgLoadMoreWrap');
+    const loadTop = document.getElementById('btnLoadMoreTop');
+
+    summaryEl.textContent = tr('msg_summary')(msgItems.length, msgTotal, msgUnread);
+    loadWrap.classList.toggle('hidden', !msgHasMore);
+    loadTop.classList.toggle('hidden', !msgHasMore);
+
+    if (!threads.length) {
+      box.innerHTML = `<div class="empty-state">${escapeHtml(tr('empty_msgs'))}</div>`;
+      return;
+    }
+
+    box.innerHTML = `<div class="conv-list-card">${threads.map(th => {
+      const av = avatarColors(th.title);
+      const ch = firstVisibleGlyph(th.title, th.appLabel);
+      const last = th.latestMsg;
+      const preview = last
+        ? (last.speaker ? `${last.speaker}: ${last.body}` : (last.noteTitle ? `${last.noteTitle} · ${last.body}` : last.body))
+        : '';
+      const ts = formatMsgTime(th.latestTs);
+      return `
+        <div class="conv-row" data-tkey="${escapeHtml(th.key)}" onclick="openMsgThread(this.dataset.tkey)">
+          <div class="conv-avatar-wrap">
+            <span class="conv-avatar" style="background:${av.bg};color:${av.fg};">${escapeHtml(ch)}</span>
+            <span class="conv-app-badge" style="background:${th.badge.bg};color:${th.badge.fg};">${escapeHtml(th.badge.text)}</span>
+          </div>
+          <div class="conv-main">
+            <div class="conv-top">
+              <span class="conv-title">${escapeHtml(th.title)}</span>
+              <span class="conv-time mono">${escapeHtml(ts)}</span>
+            </div>
+            <div class="conv-bottom">
+              <span class="conv-preview">${escapeHtml(preview || '—')}</span>
+              ${th.unread > 0 ? `<span class="conv-unread">${th.unread > 99 ? '99+' : th.unread}</span>` : ''}
+            </div>
+          </div>
+        </div>`;
+    }).join('')}</div>`;
+  }
+
+  function renderChatThread(th, scrollToBottom) {
+    const av = avatarColors(th.title);
+    const ch = firstVisibleGlyph(th.title, th.appLabel);
+    const avEl = document.getElementById('threadAvatar');
+    avEl.textContent = ch;
+    avEl.style.background = av.bg;
+    avEl.style.color = av.fg;
+    document.getElementById('threadTitle').textContent = th.title;
+    document.getElementById('threadSub').textContent = tr('thread_sub')(th.appLabel, th.messages.length);
+    document.getElementById('threadLoadOlderBtn').classList.toggle('hidden', !msgHasMore);
+
+    const stream = document.getElementById('chatStream');
+    const msgs = th.messages;
+    const parts = [];
+    let prevTs = 0;
+
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i];
+      const prev = i > 0 ? msgs[i - 1] : null;
+      const next = i + 1 < msgs.length ? msgs[i + 1] : null;
+
+      // Time divider whenever gap >= 5 minutes or calendar day changed
+      const needDivider = !prevTs || (m.ts - prevTs) >= 300000 || (new Date(m.ts).toDateString() !== new Date(prevTs).toDateString());
+      if (needDivider && m.ts > 0) {
+        parts.push(`<div class="time-divider">${escapeHtml(formatDividerTime(m.ts))}</div>`);
+      }
+      prevTs = m.ts;
+
+      const spKey = m.isOutgoing ? '__self__' : (m.speakerKey || m.speaker || '__thread__');
+      const prevSame = prev && !needDivider && ((prev.isOutgoing ? '__self__' : (prev.speakerKey || prev.speaker || '__thread__')) === spKey) && ((m.ts - prev.ts) < 180000);
+      const nextNeedDiv = next && (((next.ts - m.ts) >= 300000) || (new Date(next.ts).toDateString() !== new Date(m.ts).toDateString()));
+      const nextSame = next && !nextNeedDiv && ((next.isOutgoing ? '__self__' : (next.speakerKey || next.speaker || '__thread__')) === spKey) && ((next.ts - m.ts) < 180000);
+
+      const posCls = (!prevSame && !nextSame) ? 'single' : (!prevSame ? 'first' : (nextSame ? 'mid' : 'last'));
+      const showHeader = !m.isOutgoing && !prevSame && !!m.speaker;
+      const showAvatar = !m.isOutgoing && !prevSame;
+      const spColors = avatarColors(m.speakerKey || m.speaker || th.title);
+      const spGlyph = m.speakerAvatarText || firstVisibleGlyph(m.speaker, th.title);
+      const isSel = (selectedBubbleId === m.id);
+
+      const bellIcon = m.ev.silently_dismissed
+        ? `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-label="Dismissed"><path d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5"/><path d="M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`
+        : '';
+      const readTick = m.ev.consumed ? '<span>✓</span>' : '';
+
+      const actionPill = isSel ? `
+        <div class="bubble-actions-pill">
+          <button class="bubble-act-btn" onclick="event.stopPropagation();copyBubbleText(${m.id})">${escapeHtml(tr('btn_copy_msg'))}</button>
+          <button class="bubble-act-btn danger" onclick="event.stopPropagation();deleteSingleEvent(${m.id})">${escapeHtml(tr('btn_del_msg'))}</button>
+        </div>` : '';
+
+      const avatarSlot = m.isOutgoing ? '' : `
+        <div class="speaker-avatar-slot ${showHeader ? 'with-header' : ''}">
+          ${showAvatar ? `<span class="speaker-avatar ${m.speakerAvatarIsCode ? 'code mono' : ''}" style="background:${spColors.bg};color:${spColors.fg};">${escapeHtml(spGlyph)}</span>` : ''}
+        </div>`;
+
+      parts.push(`
+        <div class="chat-row ${m.isOutgoing ? 'outgoing' : ''} ${!prevSame ? 'new-speaker' : ''}">
+          ${avatarSlot}
+          <div class="bubble-col">
+            ${showHeader ? `<span class="speaker-name" style="color:${spColors.fg};">${escapeHtml(m.speaker)}</span>` : ''}
+            <div class="bubble ${posCls} ${isSel ? 'selected' : ''}" onclick="event.stopPropagation();toggleBubbleSelection(${m.id})">
+              ${m.noteTitle ? `<div class="bubble-note-title">${escapeHtml(m.noteTitle)}</div>` : ''}
+              <div class="bubble-text">${escapeHtml(m.body)}</div>
+              <div class="bubble-meta mono">
+                ${bellIcon}
+                <span>${escapeHtml(formatClockOnly(m.ts))}</span>
+                ${readTick}
+              </div>
+            </div>
+            ${actionPill}
+          </div>
+        </div>`);
+    }
+
+    stream.innerHTML = parts.join('');
+    if (scrollToBottom) {
+      requestAnimationFrame(() => {
+        window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'auto' });
+      });
+    }
+  }
+
+  async function deleteSingleEvent(id) {
+    const res = await callRpc('delete_event', { id: Number(id) });
+    if (res.ok && res.data) {
+      msgItems = msgItems.filter(it => Number(it.id) !== Number(id));
+      if (selectedBubbleId === Number(id)) selectedBubbleId = null;
+      msgTotal = Number(res.data.total_events || 0);
+      msgUnread = Number(res.data.unread_events || 0);
+      cachedEventCount = msgTotal;
+      cachedUnreadCount = msgUnread;
+      updateUnreadBadges();
+      updateHeroCopy();
+      renderMessagesView(false);
+      showToast(tr('toast_deleted')(res.data.deleted || 1));
+    } else {
+      showToast(res.error || 'error');
+    }
+  }
+
+  function promptDeleteActiveThread() {
+    const th = cachedThreads.find(t => t.key === activeThreadKey);
+    if (!th) return;
+    openConfirm(tr('confirm_del_group_t')(th.title), tr('confirm_del_group_d'), async () => {
+      const cks = Array.from(th.rawConvKeys).slice(0, 50);
+      const payload = cks.length > 0
+        ? { conv_keys: cks }
+        : { ids: th.messages.map(m => m.id).slice(0, 200) };
+      const res = await callRpc('delete_event', payload);
+      if (res.ok && res.data) {
+        activeThreadKey = null;
+        selectedBubbleId = null;
+        showToast(tr('toast_deleted')(res.data.deleted || 0));
+        await loadMessages(true);
+      } else {
+        showToast(res.error || 'error');
+      }
     });
   }
 
+  async function clearReadMessages() {
+    const res = await callRpc('clear_inbox', { only_consumed: true });
+    if (res.ok && res.data) {
+      showToast(tr('toast_cleared')(res.data.deleted || 0));
+      await loadMessages(true);
+    } else {
+      showToast(res.error || 'error');
+    }
+  }
+
+  function promptClearAllMessages() {
+    openConfirm(tr('confirm_clear_all_t'), tr('confirm_clear_all_d'), async () => {
+      const res = await callRpc('clear_inbox', { only_consumed: false });
+      if (res.ok && res.data) {
+        activeThreadKey = null;
+        selectedBubbleId = null;
+        showToast(tr('toast_cleared')(res.data.deleted || 0));
+        await loadMessages(true);
+      } else {
+        showToast(res.error || 'error');
+      }
+    });
+  }
+
+  function openConfirm(title, desc, fn) {
+    document.getElementById('confirmTitle').textContent = title;
+    document.getElementById('confirmDesc').textContent = desc;
+    pendingConfirmFn = fn;
+    document.getElementById('confirmSheetScrim').classList.add('open');
+    syncScrollLock();
+  }
+  function closeConfirm() {
+    document.getElementById('confirmSheetScrim').classList.remove('open');
+    pendingConfirmFn = null;
+    syncScrollLock();
+  }
+  async function runConfirmAction() {
+    const fn = pendingConfirmFn;
+    closeConfirm();
+    if (fn) await fn();
+  }
+
+  function updateUnreadBadges() {
+    const b = document.getElementById('drawerUnreadBadge');
+    if (cachedUnreadCount > 0) {
+      b.textContent = cachedUnreadCount > 99 ? '99+' : String(cachedUnreadCount);
+      b.classList.remove('hidden');
+    } else {
+      b.classList.add('hidden');
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Quick Note
+  // ---------------------------------------------------------------------------
   function toggleNoteTag(btn) {
     const tag = btn.dataset.tag || '';
     const titleEl = document.getElementById('noteTitle');
@@ -1112,262 +3515,13 @@
     }
   }
 
-  function renderRules(rules) {
-    cachedRules = Array.isArray(rules) ? rules : [];
-    document.getElementById('rulesListBadge').textContent = cachedRules.length + ' 条';
-    document.getElementById('ruleCount').textContent = String(cachedRules.length);
-
-    const box = document.getElementById('rulesList');
-    if (!cachedRules.length) {
-      box.innerHTML = '<div class="empty-state">尚未配置任何白名单规则（当前处于默认拒绝状态）</div>';
-      return;
-    }
-    box.innerHTML = cachedRules.map(r => {
-      const appTag = APP_LABELS[r.package]
-        ? `<span class="app-tag">${escapeHtml(APP_LABELS[r.package])}</span>` : '';
-      const actLabel = ACTION_LABELS[r.action] || r.action;
-      const actCls = r.action === 'capture_and_dismiss' ? 'dismiss' : (r.action === 'capture_only' ? 'silent' : 'off');
-      const regexBits = [];
-      if (r.title_regex) regexBits.push('标题: ' + escapeHtml(r.title_regex));
-      if (r.body_regex) regexBits.push('正文: ' + escapeHtml(r.body_regex));
-      return `
-        <div class="rule-card">
-          <div class="rule-top">
-            <div class="rule-app-row">
-              ${appTag}
-              <span class="rule-pkg">${escapeHtml(r.package)}</span>
-            </div>
-            <div class="rule-actions">
-              <button class="btn btn-ghost btn-sm" data-rule-id="${escapeHtml(r.id)}" onclick="editRule(this.dataset.ruleId)">编辑</button>
-              <button class="btn btn-danger btn-sm" data-rule-id="${escapeHtml(r.id)}" onclick="deleteRule(this.dataset.ruleId)">删除</button>
-            </div>
-          </div>
-          <div class="rule-badges">
-            <span class="mini-pill ${actCls}">${escapeHtml(actLabel)}</span>
-            <span class="mini-pill">${r.pseudonymize !== false ? '伪匿名化: 开' : '伪匿名化: 关'}</span>
-            <span class="mini-pill ${r.enabled === false ? 'off' : ''}">${r.enabled !== false ? '已启用' : '已停用'}</span>
-          </div>
-          ${regexBits.length ? '<div class="rule-regex">' + regexBits.join(' · ') + '</div>' : ''}
-        </div>
-      `;
-    }).join('');
-  }
-
-  function editRule(ruleId) {
-    const r = cachedRules.find(item => String(item.id) === String(ruleId));
-    if (!r) return;
-    editingRuleId = r.id;
-    document.getElementById('formTitle').textContent = '编辑捕获规则';
-    document.getElementById('btnSaveRule').textContent = '更新捕获规则';
-    document.getElementById('btnCancelEdit').classList.remove('hidden');
-    document.getElementById('rulePkg').value = r.package || '';
-    document.getElementById('ruleTitleRe').value = r.title_regex || '';
-    document.getElementById('ruleBodyRe').value = r.body_regex || '';
-    document.getElementById('ruleAction').value = r.action || 'capture_only';
-    formPseudo = r.pseudonymize !== false;
-    formEnabled = r.enabled !== false;
-    renderFormSwitches();
-    syncPresetHighlight();
-    document.getElementById('ruleFormCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
-  }
-
-  function cancelEdit() {
-    editingRuleId = null;
-    document.getElementById('formTitle').textContent = '静默捕获规则';
-    document.getElementById('btnSaveRule').textContent = '保存捕获规则';
-    document.getElementById('btnCancelEdit').classList.add('hidden');
-    document.getElementById('rulePkg').value = '';
-    document.getElementById('ruleTitleRe').value = '';
-    document.getElementById('ruleBodyRe').value = '';
-    document.getElementById('ruleAction').value = 'capture_only';
-    formPseudo = true;
-    formEnabled = true;
-    renderFormSwitches();
-    syncPresetHighlight();
-  }
-
-  async function refreshAll() {
-    if (!window.LocalBridge) return;
-    const meta = JSON.parse(window.LocalBridge.getAppMeta());
-    const localUds = !!meta.local_uds;
-    document.getElementById('modeBadge').textContent = localUds ? '本地 · 零联网' : '回环 · 127.0.0.1';
-    const pairCard = document.getElementById('pairingCard');
-    if (pairCard) pairCard.classList.toggle('hidden', localUds);
-    document.getElementById('verSub').textContent = 'v' + (meta.app_ver || '0.1.0');
-    document.getElementById('queueSub').textContent = '离线暂存: ' + (meta.queued_shares || 0);
-
-    const hDot = document.getElementById('headerDot');
-    const hState = document.getElementById('headerState');
-    const ipcDot = document.getElementById('ipcDot');
-    const ipcText = document.getElementById('ipcText');
-    const daemonSub = document.getElementById('daemonSub');
-
-    if (meta.ipc_connected) {
-      hDot.className = 'pulse-dot ok';
-      hState.textContent = '已连接';
-      ipcDot.className = 'pulse-dot ok';
-      ipcText.textContent = '在线';
-      daemonSub.textContent = '本地加密通道活跃';
-    } else {
-      hDot.className = 'pulse-dot warn';
-      hState.textContent = '重连中';
-      ipcDot.className = 'pulse-dot danger';
-      ipcText.textContent = '未连接';
-      daemonSub.textContent = '等待守护进程握手';
-    }
-
-    const nDot = document.getElementById('notifDot');
-    const nText = document.getElementById('notifText');
-    const nSub = document.getElementById('notifSub');
-    const banner = document.getElementById('notifGrantBanner');
-    if (meta.listener_connected) {
-      nDot.className = 'pulse-dot ok';
-      nText.textContent = '监听中';
-      nSub.textContent = '系统通知服务已绑定';
-      banner.classList.add('hidden');
-    } else if (meta.listener_granted) {
-      nDot.className = 'pulse-dot warn';
-      nText.textContent = '待绑定';
-      nSub.textContent = '已授权，等待系统恢复';
-      banner.classList.add('hidden');
-    } else {
-      nDot.className = 'pulse-dot danger';
-      nText.textContent = '未授权';
-      nSub.textContent = '需在系统设置中开启';
-      banner.classList.remove('hidden');
-    }
-
-    let vdhostConnected = false;
-    if (meta.ipc_connected) {
-      const st = await callRpc('get_status', {});
-      if (st.ok && st.data) {
-        const ks = st.data.kill_switch || st.data;
-        if (ks.capture_paused != null) currentKill.capture_paused = !!ks.capture_paused;
-        if (ks.act_paused != null) currentKill.act_paused = !!ks.act_paused;
-        if (st.data.allow_lockscreen_vd != null) {
-          currentKill.allow_lockscreen_vd = !!st.data.allow_lockscreen_vd;
-        } else if (ks.allow_lockscreen_vd != null) {
-          currentKill.allow_lockscreen_vd = !!ks.allow_lockscreen_vd;
-        }
-        if (st.data.vd_bubble_enabled != null) {
-          currentKill.vd_bubble_enabled = !!st.data.vd_bubble_enabled;
-        } else if (ks.vd_bubble_enabled != null) {
-          currentKill.vd_bubble_enabled = !!ks.vd_bubble_enabled;
-        }
-        if (st.data.vdhost_connected != null) {
-          vdhostConnected = !!st.data.vdhost_connected;
-        }
-        document.getElementById('eventCount').textContent = st.data.event_count != null ? String(st.data.event_count) : '0';
-        if (st.data.rule_count != null) {
-          document.getElementById('ruleCount').textContent = String(st.data.rule_count);
-        }
-        const vds = Array.isArray(st.data.virtual_displays) && st.data.virtual_displays.length
-          ? st.data.virtual_displays
-          : (st.data.virtual_display && st.data.virtual_display.active ? [st.data.virtual_display] : []);
-        renderVdList(vds);
-      }
-      const rl = await callRpc('list_rules', {});
-      if (rl.ok && rl.data) {
-        renderRules(Array.isArray(rl.data) ? rl.data : (rl.data.rules || []));
-      }
-    } else {
-      document.getElementById('eventCount').textContent = '--';
-      renderVdList([]);
-      renderRules([]);
-    }
-    renderSelfCheck(meta, vdhostConnected);
-    if (typeof renderExternalStarterCard === 'function') renderExternalStarterCard(localUds);
-    renderKillSwitches();
-  }
-
-  async function toggleKill(which) {
-    const next = {
-      capture_paused: which === 'capture' ? !currentKill.capture_paused : currentKill.capture_paused,
-      act_paused: which === 'act' ? !currentKill.act_paused : currentKill.act_paused,
-      allow_lockscreen_vd: which === 'lock_vd' ? !currentKill.allow_lockscreen_vd : currentKill.allow_lockscreen_vd,
-      vd_bubble_enabled: which === 'vd_bubble' ? !currentKill.vd_bubble_enabled : currentKill.vd_bubble_enabled
-    };
-    const res = await callRpc('set_kill_switch', next);
-    if (res.ok) {
-      currentKill = next;
-      renderKillSwitches();
-      if (which === 'lock_vd') {
-        showToast(next.allow_lockscreen_vd ? '已开启锁屏后台副屏' : '已关闭锁屏后台副屏并销毁副屏');
-        refreshAll();
-      } else if (which === 'vd_bubble') {
-        showToast(next.vd_bubble_enabled ? '已开启副屏操作弹出气泡' : '已关闭副屏操作弹出气泡');
-        refreshAll();
-      } else {
-        showToast('熔断状态已更新');
-        if (which === 'act' && next.act_paused) refreshAll();
-      }
-    } else {
-      showToast('更新失败: ' + (res.error || '守护进程未连接'));
-    }
-  }
-
-  async function openDesktopPreview(displayId) {
-    const res = await callRpc('open_desktop_preview', { display_id: displayId });
-    if (res.ok) {
-      showToast('已请求打开桌面投屏');
-    } else {
-      showToast('桌面投屏失败: ' + (res.error || '守护进程未连接'));
-    }
-  }
-
-  async function destroyVd(displayId) {
-    const res = await callRpc('destroy_vd', { display_id: displayId });
-    if (res.ok) {
-      showToast('已销毁后台副屏 #' + displayId);
-      refreshAll();
-    } else {
-      showToast('销毁失败: ' + (res.error || 'unknown'));
-    }
-  }
-
-  function openBatterySettings() {
-    if (window.LocalBridge && window.LocalBridge.openBatterySettings) {
-      window.LocalBridge.openBatterySettings();
-    }
-  }
-
-  /* NOROOT_ONLY_START */
-  function copySecret() {
-    if (!window.LocalBridge || !window.LocalBridge.copyPairingSecretToClipboard) return;
-    const ok = window.LocalBridge.copyPairingSecretToClipboard();
-    showToast(ok ? '已复制配对密钥（已标记敏感保护）' : '复制失败');
-  }
-
-  function requestShizukuPerm() {
-    if (!window.LocalBridge || !window.LocalBridge.requestExternalStarterPermission) return;
-    const ok = window.LocalBridge.requestExternalStarterPermission();
-    showToast(ok ? '已发起 Shizuku 授权请求' : 'Shizuku 服务未连接');
-    setTimeout(refreshAll, 1200);
-  }
-
-  function startViaShizuku() {
-    if (!window.LocalBridge || !window.LocalBridge.startDaemonExternallyAsync) return;
-    showToast('正在通过 Shizuku 启动守护进程...');
-    const id = 'sz' + (rpcCounter++);
-    pendingRpcs[id] = (res) => {
-      if (res && res.ok) {
-        showToast('守护进程启动命令已发送 (' + (res.method || 'ok') + ')');
-        setTimeout(refreshAll, 1200);
-      } else {
-        showToast('启动失败: ' + ((res && res.error) || 'unknown'));
-      }
-    };
-    window.LocalBridge.startDaemonExternallyAsync(id);
-  }
-  /* NOROOT_ONLY_END */
-
   async function submitNote() {
     const titleEl = document.getElementById('noteTitle');
     const textEl = document.getElementById('noteText');
     const title = titleEl.value.trim();
     const text = textEl.value.trim();
     if (!text) {
-      showToast('请先输入随手记内容');
+      showToast(tr('toast_need_text'));
       return;
     }
     const res = await callRpc('submit_inbox_note', { title, text });
@@ -1375,24 +3529,115 @@
       titleEl.value = '';
       textEl.value = '';
       document.querySelectorAll('#tagChips .chip').forEach(c => c.classList.remove('active'));
-      showToast('已写入棱镜加密收件箱');
+      showToast(tr('toast_note_ok'));
       refreshAll();
     } else if (window.LocalBridge && window.LocalBridge.queueNoteLocal) {
       window.LocalBridge.queueNoteLocal(title, text);
       titleEl.value = '';
       textEl.value = '';
       document.querySelectorAll('#tagChips .chip').forEach(c => c.classList.remove('active'));
-      showToast('守护进程离线，已加密暂存本地队列');
+      showToast(tr('toast_note_queued'));
       refreshAll();
     } else {
-      showToast('保存失败: ' + (res.error || 'unknown'));
+      showToast(res.error || 'error');
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Capture Rules & Bottom Sheet Editor
+  // ---------------------------------------------------------------------------
+  function renderFormSwitches() {
+    document.getElementById('swPseudo').classList.toggle('on', !!formPseudo);
+    document.getElementById('swEnabled').classList.toggle('on', !!formEnabled);
+  }
+  function toggleFormBool(which) {
+    if (which === 'pseudo') formPseudo = !formPseudo;
+    if (which === 'enabled') formEnabled = !formEnabled;
+    renderFormSwitches();
+  }
+  function selectPreset(btn) {
+    const pkg = btn.dataset.pkg || '';
+    const input = document.getElementById('rulePkg');
+    input.value = pkg;
+    syncPresetHighlight();
+    if (!pkg) input.focus();
+  }
+  function syncPresetHighlight() {
+    const cur = document.getElementById('rulePkg').value.trim();
+    const isKnown = Object.prototype.hasOwnProperty.call(APP_LABELS, cur);
+    document.querySelectorAll('#presetChips .chip').forEach(btn => {
+      const p = btn.dataset.pkg || '';
+      const active = p ? (p === cur) : (!isKnown && cur.length > 0);
+      btn.classList.toggle('active', active);
+    });
+  }
+
+  function openRuleSheet(ruleId) {
+    const r = ruleId ? cachedRules.find(item => String(item.id) === String(ruleId)) : null;
+    editingRuleId = r ? r.id : null;
+    document.getElementById('ruleSheetTitle').textContent = r ? tr('rule_edit_title') : tr('rule_new_title');
+    document.getElementById('rulePkg').value = r ? (r.package || '') : '';
+    document.getElementById('ruleTitleRe').value = r ? (r.title_regex || '') : '';
+    document.getElementById('ruleBodyRe').value = r ? (r.body_regex || '') : '';
+    document.getElementById('ruleAction').value = r ? (r.action || 'capture_only') : 'capture_only';
+    formPseudo = r ? (r.pseudonymize !== false) : true;
+    formEnabled = r ? (r.enabled !== false) : true;
+    renderFormSwitches();
+    syncPresetHighlight();
+    document.getElementById('ruleSheetScrim').classList.add('open');
+    syncScrollLock();
+  }
+  function closeRuleSheet() {
+    document.getElementById('ruleSheetScrim').classList.remove('open');
+    editingRuleId = null;
+    syncScrollLock();
+  }
+
+  function renderRules(rules) {
+    cachedRules = Array.isArray(rules) ? rules : [];
+    document.getElementById('rulesCountBadge').textContent = String(cachedRules.length);
+    document.getElementById('drawerRuleBadge').textContent = String(cachedRules.length);
+    const box = document.getElementById('rulesList');
+    if (!cachedRules.length) {
+      box.innerHTML = `<div class="empty-state">${escapeHtml(tr('empty_rules'))}</div>`;
+      return;
+    }
+    const actMap = {
+      capture_only: tr('act_capture_only'),
+      capture_and_dismiss: tr('act_capture_dismiss'),
+      ignore: tr('act_ignore')
+    };
+    box.innerHTML = cachedRules.map(r => {
+      const lbl = APP_LABELS[r.package] ? appLabelFor(r.package, '') : '';
+      const regexBits = [];
+      if (r.title_regex) regexBits.push('T: ' + r.title_regex);
+      if (r.body_regex) regexBits.push('B: ' + r.body_regex);
+      return `
+        <div class="rule-card">
+          <div class="rule-top">
+            <div style="min-width:0;">
+              ${lbl ? `<span class="chip-pill" style="margin-right:6px;">${escapeHtml(lbl)}</span>` : ''}
+              <span class="rule-pkg mono">${escapeHtml(r.package)}</span>
+            </div>
+            <div class="rule-actions">
+              <button class="btn btn-tonal btn-sm" data-rid="${escapeHtml(r.id)}" onclick="openRuleSheet(this.dataset.rid)">${escapeHtml(tr('edit'))}</button>
+              <button class="btn btn-danger btn-sm" data-rid="${escapeHtml(r.id)}" onclick="deleteRule(this.dataset.rid)">${escapeHtml(tr('del'))}</button>
+            </div>
+          </div>
+          <div class="rule-badges">
+            <span class="mini-tag">${escapeHtml(actMap[r.action] || r.action)}</span>
+            <span class="mini-tag">${escapeHtml(r.pseudonymize !== false ? tr('pseudo_on') : tr('pseudo_off'))}</span>
+            <span class="mini-tag">${escapeHtml(r.enabled !== false ? tr('enabled_on') : tr('enabled_off'))}</span>
+          </div>
+          ${regexBits.length ? `<div class="rule-regex mono">${escapeHtml(regexBits.join(' · '))}</div>` : ''}
+        </div>`;
+    }).join('');
   }
 
   async function upsertRule() {
     const pkg = document.getElementById('rulePkg').value.trim();
     if (!pkg) {
-      showToast('请选择或输入应用包名');
+      showToast(tr('toast_need_pkg'));
       return;
     }
     const payload = {
@@ -1406,33 +3651,62 @@
     };
     const res = await callRpc('upsert_rule', payload);
     if (res.ok) {
-      const wasEdit = !!editingRuleId;
-      cancelEdit();
-      showToast(wasEdit ? '捕获规则已更新' : '捕获规则已添加');
+      closeRuleSheet();
+      showToast(tr('toast_rule_saved'));
       refreshAll();
     } else {
-      showToast('保存被拒绝: ' + (res.error || 'unknown'));
+      showToast(res.error || 'rejected');
     }
   }
 
   async function deleteRule(ruleId) {
     const res = await callRpc('delete_rule', { id: ruleId });
     if (res.ok) {
-      if (editingRuleId && String(editingRuleId) === String(ruleId)) {
-        cancelEdit();
-      }
-      showToast('规则已删除');
+      showToast(tr('toast_rule_del'));
       refreshAll();
     } else {
-      showToast('删除失败: ' + (res.error || 'unknown'));
+      showToast(res.error || 'error');
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // System Shortcuts & NoRoot Helpers
+  // ---------------------------------------------------------------------------
   function openListenerSettings() {
-    if (window.LocalBridge) window.LocalBridge.openListenerSettings();
+    if (window.LocalBridge && window.LocalBridge.openListenerSettings) window.LocalBridge.openListenerSettings();
+  }
+  function openBatterySettings() {
+    if (window.LocalBridge && window.LocalBridge.openBatterySettings) window.LocalBridge.openBatterySettings();
   }
 
   /* NOROOT_ONLY_START */
+  function renderExternalStarterCard(localUds) {
+    const card = document.getElementById('shizukuCard');
+    if (!card || localUds || !window.LocalBridge || !window.LocalBridge.getExternalStarterStatus) {
+      if (card) card.classList.add('hidden');
+      return;
+    }
+    let st = { supported: false };
+    try { st = JSON.parse(window.LocalBridge.getExternalStarterStatus()); } catch (e) {}
+    if (!st.supported) { card.classList.add('hidden'); return; }
+    card.classList.remove('hidden');
+    const badge = document.getElementById('shizukuBadge');
+    const desc = document.getElementById('shizukuDesc');
+    if (!st.binder_alive) {
+      badge.textContent = 'Offline';
+      desc.textContent = resolvedLang === 'zh' ? '请先在 Shizuku App 中启动服务。' : 'Start Shizuku service first.';
+    } else if (!st.permission_granted) {
+      badge.textContent = 'v' + (st.server_version || '?');
+      desc.textContent = resolvedLang === 'zh' ? '已发现 Shizuku，请先授权。' : 'Shizuku found — tap to grant permission.';
+    } else {
+      badge.textContent = 'UID ' + st.server_uid;
+      desc.textContent = resolvedLang === 'zh' ? 'Shizuku 就绪，可一键拉起守护进程。' : 'Shizuku ready to start local daemon.';
+    }
+  }
+  function copySecret() {
+    if (!window.LocalBridge || !window.LocalBridge.copyPairingSecretToClipboard) return;
+    showToast(window.LocalBridge.copyPairingSecretToClipboard() ? 'Copied (sensitive)' : 'Failed');
+  }
   function toggleSecret() {
     if (!window.LocalBridge) return;
     secretVisible = !secretVisible;
@@ -1440,18 +3714,117 @@
       ? (window.LocalBridge.revealPairingSecret() || '(unavailable)')
       : '••••••••••••••••••••••••••••••••';
   }
-
   function regenSecret() {
     if (!window.LocalBridge) return;
-    const hex = window.LocalBridge.regeneratePairingSecret();
     secretVisible = true;
-    document.getElementById('secretBox').textContent = hex || '(error)';
-    showToast('已生成新配对密钥，请重新导入');
+    document.getElementById('secretBox').textContent = window.LocalBridge.regeneratePairingSecret() || '(error)';
+    showToast('Rotated pairing key');
+  }
+  function requestShizukuPerm() {
+    if (!window.LocalBridge || !window.LocalBridge.requestExternalStarterPermission) return;
+    window.LocalBridge.requestExternalStarterPermission();
+    setTimeout(refreshAll, 1200);
+  }
+  function startViaShizuku() {
+    if (!window.LocalBridge || !window.LocalBridge.startDaemonExternallyAsync) return;
+    const id = 'sz' + (rpcCounter++);
+    pendingRpcs[id] = (res) => {
+      showToast(res && res.ok ? 'Daemon starting...' : ('Error: ' + ((res && res.error) || 'unknown')));
+      setTimeout(refreshAll, 1200);
+    };
+    window.LocalBridge.startDaemonExternallyAsync(id);
   }
   /* NOROOT_ONLY_END */
 
+  // ---------------------------------------------------------------------------
+  // Refresh Loop
+  // ---------------------------------------------------------------------------
+  async function refreshAll() {
+    if (!window.LocalBridge || !window.LocalBridge.getAppMeta) {
+      applyThemeAndLocale(false);
+      ensureHeroLoop();
+      return;
+    }
+    const meta = JSON.parse(window.LocalBridge.getAppMeta());
+    lastMeta = meta;
+    systemDark = !!meta.system_dark;
+    systemLang = meta.system_lang || 'zh';
+    themeMode = meta.theme_mode || 'system';
+    langMode = meta.lang_mode || 'system';
+    applyThemeAndLocale(true);
+
+    const localUds = !!meta.local_uds;
+    /* NOROOT_ONLY_START */
+    const pairCard = document.getElementById('pairingCard');
+    if (pairCard) pairCard.classList.toggle('hidden', localUds);
+    /* NOROOT_ONLY_END */
+    document.getElementById('drawerModeSub').textContent = localUds ? 'PRISM · ZERO-PERM' : 'PRISM · LOOPBACK';
+    document.getElementById('sysVerBadge').textContent = 'v' + (meta.app_ver || '0.1.0');
+    document.getElementById('overviewQueueBadge').textContent = tr('queue_lbl')(meta.queued_shares || 0);
+    document.getElementById('noteQueueChip').textContent = tr('queue_lbl')(meta.queued_shares || 0);
+
+    const hDot = document.getElementById('headerDot');
+    const hState = document.getElementById('headerState');
+    if (meta.ipc_connected) {
+      hDot.className = 'pulse-dot ok';
+      hState.textContent = tr('online');
+    } else {
+      hDot.className = 'pulse-dot warn';
+      hState.textContent = tr('offline');
+    }
+
+    let vdhostConnected = false;
+    if (meta.ipc_connected) {
+      const st = await callRpc('get_status', {});
+      if (st.ok && st.data) {
+        const ks = st.data.kill_switch || st.data;
+        if (ks.capture_paused != null) currentKill.capture_paused = !!ks.capture_paused;
+        if (ks.act_paused != null) currentKill.act_paused = !!ks.act_paused;
+        if (st.data.allow_lockscreen_vd != null) currentKill.allow_lockscreen_vd = !!st.data.allow_lockscreen_vd;
+        else if (ks.allow_lockscreen_vd != null) currentKill.allow_lockscreen_vd = !!ks.allow_lockscreen_vd;
+        if (st.data.vd_bubble_enabled != null) currentKill.vd_bubble_enabled = !!st.data.vd_bubble_enabled;
+        else if (ks.vd_bubble_enabled != null) currentKill.vd_bubble_enabled = !!ks.vd_bubble_enabled;
+        if (st.data.vdhost_connected != null) vdhostConnected = !!st.data.vdhost_connected;
+        cachedEventCount = Number(st.data.event_count || 0);
+        const vds = Array.isArray(st.data.virtual_displays) && st.data.virtual_displays.length
+          ? st.data.virtual_displays
+          : (st.data.virtual_display && st.data.virtual_display.active ? [st.data.virtual_display] : []);
+        renderVdList(vds);
+      }
+      const rl = await callRpc('list_rules', {});
+      if (rl.ok && rl.data) {
+        renderRules(Array.isArray(rl.data) ? rl.data : (rl.data.rules || []));
+      }
+      // Lightweight unread count peek if not currently on Messages tab
+      if (currentView === 'messages') {
+        await loadMessages(true);
+      } else {
+        const peek = await callRpc('list_inbox', { limit: 1, include_consumed: true });
+        if (peek.ok && peek.data) {
+          cachedEventCount = Number(peek.data.total_events || cachedEventCount);
+          cachedUnreadCount = Number(peek.data.unread_events || 0);
+          updateUnreadBadges();
+        }
+      }
+    } else {
+      renderVdList([]);
+      renderRules([]);
+    }
+
+    renderSelfCheck(meta, vdhostConnected);
+    if (typeof renderExternalStarterCard === 'function') renderExternalStarterCard(localUds);
+    renderKillSwitches();
+    updateHeroCopy();
+    updateCapabilityCard();
+    ensureHeroLoop();
+  }
+
+  window.__bridgeConfigChanged = function() {
+    refreshAll();
+  };
   window.__bridgeRefresh = refreshAll;
   renderFormSwitches();
+  syncCanGoBack();
   refreshAll();
 </script>
 </body>

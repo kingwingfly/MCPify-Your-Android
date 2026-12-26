@@ -27,6 +27,8 @@ public class View {
     public void setFocusable(boolean focusable) {}
     public void setFocusableInTouchMode(boolean focusableInTouchMode) {}
     public void setClickable(boolean clickable) {}
+    public void setContentDescription(CharSequence contentDescription) {}
+    public void setElevation(float elevation) {}
     public boolean requestFocus() { return false; }
     public boolean onCheckIsTextEditor() { return false; }
     public InputConnection onCreateInputConnection(EditorInfo outAttrs) { return null; }
@@ -35,5 +37,6 @@ public class View {
     public void setOnTouchListener(OnTouchListener l) {}
     public void setOnApplyWindowInsetsListener(OnApplyWindowInsetsListener listener) {}
     public void setLayoutParams(ViewGroup.LayoutParams params) {}
+    public ViewGroup.LayoutParams getLayoutParams() { return null; }
     public WindowInsetsController getWindowInsetsController() { return null; }
 }

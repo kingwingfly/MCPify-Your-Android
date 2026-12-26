@@ -1,9 +1,10 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc as std_mpsc;
 use std::thread;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
+use bon::Builder;
+use crossbeam_channel as cb;
 use phone_mcp_core::pqc::{
     aes256_gcm_open, aes256_gcm_seal, hkdf_sha384_aes256_key, hmac_sha384, random_bytes,
 };
@@ -18,8 +19,12 @@ use zeroize::Zeroizing;
 const SCHEMA_VER: u32 = 1;
 const EVENT_HKDF_INFO: &[u8] = b"phone-mcp:v1:events";
 const DEDUP_HKDF_INFO: &[u8] = b"phone-mcp:v1:dedup-hmac";
+const ANON_HKDF_INFO: &[u8] = b"phone-mcp:v1:pseudonym-key";
 
-#[derive(Debug, Clone)]
+const MAX_DELETE_IDS: usize = 200;
+const MAX_DELETE_CONV_KEYS: usize = 50;
+
+#[derive(Debug, Clone, Builder)]
 pub struct NewEvent {
     pub source: EventSource,
     pub package: String,
@@ -29,23 +34,64 @@ pub struct NewEvent {
     pub sender: String,
     pub text: String,
     pub category: Option<String>,
+    #[builder(default)]
     pub is_group: bool,
     pub posted_at_ms: i64,
     pub captured_at_ms: i64,
+    #[builder(default)]
     pub silently_dismissed: bool,
+    #[builder(default)]
+    pub pseudonymize: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Builder)]
 pub struct EventQuery {
     pub after_id: Option<i64>,
     pub before_id: Option<i64>,
     pub package: Option<String>,
     pub conv_key: Option<String>,
     pub fts_query: Option<String>,
+    #[builder(default)]
     pub include_consumed: bool,
     pub since_ms: Option<i64>,
     pub until_ms: Option<i64>,
+    #[builder(default = 50)]
     pub limit: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct InboxListRequest {
+    pub package: Option<String>,
+    pub source: Option<EventSource>,
+    pub query: Option<String>,
+    pub include_consumed: bool,
+    pub before_id: Option<i64>,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InboxListResult {
+    pub items: Vec<StoredEvent>,
+    pub has_more: bool,
+    pub total_events: u64,
+    pub unread_events: u64,
+    pub latest_id: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InboxDeleteRequest {
+    pub id: Option<i64>,
+    pub ids: Option<Vec<i64>>,
+    pub package: Option<String>,
+    pub conv_key: Option<String>,
+    pub conv_keys: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct InboxMutationResult {
+    pub deleted: u64,
+    pub total_events: u64,
+    pub unread_events: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -87,6 +133,8 @@ struct EncryptedEventPayload {
     text: String,
     category: Option<String>,
     is_group: bool,
+    #[serde(default)]
+    pseudonymize: bool,
 }
 
 enum DbCmd {
@@ -114,6 +162,18 @@ enum DbCmd {
         req: ConsumeInboxRequest,
         reply: oneshot::Sender<Result<McpConsumeInboxResponse>>,
     },
+    ListInbox {
+        req: InboxListRequest,
+        reply: oneshot::Sender<Result<InboxListResult>>,
+    },
+    DeleteEvents {
+        req: InboxDeleteRequest,
+        reply: oneshot::Sender<Result<InboxMutationResult>>,
+    },
+    ClearInbox {
+        only_consumed: bool,
+        reply: oneshot::Sender<Result<InboxMutationResult>>,
+    },
     PurgeOlderThan {
         cutoff_ms: i64,
         max_events: u64,
@@ -127,7 +187,7 @@ enum DbCmd {
 
 #[derive(Clone)]
 pub struct EventStore {
-    tx: std_mpsc::Sender<DbCmd>,
+    tx: cb::Sender<DbCmd>,
 }
 
 impl EventStore {
@@ -140,8 +200,8 @@ impl EventStore {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create db parent dir {}", parent.display()))?;
         }
-        let (tx, rx) = std_mpsc::channel::<DbCmd>();
-        let (init_tx, init_rx) = std_mpsc::sync_channel::<Result<()>>(1);
+        let (tx, rx) = cb::unbounded::<DbCmd>();
+        let (init_tx, init_rx) = cb::bounded::<Result<()>>(1);
 
         thread::Builder::new()
             .name("sqlite-actor".into())
@@ -227,6 +287,35 @@ impl EventStore {
             .context("sqlite actor dropped consume_inbox reply")?
     }
 
+    pub async fn list_inbox(&self, req: InboxListRequest) -> Result<InboxListResult> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::ListInbox { req, reply })
+            .map_err(|_| anyhow!("sqlite actor closed"))?;
+        rx.await.context("sqlite actor dropped list_inbox reply")?
+    }
+
+    pub async fn delete_events(&self, req: InboxDeleteRequest) -> Result<InboxMutationResult> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::DeleteEvents { req, reply })
+            .map_err(|_| anyhow!("sqlite actor closed"))?;
+        rx.await
+            .context("sqlite actor dropped delete_events reply")?
+    }
+
+    pub async fn clear_inbox(&self, only_consumed: bool) -> Result<InboxMutationResult> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::ClearInbox {
+                only_consumed,
+                reply,
+            })
+            .map_err(|_| anyhow!("sqlite actor closed"))?;
+        rx.await
+            .context("sqlite actor dropped clear_inbox reply")?
+    }
+
     pub async fn purge_older_than(&self, cutoff_ms: i64, max_events: u64) -> Result<u64> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -257,6 +346,7 @@ struct StorageActor {
     mem: Connection,
     master_key: Zeroizing<[u8; 32]>,
     dedup_key_bytes: Zeroizing<[u8; 32]>,
+    anon_key: Zeroizing<[u8; 32]>,
     next_id: i64,
 }
 
@@ -322,6 +412,7 @@ impl StorageActor {
                  conv_key TEXT NOT NULL,
                  title TEXT NOT NULL,
                  sender TEXT NOT NULL,
+                 mcp_sender TEXT NOT NULL,
                  text TEXT NOT NULL,
                  category TEXT,
                  is_group INTEGER NOT NULL DEFAULT 0,
@@ -344,6 +435,8 @@ impl StorageActor {
 
         let dedup_key_bytes =
             hkdf_sha384_aes256_key(master_key.as_ref(), b"phone-mcp-dedup-v1", DEDUP_HKDF_INFO)?;
+        let anon_key =
+            hkdf_sha384_aes256_key(master_key.as_ref(), b"phone-mcp-anon-v1", ANON_HKDF_INFO)?;
 
         if initial_cutoff_ms > 0 {
             let _ = disk.execute(
@@ -370,6 +463,7 @@ impl StorageActor {
             mem,
             master_key,
             dedup_key_bytes,
+            anon_key,
             next_id,
         };
         actor.hydrate_memory()?;
@@ -398,6 +492,7 @@ impl StorageActor {
         })?;
 
         let master_key = self.master_key.clone();
+        let anon_key = self.anon_key.clone();
         let tx = self.mem.transaction()?;
         for row in rows {
             let (
@@ -415,6 +510,12 @@ impl StorageActor {
             ) = row?;
             match decrypt_payload_with_key(&master_key, id, &salt, &nonce, &ct) {
                 Ok(payload) => {
+                    let mcp_sender = compute_mcp_sender(
+                        &anon_key,
+                        &payload.conv_key,
+                        &payload.sender,
+                        payload.pseudonymize,
+                    );
                     insert_mem_row(
                         &tx,
                         &StoredEvent {
@@ -433,6 +534,7 @@ impl StorageActor {
                             silently_dismissed,
                             consumed,
                         },
+                        &mcp_sender,
                         archived,
                     )?;
                 }
@@ -445,7 +547,7 @@ impl StorageActor {
         Ok(())
     }
 
-    fn run(&mut self, rx: std_mpsc::Receiver<DbCmd>) {
+    fn run(&mut self, rx: cb::Receiver<DbCmd>) {
         while let Ok(cmd) = rx.recv() {
             match cmd {
                 DbCmd::Insert { event, reply } => {
@@ -477,6 +579,18 @@ impl StorageActor {
                 }
                 DbCmd::ConsumeInbox { req, reply } => {
                     let _ = reply.send(self.handle_consume_inbox(req));
+                }
+                DbCmd::ListInbox { req, reply } => {
+                    let _ = reply.send(self.handle_list_inbox(req));
+                }
+                DbCmd::DeleteEvents { req, reply } => {
+                    let _ = reply.send(self.handle_delete_events(req));
+                }
+                DbCmd::ClearInbox {
+                    only_consumed,
+                    reply,
+                } => {
+                    let _ = reply.send(self.handle_clear_inbox(only_consumed));
                 }
                 DbCmd::PurgeOlderThan {
                     cutoff_ms,
@@ -545,6 +659,7 @@ impl StorageActor {
             text: event.text.clone(),
             category: event.category.clone(),
             is_group: event.is_group,
+            pseudonymize: event.pseudonymize,
         };
         let (salt, nonce, ct) = self.encrypt_payload(id, &payload)?;
 
@@ -566,6 +681,12 @@ impl StorageActor {
         )?;
         self.next_id = id + 1;
 
+        let mcp_sender = compute_mcp_sender(
+            &self.anon_key,
+            &event.conv_key,
+            &event.sender,
+            event.pseudonymize,
+        );
         let stored = StoredEvent {
             id,
             source: event.source,
@@ -583,7 +704,7 @@ impl StorageActor {
             consumed: false,
         };
         let tx = self.mem.transaction()?;
-        insert_mem_row(&tx, &stored, false)?;
+        insert_mem_row(&tx, &stored, &mcp_sender, false)?;
         tx.commit()?;
 
         Ok(InsertOutcome::Inserted(id))
@@ -597,7 +718,7 @@ impl StorageActor {
             .query_row("SELECT COALESCE(MAX(id), 0) FROM mem_events", [], |r| r.get(0))?;
 
         let mut sql = String::from(
-            "SELECT m.id, m.source, m.package, m.app_label, m.conv_key, m.title, m.sender, m.text, m.category, m.is_group, m.posted_at_ms, m.captured_at_ms, m.silently_dismissed, m.consumed
+            "SELECT m.id, m.source, m.package, m.app_label, m.conv_key, m.title, m.mcp_sender, m.text, m.category, m.is_group, m.posted_at_ms, m.captured_at_ms, m.silently_dismissed, m.consumed
              FROM mem_events m ",
         );
         let mut conds: Vec<String> = Vec::new();
@@ -616,7 +737,7 @@ impl StorageActor {
                     binds.push(rusqlite::types::Value::Text(like));
                     let p = binds.len();
                     conds.push(format!(
-                        "(m.title LIKE ?{p} OR m.sender LIKE ?{p} OR m.text LIKE ?{p})"
+                        "(m.title LIKE ?{p} OR m.mcp_sender LIKE ?{p} OR m.text LIKE ?{p})"
                     ));
                 }
             }
@@ -718,7 +839,7 @@ impl StorageActor {
                  {where_clause}
                  GROUP BY conv_key
              )
-             SELECT a.conv_key, m.package, m.app_label, m.title, m.sender, m.text, a.unread_count, a.last_event_id, m.posted_at_ms
+             SELECT a.conv_key, m.package, m.app_label, m.title, m.mcp_sender, m.text, a.unread_count, a.last_event_id, m.posted_at_ms
              FROM agg a
              INNER JOIN mem_events m ON m.id = a.last_event_id
              ORDER BY a.last_event_id DESC
@@ -751,7 +872,7 @@ impl StorageActor {
     fn handle_get_conversation(&self, conv_key: &str, limit: u32) -> Result<Vec<StoredEvent>> {
         let limit = limit.clamp(1, 200) as i64;
         let mut stmt = self.mem.prepare(
-            "SELECT id, source, package, app_label, conv_key, title, sender, text, category, is_group, posted_at_ms, captured_at_ms, silently_dismissed, consumed
+            "SELECT id, source, package, app_label, conv_key, title, mcp_sender, text, category, is_group, posted_at_ms, captured_at_ms, silently_dismissed, consumed
              FROM mem_events
              WHERE conv_key = ?1
              ORDER BY id DESC
@@ -883,6 +1004,252 @@ impl StorageActor {
         })
     }
 
+    fn handle_list_inbox(&self, req: InboxListRequest) -> Result<InboxListResult> {
+        let limit = req.limit.clamp(1, 200) as usize;
+        let fetch_limit = (limit + 1) as i64;
+        let stats = self.handle_stats()?;
+
+        let mut sql = String::from(
+            "SELECT m.id, m.source, m.package, m.app_label, m.conv_key, m.title, m.sender, m.text, m.category, m.is_group, m.posted_at_ms, m.captured_at_ms, m.silently_dismissed, m.consumed
+             FROM mem_events m ",
+        );
+        let mut conds: Vec<String> = Vec::new();
+        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some(ref q_raw) = req.query {
+            let trimmed = q_raw.trim();
+            if !trimmed.is_empty() {
+                if trimmed.chars().count() >= 3 {
+                    let escaped = format!("\"{}\"", trimmed.replace('"', "\"\""));
+                    let like = format!("%{trimmed}%");
+                    binds.push(rusqlite::types::Value::Text(escaped));
+                    let fts_p = binds.len();
+                    binds.push(rusqlite::types::Value::Text(like));
+                    let like_p = binds.len();
+                    conds.push(format!(
+                        "(m.id IN (SELECT event_id FROM fts_events WHERE fts_events MATCH ?{fts_p}) OR m.sender LIKE ?{like_p})"
+                    ));
+                } else {
+                    let like = format!("%{trimmed}%");
+                    binds.push(rusqlite::types::Value::Text(like));
+                    let p = binds.len();
+                    conds.push(format!(
+                        "(m.title LIKE ?{p} OR m.sender LIKE ?{p} OR m.text LIKE ?{p} OR m.app_label LIKE ?{p} OR m.package LIKE ?{p})"
+                    ));
+                }
+            }
+        }
+
+        if let Some(ref pkg) = req.package.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            binds.push(rusqlite::types::Value::Text((*pkg).to_string()));
+            conds.push(format!("m.package = ?{}", binds.len()));
+        }
+        if let Some(src) = req.source {
+            binds.push(rusqlite::types::Value::Text(src.as_str().to_string()));
+            conds.push(format!("m.source = ?{}", binds.len()));
+        }
+        if !req.include_consumed {
+            conds.push("m.consumed = 0 AND m.archived = 0".to_string());
+        }
+        if let Some(before_id) = req.before_id {
+            binds.push(rusqlite::types::Value::Integer(before_id));
+            conds.push(format!("m.id < ?{}", binds.len()));
+        }
+
+        if !conds.is_empty() {
+            sql.push_str("WHERE ");
+            sql.push_str(&conds.join(" AND "));
+            sql.push(' ');
+        }
+        binds.push(rusqlite::types::Value::Integer(fetch_limit));
+        sql.push_str(&format!("ORDER BY m.id DESC LIMIT ?{}", binds.len()));
+
+        let mut stmt = self.mem.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), row_to_stored_event)?;
+        let mut items = Vec::with_capacity(limit + 1);
+        for r in rows {
+            items.push(r?);
+        }
+        let has_more = items.len() > limit;
+        if has_more {
+            items.truncate(limit);
+        }
+        Ok(InboxListResult {
+            items,
+            has_more,
+            total_events: stats.total_events,
+            unread_events: stats.unread_events,
+            latest_id: stats.latest_id,
+        })
+    }
+
+    fn handle_delete_events(&mut self, req: InboxDeleteRequest) -> Result<InboxMutationResult> {
+        let mut id_set = HashSet::new();
+        let mut unique_ids = Vec::new();
+        if let Some(single) = req.id
+            && id_set.insert(single)
+        {
+            unique_ids.push(single);
+        }
+        if let Some(ref list) = req.ids {
+            if list.len() > MAX_DELETE_IDS {
+                bail!("delete_event accepts at most {MAX_DELETE_IDS} ids per call");
+            }
+            for &id in list {
+                if id_set.insert(id) {
+                    unique_ids.push(id);
+                }
+            }
+        }
+        if unique_ids.len() > MAX_DELETE_IDS {
+            bail!("delete_event accepts at most {MAX_DELETE_IDS} ids per call");
+        }
+        let clean_pkg = req
+            .package
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let mut ck_set = HashSet::new();
+        let mut unique_conv_keys = Vec::new();
+        if let Some(single) = req.conv_key.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && ck_set.insert(single.to_string())
+        {
+            unique_conv_keys.push(single.to_string());
+        }
+        if let Some(ref list) = req.conv_keys {
+            if list.len() > MAX_DELETE_CONV_KEYS {
+                bail!("delete_event accepts at most {MAX_DELETE_CONV_KEYS} conv_keys per call");
+            }
+            for raw in list {
+                let ck = raw.trim();
+                if !ck.is_empty() && ck_set.insert(ck.to_string()) {
+                    unique_conv_keys.push(ck.to_string());
+                }
+            }
+        }
+        if unique_conv_keys.len() > MAX_DELETE_CONV_KEYS {
+            bail!("delete_event accepts at most {MAX_DELETE_CONV_KEYS} conv_keys per call");
+        }
+
+        if unique_ids.is_empty() && clean_pkg.is_none() && unique_conv_keys.is_empty() {
+            bail!(
+                "delete_event requires at least one selector: id, ids, package, conv_key, or conv_keys"
+            );
+        }
+
+        let mut conds: Vec<String> = Vec::new();
+        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+        if !unique_ids.is_empty() {
+            let mut placeholders = Vec::with_capacity(unique_ids.len());
+            for id in &unique_ids {
+                binds.push(rusqlite::types::Value::Integer(*id));
+                placeholders.push(format!("?{}", binds.len()));
+            }
+            conds.push(format!("id IN ({})", placeholders.join(",")));
+        }
+        if let Some(pkg) = clean_pkg {
+            binds.push(rusqlite::types::Value::Text(pkg));
+            conds.push(format!("package = ?{}", binds.len()));
+        }
+        if !unique_conv_keys.is_empty() {
+            let mut placeholders = Vec::with_capacity(unique_conv_keys.len());
+            for ck in &unique_conv_keys {
+                binds.push(rusqlite::types::Value::Text(ck.clone()));
+                placeholders.push(format!("?{}", binds.len()));
+            }
+            conds.push(format!("conv_key IN ({})", placeholders.join(",")));
+        }
+
+        let select_sql = format!(
+            "SELECT id FROM mem_events WHERE {} ORDER BY id ASC",
+            conds.join(" AND ")
+        );
+        let target_ids: Vec<i64> = {
+            let mut stmt = self.mem.prepare(&select_sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |r| r.get(0))?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r?);
+            }
+            v
+        };
+
+        let mut deleted = 0u64;
+        if !target_ids.is_empty() {
+            let dtx = self.disk.transaction()?;
+            let mtx = self.mem.transaction()?;
+            for &id in &target_ids {
+                deleted += dtx.execute("DELETE FROM events WHERE id = ?1", params![id])? as u64;
+                mtx.execute("DELETE FROM fts_events WHERE event_id = ?1", params![id])?;
+                mtx.execute("DELETE FROM mem_events WHERE id = ?1", params![id])?;
+            }
+            dtx.commit()?;
+            mtx.commit()?;
+            if deleted > 0 {
+                let _ = self.disk.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            }
+        }
+
+        let stats = self.handle_stats()?;
+        Ok(InboxMutationResult {
+            deleted,
+            total_events: stats.total_events,
+            unread_events: stats.unread_events,
+        })
+    }
+
+    fn handle_clear_inbox(&mut self, only_consumed: bool) -> Result<InboxMutationResult> {
+        let deleted: u64 = if only_consumed {
+            let target_ids: Vec<i64> = {
+                let mut stmt = self
+                    .mem
+                    .prepare("SELECT id FROM mem_events WHERE consumed = 1 OR archived = 1")?;
+                let rows = stmt.query_map([], |r| r.get(0))?;
+                let mut v = Vec::new();
+                for r in rows {
+                    v.push(r?);
+                }
+                v
+            };
+            if target_ids.is_empty() {
+                0
+            } else {
+                let dtx = self.disk.transaction()?;
+                let mtx = self.mem.transaction()?;
+                let mut count = 0u64;
+                for &id in &target_ids {
+                    count += dtx.execute("DELETE FROM events WHERE id = ?1", params![id])? as u64;
+                    mtx.execute("DELETE FROM fts_events WHERE event_id = ?1", params![id])?;
+                    mtx.execute("DELETE FROM mem_events WHERE id = ?1", params![id])?;
+                }
+                dtx.commit()?;
+                mtx.commit()?;
+                count
+            }
+        } else {
+            let dtx = self.disk.transaction()?;
+            let mtx = self.mem.transaction()?;
+            let count = dtx.execute("DELETE FROM events", [])? as u64;
+            mtx.execute("DELETE FROM fts_events", [])?;
+            mtx.execute("DELETE FROM mem_events", [])?;
+            dtx.commit()?;
+            mtx.commit()?;
+            count
+        };
+
+        if deleted > 0 {
+            let _ = self.disk.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+        let stats = self.handle_stats()?;
+        Ok(InboxMutationResult {
+            deleted,
+            total_events: stats.total_events,
+            unread_events: stats.unread_events,
+        })
+    }
+
     fn handle_purge(&mut self, cutoff_ms: i64, max_events: u64) -> Result<u64> {
         let mut deleted = self.disk.execute(
             "DELETE FROM events WHERE captured_at_ms < ?1",
@@ -954,10 +1321,28 @@ fn parse_event_source(s: &str) -> EventSource {
     }
 }
 
-fn insert_mem_row(conn: &Connection, e: &StoredEvent, archived: bool) -> rusqlite::Result<()> {
+fn compute_mcp_sender(
+    anon_key: &[u8; 32],
+    conv_key: &str,
+    sender: &str,
+    pseudonymize: bool,
+) -> String {
+    if pseudonymize && !sender.trim().is_empty() && !sender.starts_with("User_") {
+        phone_mcp_core::safety::pseudonymize_sender(anon_key, conv_key, sender)
+    } else {
+        sender.to_string()
+    }
+}
+
+fn insert_mem_row(
+    conn: &Connection,
+    e: &StoredEvent,
+    mcp_sender: &str,
+    archived: bool,
+) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT OR REPLACE INTO mem_events (id, source, package, app_label, conv_key, title, sender, text, category, is_group, posted_at_ms, captured_at_ms, silently_dismissed, consumed, archived)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        "INSERT OR REPLACE INTO mem_events (id, source, package, app_label, conv_key, title, sender, mcp_sender, text, category, is_group, posted_at_ms, captured_at_ms, silently_dismissed, consumed, archived)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             e.id,
             e.source.as_str(),
@@ -966,6 +1351,7 @@ fn insert_mem_row(conn: &Connection, e: &StoredEvent, archived: bool) -> rusqlit
             e.conv_key,
             e.title,
             e.sender,
+            mcp_sender,
             e.text,
             e.category,
             if e.is_group { 1i64 } else { 0i64 },
@@ -976,9 +1362,11 @@ fn insert_mem_row(conn: &Connection, e: &StoredEvent, archived: bool) -> rusqlit
             if archived { 1i64 } else { 0i64 },
         ],
     )?;
+    // Index `mcp_sender` (never raw real speaker when pseudonymize=true) so MCP FTS5 queries
+    // cannot act as an oracle to deanonymize real group member names.
     conn.execute(
         "INSERT INTO fts_events (event_id, title, sender, text) VALUES (?1, ?2, ?3, ?4)",
-        params![e.id, e.title, e.sender, e.text],
+        params![e.id, e.title, mcp_sender, e.text],
     )?;
     Ok(())
 }
@@ -1028,6 +1416,7 @@ mod tests {
             posted_at_ms: 1_700_000_000_000,
             captured_at_ms: 1_700_000_000_100,
             silently_dismissed: true,
+            pseudonymize: false,
         };
         assert_eq!(
             store.insert_event(ev1.clone()).await.unwrap(),
@@ -1051,6 +1440,7 @@ mod tests {
             posted_at_ms: 1_700_000_010_000,
             captured_at_ms: 1_700_000_010_100,
             silently_dismissed: false,
+            pseudonymize: false,
         };
         assert_eq!(
             store.insert_event(ev2).await.unwrap(),
@@ -1130,6 +1520,7 @@ mod tests {
                     posted_at_ms: 1_700_000_000_000 + (idx as i64) * 10_000,
                     captured_at_ms: 1_700_000_000_000 + (idx as i64) * 10_000,
                     silently_dismissed: false,
+                    pseudonymize: false,
                 })
                 .await
                 .unwrap();
@@ -1198,6 +1589,346 @@ mod tests {
         let store2 = EventStore::open(db_path, master, 0).unwrap();
         assert_eq!(store2.stats().await.unwrap().total_events, 2);
         assert_eq!(store2.stats().await.unwrap().unread_events, 0);
+        store2.shutdown();
+    }
+
+    #[tokio::test]
+    async fn list_inbox_delete_events_and_clear_inbox_support_filters_and_bon_builders() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("inbox_mgmt.db");
+        let master = Zeroizing::new([0x47u8; 32]);
+        let store = EventStore::open(db_path.clone(), master.clone(), 0).unwrap();
+
+        // Exercise bon::Builder on NewEvent and EventQuery
+        let e1 = NewEvent::builder()
+            .source(EventSource::Notification)
+            .package("com.tencent.mm".into())
+            .app_label("微信".into())
+            .conv_key("wx:1".into())
+            .title("产品群".into())
+            .sender("User_1".into())
+            .text("下午三点同步 Phase 5 进展".into())
+            .posted_at_ms(1_700_000_001_000)
+            .captured_at_ms(1_700_000_001_100)
+            .build();
+        let e2 = NewEvent::builder()
+            .source(EventSource::ShareIntent)
+            .package("com.weread.app".into())
+            .app_label("微信读书".into())
+            .conv_key("share:weread".into())
+            .title("书摘".into())
+            .sender("self".into())
+            .text("关于极客工程美学的摘录".into())
+            .posted_at_ms(1_700_000_002_000)
+            .captured_at_ms(1_700_000_002_100)
+            .build();
+        let e3 = NewEvent::builder()
+            .source(EventSource::ManualNote)
+            .package("manual".into())
+            .app_label("随手记".into())
+            .conv_key("manual:inbox".into())
+            .title("备忘".into())
+            .sender("self".into())
+            .text("买咖啡豆".into())
+            .posted_at_ms(1_700_000_003_000)
+            .captured_at_ms(1_700_000_003_100)
+            .build();
+
+        assert_eq!(store.insert_event(e1).await.unwrap(), InsertOutcome::Inserted(1));
+        assert_eq!(store.insert_event(e2).await.unwrap(), InsertOutcome::Inserted(2));
+        assert_eq!(store.insert_event(e3).await.unwrap(), InsertOutcome::Inserted(3));
+
+        // Mark event 1 read
+        store
+            .consume_inbox(ConsumeInboxRequest {
+                up_to_id: Some(1),
+                ids: None,
+                package: None,
+                conv_key: None,
+                action: ConsumeInboxAction::MarkRead,
+            })
+            .await
+            .unwrap();
+
+        // Newest-first pagination with limit=2 -> [3, 2], has_more=true
+        let page1 = store
+            .list_inbox(InboxListRequest {
+                package: None,
+                source: None,
+                query: None,
+                include_consumed: true,
+                before_id: None,
+                limit: 2,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            page1.items.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![3, 2]
+        );
+        assert!(page1.has_more);
+        assert_eq!(page1.total_events, 3);
+        assert_eq!(page1.unread_events, 2);
+        assert_eq!(page1.latest_id, 3);
+
+        // Next page with before_id=2 -> [1], has_more=false
+        let page2 = store
+            .list_inbox(InboxListRequest {
+                package: None,
+                source: None,
+                query: None,
+                include_consumed: true,
+                before_id: Some(2),
+                limit: 2,
+            })
+            .await
+            .unwrap();
+        assert_eq!(page2.items.iter().map(|e| e.id).collect::<Vec<_>>(), vec![1]);
+        assert!(!page2.has_more);
+
+        // Filter by source=ShareIntent & FTS query
+        let filtered = store
+            .list_inbox(InboxListRequest {
+                package: None,
+                source: Some(EventSource::ShareIntent),
+                query: Some("极客工程".into()),
+                include_consumed: true,
+                before_id: None,
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(filtered.items.len(), 1);
+        assert_eq!(filtered.items[0].id, 2);
+
+        // Exercise EventQuery::builder()
+        let bq = store
+            .query_notifications(
+                EventQuery::builder()
+                    .fts_query("咖啡".into())
+                    .include_consumed(true)
+                    .build(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bq.items.len(), 1);
+        assert_eq!(bq.items[0].id, 3);
+
+        // DeleteEvent rejects empty selectors, >200 ids, & >50 conv_keys
+        assert!(store.delete_events(InboxDeleteRequest::default()).await.is_err());
+        assert!(
+            store
+                .delete_events(InboxDeleteRequest {
+                    ids: Some((1..=201).collect()),
+                    ..Default::default()
+                })
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .delete_events(InboxDeleteRequest {
+                    conv_keys: Some((1..=51).map(|i| format!("pkg:ck_{i}")).collect()),
+                    ..Default::default()
+                })
+                .await
+                .is_err()
+        );
+
+        // Insert fragmented legacy thread rows + verify delete_events(conv_keys) deletes all & cleans FTS/disk
+        for (idx, ck) in [
+            "com.tencent.mobileqq:Dev 交流群",
+            "com.tencent.mobileqq:Dev 交流群(2条新消息)",
+            "com.tencent.mobileqq:Dev 交流群（3条消息）",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store
+                .insert_event(
+                    NewEvent::builder()
+                        .source(EventSource::Notification)
+                        .package("com.tencent.mobileqq".into())
+                        .app_label("QQ".into())
+                        .conv_key(ck.into())
+                        .title("Dev 交流群".into())
+                        .sender("User_a".into())
+                        .text(format!("并行计算消息 #{idx}"))
+                        .posted_at_ms(1_700_000_010_000 + idx as i64 * 1000)
+                        .captured_at_ms(1_700_000_010_100 + idx as i64 * 1000)
+                        .build(),
+                )
+                .await
+                .unwrap();
+        }
+        let del_thread = store
+            .delete_events(InboxDeleteRequest {
+                conv_key: Some("com.tencent.mobileqq:Dev 交流群".into()),
+                conv_keys: Some(vec![
+                    "com.tencent.mobileqq:Dev 交流群(2条新消息)".into(),
+                    "com.tencent.mobileqq:Dev 交流群（3条消息）".into(),
+                ]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(del_thread.deleted, 3);
+        assert_eq!(del_thread.total_events, 3);
+        let after_del_fts = store
+            .query_notifications(
+                EventQuery::builder()
+                    .fts_query("并行计算".into())
+                    .include_consumed(true)
+                    .build(),
+            )
+            .await
+            .unwrap();
+        assert!(after_del_fts.items.is_empty());
+
+        // Delete event 2 by id -> cleans disk + FTS
+        let del2 = store
+            .delete_events(InboxDeleteRequest {
+                id: Some(2),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(del2.deleted, 1);
+        assert_eq!(del2.total_events, 2);
+        assert_eq!(del2.unread_events, 1);
+
+        // Clear only_consumed removes event 1, keeps unread event 3
+        let clr_consumed = store.clear_inbox(true).await.unwrap();
+        assert_eq!(clr_consumed.deleted, 1);
+        assert_eq!(clr_consumed.total_events, 1);
+        assert_eq!(clr_consumed.unread_events, 1);
+
+        // Clear all removes remaining event 3 cleanly
+        let clr_all = store.clear_inbox(false).await.unwrap();
+        assert_eq!(clr_all.deleted, 1);
+        assert_eq!(clr_all.total_events, 0);
+        assert_eq!(clr_all.unread_events, 0);
+
+        store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn mcp_read_time_pseudonymization_preserves_real_sender_for_prism_across_restart() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("pseudo_read.db");
+        let master = Zeroizing::new([0x51u8; 32]);
+        let store = EventStore::open(db_path.clone(), master.clone(), 0).unwrap();
+
+        let id1 = match store
+            .insert_event(
+                NewEvent::builder()
+                    .source(EventSource::Notification)
+                    .package("com.tencent.mobileqq".into())
+                    .app_label("QQ".into())
+                    .conv_key("com.tencent.mobileqq:Dev 交流群".into())
+                    .title("Dev 交流群".into())
+                    .sender("张伟明".into())
+                    .text("今天把内核编译优化好了".into())
+                    .is_group(true)
+                    .posted_at_ms(1_700_000_001_000)
+                    .captured_at_ms(1_700_000_001_100)
+                    .pseudonymize(true)
+                    .build(),
+            )
+            .await
+            .unwrap()
+        {
+            InsertOutcome::Inserted(id) | InsertOutcome::Duplicate(id) => id,
+        };
+        assert_eq!(id1, 1);
+
+        // 1. Offline Prism `list_inbox` sees real speaker name AND can search by real speaker name!
+        let inbox = store
+            .list_inbox(InboxListRequest {
+                package: None,
+                source: None,
+                query: Some("张伟明".into()),
+                include_consumed: true,
+                before_id: None,
+                limit: 20,
+            })
+            .await
+            .unwrap();
+        assert_eq!(inbox.items.len(), 1);
+        assert_eq!(inbox.items[0].sender, "张伟明");
+
+        // 2. MCP read paths ALL see deterministic `User_xxxxxxxx` and NEVER leak "张伟明"
+        let mcp_q = store
+            .query_notifications(
+                EventQuery::builder()
+                    .fts_query("内核编译".into())
+                    .include_consumed(true)
+                    .build(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mcp_q.items.len(), 1);
+        let pseudo = mcp_q.items[0].sender.clone();
+        assert!(pseudo.starts_with("User_") && pseudo.len() == 13, "got {pseudo}");
+        assert_ne!(pseudo, "张伟明");
+
+        let mcp_convs = store
+            .list_conversations(None, true, None, 20)
+            .await
+            .unwrap();
+        assert_eq!(mcp_convs.len(), 1);
+        assert_eq!(mcp_convs[0].last_sender, pseudo);
+
+        let mcp_thread = store
+            .get_conversation("com.tencent.mobileqq:Dev 交流群".into(), 20)
+            .await
+            .unwrap();
+        assert_eq!(mcp_thread.len(), 1);
+        assert_eq!(mcp_thread[0].sender, pseudo);
+
+        // 3. MCP FTS5 / LIKE search for the real speaker name MUST NOT act as a deanonymization oracle!
+        let oracle_3 = store
+            .query_notifications(
+                EventQuery::builder()
+                    .fts_query("张伟明".into())
+                    .include_consumed(true)
+                    .build(),
+            )
+            .await
+            .unwrap();
+        assert!(oracle_3.items.is_empty());
+        let oracle_2 = store
+            .query_notifications(
+                EventQuery::builder()
+                    .fts_query("张伟".into())
+                    .include_consumed(true)
+                    .build(),
+            )
+            .await
+            .unwrap();
+        assert!(oracle_2.items.is_empty());
+
+        // 4. Restart & re-hydrate from encrypted SQLite -> preserves BOTH real sender (Prism) AND identical pseudonym (MCP)!
+        store.shutdown();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let store2 = EventStore::open(db_path, master, 0).unwrap();
+        let inbox2 = store2
+            .list_inbox(InboxListRequest {
+                package: None,
+                source: None,
+                query: None,
+                include_consumed: true,
+                before_id: None,
+                limit: 20,
+            })
+            .await
+            .unwrap();
+        assert_eq!(inbox2.items[0].sender, "张伟明");
+        let mcp_q2 = store2
+            .query_notifications(EventQuery::builder().include_consumed(true).build())
+            .await
+            .unwrap();
+        assert_eq!(mcp_q2.items[0].sender, pseudo);
         store2.shutdown();
     }
 }

@@ -14,6 +14,7 @@ public class Activity extends Context {
     protected void onPause() {}
     protected void onStop() {}
     protected void onDestroy() {}
+    public void onConfigurationChanged(Configuration newConfig) {}
     public void onBackPressed() {}
     public android.window.OnBackInvokedDispatcher getOnBackInvokedDispatcher() { return null; }
     public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, Configuration newConfig) {}

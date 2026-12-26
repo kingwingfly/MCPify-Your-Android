@@ -1,15 +1,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
+use parking_lot::{Mutex as SyncMutex, RwLock};
 use phone_mcp_core::config::{DaemonConfig, ModePaths, RulesFile};
 use phone_mcp_core::ipc::IpcMessage;
-use phone_mcp_core::pqc::{
-    PQC_KEX_NAME, PQC_SIG_NAME, hex_encode, hkdf_sha384_aes256_key, random_bytes,
-    write_secret_file,
-};
+use phone_mcp_core::pqc::{PQC_KEX_NAME, PQC_SIG_NAME, hex_encode, random_bytes, write_secret_file};
 use phone_mcp_core::safety;
 use phone_mcp_core::types::{
     CaptureRule, HealthStatus, KillSwitch, PeerRole, RuleAction, RuntimeMode, VirtualDisplayInfo,
@@ -52,7 +50,7 @@ pub enum StreamStopReason {
 struct ActiveVdStream {
     stream_id: u64,
     cancel: CancellationToken,
-    stop_reason: Arc<StdMutex<Option<StreamStopReason>>>,
+    stop_reason: Arc<SyncMutex<Option<StreamStopReason>>>,
 }
 
 /// Exact teardown cause recorded in the bounded recent-VD tombstone ring buffer.
@@ -145,7 +143,6 @@ pub struct DaemonState {
     pub mode: RuntimeMode,
     pub paths: ModePaths,
     pub config: DaemonConfig,
-    pub anon_key: Zeroizing<[u8; 32]>,
     pub store: EventStore,
     pub android: AndroidBridge,
     pub snapshots: SnapshotCache,
@@ -161,38 +158,38 @@ pub struct DaemonState {
     surface_host_reg_lock: Arc<AsyncMutex<()>>,
     bridge_push_tx: Arc<RwLock<Option<UnboundedSender<IpcMessage>>>>,
     vdhost_push_tx: Arc<RwLock<Option<UnboundedSender<IpcMessage>>>>,
-    vdhost_sent_icons: Arc<StdMutex<HashSet<String>>>,
-    act_mcp_peers: Arc<StdMutex<Vec<(u64, Peer<RoleServer>)>>>,
+    vdhost_sent_icons: Arc<SyncMutex<HashSet<String>>>,
+    act_mcp_peers: Arc<SyncMutex<Vec<(u64, Peer<RoleServer>)>>>,
     act_peer_seq: Arc<AtomicU64>,
     vd_events_tx: broadcast::Sender<String>,
-    active_vd_streams: Arc<StdMutex<HashMap<u32, ActiveVdStream>>>,
+    active_vd_streams: Arc<SyncMutex<HashMap<u32, ActiveVdStream>>>,
     stream_seq: Arc<AtomicU64>,
-    vd_move_gate_ok_ms: Arc<StdMutex<HashMap<u32, i64>>>,
+    vd_move_gate_ok_ms: Arc<SyncMutex<HashMap<u32, i64>>>,
     preview_open_seq: Arc<AtomicU64>,
     preview_focus_display_id: Arc<RwLock<Option<u32>>>,
     pub vdhost_wake_notify: Arc<Notify>,
     pub vd_ready_notify: Arc<Notify>,
     pub started_at_ms: i64,
     #[cfg(test)]
-    pub test_vd_input_log: Arc<StdMutex<Option<Vec<(u32, String)>>>>,
+    pub test_vd_input_log: Arc<SyncMutex<Option<Vec<(u32, String)>>>>,
     #[cfg(test)]
-    pub test_destroy_log: Arc<StdMutex<Option<Vec<(Option<u32>, bool)>>>>,
+    pub test_destroy_log: Arc<SyncMutex<Option<Vec<(Option<u32>, bool)>>>>,
     #[cfg(test)]
-    pub test_register_surface_calls: Arc<StdMutex<Option<Vec<u64>>>>,
+    pub test_register_surface_calls: Arc<SyncMutex<Option<Vec<u64>>>>,
     #[cfg(test)]
-    pub test_window_states: Arc<StdMutex<Option<HashMap<u32, gate::DeviceWindowState>>>>,
+    pub test_window_states: Arc<SyncMutex<Option<HashMap<u32, gate::DeviceWindowState>>>>,
     #[cfg(test)]
     pub test_stream_pipes: Arc<
-        StdMutex<
+        SyncMutex<
             Option<
                 HashMap<u32, VecDeque<(tokio::io::DuplexStream, crate::android::ShellVdStreamInfo)>>,
             >,
         >,
     >,
     #[cfg(test)]
-    pub test_stream_stop_log: Arc<StdMutex<Option<Vec<u32>>>>,
+    pub test_stream_stop_log: Arc<SyncMutex<Option<Vec<u32>>>>,
     #[cfg(test)]
-    pub test_relaunch_log: Arc<StdMutex<Option<Vec<(u32, String)>>>>,
+    pub test_relaunch_log: Arc<SyncMutex<Option<Vec<(u32, String)>>>>,
 }
 
 pub fn sanitize_vd_name(raw: Option<&str>) -> String {
@@ -225,11 +222,6 @@ impl DaemonState {
         let retention_ms = i64::from(config.retention_days.max(1)) * 86_400_000;
         let initial_cutoff = now_ms.saturating_sub(retention_ms);
 
-        let anon_key = hkdf_sha384_aes256_key(
-            master_key.as_ref(),
-            b"phone-mcp-anon-v1",
-            b"phone-mcp:v1:pseudonym-key",
-        )?;
         let store = EventStore::open(paths.db_path.clone(), master_key, initial_cutoff)?;
         let android = AndroidBridge::with_paths(
             mode == RuntimeMode::Root,
@@ -249,7 +241,6 @@ impl DaemonState {
             mode,
             paths,
             config,
-            anon_key,
             store,
             android,
             snapshots: SnapshotCache::default(),
@@ -265,41 +256,41 @@ impl DaemonState {
             surface_host_reg_lock: Arc::new(AsyncMutex::new(())),
             bridge_push_tx: Arc::new(RwLock::new(None)),
             vdhost_push_tx: Arc::new(RwLock::new(None)),
-            vdhost_sent_icons: Arc::new(StdMutex::new(HashSet::new())),
-            act_mcp_peers: Arc::new(StdMutex::new(Vec::new())),
+            vdhost_sent_icons: Arc::new(SyncMutex::new(HashSet::new())),
+            act_mcp_peers: Arc::new(SyncMutex::new(Vec::new())),
             act_peer_seq: Arc::new(AtomicU64::new(1)),
             vd_events_tx,
-            active_vd_streams: Arc::new(StdMutex::new(HashMap::new())),
+            active_vd_streams: Arc::new(SyncMutex::new(HashMap::new())),
             stream_seq: Arc::new(AtomicU64::new(1)),
-            vd_move_gate_ok_ms: Arc::new(StdMutex::new(HashMap::new())),
+            vd_move_gate_ok_ms: Arc::new(SyncMutex::new(HashMap::new())),
             preview_open_seq: Arc::new(AtomicU64::new(0)),
             preview_focus_display_id: Arc::new(RwLock::new(None)),
             vdhost_wake_notify: Arc::new(Notify::new()),
             vd_ready_notify: Arc::new(Notify::new()),
             started_at_ms: now_ms,
             #[cfg(test)]
-            test_vd_input_log: Arc::new(StdMutex::new(None)),
+            test_vd_input_log: Arc::new(SyncMutex::new(None)),
             #[cfg(test)]
-            test_destroy_log: Arc::new(StdMutex::new(None)),
+            test_destroy_log: Arc::new(SyncMutex::new(None)),
             #[cfg(test)]
-            test_register_surface_calls: Arc::new(StdMutex::new(None)),
+            test_register_surface_calls: Arc::new(SyncMutex::new(None)),
             #[cfg(test)]
-            test_window_states: Arc::new(StdMutex::new(None)),
+            test_window_states: Arc::new(SyncMutex::new(None)),
             #[cfg(test)]
-            test_stream_pipes: Arc::new(StdMutex::new(None)),
+            test_stream_pipes: Arc::new(SyncMutex::new(None)),
             #[cfg(test)]
-            test_stream_stop_log: Arc::new(StdMutex::new(None)),
+            test_stream_stop_log: Arc::new(SyncMutex::new(None)),
             #[cfg(test)]
-            test_relaunch_log: Arc::new(StdMutex::new(None)),
+            test_relaunch_log: Arc::new(SyncMutex::new(None)),
         })
     }
 
     pub fn kill_switch(&self) -> KillSwitch {
-        *self.kill_switch.read().unwrap_or_else(|e| e.into_inner())
+        *self.kill_switch.read()
     }
 
     pub fn set_kill_switch(&self, ks: KillSwitch) {
-        *self.kill_switch.write().unwrap_or_else(|e| e.into_inner()) = ks;
+        *self.kill_switch.write() = ks;
         self.clear_vd_gate_cache(None);
         if ks.act_paused {
             self.cancel_all_vd_streams(StreamStopReason::SensitiveOrPaused);
@@ -316,7 +307,6 @@ impl DaemonState {
         if let Some(d0) = self
             .test_window_states
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .and_then(|m| m.get(&0).cloned())
         {
@@ -355,8 +345,7 @@ impl DaemonState {
         let seq = self.preview_open_seq.load(Ordering::Acquire);
         let focus = *self
             .preview_focus_display_id
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+            .read();
         (seq, focus)
     }
 
@@ -382,8 +371,7 @@ impl DaemonState {
         };
         *self
             .preview_focus_display_id
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = focus_id;
+            .write() = focus_id;
         let seq = self.preview_open_seq.fetch_add(1, Ordering::AcqRel) + 1;
         Ok((seq, focus_id))
     }
@@ -401,15 +389,14 @@ impl DaemonState {
     pub fn register_vd_stream(
         &self,
         display_id: u32,
-    ) -> (u64, CancellationToken, Arc<StdMutex<Option<StreamStopReason>>>) {
+    ) -> (u64, CancellationToken, Arc<SyncMutex<Option<StreamStopReason>>>) {
         let stream_id = self.stream_seq.fetch_add(1, Ordering::Relaxed);
         let cancel = CancellationToken::new();
-        let stop_reason = Arc::new(StdMutex::new(None));
+        let stop_reason = Arc::new(SyncMutex::new(None));
         let prev = {
             let mut guard = self
                 .active_vd_streams
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock();
             guard.insert(
                 display_id,
                 ActiveVdStream {
@@ -420,7 +407,7 @@ impl DaemonState {
             )
         };
         if let Some(old) = prev {
-            *old.stop_reason.lock().unwrap_or_else(|e| e.into_inner()) =
+            *old.stop_reason.lock() =
                 Some(StreamStopReason::Replaced);
             old.cancel.cancel();
         }
@@ -432,11 +419,10 @@ impl DaemonState {
         let active = self
             .active_vd_streams
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&display_id)
             .map(|s| (s.cancel.clone(), s.stop_reason.clone()));
         if let Some((cancel, slot)) = active {
-            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = slot.lock();
             if guard.is_none() {
                 *guard = Some(reason);
             }
@@ -456,12 +442,11 @@ impl DaemonState {
         let active = self
             .active_vd_streams
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&display_id)
             .filter(|s| s.stream_id == stream_id)
             .map(|s| (s.cancel.clone(), s.stop_reason.clone()));
         if let Some((cancel, slot)) = active {
-            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = slot.lock();
             if guard.is_none() {
                 *guard = Some(reason);
             }
@@ -472,15 +457,14 @@ impl DaemonState {
 
     /// Cancel ALL active `PMV1` streams cleanly (e.g. on `act_paused=true`, `destroy_all_vds`, or shutdown).
     pub fn cancel_all_vd_streams(&self, reason: StreamStopReason) {
-        let active: Vec<(CancellationToken, Arc<StdMutex<Option<StreamStopReason>>>)> = self
+        let active: Vec<(CancellationToken, Arc<SyncMutex<Option<StreamStopReason>>>)> = self
             .active_vd_streams
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .values()
             .map(|s| (s.cancel.clone(), s.stop_reason.clone()))
             .collect();
         for (cancel, slot) in active {
-            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = slot.lock();
             if guard.is_none() {
                 *guard = Some(reason);
             }
@@ -494,8 +478,7 @@ impl DaemonState {
     pub fn clear_vd_stream_if_current(&self, display_id: u32, stream_id: u64) -> bool {
         let mut guard = self
             .active_vd_streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock();
         if guard.get(&display_id).is_some_and(|s| s.stream_id == stream_id) {
             guard.remove(&display_id);
             true
@@ -509,15 +492,13 @@ impl DaemonState {
         if self
             .test_window_states
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .is_some()
         {
             return false;
         }
         let guard = self
             .vd_move_gate_ok_ms
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock();
         guard
             .get(&display_id)
             .is_some_and(|&ts| now_epoch_ms().saturating_sub(ts) <= VD_GATE_CACHE_TTL_MS)
@@ -526,15 +507,13 @@ impl DaemonState {
     pub fn record_vd_gate_ok(&self, display_id: u32) {
         self.vd_move_gate_ok_ms
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(display_id, now_epoch_ms());
     }
 
     pub fn clear_vd_gate_cache(&self, display_id: Option<u32>) {
         let mut guard = self
             .vd_move_gate_ok_ms
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock();
         match display_id {
             Some(id) => {
                 guard.remove(&id);
@@ -546,39 +525,38 @@ impl DaemonState {
     pub fn set_peer_connected(&self, role: PeerRole, info: BridgeConnInfo) {
         match role {
             PeerRole::Bridge => {
-                *self.bridge.write().unwrap_or_else(|e| e.into_inner()) = info;
+                *self.bridge.write() = info;
             }
             PeerRole::VdHost => {
                 // Reset surface-host registration generation on every VdHost connect/disconnect
                 // so a newly connected VdHost session always receives the live IVdSurface IBinder.
                 self.surface_host_registered_gen.store(0, Ordering::Release);
-                *self.vdhost.write().unwrap_or_else(|e| e.into_inner()) = info;
+                *self.vdhost.write() = info;
             }
         }
     }
 
     pub fn bridge_info(&self) -> BridgeConnInfo {
-        self.bridge.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.bridge.read().clone()
     }
 
     pub fn vdhost_info(&self) -> BridgeConnInfo {
-        self.vdhost.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.vdhost.read().clone()
     }
 
     pub fn set_peer_push_tx(&self, role: PeerRole, tx: Option<UnboundedSender<IpcMessage>>) {
         match role {
             PeerRole::Bridge => {
-                *self.bridge_push_tx.write().unwrap_or_else(|e| e.into_inner()) = tx;
+                *self.bridge_push_tx.write() = tx;
             }
             PeerRole::VdHost => {
                 // Reset per-connection icon dedup table whenever VdHost connects or disconnects
                 // so a fresh VdHost connection immediately receives all active VD icons.
                 let mut sent = self
                     .vdhost_sent_icons
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .lock();
                 sent.clear();
-                *self.vdhost_push_tx.write().unwrap_or_else(|e| e.into_inner()) = tx;
+                *self.vdhost_push_tx.write() = tx;
             }
         }
     }
@@ -589,7 +567,7 @@ impl DaemonState {
         let cur_gen = self.android.worker_generation();
         let mut stale_ids = Vec::new();
         let mut entries: Vec<ManagedVdEntry> = {
-            let guard = self.vds.read().unwrap_or_else(|e| e.into_inner());
+            let guard = self.vds.read();
             let mut list = Vec::with_capacity(guard.len());
             for entry in guard.values() {
                 if entry.worker_gen != cur_gen {
@@ -601,7 +579,7 @@ impl DaemonState {
             list
         };
         if !stale_ids.is_empty() {
-            let mut guard = self.vds.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.vds.write();
             for id in stale_ids {
                 guard.remove(&id);
                 self.snapshots.clear_display(id);
@@ -635,7 +613,7 @@ impl DaemonState {
         if entry.created_seq == 0 {
             entry.created_seq = self.vd_seq.fetch_add(1, Ordering::Relaxed);
         }
-        let mut guard = self.vds.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.vds.write();
         let existing_same_name: Option<u32> = guard
             .values()
             .find(|v| v.name == entry.name)
@@ -661,8 +639,7 @@ impl DaemonState {
         // Clear any stale tombstone if Android reuses this display_id for a newly created VD.
         let mut tombs = self
             .vd_tombstones
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+            .write();
         tombs.retain(|t| t.display_id != new_id);
         Ok(())
     }
@@ -670,8 +647,7 @@ impl DaemonState {
     fn record_vd_tombstone(&self, entry: &ManagedVdEntry, reason: VdCloseReason) {
         let mut tombs = self
             .vd_tombstones
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+            .write();
         tombs.retain(|t| t.display_id != entry.display_id);
         while tombs.len() >= MAX_VD_TOMBSTONES {
             tombs.pop_front();
@@ -689,8 +665,7 @@ impl DaemonState {
     pub fn recent_vd_tombstone(&self, display_id: u32) -> Option<VdTombstone> {
         let tombs = self
             .vd_tombstones
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+            .read();
         tombs.iter().rev().find(|t| t.display_id == display_id).cloned()
     }
 
@@ -742,7 +717,7 @@ impl DaemonState {
     }
 
     pub fn touch_vd(&self, display_id: u32) {
-        let mut guard = self.vds.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.vds.write();
         if let Some(vd) = guard.get_mut(&display_id) {
             vd.last_used_ms = now_epoch_ms();
         }
@@ -760,7 +735,7 @@ impl DaemonState {
         }
         let cur_gen = self.android.worker_generation();
         let newly_yielding = {
-            let mut guard = self.vds.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.vds.write();
             let Some(vd) = guard.get_mut(&display_id) else {
                 bail!("INVALID_DISPLAY_ID: display_id {display_id} is not an active VirtualDisplay");
             };
@@ -784,7 +759,7 @@ impl DaemonState {
             bail!("INVALID_DISPLAY_ID: vd_human_release requires display_id > 0");
         }
         let cur_gen = self.android.worker_generation();
-        let mut guard = self.vds.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.vds.write();
         let Some(vd) = guard.get_mut(&display_id) else {
             bail!("INVALID_DISPLAY_ID: display_id {display_id} is not an active VirtualDisplay");
         };
@@ -805,7 +780,7 @@ impl DaemonState {
         }
         let cur_gen = self.android.worker_generation();
         let changed = {
-            let mut guard = self.vds.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.vds.write();
             let Some(vd) = guard.get_mut(&display_id) else {
                 bail!("INVALID_DISPLAY_ID: display_id {display_id} is not an active VirtualDisplay");
             };
@@ -859,8 +834,7 @@ impl DaemonState {
         let peer_id = self.act_peer_seq.fetch_add(1, Ordering::Relaxed);
         let mut guard = self
             .act_mcp_peers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock();
         guard.retain(|(_, p)| !p.is_transport_closed());
         while guard.len() >= MAX_ACT_MCP_PEERS {
             guard.remove(0);
@@ -959,7 +933,6 @@ impl DaemonState {
         if peer.is_transport_closed() {
             self.act_mcp_peers
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .retain(|(id, _)| *id != peer_id);
             return;
         }
@@ -980,7 +953,6 @@ impl DaemonState {
                     tracing::debug!(peer_id, error = %e, "pruning failed /mcp/act SSE peer");
                     registry
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .retain(|(id, _)| *id != peer_id);
                 }
                 Err(_) => {
@@ -1002,8 +974,7 @@ impl DaemonState {
         let peers: Vec<(u64, Peer<RoleServer>)> = {
             let mut guard = self
                 .act_mcp_peers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock();
             guard.retain(|(_, p)| !p.is_transport_closed());
             guard.clone()
         };
@@ -1028,7 +999,6 @@ impl DaemonState {
         let cur_gen = self.android.worker_generation();
         self.vds
             .read()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&display_id)
             .filter(|vd| vd.worker_gen == cur_gen)
             .map(|vd| vd.app_epoch)
@@ -1052,7 +1022,7 @@ impl DaemonState {
         }
         let cur_gen = self.android.worker_generation();
         let changed = {
-            let mut guard = self.vds.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.vds.write();
             let Some(vd) = guard.get_mut(&display_id) else {
                 return false;
             };
@@ -1116,7 +1086,6 @@ impl DaemonState {
         let mock_d0 = self
             .test_window_states
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .and_then(|m| m.get(&0).cloned());
         #[cfg(not(test))]
@@ -1144,7 +1113,7 @@ impl DaemonState {
 
         // Bump per-VD app_epoch BEFORE launching so any in-flight 350ms post-Back probe is invalidated immediately!
         {
-            let mut guard = self.vds.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.vds.write();
             if let Some(entry) = guard.get_mut(&display_id) {
                 entry.app_epoch = entry.app_epoch.wrapping_add(1);
             }
@@ -1155,8 +1124,7 @@ impl DaemonState {
             {
                 let mut guard = self
                     .test_relaunch_log
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .lock();
                 if let Some(ref mut log) = *guard {
                     log.push((display_id, pkg.clone()));
                     true
@@ -1178,7 +1146,7 @@ impl DaemonState {
         }
 
         {
-            let mut guard = self.vds.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.vds.write();
             if let Some(entry) = guard.get_mut(&display_id) {
                 entry.app_exited = false;
                 entry.app_epoch = entry.app_epoch.wrapping_add(1);
@@ -1201,7 +1169,7 @@ impl DaemonState {
             return false;
         }
         let needs_update = {
-            let guard = self.vds.read().unwrap_or_else(|e| e.into_inner());
+            let guard = self.vds.read();
             guard.get(&display_id).is_some_and(|vd| {
                 vd.foreground_pkg.as_deref() != Some(pkg) || vd.icon_sha256.is_none()
             })
@@ -1211,7 +1179,7 @@ impl DaemonState {
         }
 
         let cached = {
-            let cache = self.icon_cache.read().unwrap_or_else(|e| e.into_inner());
+            let cache = self.icon_cache.read();
             cache.get(pkg).cloned()
         };
         let resolved = match cached {
@@ -1226,7 +1194,6 @@ impl DaemonState {
                         };
                         self.icon_cache
                             .write()
-                            .unwrap_or_else(|e| e.into_inner())
                             .insert(pkg.to_string(), entry.clone());
                         Some(entry)
                     }
@@ -1240,7 +1207,7 @@ impl DaemonState {
         };
 
         let (changed, fg_changed) = {
-            let mut guard = self.vds.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.vds.write();
             if let Some(vd) = guard.get_mut(&display_id) {
                 let mut changed = false;
                 let mut fg_changed = false;
@@ -1374,7 +1341,6 @@ impl DaemonState {
                 let tx_opt = self
                     .bridge_push_tx
                     .read()
-                    .unwrap_or_else(|e| e.into_inner())
                     .clone();
                 if let Some(tx) = tx_opt {
                     // NEVER attach icon PNG bytes on PeerRole::Bridge
@@ -1391,12 +1357,10 @@ impl DaemonState {
                 // so concurrent pushes never race or duplicate icons on the wire.
                 let mut sent = self
                     .vdhost_sent_icons
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .lock();
                 let tx_opt = self
                     .vdhost_push_tx
                     .read()
-                    .unwrap_or_else(|e| e.into_inner())
                     .clone();
                 if let Some(tx) = tx_opt {
                     let mut icons = BTreeMap::new();
@@ -1440,18 +1404,15 @@ impl DaemonState {
         let has_bridge = self
             .bridge_push_tx
             .read()
-            .unwrap_or_else(|e| e.into_inner())
             .is_some();
         let has_vdhost = self
             .vdhost_push_tx
             .read()
-            .unwrap_or_else(|e| e.into_inner())
             .is_some();
         let has_act_peers = {
             let mut guard = self
                 .act_mcp_peers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock();
             guard.retain(|(_, p)| !p.is_transport_closed());
             !guard.is_empty()
         };
@@ -1617,7 +1578,7 @@ impl DaemonState {
                         live_list.iter().map(|t| t.0).collect();
                     let cur_gen = self.android.worker_generation();
                     {
-                        let mut guard = self.vds.write().unwrap_or_else(|e| e.into_inner());
+                        let mut guard = self.vds.write();
                         let before = guard.len();
                         guard.retain(|id, _| live_ids.contains(id));
                         if guard.len() != before {
@@ -1669,7 +1630,7 @@ impl DaemonState {
                     }
                 }
                 Ok(None) | Ok(Some(_)) | Err(_) => {
-                    let mut guard = self.vds.write().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = self.vds.write();
                     if !guard.is_empty() {
                         guard.clear();
                         changed = true;
@@ -1726,15 +1687,14 @@ impl DaemonState {
         {
             let mut focus = self
                 .preview_focus_display_id
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+                .write();
             if *focus == Some(target_id) {
                 *focus = None;
             }
         }
 
         let removed_entry = {
-            let mut guard = self.vds.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.vds.write();
             guard.remove(&target_id)
         };
         if let Some(ref entry) = removed_entry {
@@ -1749,7 +1709,6 @@ impl DaemonState {
             if let Some(ref mut log) = *self
                 .test_destroy_log
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
             {
                 log.push((Some(target_id), remove_task));
             }
@@ -1793,11 +1752,10 @@ impl DaemonState {
         self.clear_vd_gate_cache(None);
         *self
             .preview_focus_display_id
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+            .write() = None;
 
         let removed_entries: Vec<ManagedVdEntry> = {
-            let mut guard = self.vds.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.vds.write();
             let mut entries: Vec<ManagedVdEntry> = guard.drain().map(|(_, e)| e).collect();
             entries.sort_by_key(|e| e.created_seq);
             entries
@@ -1814,7 +1772,6 @@ impl DaemonState {
             if let Some(ref mut log) = *self
                 .test_destroy_log
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
             {
                 log.push((None, remove_task));
             }
@@ -1890,8 +1847,7 @@ impl DaemonState {
         {
             let mut hook = self
                 .test_register_surface_calls
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock();
             if let Some(ref mut calls) = *hook {
                 calls.push(cur_gen);
                 self.surface_host_registered_gen
@@ -1919,7 +1875,7 @@ impl DaemonState {
         }
         let cur_gen = self.android.worker_generation();
         let changed = {
-            let mut guard = self.vds.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.vds.write();
             let Some(vd) = guard.get_mut(&display_id) else {
                 return false;
             };
@@ -2013,7 +1969,7 @@ impl DaemonState {
                     }
                     let meta_changed = self.refresh_vd_app_metadata(display_id, pkg).await;
                     {
-                        let mut guard = self.vds.write().unwrap_or_else(|e| e.into_inner());
+                        let mut guard = self.vds.write();
                         if let Some(vd) = guard.get_mut(&display_id) {
                             vd.foreground_pkg = Some(pkg.to_string());
                             vd.app_exited = false;
@@ -2075,7 +2031,7 @@ impl DaemonState {
     }
 
     pub fn list_rules(&self) -> Vec<CaptureRule> {
-        self.rules.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.rules.read().clone()
     }
 
     /// Default-Deny notification rule evaluation.
@@ -2088,7 +2044,7 @@ impl DaemonState {
                 pseudonymize: true,
             };
         }
-        let guard = self.rules.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self.rules.read();
         for rule in guard.iter() {
             if !rule.enabled || rule.package != package {
                 continue;
@@ -2151,7 +2107,7 @@ impl DaemonState {
         }
 
         let snapshot = {
-            let mut guard = self.rules.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.rules.write();
             if let Some(existing) = guard.iter_mut().find(|r| r.id == rule.id) {
                 *existing = rule.clone();
             } else {
@@ -2166,7 +2122,7 @@ impl DaemonState {
 
     pub fn delete_rule(&self, rule_id: &str) -> Result<bool> {
         let (removed, snapshot) = {
-            let mut guard = self.rules.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.rules.write();
             let before = guard.len();
             guard.retain(|r| r.id != rule_id);
             (guard.len() < before, guard.clone())
@@ -2186,7 +2142,7 @@ impl DaemonState {
         let ks = self.kill_switch();
         let bridge = self.bridge_info();
         let vdhost = self.vdhost_info();
-        let rule_count = self.rules.read().unwrap_or_else(|e| e.into_inner()).len();
+        let rule_count = self.rules.read().len();
         #[cfg(unix)]
         let uid = unsafe { libc::getuid() };
         #[cfg(not(unix))]
@@ -2518,12 +2474,12 @@ mod tests {
 
         // 3. VdTaskHandoff (new_display_id == 0) tears down VD with remove_task=false & records HandedOffToUser tombstone!
         {
-            let mut guard = state.vds.write().unwrap();
+            let mut guard = state.vds.write();
             if let Some(v4) = guard.get_mut(&4) {
                 v4.foreground_pkg = Some("tv.danmaku.bili".into());
             }
         }
-        *state.test_destroy_log.lock().unwrap() = Some(Vec::new());
+        *state.test_destroy_log.lock() = Some(Vec::new());
         state
             .handle_shell_event(ShellHelperEvent::VdTaskHandoff {
                 display_id: 4,
@@ -2534,7 +2490,7 @@ mod tests {
         assert!(!state.is_active_vd(4));
         assert_eq!(state.active_vd_ids(), vec![3, 5]);
         assert_eq!(
-            *state.test_destroy_log.lock().unwrap(),
+            *state.test_destroy_log.lock(),
             Some(vec![(Some(4), false)])
         );
         let handoff_err = state.format_inactive_vd_error(4);
@@ -2546,7 +2502,7 @@ mod tests {
         );
 
         // 4. WorkerStarted while VdHost connected triggers register-surface-host & deduplicates
-        *state.test_register_surface_calls.lock().unwrap() = Some(Vec::new());
+        *state.test_register_surface_calls.lock() = Some(Vec::new());
         state.set_peer_connected(
             PeerRole::VdHost,
             BridgeConnInfo {
@@ -2562,12 +2518,12 @@ mod tests {
         state
             .handle_shell_event(ShellHelperEvent::WorkerStarted { worker_gen: 1 })
             .await;
-        assert_eq!(state.test_register_surface_calls.lock().unwrap().as_ref().unwrap().len(), 1);
+        assert_eq!(state.test_register_surface_calls.lock().as_ref().unwrap().len(), 1);
 
         // 5. Idle reaper destroys expired VD with remove_task=true & records IdleExpired tombstone,
         //    then destroy_all(true, ClosedByPause) records ClosedByPause tombstone.
         {
-            let mut guard = state.vds.write().unwrap();
+            let mut guard = state.vds.write();
             if let Some(v3) = guard.get_mut(&3) {
                 v3.last_used_ms = now_epoch_ms() - ((VD_IDLE_TIMEOUT_SECS as i64) + 5) * 1_000;
             }
@@ -2593,7 +2549,7 @@ mod tests {
             "got: {pause_err}"
         );
         assert_eq!(
-            *state.test_destroy_log.lock().unwrap(),
+            *state.test_destroy_log.lock(),
             Some(vec![(Some(4), false), (Some(3), true), (None, true)])
         );
 

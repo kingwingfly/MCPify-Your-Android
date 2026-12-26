@@ -9,6 +9,7 @@ public final class Bundle implements Parcelable {
     public int getInt(String key, int defaultValue) { return defaultValue; }
     public String getString(String key) { return null; }
     public CharSequence getCharSequence(String key) { return null; }
+    public CharSequence[] getCharSequenceArray(String key) { return null; }
     public boolean getBoolean(String key, boolean defaultValue) { return defaultValue; }
     public long getLong(String key, long defaultValue) { return defaultValue; }
     public <T extends Parcelable> T getParcelable(String key) { return null; }

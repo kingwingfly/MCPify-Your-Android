@@ -1,4 +1,5 @@
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -9,6 +10,7 @@ use base64::Engine as _;
 use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Limited};
 use hyper::body::{Body as HttpBody, Bytes, Frame, Incoming};
+use parking_lot::Mutex as SyncMutex;
 use phone_mcp_core::pqc::{hex_encode, random_bytes};
 use phone_mcp_core::safety;
 use phone_mcp_core::types::{TlsSessionAuth, VdTouchAction};
@@ -201,7 +203,6 @@ async fn check_internal_vd_gate(state: &DaemonState, display_id: u32) -> Result<
     if let Some(mock_win) = state
         .test_window_states
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .and_then(|m| m.get(&display_id).cloned())
     {
@@ -380,12 +381,7 @@ impl Drop for VdStreamDropGuard {
         {
             #[cfg(test)]
             {
-                if let Some(ref mut log) = *self
-                    .state
-                    .test_stream_stop_log
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                {
+                if let Some(ref mut log) = *self.state.test_stream_stop_log.lock() {
                     log.push(self.display_id);
                 }
             }
@@ -524,25 +520,24 @@ async fn handle_vd_stream(
     let mock_pipe = state
         .test_stream_pipes
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .as_mut()
         .and_then(|m| m.get_mut(&display_id).and_then(|q| q.pop_front()));
 
     #[cfg(test)]
     if let Some((pipe, stream_info)) = mock_pipe {
-        return finish_vd_stream_handshake(
-            pipe,
-            stream_info,
-            token.as_ref(),
-            state,
-            display_id,
-            stream_id,
-            stream_cancel,
-            stop_reason,
-            drop_guard,
-            STREAM_GATE_RECHECK_INTERVAL,
-        )
-        .await;
+        return finish_vd_stream_handshake()
+            .stream(pipe)
+            .stream_info(stream_info)
+            .token(token.as_ref())
+            .state(state)
+            .display_id(display_id)
+            .stream_id(stream_id)
+            .stream_cancel(stream_cancel)
+            .stop_reason(stop_reason)
+            .drop_guard(drop_guard)
+            .gate_recheck_interval(STREAM_GATE_RECHECK_INTERVAL)
+            .call()
+            .await;
     }
 
     let stream_info = match state
@@ -583,22 +578,22 @@ async fn handle_vd_stream(
         }
     };
 
-    finish_vd_stream_handshake(
-        uds,
-        stream_info,
-        token.as_ref(),
-        state,
-        display_id,
-        stream_id,
-        stream_cancel,
-        stop_reason,
-        drop_guard,
-        STREAM_GATE_RECHECK_INTERVAL,
-    )
-    .await
+    finish_vd_stream_handshake()
+        .stream(uds)
+        .stream_info(stream_info)
+        .token(token.as_ref())
+        .state(state)
+        .display_id(display_id)
+        .stream_id(stream_id)
+        .stream_cancel(stream_cancel)
+        .stop_reason(stop_reason)
+        .drop_guard(drop_guard)
+        .gate_recheck_interval(STREAM_GATE_RECHECK_INTERVAL)
+        .call()
+        .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[bon::builder]
 async fn finish_vd_stream_handshake<S>(
     mut stream: S,
     stream_info: crate::android::ShellVdStreamInfo,
@@ -607,7 +602,7 @@ async fn finish_vd_stream_handshake<S>(
     display_id: u32,
     stream_id: u64,
     stream_cancel: tokio_util::sync::CancellationToken,
-    stop_reason: std::sync::Arc<std::sync::Mutex<Option<StreamStopReason>>>,
+    stop_reason: Arc<SyncMutex<Option<StreamStopReason>>>,
     drop_guard: VdStreamDropGuard,
     gate_recheck_interval: Duration,
 ) -> Response
@@ -723,7 +718,7 @@ where
                 biased;
                 _ = tx.closed() => break,
                 _ = stream_cancel.cancelled() => {
-                    let reason = *stop_reason.lock().unwrap_or_else(|e| e.into_inner());
+                    let reason = *stop_reason.lock();
                     match reason {
                         Some(StreamStopReason::SensitiveOrPaused) => {
                             let pkt = encode_pmv1_paused_sensitive_packet(current_width);
@@ -1026,10 +1021,7 @@ async fn handle_vd_input(
             let handled_by_test = {
                 #[cfg(test)]
                 {
-                    let mut guard = state
-                        .test_vd_input_log
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
+                    let mut guard = state.test_vd_input_log.lock();
                     if let Some(ref mut log) = *guard {
                         let tag = match &validated {
                             ValidatedInput::Touch { phase, x, y } => {
@@ -1286,7 +1278,7 @@ mod tests {
             vec![],
         )
         .unwrap();
-        *state.test_stream_stop_log.lock().unwrap() = Some(Vec::new());
+        *state.test_stream_stop_log.lock() = Some(Vec::new());
         state.set_kill_switch(KillSwitch {
             capture_paused: false,
             act_paused: false,
@@ -1333,7 +1325,7 @@ mod tests {
         };
         let mut win_map = HashMap::new();
         win_map.insert(84, make_win(false));
-        *state.test_window_states.lock().unwrap() = Some(win_map);
+        *state.test_window_states.lock() = Some(win_map);
 
         let (daemon_pipe, mut enc_pipe) = tokio::io::duplex(64 * 1024);
         let expected_payload: Vec<u8> = (0u8..64u8).map(|i| i.wrapping_mul(3) ^ 0xA5).collect();
@@ -1391,19 +1383,19 @@ mod tests {
             width: 1080,
             height: 2340,
         };
-        let resp = finish_vd_stream_handshake(
-            daemon_pipe,
-            info,
-            &token,
-            state.clone(),
-            84,
-            stream_id,
-            stream_cancel,
-            stop_reason,
-            drop_guard,
-            Duration::from_millis(20),
-        )
-        .await;
+        let resp = finish_vd_stream_handshake()
+            .stream(daemon_pipe)
+            .stream_info(info)
+            .token(&token)
+            .state(state.clone())
+            .display_id(84)
+            .stream_id(stream_id)
+            .stream_cancel(stream_cancel)
+            .stop_reason(stop_reason)
+            .drop_guard(drop_guard)
+            .gate_recheck_interval(Duration::from_millis(20))
+            .call()
+            .await;
         assert_eq!(resp.status(), StatusCode::OK);
 
         let mut body = resp.into_body();
@@ -1426,7 +1418,6 @@ mod tests {
         state
             .test_window_states
             .lock()
-            .unwrap()
             .as_mut()
             .unwrap()
             .insert(84, make_win(true));
@@ -1448,7 +1439,7 @@ mod tests {
         assert_eq!(u32::from_be_bytes(tail[16..20].try_into().unwrap()), 0);
 
         tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(*state.test_stream_stop_log.lock().unwrap(), Some(vec![84]));
+        assert_eq!(*state.test_stream_stop_log.lock(), Some(vec![84]));
         let _ = enc_task.await;
         state.store.shutdown();
     }

@@ -7,6 +7,9 @@ import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.res.Configuration;
+import android.content.res.Resources;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.PersistableBundle;
@@ -23,6 +26,8 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -31,6 +36,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -43,50 +49,193 @@ import java.util.concurrent.Executors;
 public final class MainActivity extends Activity {
     private static final String TAG = "LocalBridgeUi";
     private static final String BASE_ORIGIN = "https://bridge.local/";
-    private static final int OBSIDIAN_BG = 0xFF090D16;
+    private static final String PREFS_NAME = "prism_ui_prefs";
+    private static final String KEY_THEME_MODE = "theme_mode";
+    private static final String KEY_LANG_MODE = "lang_mode";
+    private static final int SUNNY_BG = 0xFFF6F9FF;
+    private static final int STARRY_BG = 0xFF0E1422;
 
     private WebView mWebView;
     private final ExecutorService mRpcExec = Executors.newSingleThreadExecutor();
+    private volatile boolean mCanGoBack = false;
+    private boolean mBackCallbackRegistered = false;
+    private OnBackInvokedCallback mBackCallback;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        configureObsidianWindow();
+        applyInitialSystemBars();
         BridgeApp.ensureIpc(this);
         setupWebView();
     }
 
-    private void configureObsidianWindow() {
+    private SharedPreferences uiPrefs() {
+        try {
+            return getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private String sanitizeThemeMode(String raw) {
+        if ("light".equals(raw) || "dark".equals(raw) || "system".equals(raw)) {
+            return raw;
+        }
+        return "system";
+    }
+
+    private String sanitizeLangMode(String raw) {
+        if ("zh".equals(raw) || "en".equals(raw) || "system".equals(raw)) {
+            return raw;
+        }
+        return "system";
+    }
+
+    private String getSavedThemeMode() {
+        try {
+            SharedPreferences sp = uiPrefs();
+            return sp != null ? sanitizeThemeMode(sp.getString(KEY_THEME_MODE, "system")) : "system";
+        } catch (Throwable t) {
+            return "system";
+        }
+    }
+
+    private String getSavedLangMode() {
+        try {
+            SharedPreferences sp = uiPrefs();
+            return sp != null ? sanitizeLangMode(sp.getString(KEY_LANG_MODE, "system")) : "system";
+        } catch (Throwable t) {
+            return "system";
+        }
+    }
+
+    private boolean isSystemDarkMode() {
+        try {
+            Resources res = getResources();
+            if (res != null) {
+                Configuration cfg = res.getConfiguration();
+                if (cfg != null) {
+                    return (cfg.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private String getSystemLang() {
+        try {
+            Locale loc = Locale.getDefault();
+            if (loc != null) {
+                String lang = loc.getLanguage();
+                if (lang != null && lang.toLowerCase(Locale.US).startsWith("zh")) {
+                    return "zh";
+                }
+            }
+        } catch (Throwable ignored) {}
+        return "en";
+    }
+
+    private boolean resolveInitialIsLight() {
+        String mode = getSavedThemeMode();
+        if ("light".equals(mode)) return true;
+        if ("dark".equals(mode)) return false;
+        return !isSystemDarkMode();
+    }
+
+    private void applyInitialSystemBars() {
+        boolean isLight = resolveInitialIsLight();
+        int bg = isLight ? SUNNY_BG : STARRY_BG;
+        applySystemBarsInternal(isLight, bg, bg);
+    }
+
+    private void applySystemBarsInternal(boolean isLight, int statusColor, int navColor) {
         try {
             Window w = getWindow();
             if (w != null) {
-                w.setStatusBarColor(OBSIDIAN_BG);
-                w.setNavigationBarColor(OBSIDIAN_BG);
+                w.setStatusBarColor(statusColor);
+                w.setNavigationBarColor(navColor);
                 View decor = w.getDecorView();
                 if (decor != null) {
-                    decor.setBackgroundColor(OBSIDIAN_BG);
+                    decor.setBackgroundColor(statusColor);
                     WindowInsetsController wic = decor.getWindowInsetsController();
                     if (wic != null) {
-                        wic.setSystemBarsAppearance(
-                                0,
-                                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+                        int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                        wic.setSystemBarsAppearance(isLight ? mask : 0, mask);
                     }
                 }
+            }
+            if (mWebView != null) {
+                mWebView.setBackgroundColor(statusColor);
             }
         } catch (Throwable ignored) {}
     }
 
     @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if ("system".equals(getSavedThemeMode())) {
+            applyInitialSystemBars();
+        }
+        if (mWebView != null) {
+            mWebView.evaluateJavascript(
+                    "if(window.__bridgeConfigChanged){window.__bridgeConfigChanged();}else if(window.__bridgeRefresh){window.__bridgeRefresh();}",
+                    null);
+        }
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
+        if ("system".equals(getSavedThemeMode())) {
+            applyInitialSystemBars();
+        }
         if (mWebView != null) {
             mWebView.evaluateJavascript("if(window.__bridgeRefresh){window.__bridgeRefresh();}", null);
         }
     }
 
+    private void updateBackInterceptorUiThread(boolean canGoBack) {
+        mCanGoBack = canGoBack;
+        try {
+            OnBackInvokedDispatcher disp = getOnBackInvokedDispatcher();
+            if (disp == null) return;
+            if (canGoBack && !mBackCallbackRegistered) {
+                if (mBackCallback == null) {
+                    mBackCallback = new OnBackInvokedCallback() {
+                        @Override
+                        public void onBackInvoked() {
+                            dispatchWebBack();
+                        }
+                    };
+                }
+                disp.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, mBackCallback);
+                mBackCallbackRegistered = true;
+            } else if (!canGoBack && mBackCallbackRegistered && mBackCallback != null) {
+                disp.unregisterOnBackInvokedCallback(mBackCallback);
+                mBackCallbackRegistered = false;
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void dispatchWebBack() {
+        if (mWebView != null) {
+            mWebView.evaluateJavascript("if(window.__bridgeHandleBack){window.__bridgeHandleBack();}", null);
+        }
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (mCanGoBack && mWebView != null) {
+            dispatchWebBack();
+            return;
+        }
+        super.onBackPressed();
+    }
+
     @Override
     protected void onDestroy() {
+        updateBackInterceptorUiThread(false);
         mRpcExec.shutdownNow();
         if (mWebView != null) {
             mWebView.destroy();
@@ -99,7 +248,7 @@ public final class MainActivity extends Activity {
         try {
             String html = readAssetUtf8("ui.html");
             WebView wv = new WebView(this);
-            wv.setBackgroundColor(OBSIDIAN_BG);
+            wv.setBackgroundColor(resolveInitialIsLight() ? SUNNY_BG : STARRY_BG);
             WebSettings s = wv.getSettings();
             s.setJavaScriptEnabled(true);
             s.setAllowFileAccess(false);
@@ -193,9 +342,42 @@ public final class MainActivity extends Activity {
             m.put("daemon_ver", ipc.getLastDaemonVer());
             m.put("daemon_mode", ipc.getLastDaemonMode());
             m.put("queued_shares", Integer.valueOf(ipc.getQueuedShareCount()));
+            m.put("system_dark", Boolean.valueOf(isSystemDarkMode()));
+            m.put("system_lang", getSystemLang());
+            m.put("theme_mode", getSavedThemeMode());
+            m.put("lang_mode", getSavedLangMode());
             String json = MiniJson.stringify(m);
             Log.i(TAG, "JS_GET_APP_META ipc=" + ipc.isConnected() + " listener=" + BridgeNotificationService.isConnected());
             return json;
+        }
+
+        @JavascriptInterface
+        public void setSystemBarStyle(final boolean isLight, final int statusColor, final int navColor) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    applySystemBarsInternal(isLight, statusColor, navColor);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void saveUiPrefs(final String themeMode, final String langMode) {
+            try {
+                SharedPreferences sp = uiPrefs();
+                if (sp != null) {
+                    SharedPreferences.Editor ed = sp.edit();
+                    if (themeMode != null && !themeMode.isEmpty()) {
+                        ed.putString(KEY_THEME_MODE, sanitizeThemeMode(themeMode));
+                    }
+                    if (langMode != null && !langMode.isEmpty()) {
+                        ed.putString(KEY_LANG_MODE, sanitizeLangMode(langMode));
+                    }
+                    ed.apply();
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "saveUiPrefs failed: " + t.getMessage());
+            }
         }
 
         @JavascriptInterface
@@ -231,6 +413,30 @@ public final class MainActivity extends Activity {
                     "",
                     System.currentTimeMillis());
             return "{\"ok\":true,\"delivered_immediately\":" + sentNow + ",\"queued_shares\":" + ipc.getQueuedShareCount() + "}";
+        }
+
+        @JavascriptInterface
+        public void setCanGoBack(final boolean canGoBack) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    updateBackInterceptorUiThread(canGoBack);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public boolean copyTextToClipboard(final String text) {
+            if (text == null || text.isEmpty()) return false;
+            try {
+                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm == null) return false;
+                cm.setPrimaryClip(ClipData.newPlainText("prism-msg", text));
+                return true;
+            } catch (Throwable t) {
+                Log.w(TAG, "copyTextToClipboard failed: " + t.getMessage());
+                return false;
+            }
         }
 
         @JavascriptInterface

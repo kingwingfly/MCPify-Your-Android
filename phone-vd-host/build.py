@@ -357,7 +357,7 @@ def build_manifest(include_internet: bool) -> bytes:
         (ANDROID_NS, "allowEmbedded", TYPE_INT_BOOLEAN, True),
         (ANDROID_NS, "resizeableActivity", TYPE_INT_BOOLEAN, True),
         (ANDROID_NS, "documentLaunchMode", TYPE_INT_DEC, 2),
-        (ANDROID_NS, "configChanges", TYPE_INT_HEX, 0x0D80),
+        (ANDROID_NS, "configChanges", TYPE_INT_HEX, 0x0F84),
         (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, False),
     ])
     ax.end_tag("activity")

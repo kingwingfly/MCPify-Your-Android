@@ -7,6 +7,7 @@ use ffmpeg_next as ffmpeg;
 use ffmpeg_next::ffi;
 use ffmpeg_next::format::Pixel;
 use ffmpeg_next::software::scaling::{Context as SwsContext, Flags as SwsFlags};
+use rayon::prelude::*;
 use tracing::{debug, info};
 #[cfg(target_os = "macos")]
 use tracing::warn;
@@ -217,6 +218,20 @@ pub enum DecodedFrame {
         width: u32,
         height: u32,
     },
+}
+
+/// Converts an RGBA8 pixel buffer to BGRA8 in-place for `gpui::RenderImage`, using `rayon`
+/// across pixel chunks for large images while avoiding thread-pool overhead on tiny icons.
+pub fn rgba_to_bgra_in_place(pixels: &mut [u8]) {
+    if pixels.len() >= 16 * 1024 {
+        pixels.par_chunks_exact_mut(4).for_each(|px| {
+            px.swap(0, 2);
+        });
+    } else {
+        for px in pixels.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+    }
 }
 
 /// Computes the `ObjectFit::Contain` letterboxed rectangle `(x, y, w, h)` inside a viewport.
@@ -498,14 +513,18 @@ impl VideoDecoder {
         let row_bytes = (w as usize) * 4;
         let stride = bgra.stride(0);
         let plane = bgra.data(0);
-        let mut pixels = Vec::with_capacity(row_bytes * (h as usize));
-        for y in 0..(h as usize) {
-            let start = y * stride;
-            let end = start + row_bytes;
-            if end <= plane.len() {
-                pixels.extend_from_slice(&plane[start..end]);
-            }
-        }
+        let h_usize = h as usize;
+        let mut pixels = vec![0u8; row_bytes * h_usize];
+        pixels
+            .par_chunks_exact_mut(row_bytes)
+            .enumerate()
+            .for_each(|(y, dst_row)| {
+                let start = y * stride;
+                let end = start + row_bytes;
+                if end <= plane.len() {
+                    dst_row.copy_from_slice(&plane[start..end]);
+                }
+            });
         Ok(DecodedFrame::Bgra {
             pixels,
             width: w,
@@ -625,5 +644,20 @@ mod tests {
                 .unwrap();
         assert!((mx - 540.0).abs() < 0.5);
         assert!((my - 1080.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn parallel_rgba_to_bgra_swizzle_swaps_red_and_blue_channels() {
+        let mut small = vec![10, 20, 30, 255, 1, 2, 3, 128];
+        rgba_to_bgra_in_place(&mut small);
+        assert_eq!(small, vec![30, 20, 10, 255, 3, 2, 1, 128]);
+
+        // Exercise rayon parallel path (>= 16 KiB)
+        let mut large = vec![0u8; 32 * 1024];
+        for px in large.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        }
+        rgba_to_bgra_in_place(&mut large);
+        assert!(large.chunks_exact(4).all(|px| px == [0xCC, 0xBB, 0xAA, 0xDD]));
     }
 }

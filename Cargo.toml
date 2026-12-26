@@ -22,13 +22,18 @@ anyhow = "1"
 aws-lc-rs = "1.20.0"
 axum = "0.8.9"
 base64 = "0.23"
+bon = "3"
 clap = { version = "4.5", features = ["derive"] }
+crossbeam-channel = "0.5"
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "client-legacy", "service", "http1", "http2"] }
 jiff = "1.1.1"
 libc = "0.2"
+mimalloc = { version = "0.1", default-features = false }
+parking_lot = "0.12"
+rayon = "1"
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
 regex = "1.11"
 rmcp = { version = "3.17.0", features = ["server", "macros", "schemars", "transport-streamable-http-server", "elicitation"] }

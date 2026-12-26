@@ -6,9 +6,11 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bon::Builder;
 use clap::ValueEnum;
+use parking_lot::Mutex;
 use tokio::process::Command;
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::oneshot;
 use tracing::{info, warn};
 
 /// Exit code emitted by `phone-mcp-view --auto-exit-when-empty` when all VDs close naturally.
@@ -27,7 +29,7 @@ pub type PauseCallback =
 
 /// Connection parameters forwarded to the sibling `phone-mcp-view` process so it connects
 /// directly over CNSA 2.0 PQC mTLS (zero ADB, zero plaintext localhost HTTP, zero `scrcpy`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Builder)]
 pub struct NativeViewerLaunchSpec {
     pub config_path: Option<PathBuf>,
     pub endpoint_url: String,
@@ -135,7 +137,7 @@ impl NativePreviewManager {
 
     #[cfg(test)]
     pub async fn is_viewer_running(&self) -> bool {
-        self.state.lock().await.running.is_some()
+        self.state.lock().running.is_some()
     }
 
     /// Synchronizes the native viewer from a real-time `phone_mcp.vd_state` SSE push payload
@@ -163,7 +165,7 @@ impl NativePreviewManager {
             return;
         }
         let Some(viewer_bin) = self.viewer_bin.clone() else {
-            let mut st = self.state.lock().await;
+            let mut st = self.state.lock();
             if !st.warned_no_viewer {
                 st.warned_no_viewer = true;
                 warn!("phone-mcp-view binary unavailable; skipping native desktop preview");
@@ -175,7 +177,7 @@ impl NativePreviewManager {
         let mut spawn_gen: Option<u64> = None;
 
         {
-            let mut st = self.state.lock().await;
+            let mut st = self.state.lock();
             if st.shutting_down {
                 return;
             }
@@ -252,7 +254,7 @@ impl NativePreviewManager {
             Ok(mut child) => {
                 let (kill_tx, kill_rx) = oneshot::channel::<()>();
                 let inserted = {
-                    let mut st = self.state.lock().await;
+                    let mut st = self.state.lock();
                     if st.shutting_down
                         || st.known_active_ids.is_empty()
                         || st.running.is_some()
@@ -297,7 +299,7 @@ impl NativePreviewManager {
                             Ok(status) if status.code() == Some(VIEWER_EXIT_AUTO_EMPTY)
                         );
                         let (still_ours, had_active_vds) = {
-                            let mut st = state.lock().await;
+                            let mut st = state.lock();
                             if st.shutting_down {
                                 (false, false)
                             } else if st.running.as_ref().map(|r| r.generation) == Some(generation) {
@@ -355,7 +357,7 @@ impl NativePreviewManager {
 
     pub async fn shutdown_all(&self) {
         let kill_tx = {
-            let mut st = self.state.lock().await;
+            let mut st = self.state.lock();
             st.shutting_down = true;
             st.running.take().and_then(|mut r| r.kill_tx.take())
         };
@@ -605,13 +607,13 @@ mod tests {
     use super::*;
 
     fn sample_spec() -> NativeViewerLaunchSpec {
-        NativeViewerLaunchSpec {
-            config_path: Some(PathBuf::from("/tmp/proxy.toml")),
-            endpoint_url: "https://127.0.0.1:8765".into(),
-            pki_dir: PathBuf::from("/tmp/pki"),
-            ca_pin: "ab".repeat(48),
-            server_name: "cas.phone-mcp.internal".into(),
-        }
+        NativeViewerLaunchSpec::builder()
+            .config_path(PathBuf::from("/tmp/proxy.toml"))
+            .endpoint_url("https://127.0.0.1:8765".into())
+            .pki_dir(PathBuf::from("/tmp/pki"))
+            .ca_pin("ab".repeat(48))
+            .server_name("cas.phone-mcp.internal".into())
+            .build()
     }
 
     #[test]
@@ -829,7 +831,7 @@ mod tests {
         .expect("pause callback must fire on clean viewer close");
 
         // Silenced while VDs remain active
-        assert!(mgr.state.lock().await.silenced);
+        assert!(mgr.state.lock().silenced);
         mgr.apply_update(VdSyncUpdate::EnsureSingle(ActiveVdSpec {
             display_id: 7,
             label: "Settings".into(),
@@ -846,7 +848,7 @@ mod tests {
             preview_focus_display_id: None,
         })
         .await;
-        assert!(!mgr.state.lock().await.silenced);
+        assert!(!mgr.state.lock().silenced);
     }
 
     #[tokio::test]
@@ -908,7 +910,7 @@ mod tests {
 
         // MUST NOT fire emergency pause AND MUST NOT silence future spawns!
         assert_eq!(pauses.load(Ordering::SeqCst), 0);
-        assert!(!mgr.state.lock().await.silenced);
+        assert!(!mgr.state.lock().silenced);
 
         let _ = std::fs::remove_file(&script_path);
     }
@@ -964,11 +966,12 @@ mod tests {
         // Wait for viewer #1 to exit 0 (manual close) -> sets silenced = true
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                let st = mgr.state.lock().await;
-                if st.running.is_none() && st.silenced {
-                    break;
+                {
+                    let st = mgr.state.lock();
+                    if st.running.is_none() && st.silenced {
+                        break;
+                    }
                 }
-                drop(st);
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -986,7 +989,7 @@ mod tests {
         }))
         .await;
         assert!(!mgr.is_viewer_running().await);
-        assert!(mgr.state.lock().await.silenced);
+        assert!(mgr.state.lock().silenced);
 
         // 3) Phone triggers open_desktop_preview -> preview_open_seq bumps to 1 -> clears silenced & respawns!
         mgr.sync_from_vd_state_json(&serde_json::json!({
@@ -999,7 +1002,7 @@ mod tests {
         }))
         .await;
         assert!(mgr.is_viewer_running().await);
-        assert!(!mgr.state.lock().await.silenced);
+        assert!(!mgr.state.lock().silenced);
 
         mgr.shutdown_all().await;
         let _ = std::fs::remove_file(&script_path);

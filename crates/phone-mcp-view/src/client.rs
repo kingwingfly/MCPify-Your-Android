@@ -1,14 +1,17 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, mpsc as std_mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
+use bon::Builder;
+use crossbeam_channel as cb;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use parking_lot::Mutex as SyncMutex;
 use phone_mcp_core::pqc::{
     ActRequestSigner, HEADER_ACT_NONCE, HEADER_ACT_SIG, HEADER_ACT_TS, build_act_transcript,
     build_client_tls_config, export_client_keying_material, generate_act_nonce, parse_sha384_hex,
@@ -28,7 +31,7 @@ use crate::decoder::{
     Pmv1StreamReader, VideoDecoder, parse_dimension_change_payload,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Builder)]
 pub struct ViewerClientConfig {
     pub target_addr: String,
     pub server_name: String,
@@ -62,9 +65,17 @@ pub struct VdEventsSnapshot {
     pub preview_focus_display_id: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnState {
+    Connecting,
+    Connected,
+    WaitingForPhone,
+    Rejected(u16),
+}
+
 #[derive(Debug, Clone)]
 pub enum ViewerEvent {
-    ConnectionStatus(String),
+    ConnectionStatus(ConnState),
     VdState(VdEventsSnapshot),
     AppIcon {
         #[allow(dead_code)]
@@ -285,14 +296,14 @@ async fn run_ordered_input_worker<F, Fut>(
 /// Shared latest-frame mailbox: decoding writes the newest frame (dropping any unread stale frame
 /// so latency never accumulates), and GPUI takes it on paint.
 pub struct FrameMailbox {
-    latest: StdMutex<Option<(u32, DecodedFrame)>>,
+    latest: SyncMutex<Option<(u32, DecodedFrame)>>,
     dirty: AtomicBool,
 }
 
 impl Default for FrameMailbox {
     fn default() -> Self {
         Self {
-            latest: StdMutex::new(None),
+            latest: SyncMutex::new(None),
             dirty: AtomicBool::new(false),
         }
     }
@@ -300,30 +311,28 @@ impl Default for FrameMailbox {
 
 impl FrameMailbox {
     pub fn store(&self, display_id: u32, frame: DecodedFrame) {
-        if let Ok(mut guard) = self.latest.lock() {
-            *guard = Some((display_id, frame));
-            self.dirty.store(true, Ordering::Release);
-        }
+        let mut guard = self.latest.lock();
+        *guard = Some((display_id, frame));
+        self.dirty.store(true, Ordering::Release);
     }
 
     pub fn take(&self) -> Option<(u32, DecodedFrame)> {
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return None;
         }
-        self.latest.lock().ok().and_then(|mut g| g.take())
+        self.latest.lock().take()
     }
 
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.latest.lock() {
-            *guard = None;
-            self.dirty.store(false, Ordering::Release);
-        }
+        let mut guard = self.latest.lock();
+        *guard = None;
+        self.dirty.store(false, Ordering::Release);
     }
 }
 
 pub struct ViewerBackendHandle {
     pub cmd_tx: mpsc::UnboundedSender<ViewerCommand>,
-    pub event_rx: std_mpsc::Receiver<ViewerEvent>,
+    pub event_rx: cb::Receiver<ViewerEvent>,
     pub frames: Arc<FrameMailbox>,
 }
 
@@ -692,8 +701,8 @@ enum DecoderTaskMsg {
     Reset,
 }
 
-fn spawn_decoder_thread(frames: Arc<FrameMailbox>) -> std_mpsc::SyncSender<DecoderTaskMsg> {
-    let (tx, rx) = std_mpsc::sync_channel::<DecoderTaskMsg>(64);
+fn spawn_decoder_thread(frames: Arc<FrameMailbox>) -> cb::Sender<DecoderTaskMsg> {
+    let (tx, rx) = cb::bounded::<DecoderTaskMsg>(64);
     std::thread::Builder::new()
         .name("pmcp-video-decoder".into())
         .spawn(move || {
@@ -759,7 +768,7 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
     // Validate TLS certs & pin eagerly before opening the GPUI window!
     let client = Arc::new(PqcViewerClient::new(cfg)?);
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ViewerCommand>();
-    let (event_tx, event_rx) = std_mpsc::channel::<ViewerEvent>();
+    let (event_tx, event_rx) = cb::unbounded::<ViewerEvent>();
     let frames = Arc::new(FrameMailbox::default());
     let frames_bg = frames.clone();
 
@@ -795,7 +804,7 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                         if *sse_shutdown.borrow() {
                             break;
                         }
-                        let _ = sse_ev_tx.send(ViewerEvent::ConnectionStatus("正在连接…".into()));
+                        let _ = sse_ev_tx.send(ViewerEvent::ConnectionStatus(ConnState::Connecting));
                         let mut hdrs = HeaderMap::new();
                         hdrs.insert(
                             http::header::ACCEPT,
@@ -807,7 +816,7 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                         {
                             Ok(resp) if resp.status() == StatusCode::OK => {
                                 let _ = sse_ev_tx
-                                    .send(ViewerEvent::ConnectionStatus("已连接 · CNSA 2.0".into()));
+                                    .send(ViewerEvent::ConnectionStatus(ConnState::Connected));
                                 let connected_at = Instant::now();
                                 let mut body = resp.into_body();
                                 let mut parser = SseParser::default();
@@ -947,16 +956,15 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                             }
                             Ok(resp) => {
                                 warn!(status = %resp.status(), "GET /internal/vd/events rejected");
-                                let _ = sse_ev_tx.send(ViewerEvent::ConnectionStatus(format!(
-                                    "连接被拒 (HTTP {})",
-                                    resp.status().as_u16()
-                                )));
+                                let _ = sse_ev_tx.send(ViewerEvent::ConnectionStatus(
+                                    ConnState::Rejected(resp.status().as_u16()),
+                                ));
                                 let _ = resp.into_body().collect().await;
                             }
                             Err(e) => {
                                 warn!(error = %e, "GET /internal/vd/events failed");
                                 let _ = sse_ev_tx
-                                    .send(ViewerEvent::ConnectionStatus("等待手机连接…".into()));
+                                    .send(ViewerEvent::ConnectionStatus(ConnState::WaitingForPhone));
                             }
                         }
 

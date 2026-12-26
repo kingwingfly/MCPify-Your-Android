@@ -3,8 +3,19 @@ package io.local.vdhost;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.ColorStateList;
+import android.content.res.Configuration;
+import android.content.res.Resources;
+import android.graphics.Canvas;
+import android.graphics.ColorFilter;
 import android.graphics.Insets;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -31,12 +42,14 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -47,37 +60,33 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * Pure fullscreen native 60 FPS GPU SurfaceView co-control Bubble viewport (1 instance per VD).
  *
- * Phase 3D architecture:
- * - Zero JPEG polling, zero ImageView, zero Bitmap decode: VirtualDisplay renders directly to
- *   this Activity's SurfaceView Surface via 1-hop Binder (IVdSurface).
- * - Dynamic VirtualDisplay.resize(surfaceW, surfaceH, densityDpi) on surfaceChanged ensures
- *   exact 1:1 edge-to-edge fit with ZERO letterboxing / black bars and 1:1 touch mapping.
- * - Seamless Main-Screen Display 0 Live IME Proxy (ZERO blocking modal dialogs!):
- *   - Invisible 1x1px focusable ImeProxyView hosts Display 0's real keyboard (Gboard / Chinese
- *     Pinyin / swipe / candidates) locally while streaming committed text, Backspace, and Enter
- *     to the VD via 1-hop Binder (`TX_COMMIT_TEXT` / `TX_INJECT_KEY`), preserving `0x0001EDCA`
- *     (`STEAL_TOP_FOCUS_DISABLED`) isolation so background AI never steals Display 0 focus.
- *   - WindowInsets.Type.ime() pads SurfaceView bottom above Display 0's keyboard -> automatic
- *     VirtualDisplay.resize(w, h - imeBottom, dpi) keeps VD input boxes visible above keyboard.
- *   - Short single-taps trigger a debounced 180ms transient `isFocusedEditable(displayId)` check
- *     to auto-pop Display 0's keyboard when tapping EditTexts and auto-hide when tapping elsewhere.
- * - System side-swipe Back gesture (`OnBackInvokedCallback` + `onBackPressed`) intercepts
- *   Back without collapsing the Bubble and forwards `KEYCODE_BACK` via 1-hop Binder to the VD.
- * - Hidden double-tap top-44dp dark-glass pill: PiP | 桌面 | 锁定接管.
+ * Phase 5 Google Material 3 Expressive UI:
+ * - Zero JPEG polling, zero ImageView frame copy: VirtualDisplay renders directly to this
+ *   Activity's SurfaceView Surface via 1-hop Binder (IVdSurface).
+ * - Adapts live to Android system Day/Night (`Configuration.UI_MODE_NIGHT_MASK`) and Locale (zh/en).
+ * - Hidden double-tap top-44dp floating Google Material 3 pure-icon pill (ZERO text labels):
+ *   42dp circular RippleDrawable touch targets with crisp antialiased Canvas vector icons
+ *   for PiP, Desktop Cast, and Lock/Unlock.
+ * - Minimal icon-first Material Lock chip + adaptive Day/Night Material 3 App-Exited recovery
+ *   card with circular pure-icon Relaunch & Close buttons.
  */
 public final class VdBubbleActivity extends Activity implements SurfaceHolder.Callback {
     private static final String TAG = "VdHostBubbleUi";
-    private static final int OBSIDIAN_BG = 0xFF090D16;
-    private static final int BAR_BG = 0xE6111827;
-    private static final int BTN_BG = 0xFF1E293B;
-    private static final int TEXT_MAIN = 0xFFF1F5F9;
-    private static final int TEXT_MUTED = 0xFF94A3B8;
+    private static final int LIGHT_BG = 0xFFF6F9FF;
+    private static final int DARK_BG = 0xFF0E1422;
 
     private static final long BAR_AUTO_HIDE_MS = 6000L;
     private static final long DOUBLE_TAP_WINDOW_MS = 350L;
     private static final long MOVE_MIN_INTERVAL_MS = 16L; // <=60Hz coalescing
     private static final long EDITABLE_PROBE_DELAY_MS = 180L;
     private static final long EDITABLE_PROBE_RETRY_MS = 350L;
+
+    private static final int ICON_PIP = 1;
+    private static final int ICON_DESKTOP = 2;
+    private static final int ICON_LOCK = 3;
+    private static final int ICON_UNLOCK = 4;
+    private static final int ICON_RELAUNCH = 5;
+    private static final int ICON_CLOSE = 6;
 
     private static final ConcurrentHashMap<Integer, VdBubbleActivity> sInstances =
             new ConcurrentHashMap<Integer, VdBubbleActivity>();
@@ -98,6 +107,8 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     private volatile boolean mAppExited = false;
     private volatile boolean mImeVisible = false;
     private volatile long mLastMoveSentMs = 0L;
+    private boolean mIsDark = false;
+    private boolean mIsZh = true;
 
     private Surface mLiveSurface = null;
     private int mSurfaceW = 0;
@@ -119,14 +130,29 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     private float mLastTopTapX = 0f;
     private float mLastTopTapY = 0f;
 
+    private FrameLayout mRootView;
     private FrameLayout mSurfaceContainer;
     private SurfaceView mSurfaceView;
     private ImeProxyView mImeProxyView;
     private TextView mPlaceholderText;
     private LinearLayout mAppExitedOverlay;
+    private LinearLayout mAppExitedCard;
+    private TextView mExitedTitle;
+    private TextView mExitedSub;
+    private ImageView mBtnRelaunch;
+    private ImageView mBtnCloseVd;
+    private VectorIconDrawable mRelaunchDrawable;
+    private VectorIconDrawable mCloseVdDrawable;
     private LinearLayout mControlBar;
-    private TextView mBtnLock;
-    private TextView mLockBadge;
+    private ImageView mBtnPip;
+    private ImageView mBtnDesktop;
+    private ImageView mBtnLock;
+    private VectorIconDrawable mPipDrawable;
+    private VectorIconDrawable mDesktopDrawable;
+    private VectorIconDrawable mLockDrawable;
+    private LinearLayout mLockBadge;
+    private VectorIconDrawable mLockBadgeIcon;
+    private TextView mLockBadgeText;
     private OnBackInvokedCallback mBackCallback;
 
     private final Runnable mAutoHideBar = new Runnable() {
@@ -200,7 +226,8 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        configureObsidianWindow();
+        detectSystemAppearanceAndLocale(null);
+        configureAdaptiveWindow();
         VdHostApp.ensureIpc(this);
 
         try {
@@ -220,12 +247,41 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         }
 
         setContentView(buildUi());
+        applyThemeAndLocale();
         registerSystemBackInterceptor();
         VdSurfaceProvider.addReadyListener(mBinderReadyListener);
 
         VdBubbleManager.VdSummary cur = VdBubbleManager.get(this).getDisplay(mDisplayId);
         if (cur != null) {
             applySummary(cur);
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        detectSystemAppearanceAndLocale(newConfig);
+        configureAdaptiveWindow();
+        applyThemeAndLocale();
+    }
+
+    private void detectSystemAppearanceAndLocale(Configuration overrideCfg) {
+        try {
+            Configuration cfg = overrideCfg;
+            if (cfg == null) {
+                Resources res = getResources();
+                if (res != null) cfg = res.getConfiguration();
+            }
+            if (cfg != null) {
+                mIsDark = (cfg.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Locale loc = Locale.getDefault();
+            mIsZh = (loc == null || loc.getLanguage() == null
+                    || loc.getLanguage().toLowerCase(Locale.US).startsWith("zh"));
+        } catch (Throwable ignored) {
+            mIsZh = true;
         }
     }
 
@@ -390,7 +446,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
                             return;
                         }
                         if (!VdSurfaceProvider.isBinderReady()) {
-                            showPlaceholder("正在等待底层直连通道...");
+                            showPlaceholder(mIsZh ? "正在等待底层直连通道..." : "Waiting for display channel...");
                             return;
                         }
                         long tok = VdSurfaceProvider.nextAttachToken();
@@ -406,7 +462,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
                             Log.i(TAG, "Attached SurfaceView vd=#" + targetId + " size=" + actual[0] + "x" + actual[1] + " dpi=" + actual[2]);
                             hidePlaceholder();
                         } else {
-                            showPlaceholder("正在连接副屏 #" + targetId + "...");
+                            showPlaceholder((mIsZh ? "正在连接副屏 #" : "Connecting display #") + targetId + "...");
                         }
                     }
                 }
@@ -414,24 +470,24 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         } catch (RejectedExecutionException ignored) {}
     }
 
-    private void configureObsidianWindow() {
+    private void configureAdaptiveWindow() {
         try {
+            int bg = mIsDark ? DARK_BG : LIGHT_BG;
             Window w = getWindow();
             if (w != null) {
-                w.setStatusBarColor(OBSIDIAN_BG);
-                w.setNavigationBarColor(OBSIDIAN_BG);
+                w.setStatusBarColor(bg);
+                w.setNavigationBarColor(bg);
                 w.setSoftInputMode(
                         WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
                                 | WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
                 View decor = w.getDecorView();
                 if (decor != null) {
-                    decor.setBackgroundColor(OBSIDIAN_BG);
+                    decor.setBackgroundColor(bg);
                     WindowInsetsController wic = decor.getWindowInsetsController();
                     if (wic != null) {
-                        wic.setSystemBarsAppearance(
-                                0,
-                                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+                        int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                        wic.setSystemBarsAppearance(mIsDark ? 0 : mask, mask);
                     }
                 }
             }
@@ -442,17 +498,45 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         return Math.round(v * mDensity);
     }
 
+    private RippleDrawable createCircularRipple(int fillColor, int strokeColor, int rippleColor) {
+        GradientDrawable content = new GradientDrawable();
+        content.setShape(GradientDrawable.OVAL);
+        content.setColor(fillColor);
+        if (strokeColor != 0) {
+            content.setStroke(dp(1), strokeColor);
+        }
+        GradientDrawable mask = new GradientDrawable();
+        mask.setShape(GradientDrawable.OVAL);
+        mask.setColor(0xFFFFFFFF);
+        return new RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask);
+    }
+
+    private ImageView createCircularIconButton(int sizeDp, int padDp, VectorIconDrawable icon,
+                                               View.OnClickListener listener) {
+        ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iv.setImageDrawable(icon);
+        int pad = dp(padDp);
+        iv.setPadding(pad, pad, pad, pad);
+        iv.setClickable(true);
+        iv.setOnClickListener(listener);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp));
+        lp.setMargins(dp(3), 0, dp(3), 0);
+        iv.setLayoutParams(lp);
+        return iv;
+    }
+
     private View buildUi() {
-        FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(OBSIDIAN_BG);
+        mRootView = new FrameLayout(this);
+        mRootView.setBackgroundColor(mIsDark ? DARK_BG : LIGHT_BG);
 
         // 0. Invisible 1x1px focusable main-screen IME proxy (hosts Display 0 real keyboard cleanly)
         mImeProxyView = new ImeProxyView(this);
-        root.addView(mImeProxyView, new FrameLayout.LayoutParams(1, 1, Gravity.TOP));
+        mRootView.addView(mImeProxyView, new FrameLayout.LayoutParams(1, 1, Gravity.TOP));
 
         // 1. Edge-to-edge native 60 FPS GPU SurfaceView container (pads bottom dynamically above Display 0 IME)
         mSurfaceContainer = new FrameLayout(this);
-        mSurfaceContainer.setBackgroundColor(OBSIDIAN_BG);
+        mSurfaceContainer.setBackgroundColor(mIsDark ? DARK_BG : LIGHT_BG);
         mSurfaceView = new SurfaceView(this);
         mSurfaceView.getHolder().addCallback(this);
         mSurfaceView.setOnTouchListener(new View.OnTouchListener() {
@@ -463,10 +547,10 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         });
         mSurfaceContainer.addView(mSurfaceView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        root.addView(mSurfaceContainer, new FrameLayout.LayoutParams(
+        mRootView.addView(mSurfaceContainer, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+        mRootView.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
             @Override
             public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
                 int imeBottom = 0;
@@ -489,109 +573,117 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         });
 
         mPlaceholderText = new TextView(this);
-        mPlaceholderText.setBackgroundColor(OBSIDIAN_BG);
-        mPlaceholderText.setText("正在连接副屏 #" + mDisplayId + "...");
-        mPlaceholderText.setTextColor(TEXT_MUTED);
+        mPlaceholderText.setText((mIsZh ? "正在连接副屏 #" : "Connecting display #") + mDisplayId + "...");
         mPlaceholderText.setTextSize(13f);
         mPlaceholderText.setGravity(Gravity.CENTER);
-        root.addView(mPlaceholderText, new FrameLayout.LayoutParams(
+        mRootView.addView(mPlaceholderText, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
 
-        // 1b. App-exited dark overlay (shown when root Activity exits on VD with no Launcher)
+        // 1b. Adaptive Day/Night Material 3 Expressive App-Exited recovery card (circular pure-icon buttons!)
         mAppExitedOverlay = new LinearLayout(this);
         mAppExitedOverlay.setOrientation(LinearLayout.VERTICAL);
         mAppExitedOverlay.setGravity(Gravity.CENTER);
-        mAppExitedOverlay.setBackgroundColor(0xE8090D16);
         mAppExitedOverlay.setClickable(true);
         mAppExitedOverlay.setPadding(dp(24), dp(24), dp(24), dp(24));
         mAppExitedOverlay.setVisibility(View.GONE);
 
-        LinearLayout exitedCard = new LinearLayout(this);
-        exitedCard.setOrientation(LinearLayout.VERTICAL);
-        exitedCard.setGravity(Gravity.CENTER_HORIZONTAL);
-        exitedCard.setPadding(dp(22), dp(20), dp(22), dp(20));
-        GradientDrawable cardBg = new GradientDrawable();
-        cardBg.setColor(0xF2111827);
-        cardBg.setCornerRadius(dp(18));
-        cardBg.setStroke(dp(1), 0x4438BDF8);
-        exitedCard.setBackground(cardBg);
+        mAppExitedCard = new LinearLayout(this);
+        mAppExitedCard.setOrientation(LinearLayout.VERTICAL);
+        mAppExitedCard.setGravity(Gravity.CENTER_HORIZONTAL);
+        mAppExitedCard.setPadding(dp(26), dp(24), dp(26), dp(24));
+        mAppExitedCard.setElevation(dp(10));
 
-        TextView exitedTitle = new TextView(this);
-        exitedTitle.setText("当前应用已退出");
-        exitedTitle.setTextColor(TEXT_MAIN);
-        exitedTitle.setTextSize(15f);
-        exitedTitle.setGravity(Gravity.CENTER);
-        exitedCard.addView(exitedTitle);
+        mExitedTitle = new TextView(this);
+        mExitedTitle.setTextSize(16f);
+        mExitedTitle.setGravity(Gravity.CENTER);
+        mAppExitedCard.addView(mExitedTitle);
 
-        TextView exitedSub = new TextView(this);
-        exitedSub.setText("虚拟副屏无系统桌面，按返回键已退出当前应用");
-        exitedSub.setTextColor(TEXT_MUTED);
-        exitedSub.setTextSize(12f);
-        exitedSub.setGravity(Gravity.CENTER);
+        mExitedSub = new TextView(this);
+        mExitedSub.setTextSize(12.5f);
+        mExitedSub.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        subLp.setMargins(0, dp(6), 0, dp(16));
-        exitedCard.addView(exitedSub, subLp);
+        subLp.setMargins(0, dp(6), 0, dp(20));
+        mAppExitedCard.addView(mExitedSub, subLp);
 
-        TextView btnRelaunch = new TextView(this);
-        btnRelaunch.setText("重新打开");
-        btnRelaunch.setTextColor(0xFFFFFFFF);
-        btnRelaunch.setTextSize(13f);
-        btnRelaunch.setSingleLine(true);
-        btnRelaunch.setGravity(Gravity.CENTER);
-        btnRelaunch.setPadding(dp(22), dp(10), dp(22), dp(10));
-        GradientDrawable relaunchBg = new GradientDrawable();
-        relaunchBg.setColor(0xFF0284C7);
-        relaunchBg.setCornerRadius(dp(14));
-        relaunchBg.setStroke(dp(1), 0x8838BDF8);
-        btnRelaunch.setBackground(relaunchBg);
-        btnRelaunch.setOnClickListener(new View.OnClickListener() {
+        LinearLayout exitedActions = new LinearLayout(this);
+        exitedActions.setOrientation(LinearLayout.HORIZONTAL);
+        exitedActions.setGravity(Gravity.CENTER);
+
+        mRelaunchDrawable = new VectorIconDrawable(ICON_RELAUNCH, 0xFFFFFFFF);
+        mBtnRelaunch = createCircularIconButton(52, 13, mRelaunchDrawable, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 VdHostApp.ensureIpc(VdBubbleActivity.this).relaunchVdAppAsync(mDisplayId);
             }
         });
-        exitedCard.addView(btnRelaunch, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        ((LinearLayout.LayoutParams) mBtnRelaunch.getLayoutParams()).setMargins(dp(8), 0, dp(8), 0);
+        exitedActions.addView(mBtnRelaunch);
 
-        mAppExitedOverlay.addView(exitedCard, new LinearLayout.LayoutParams(
+        mCloseVdDrawable = new VectorIconDrawable(ICON_CLOSE, 0xFF334155);
+        mBtnCloseVd = createCircularIconButton(52, 14, mCloseVdDrawable, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                int did = mDisplayId;
+                if (did > 0) {
+                    VdHostApp.ensureIpc(VdBubbleActivity.this).destroyVdAsync(did, true);
+                }
+                try { finishAndRemoveTask(); } catch (Throwable ignored) {}
+            }
+        });
+        ((LinearLayout.LayoutParams) mBtnCloseVd.getLayoutParams()).setMargins(dp(8), 0, dp(8), 0);
+        exitedActions.addView(mBtnCloseVd);
+
+        mAppExitedCard.addView(exitedActions, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        root.addView(mAppExitedOverlay, new FrameLayout.LayoutParams(
+        mAppExitedOverlay.addView(mAppExitedCard, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        mRootView.addView(mAppExitedOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // 2. Subtle non-blocking badge ONLY when human_locked == true
-        mLockBadge = new TextView(this);
-        mLockBadge.setText("已锁定接管 · 双击顶部展开控制条");
-        mLockBadge.setTextColor(0xFFFDE68A);
-        mLockBadge.setTextSize(11f);
-        mLockBadge.setPadding(dp(10), dp(4), dp(10), dp(4));
-        GradientDrawable badgeBg = new GradientDrawable();
-        badgeBg.setColor(0xCC78350F);
-        badgeBg.setCornerRadius(dp(14));
-        badgeBg.setStroke(dp(1), 0x88FBBF24);
-        mLockBadge.setBackground(badgeBg);
+        // 2. Minimal icon-first Material Lock chip (shown ONLY when human_locked == true & pill hidden)
+        mLockBadge = new LinearLayout(this);
+        mLockBadge.setOrientation(LinearLayout.HORIZONTAL);
+        mLockBadge.setGravity(Gravity.CENTER_VERTICAL);
+        mLockBadge.setPadding(dp(10), dp(5), dp(11), dp(5));
+        mLockBadge.setElevation(dp(4));
         mLockBadge.setVisibility(View.GONE);
+        mLockBadge.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showControlBar();
+            }
+        });
+
+        mLockBadgeIcon = new VectorIconDrawable(ICON_LOCK, 0xFFFBBF24);
+        ImageView badgeIv = new ImageView(this);
+        badgeIv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        badgeIv.setImageDrawable(mLockBadgeIcon);
+        LinearLayout.LayoutParams bIconLp = new LinearLayout.LayoutParams(dp(14), dp(14));
+        bIconLp.setMargins(0, 0, dp(5), 0);
+        mLockBadge.addView(badgeIv, bIconLp);
+
+        mLockBadgeText = new TextView(this);
+        mLockBadgeText.setTextSize(11f);
+        mLockBadgeText.setSingleLine(true);
+        mLockBadge.addView(mLockBadgeText);
+
         FrameLayout.LayoutParams badgeLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        badgeLp.setMargins(0, dp(8), 0, 0);
-        root.addView(mLockBadge, badgeLp);
+        badgeLp.setMargins(0, dp(10), 0, 0);
+        mRootView.addView(mLockBadge, badgeLp);
 
-        // 3. Slide-down ultra-clean 3-button dark-glass pill (HIDDEN by default; double-tap top 44dp strip)
-        //    Main-screen Display 0 IME auto-pops on tapping EditTexts; side-swipe Back forwards
-        //    KEYCODE_BACK natively; drag-to-X handles VD teardown.
+        // 3. Google Material 3 Expressive floating PURE-ICON pill (ZERO text labels; double-tap top 44dp strip)
         mControlBar = new LinearLayout(this);
         mControlBar.setOrientation(LinearLayout.HORIZONTAL);
         mControlBar.setGravity(Gravity.CENTER_VERTICAL);
-        mControlBar.setPadding(dp(8), dp(6), dp(8), dp(6));
-        GradientDrawable barBg = new GradientDrawable();
-        barBg.setColor(BAR_BG);
-        barBg.setCornerRadius(dp(20));
-        barBg.setStroke(dp(1), 0x4438BDF8);
-        mControlBar.setBackground(barBg);
+        mControlBar.setPadding(dp(6), dp(5), dp(6), dp(5));
+        mControlBar.setElevation(dp(8));
         mControlBar.setVisibility(View.GONE);
 
-        addPillButton(mControlBar, "PiP", 0xFF0369A1, 0x8838BDF8, 0xFFE0F2FE, new View.OnClickListener() {
+        mPipDrawable = new VectorIconDrawable(ICON_PIP, 0xFF1E293B);
+        mBtnPip = createCircularIconButton(42, 10, mPipDrawable, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 hideControlBar();
@@ -599,50 +691,110 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
                 handoffToPip();
             }
         });
-        addPillButton(mControlBar, "桌面", 0xFF0F766E, 0x882DD4BF, 0xFFCCFBF1, new View.OnClickListener() {
+        mControlBar.addView(mBtnPip);
+
+        mDesktopDrawable = new VectorIconDrawable(ICON_DESKTOP, 0xFF1E293B);
+        mBtnDesktop = createCircularIconButton(42, 10, mDesktopDrawable, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 hideControlBar();
                 VdHostApp.ensureIpc(VdBubbleActivity.this).openDesktopPreviewAsync(mDisplayId);
             }
         });
-        mBtnLock = addPillButton(mControlBar, "锁定", BTN_BG, 0x55FBBF24, 0xFFFDE68A, new View.OnClickListener() {
+        mControlBar.addView(mBtnDesktop);
+
+        mLockDrawable = new VectorIconDrawable(ICON_UNLOCK, 0xFF1E293B);
+        mBtnLock = createCircularIconButton(42, 10, mLockDrawable, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 resetAutoHideBar();
                 toggleHumanLock();
             }
         });
+        mControlBar.addView(mBtnLock);
 
         FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        barLp.setMargins(dp(12), dp(8), dp(12), 0);
-        root.addView(mControlBar, barLp);
+        barLp.setMargins(dp(12), dp(10), dp(12), 0);
+        mRootView.addView(mControlBar, barLp);
 
-        return root;
+        return mRootView;
     }
 
-    private TextView addPillButton(LinearLayout row, String label, int fill, int stroke, int textColor,
-                                   View.OnClickListener listener) {
-        TextView tv = new TextView(this);
-        tv.setText(label);
-        tv.setTextColor(textColor);
-        tv.setTextSize(12f);
-        tv.setSingleLine(true);
-        tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(16), dp(7), dp(16), dp(7));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(fill);
-        bg.setCornerRadius(dp(14));
-        bg.setStroke(dp(1), stroke);
-        tv.setBackground(bg);
-        tv.setOnClickListener(listener);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(dp(4), 0, dp(4), 0);
-        row.addView(tv, lp);
-        return tv;
+    private void applyThemeAndLocale() {
+        int bg = mIsDark ? DARK_BG : LIGHT_BG;
+        int pillBg = mIsDark ? 0xEE182235 : 0xF5FFFFFF;
+        int pillStroke = mIsDark ? 0x3894A3B8 : 0x261A73E8;
+        int iconColor = mIsDark ? 0xFFF1F5F9 : 0xFF1E293B;
+        int rippleColor = mIsDark ? 0x338AB4F8 : 0x241A73E8;
+        int btnSubtleFill = mIsDark ? 0x1AFFFFFF : 0x0A0F172A;
+
+        int overlayScrim = mIsDark ? 0xEB0E1422 : 0xEBF6F9FF;
+        int cardBg = mIsDark ? 0xFF172033 : 0xFFFFFFFF;
+        int cardStroke = mIsDark ? 0x3094A3B8 : 0x221A73E8;
+        int textMain = mIsDark ? 0xFFF1F5F9 : 0xFF111827;
+        int textMuted = mIsDark ? 0xFF94A3B8 : 0xFF5C6C84;
+        int relaunchFill = mIsDark ? 0xFF8AB4F8 : 0xFF1A73E8;
+        int relaunchIcon = mIsDark ? 0xFF071933 : 0xFFFFFFFF;
+        int closeFill = mIsDark ? 0xFF253452 : 0xFFEDF2F7;
+        int closeIcon = mIsDark ? 0xFFE2E8F0 : 0xFF334155;
+
+        if (mRootView != null) mRootView.setBackgroundColor(bg);
+        if (mSurfaceContainer != null) mSurfaceContainer.setBackgroundColor(bg);
+        if (mPlaceholderText != null) {
+            mPlaceholderText.setBackgroundColor(bg);
+            mPlaceholderText.setTextColor(textMuted);
+        }
+
+        if (mControlBar != null) {
+            GradientDrawable barBg = new GradientDrawable();
+            barBg.setColor(pillBg);
+            barBg.setCornerRadius(dp(28));
+            barBg.setStroke(dp(1), pillStroke);
+            mControlBar.setBackground(barBg);
+        }
+        if (mPipDrawable != null) mPipDrawable.setColor(iconColor);
+        if (mDesktopDrawable != null) mDesktopDrawable.setColor(iconColor);
+        if (mBtnPip != null) {
+            mBtnPip.setBackground(createCircularRipple(btnSubtleFill, 0, rippleColor));
+            mBtnPip.setContentDescription(mIsZh ? "画中画" : "Picture-in-Picture");
+        }
+        if (mBtnDesktop != null) {
+            mBtnDesktop.setBackground(createCircularRipple(btnSubtleFill, 0, rippleColor));
+            mBtnDesktop.setContentDescription(mIsZh ? "桌面投屏" : "Desktop Preview");
+        }
+
+        if (mAppExitedOverlay != null) {
+            mAppExitedOverlay.setBackgroundColor(overlayScrim);
+        }
+        if (mAppExitedCard != null) {
+            GradientDrawable cBg = new GradientDrawable();
+            cBg.setColor(cardBg);
+            cBg.setCornerRadius(dp(28));
+            cBg.setStroke(dp(1), cardStroke);
+            mAppExitedCard.setBackground(cBg);
+        }
+        if (mExitedTitle != null) {
+            mExitedTitle.setTextColor(textMain);
+            mExitedTitle.setText(mIsZh ? "应用已退出" : "App closed");
+        }
+        if (mExitedSub != null) {
+            mExitedSub.setTextColor(textMuted);
+            mExitedSub.setText(mIsZh ? "虚拟副屏无系统桌面" : "No launcher on virtual display");
+        }
+        if (mRelaunchDrawable != null) mRelaunchDrawable.setColor(relaunchIcon);
+        if (mBtnRelaunch != null) {
+            mBtnRelaunch.setBackground(createCircularRipple(relaunchFill, 0, 0x33FFFFFF));
+            mBtnRelaunch.setContentDescription(mIsZh ? "重新打开" : "Relaunch");
+        }
+        if (mCloseVdDrawable != null) mCloseVdDrawable.setColor(closeIcon);
+        if (mBtnCloseVd != null) {
+            mBtnCloseVd.setBackground(createCircularRipple(closeFill, cardStroke, rippleColor));
+            mBtnCloseVd.setContentDescription(mIsZh ? "关闭副屏" : "Close display");
+        }
+
+        refreshLockUi();
     }
 
     private void applySummary(VdBubbleManager.VdSummary d) {
@@ -668,10 +820,40 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     }
 
     private void refreshLockUi() {
-        if (mBtnLock != null) {
-            mBtnLock.setText(mHumanLocked ? "解锁" : "锁定");
+        int rippleColor = mIsDark ? 0x338AB4F8 : 0x241A73E8;
+        int lockFill = mHumanLocked
+                ? (mIsDark ? 0xFF451A03 : 0xFFFEF3C7)
+                : (mIsDark ? 0x1AFFFFFF : 0x0A0F172A);
+        int lockStroke = mHumanLocked ? (mIsDark ? 0x88FBBF24 : 0x66D97706) : 0;
+        int lockIconColor = mHumanLocked
+                ? (mIsDark ? 0xFFFBBF24 : 0xFFB45309)
+                : (mIsDark ? 0xFFF1F5F9 : 0xFF1E293B);
+
+        if (mLockDrawable != null) {
+            mLockDrawable.setIconType(mHumanLocked ? ICON_LOCK : ICON_UNLOCK);
+            mLockDrawable.setColor(lockIconColor);
         }
+        if (mBtnLock != null) {
+            mBtnLock.setBackground(createCircularRipple(lockFill, lockStroke, rippleColor));
+            mBtnLock.setContentDescription(mHumanLocked
+                    ? (mIsZh ? "解锁副屏" : "Unlock display")
+                    : (mIsZh ? "锁定接管" : "Lock for manual control"));
+        }
+
         if (mLockBadge != null) {
+            int badgeBgCol = mIsDark ? 0xDD451A03 : 0xEEFFFBEB;
+            int badgeStrokeCol = mIsDark ? 0x88FBBF24 : 0x88F59E0B;
+            int badgeFgCol = mIsDark ? 0xFFFDE68A : 0xFF92400E;
+            GradientDrawable badgeBg = new GradientDrawable();
+            badgeBg.setColor(badgeBgCol);
+            badgeBg.setCornerRadius(dp(18));
+            badgeBg.setStroke(dp(1), badgeStrokeCol);
+            mLockBadge.setBackground(badgeBg);
+            if (mLockBadgeIcon != null) mLockBadgeIcon.setColor(badgeFgCol);
+            if (mLockBadgeText != null) {
+                mLockBadgeText.setTextColor(badgeFgCol);
+                mLockBadgeText.setText(mIsZh ? "已锁定" : "Locked");
+            }
             boolean show = mHumanLocked && (mControlBar == null || mControlBar.getVisibility() != View.VISIBLE);
             mLockBadge.setVisibility(show ? View.VISIBLE : View.GONE);
         }
@@ -1224,6 +1406,151 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
             finishComposingText();
             sendKeyAsync(KeyEvent.KEYCODE_ENTER);
             return true;
+        }
+    }
+
+    /**
+     * Crisp antialiased Google Material 3 vector icon Drawable rendered natively via Android Canvas
+     * (normalized 24x24 viewport, zero bitmap assets, dynamic tint & icon state).
+     */
+    private static final class VectorIconDrawable extends Drawable {
+        private int mType;
+        private int mColor;
+        private int mAlpha = 255;
+        private final Paint mStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF mTmp = new RectF();
+        private final Path mPath = new Path();
+
+        VectorIconDrawable(int type, int color) {
+            mType = type;
+            mColor = color;
+            mStroke.setStyle(Paint.Style.STROKE);
+            mStroke.setStrokeCap(Paint.Cap.ROUND);
+            mStroke.setStrokeJoin(Paint.Join.ROUND);
+            mFill.setStyle(Paint.Style.FILL);
+            syncPaint();
+        }
+
+        void setIconType(int type) {
+            if (mType != type) {
+                mType = type;
+                invalidateSelf();
+            }
+        }
+
+        void setColor(int color) {
+            if (mColor != color) {
+                mColor = color;
+                syncPaint();
+                invalidateSelf();
+            }
+        }
+
+        private void syncPaint() {
+            mStroke.setColor(mColor);
+            mFill.setColor(mColor);
+            if (mAlpha < 255) {
+                mStroke.setAlpha(mAlpha);
+                mFill.setAlpha(mAlpha);
+            }
+        }
+
+        @Override
+        public void draw(Canvas c) {
+            Rect b = getBounds();
+            int w = b.width();
+            int h = b.height();
+            if (w <= 0 || h <= 0) return;
+            float sz = Math.min(w, h);
+            float ox = b.left + (w - sz) * 0.5f;
+            float oy = b.top + (h - sz) * 0.5f;
+            float u = sz / 24f;
+            mStroke.setStrokeWidth(Math.max(1.5f, 2.0f * u));
+
+            switch (mType) {
+                case ICON_PIP: {
+                    // Material PiP: rounded outer display + filled bottom-right inset window
+                    mTmp.set(ox + 2.5f * u, oy + 4.5f * u, ox + 21.5f * u, oy + 19.5f * u);
+                    c.drawRoundRect(mTmp, 2.6f * u, 2.6f * u, mStroke);
+                    mTmp.set(ox + 11.8f * u, oy + 11.2f * u, ox + 19.0f * u, oy + 16.8f * u);
+                    c.drawRoundRect(mTmp, 1.5f * u, 1.5f * u, mFill);
+                    break;
+                }
+                case ICON_DESKTOP: {
+                    // Material Desktop / Monitor Cast: crisp rounded screen + stand neck & base
+                    mTmp.set(ox + 2.5f * u, oy + 4.0f * u, ox + 21.5f * u, oy + 16.5f * u);
+                    c.drawRoundRect(mTmp, 2.5f * u, 2.5f * u, mStroke);
+                    c.drawLine(ox + 12f * u, oy + 16.5f * u, ox + 12f * u, oy + 20.2f * u, mStroke);
+                    c.drawLine(ox + 8.0f * u, oy + 20.2f * u, ox + 16.0f * u, oy + 20.2f * u, mStroke);
+                    break;
+                }
+                case ICON_LOCK: {
+                    // Material closed padlock
+                    mTmp.set(ox + 5.0f * u, oy + 10.5f * u, ox + 19.0f * u, oy + 20.5f * u);
+                    c.drawRoundRect(mTmp, 2.5f * u, 2.5f * u, mStroke);
+                    mPath.reset();
+                    mPath.moveTo(ox + 8.0f * u, oy + 10.5f * u);
+                    mPath.lineTo(ox + 8.0f * u, oy + 7.5f * u);
+                    mTmp.set(ox + 8.0f * u, oy + 3.5f * u, ox + 16.0f * u, oy + 11.5f * u);
+                    mPath.arcTo(mTmp, 180f, 180f);
+                    mPath.lineTo(ox + 16.0f * u, oy + 10.5f * u);
+                    c.drawPath(mPath, mStroke);
+                    c.drawCircle(ox + 12f * u, oy + 15.5f * u, 1.4f * u, mFill);
+                    break;
+                }
+                case ICON_UNLOCK: {
+                    // Material open padlock (lifted right shackle)
+                    mTmp.set(ox + 5.0f * u, oy + 10.5f * u, ox + 19.0f * u, oy + 20.5f * u);
+                    c.drawRoundRect(mTmp, 2.5f * u, 2.5f * u, mStroke);
+                    mPath.reset();
+                    mPath.moveTo(ox + 8.0f * u, oy + 10.5f * u);
+                    mPath.lineTo(ox + 8.0f * u, oy + 7.2f * u);
+                    mTmp.set(ox + 8.0f * u, oy + 3.2f * u, ox + 16.0f * u, oy + 11.2f * u);
+                    mPath.arcTo(mTmp, 180f, 145f);
+                    c.drawPath(mPath, mStroke);
+                    c.drawCircle(ox + 12f * u, oy + 15.5f * u, 1.4f * u, mFill);
+                    break;
+                }
+                case ICON_RELAUNCH: {
+                    // Material circular refresh / relaunch arrow
+                    mTmp.set(ox + 4.2f * u, oy + 4.2f * u, ox + 19.8f * u, oy + 19.8f * u);
+                    c.drawArc(mTmp, 35f, 290f, false, mStroke);
+                    mPath.reset();
+                    mPath.moveTo(ox + 18.8f * u, oy + 3.8f * u);
+                    mPath.lineTo(ox + 19.2f * u, oy + 9.2f * u);
+                    mPath.lineTo(ox + 13.8f * u, oy + 8.8f * u);
+                    c.drawPath(mPath, mStroke);
+                    break;
+                }
+                case ICON_CLOSE: {
+                    // Material rounded X
+                    c.drawLine(ox + 6.0f * u, oy + 6.0f * u, ox + 18.0f * u, oy + 18.0f * u, mStroke);
+                    c.drawLine(ox + 18.0f * u, oy + 6.0f * u, ox + 6.0f * u, oy + 18.0f * u, mStroke);
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            mAlpha = alpha;
+            syncPaint();
+            invalidateSelf();
+        }
+
+        @Override
+        public void setColorFilter(ColorFilter colorFilter) {
+            mStroke.setColorFilter(colorFilter);
+            mFill.setColorFilter(colorFilter);
+            invalidateSelf();
+        }
+
+        @Override
+        public int getOpacity() {
+            return -3; // PixelFormat.TRANSLUCENT
         }
     }
 }

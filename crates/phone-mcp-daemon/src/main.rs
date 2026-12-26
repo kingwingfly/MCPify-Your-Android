@@ -12,6 +12,9 @@ mod storage;
 mod sys_unix;
 mod vd_internal;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -730,6 +733,7 @@ mod tests {
                 posted_at_ms: 1_700_000_000_000,
                 captured_at_ms: 1_700_000_000_100,
                 silently_dismissed: false,
+                pseudonymize: false,
             })
             .await
             .unwrap();
@@ -1100,6 +1104,7 @@ mod tests {
                 posted_at_ms: 1_700_000_000_000,
                 captured_at_ms: 1_700_000_000_100,
                 silently_dismissed: false,
+                pseudonymize: false,
             })
             .await
             .unwrap();
@@ -2915,10 +2920,10 @@ mod tests {
             vec![],
         )
         .unwrap();
-        *state.test_vd_input_log.lock().unwrap() = Some(Vec::new());
-        *state.test_destroy_log.lock().unwrap() = Some(Vec::new());
-        *state.test_stream_stop_log.lock().unwrap() = Some(Vec::new());
-        *state.test_relaunch_log.lock().unwrap() = Some(Vec::new());
+        *state.test_vd_input_log.lock() = Some(Vec::new());
+        *state.test_destroy_log.lock() = Some(Vec::new());
+        *state.test_stream_stop_log.lock() = Some(Vec::new());
+        *state.test_relaunch_log.lock() = Some(Vec::new());
 
         let clean_vd_win = |did: u32, pkg: &str, flag_secure: bool| crate::gate::DeviceWindowState {
             display_id: did,
@@ -3006,7 +3011,7 @@ mod tests {
         win_map.insert(0, clean_vd_win(0, "com.android.systemui", false));
         win_map.insert(84, clean_vd_win(84, "com.android.settings", false));
         win_map.insert(85, clean_vd_win(85, "tv.danmaku.bili", false));
-        *state.test_window_states.lock().unwrap() = Some(win_map);
+        *state.test_window_states.lock() = Some(win_map);
 
         let srv_cfg = build_server_tls_config(
             ca.ca_cert_pem.as_bytes(),
@@ -3276,7 +3281,7 @@ mod tests {
                 .contains("HUMAN_ACTIVE_YIELD")
         );
         assert!(state.check_vd_human_control(85).is_ok());
-        assert_eq!(state.test_vd_input_log.lock().unwrap().as_ref().unwrap().len(), 6);
+        assert_eq!(state.test_vd_input_log.lock().as_ref().unwrap().len(), 6);
 
         // First human input emitted a vd_state SSE update on /internal/vd/events
         let ev_yield = read_next_sse_json(&mut ev_body, &mut ev_buf, Duration::from_secs(3)).await;
@@ -3380,7 +3385,7 @@ mod tests {
         assert_eq!(relaunch_ok.status(), StatusCode::OK);
         assert!(!state.active_vd(85).unwrap().app_exited);
         assert_eq!(
-            *state.test_relaunch_log.lock().unwrap(),
+            *state.test_relaunch_log.lock(),
             Some(vec![(85, "tv.danmaku.bili".into())])
         );
         let ev_relaunched =
@@ -3458,7 +3463,6 @@ mod tests {
         state
             .test_window_states
             .lock()
-            .unwrap()
             .as_mut()
             .unwrap()
             .insert(
@@ -3492,7 +3496,6 @@ mod tests {
         state
             .test_window_states
             .lock()
-            .unwrap()
             .as_mut()
             .unwrap()
             .insert(0, clean_vd_win(0, "com.android.systemui", false));
@@ -3501,7 +3504,6 @@ mod tests {
         state
             .test_window_states
             .lock()
-            .unwrap()
             .as_mut()
             .unwrap()
             .insert(84, clean_vd_win(84, "com.android.settings", true)); // FLAG_SECURE!
@@ -3529,7 +3531,6 @@ mod tests {
         state
             .test_window_states
             .lock()
-            .unwrap()
             .as_mut()
             .unwrap()
             .insert(84, clean_vd_win(84, "com.android.settings", false));
@@ -3636,7 +3637,7 @@ mod tests {
             ]),
         );
         pipe_map.insert(85, VecDeque::from([(d3, stream_info(3))]));
-        *state.test_stream_pipes.lock().unwrap() = Some(pipe_map);
+        *state.test_stream_pipes.lock() = Some(pipe_map);
 
         // 6a. Viewer 1 connects to VD 84 -> receives 16B PMV1 header + 26B CONFIG packet
         let stream1_resp = sender
@@ -3694,7 +3695,7 @@ mod tests {
         assert_eq!(s1_bytes.len(), 16 + 26, "replaced viewer must close cleanly without FLAG_PAUSED_SENSITIVE");
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(
-            state.test_stream_stop_log.lock().unwrap().as_ref().unwrap().is_empty(),
+            state.test_stream_stop_log.lock().as_ref().unwrap().is_empty(),
             "replaced stream must NOT invoke vd_stream_stop on replacement stream"
         );
 
@@ -3734,7 +3735,7 @@ mod tests {
         assert_eq!(u32::from_be_bytes(tail[16..20].try_into().unwrap()), 0);
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert_eq!(
-            *state.test_stream_stop_log.lock().unwrap(),
+            *state.test_stream_stop_log.lock(),
             Some(vec![84])
         );
         // After VD 84 navigated into bank app, GET /internal/vd/84/icon AND relaunch MUST return 403 Forbidden!
@@ -3789,7 +3790,7 @@ mod tests {
         drop(stream3_body); // abrupt client disconnect!
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(
-            *state.test_stream_stop_log.lock().unwrap(),
+            *state.test_stream_stop_log.lock(),
             Some(vec![84, 85])
         );
         let _ = enc1.await;
@@ -3814,7 +3815,7 @@ mod tests {
             VdCloseReason::DismissedByUser
         );
         assert_eq!(
-            *state.test_destroy_log.lock().unwrap(),
+            *state.test_destroy_log.lock(),
             Some(vec![(Some(85), true)])
         );
 

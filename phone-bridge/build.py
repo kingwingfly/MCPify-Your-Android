@@ -68,6 +68,7 @@ MANIFEST_ATTR_RES_IDS = [
     ("excludeFromRecents", 0x01010017),
     ("authorities", 0x01010018),
     ("launchMode", 0x0101001D),
+    ("configChanges", 0x0101001F),
     ("mimeType", 0x01010026),
     ("minSdkVersion", 0x0101020C),
     ("versionCode", 0x0101021B),
@@ -98,28 +99,38 @@ TYPE_INT_BOOLEAN = 0x12
 
 PRISM_BG_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="432" height="432" viewBox="0 0 432 432">
   <defs>
-    <radialGradient id="obsidianGlow" cx="50%" cy="48%" r="56%">
-      <stop offset="0%" stop-color="#192540"/>
-      <stop offset="52%" stop-color="#0E1526"/>
-      <stop offset="100%" stop-color="#090D16"/>
+    <linearGradient id="sunnySky" x1="12%" y1="4%" x2="90%" y2="96%">
+      <stop offset="0%" stop-color="#60B9FF"/>
+      <stop offset="48%" stop-color="#BBE6FF"/>
+      <stop offset="82%" stop-color="#EBF7FF"/>
+      <stop offset="100%" stop-color="#FFF2D2"/>
+    </linearGradient>
+    <radialGradient id="morningSun" cx="80%" cy="20%" r="48%">
+      <stop offset="0%" stop-color="#FFFDF0" stop-opacity="0.96"/>
+      <stop offset="42%" stop-color="#FDE68A" stop-opacity="0.52"/>
+      <stop offset="100%" stop-color="#FDE68A" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="cyanNebula" cx="72%" cy="38%" r="36%">
-      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.16"/>
-      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    <radialGradient id="softMeadowMist" cx="30%" cy="88%" r="52%">
+      <stop offset="0%" stop-color="#A7F3D0" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#A7F3D0" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="violetNebula" cx="70%" cy="64%" r="38%">
-      <stop offset="0%" stop-color="#C084FC" stop-opacity="0.15"/>
-      <stop offset="100%" stop-color="#C084FC" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="leftGlow" cx="26%" cy="54%" r="30%">
-      <stop offset="0%" stop-color="#E2E8F0" stop-opacity="0.09"/>
-      <stop offset="100%" stop-color="#E2E8F0" stop-opacity="0"/>
+    <radialGradient id="rainbowHalo" cx="68%" cy="54%" r="38%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
     </radialGradient>
   </defs>
-  <rect width="432" height="432" fill="url(#obsidianGlow)"/>
-  <rect width="432" height="432" fill="url(#cyanNebula)"/>
-  <rect width="432" height="432" fill="url(#violetNebula)"/>
-  <rect width="432" height="432" fill="url(#leftGlow)"/>
+  <rect width="432" height="432" fill="url(#sunnySky)"/>
+  <rect width="432" height="432" fill="url(#morningSun)"/>
+  <rect width="432" height="432" fill="url(#softMeadowMist)"/>
+  <rect width="432" height="432" fill="url(#rainbowHalo)"/>
+  <!-- Soft pastel daylight clouds tucked cleanly behind the icon foreground -->
+  <g fill="#FFFFFF" opacity="0.52">
+    <circle cx="96" cy="112" r="36"/>
+    <circle cx="132" cy="106" r="28"/>
+    <circle cx="72" cy="120" r="24"/>
+    <circle cx="342" cy="316" r="42"/>
+    <circle cx="304" cy="326" r="30"/>
+  </g>
 </svg>
 """
 
@@ -127,91 +138,100 @@ PRISM_BG_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="432" height="43
 PRISM_FG_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="432" height="432" viewBox="0 0 432 432">
   <defs>
     <filter id="beamBloom" x="-30%" y="-30%" width="160%" height="160%">
-      <feGaussianBlur stdDeviation="5.5"/>
+      <feGaussianBlur stdDeviation="4.5"/>
     </filter>
-    <filter id="softGlow" x="-40%" y="-40%" width="180%" height="180%">
-      <feGaussianBlur stdDeviation="10"/>
+    <filter id="softShadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="8"/>
     </filter>
-    <linearGradient id="inBeamGrad" x1="94" y1="240" x2="178" y2="212" gradientUnits="userSpaceOnUse">
+    <linearGradient id="inSunbeam" x1="94" y1="238" x2="176" y2="210" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0"/>
-      <stop offset="28%" stop-color="#E0F2FE" stop-opacity="0.88"/>
+      <stop offset="28%" stop-color="#FFFBEB" stop-opacity="0.92"/>
       <stop offset="100%" stop-color="#FFFFFF" stop-opacity="1"/>
     </linearGradient>
-    <linearGradient id="rayCyan" x1="242" y1="196" x2="340" y2="176" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#7DD3FC" stop-opacity="0.96"/>
-      <stop offset="68%" stop-color="#38BDF8" stop-opacity="0.72"/>
-      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    <linearGradient id="rayRed" x1="240" y1="190" x2="334" y2="152" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#EA4335" stop-opacity="0.95"/>
+      <stop offset="72%" stop-color="#EA4335" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#EA4335" stop-opacity="0"/>
     </linearGradient>
-    <linearGradient id="rayIndigo" x1="248" y1="210" x2="344" y2="214" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#A5B4FC" stop-opacity="0.96"/>
-      <stop offset="68%" stop-color="#818CF8" stop-opacity="0.76"/>
-      <stop offset="100%" stop-color="#818CF8" stop-opacity="0"/>
+    <linearGradient id="rayYellow" x1="244" y1="199" x2="338" y2="180" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBC04" stop-opacity="0.96"/>
+      <stop offset="72%" stop-color="#FBBC04" stop-opacity="0.76"/>
+      <stop offset="100%" stop-color="#FBBC04" stop-opacity="0"/>
     </linearGradient>
-    <linearGradient id="rayViolet" x1="254" y1="224" x2="338" y2="254" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#E879F9" stop-opacity="0.92"/>
-      <stop offset="66%" stop-color="#C084FC" stop-opacity="0.72"/>
-      <stop offset="100%" stop-color="#C084FC" stop-opacity="0"/>
+    <linearGradient id="rayGreen" x1="248" y1="209" x2="340" y2="208" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34A853" stop-opacity="0.94"/>
+      <stop offset="72%" stop-color="#34A853" stop-opacity="0.74"/>
+      <stop offset="100%" stop-color="#34A853" stop-opacity="0"/>
     </linearGradient>
-    <linearGradient id="innerDispersion" x1="176" y1="212" x2="258" y2="212" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.58"/>
-      <stop offset="55%" stop-color="#7DD3FC" stop-opacity="0.34"/>
-      <stop offset="100%" stop-color="#A78BFA" stop-opacity="0.46"/>
+    <linearGradient id="rayBlue" x1="252" y1="219" x2="338" y2="236" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4285F4" stop-opacity="0.95"/>
+      <stop offset="72%" stop-color="#4285F4" stop-opacity="0.74"/>
+      <stop offset="100%" stop-color="#4285F4" stop-opacity="0"/>
     </linearGradient>
-    <linearGradient id="glassBody" x1="158" y1="138" x2="278" y2="274" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#1E293B" stop-opacity="0.82"/>
-      <stop offset="55%" stop-color="#0F172A" stop-opacity="0.88"/>
-      <stop offset="100%" stop-color="#0B1120" stop-opacity="0.94"/>
+    <linearGradient id="rayViolet" x1="256" y1="229" x2="330" y2="262" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A855F7" stop-opacity="0.94"/>
+      <stop offset="70%" stop-color="#A855F7" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#A855F7" stop-opacity="0"/>
     </linearGradient>
-    <linearGradient id="leftFacet" x1="212" y1="130" x2="178" y2="264" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.30"/>
-      <stop offset="55%" stop-color="#7DD3FC" stop-opacity="0.08"/>
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    <linearGradient id="crystalBody" x1="154" y1="130" x2="280" y2="274" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.92"/>
+      <stop offset="48%" stop-color="#E0F2FE" stop-opacity="0.76"/>
+      <stop offset="100%" stop-color="#BAE6FD" stop-opacity="0.82"/>
     </linearGradient>
-    <linearGradient id="rightFacet" x1="212" y1="130" x2="274" y2="266" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.16"/>
-      <stop offset="100%" stop-color="#C084FC" stop-opacity="0.10"/>
+    <linearGradient id="crystalLeft" x1="210" y1="128" x2="152" y2="266" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.96"/>
+      <stop offset="60%" stop-color="#F0F9FF" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#E0F2FE" stop-opacity="0.32"/>
     </linearGradient>
-    <linearGradient id="prismRim" x1="142" y1="132" x2="286" y2="272" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#F8FAFC" stop-opacity="0.96"/>
-      <stop offset="48%" stop-color="#38BDF8" stop-opacity="0.92"/>
-      <stop offset="100%" stop-color="#C084FC" stop-opacity="0.92"/>
+    <linearGradient id="crystalRight" x1="210" y1="128" x2="276" y2="266" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC" stop-opacity="0.44"/>
+      <stop offset="55%" stop-color="#60A5FA" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#A855F7" stop-opacity="0.22"/>
+    </linearGradient>
+    <linearGradient id="crystalInner" x1="172" y1="212" x2="256" y2="212" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="45%" stop-color="#FEF08A" stop-opacity="0.62"/>
+      <stop offset="100%" stop-color="#93C5FD" stop-opacity="0.56"/>
+    </linearGradient>
+    <linearGradient id="crystalRim" x1="140" y1="128" x2="286" y2="272" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="1"/>
+      <stop offset="52%" stop-color="#38BDF8" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#4285F4" stop-opacity="0.92"/>
     </linearGradient>
   </defs>
 
-  <!-- Soft outer spectral bloom behind outgoing rays -->
-  <g filter="url(#softGlow)" opacity="0.65">
-    <polygon points="242,196 336,166 340,210 250,214" fill="#38BDF8"/>
-    <polygon points="248,210 342,202 340,236 254,226" fill="#818CF8"/>
-    <polygon points="252,222 338,236 330,268 258,234" fill="#C084FC"/>
-  </g>
+  <!-- Soft buoyant sky shadow beneath crystal prism -->
+  <ellipse cx="212" cy="276" rx="68" ry="12" fill="#0284C7" opacity="0.18" filter="url(#softShadow)"/>
 
-  <!-- Incoming white light beam (bloom + crisp core) -->
-  <line x1="94" y1="241" x2="178" y2="213" stroke="#E0F2FE" stroke-width="11" stroke-linecap="round" filter="url(#beamBloom)" opacity="0.72"/>
-  <line x1="96" y1="240" x2="177" y2="213" stroke="url(#inBeamGrad)" stroke-width="5.2" stroke-linecap="round"/>
+  <!-- Incoming morning sunlight beam -->
+  <line x1="94" y1="238" x2="176" y2="211" stroke="#FEF9C3" stroke-width="13" stroke-linecap="round" filter="url(#beamBloom)" opacity="0.82"/>
+  <line x1="96" y1="238" x2="175" y2="211" stroke="url(#inSunbeam)" stroke-width="6" stroke-linecap="round"/>
 
-  <!-- Outgoing refracted spectrum fan (cyan -> indigo -> violet) -->
-  <polygon points="242,197 338,169 341,191 247,208" fill="url(#rayCyan)"/>
-  <polygon points="247,208 342,195 342,223 253,221" fill="url(#rayIndigo)"/>
-  <polygon points="253,221 340,229 332,260 259,233" fill="url(#rayViolet)"/>
+  <!-- Outgoing 5-band Google-inspired luminous rainbow fan (strictly within safe circle) -->
+  <polygon points="240,191 334,151 337,171 244,199" fill="url(#rayRed)"/>
+  <polygon points="244,199 337,171 339,195 248,208" fill="url(#rayYellow)"/>
+  <polygon points="248,208 339,195 339,219 252,217" fill="url(#rayGreen)"/>
+  <polygon points="252,217 339,219 336,243 256,226" fill="url(#rayBlue)"/>
+  <polygon points="256,226 336,243 328,266 260,235" fill="url(#rayViolet)"/>
 
-  <!-- Sleek dark-glass crystal prism (apex 212,130; BL 140,266; BR 284,266) -->
-  <polygon points="212,130 140,266 284,266" fill="url(#glassBody)"/>
+  <!-- Luminous Sunny Sky Crystal Prism (apex 210,126; BL 138,266; BR 282,266) -->
+  <polygon points="210,126 138,266 282,266" fill="url(#crystalBody)"/>
 
-  <!-- Internal refracted light dispersion beam inside crystal -->
-  <polygon points="175,210 244,197 259,233 177,216" fill="url(#innerDispersion)"/>
+  <!-- Internal golden-white refraction band -->
+  <polygon points="172,209 242,191 260,235 174,215" fill="url(#crystalInner)"/>
 
-  <!-- 3D crystalline glass facets -->
-  <polygon points="212,132 143,264 212,248" fill="url(#leftFacet)"/>
-  <polygon points="212,132 281,264 212,248" fill="url(#rightFacet)"/>
-  <line x1="212" y1="133" x2="212" y2="248" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="1.4"/>
-  <line x1="143" y1="264" x2="212" y2="248" stroke="#38BDF8" stroke-opacity="0.22" stroke-width="1.2"/>
-  <line x1="281" y1="264" x2="212" y2="248" stroke="#C084FC" stroke-opacity="0.22" stroke-width="1.2"/>
+  <!-- Bright 3D crystalline facets -->
+  <polygon points="210,128 141,264 210,245" fill="url(#crystalLeft)"/>
+  <polygon points="210,128 279,264 210,245" fill="url(#crystalRight)"/>
+  <line x1="210" y1="129" x2="210" y2="245" stroke="#FFFFFF" stroke-opacity="0.72" stroke-width="2"/>
+  <line x1="141" y1="264" x2="210" y2="245" stroke="#FFFFFF" stroke-opacity="0.58" stroke-width="1.6"/>
+  <line x1="279" y1="264" x2="210" y2="245" stroke="#38BDF8" stroke-opacity="0.45" stroke-width="1.6"/>
 
-  <!-- Crisp glass rim & entry/exit specular glints -->
-  <polygon points="212,130 140,266 284,266" fill="none" stroke="url(#prismRim)" stroke-width="4.2" stroke-linejoin="round"/>
-  <circle cx="176" cy="213" r="4.5" fill="#FFFFFF" filter="url(#beamBloom)" opacity="0.9"/>
-  <circle cx="176" cy="213" r="2.4" fill="#FFFFFF"/>
-  <circle cx="212" cy="130" r="3.2" fill="#FFFFFF" opacity="0.92"/>
+  <!-- Crisp sunlit crystal rim & starlight glints -->
+  <polygon points="210,126 138,266 282,266" fill="none" stroke="url(#crystalRim)" stroke-width="4.5" stroke-linejoin="round"/>
+  <circle cx="174" cy="211" r="6" fill="#FFFFFF" filter="url(#beamBloom)" opacity="0.95"/>
+  <circle cx="174" cy="211" r="3" fill="#FFFFFF"/>
+  <circle cx="210" cy="126" r="4" fill="#FFFFFF" opacity="0.98"/>
 </svg>
 """
 
@@ -456,13 +476,14 @@ def build_manifest(include_internet: bool) -> bytes:
         (ANDROID_NS, "usesCleartextTraffic", TYPE_INT_BOOLEAN, False),
     ])
 
-    # 1. Offline WebView Control UI Activity (dark Material NoActionBar from frame 0)
+    # 1. Offline WebView Control UI Activity (adaptive Material 3 Day/Night from frame 0)
     ax.start_tag("activity", [
         (ANDROID_NS, "name", TYPE_STRING, ".MainActivity"),
         (ANDROID_NS, "label", TYPE_STRING, APP_LABEL),
         (ANDROID_NS, "theme", TYPE_REFERENCE, THEME_MATERIAL_NO_ACTION_BAR),
         (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, True),
         (ANDROID_NS, "launchMode", TYPE_INT_DEC, 1),  # singleTop
+        (ANDROID_NS, "configChanges", TYPE_INT_HEX, 0x0F84),  # uiMode|locale|orientation|screenLayout|screenSize|smallestScreenSize
     ])
     ax.start_tag("intent-filter", [])
     ax.start_tag("action", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.action.MAIN")])
