@@ -2,6 +2,8 @@ package android.view;
 import android.content.Context;
 import android.graphics.drawable.Drawable;
 import android.os.IBinder;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
 public class View {
     public static final int VISIBLE = 0;
     public static final int GONE = 8;
@@ -11,6 +13,9 @@ public class View {
     public interface OnTouchListener {
         boolean onTouch(View v, MotionEvent event);
     }
+    public interface OnApplyWindowInsetsListener {
+        WindowInsets onApplyWindowInsets(View v, WindowInsets insets);
+    }
     public View(Context context) {}
     public void setBackgroundColor(int color) {}
     public void setBackground(Drawable background) {}
@@ -19,10 +24,15 @@ public class View {
     public int getVisibility() { return VISIBLE; }
     public int getWidth() { return 0; }
     public int getHeight() { return 0; }
+    public void setFocusable(boolean focusable) {}
+    public void setFocusableInTouchMode(boolean focusableInTouchMode) {}
     public boolean requestFocus() { return false; }
+    public boolean onCheckIsTextEditor() { return false; }
+    public InputConnection onCreateInputConnection(EditorInfo outAttrs) { return null; }
     public IBinder getWindowToken() { return null; }
     public void setOnClickListener(OnClickListener l) {}
     public void setOnTouchListener(OnTouchListener l) {}
+    public void setOnApplyWindowInsetsListener(OnApplyWindowInsetsListener listener) {}
     public void setLayoutParams(ViewGroup.LayoutParams params) {}
     public WindowInsetsController getWindowInsetsController() { return null; }
 }

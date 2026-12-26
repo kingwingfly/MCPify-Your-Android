@@ -3,15 +3,19 @@ package io.local.vdhost;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Insets;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.text.Editable;
+import android.text.InputType;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
@@ -19,9 +23,13 @@ import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.view.WindowManager;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
-import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -34,6 +42,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Pure fullscreen native 60 FPS GPU SurfaceView co-control Bubble viewport (1 instance per VD).
@@ -43,14 +52,18 @@ import java.util.concurrent.RejectedExecutionException;
  *   this Activity's SurfaceView Surface via 1-hop Binder (IVdSurface).
  * - Dynamic VirtualDisplay.resize(surfaceW, surfaceH, densityDpi) on surfaceChanged ensures
  *   exact 1:1 edge-to-edge fit with ZERO letterboxing / black bars and 1:1 touch mapping.
- * - Sub-millisecond 1-hop Binder touch (<=60Hz MOVE coalescing) & Back key injection;
- *   CJK text paste uses daemon clipboard-mutex IPC (`vd_input` `text_paste`).
- * - Monotonic attachToken eliminates Bubble<->PiP handoff detach races.
+ * - Seamless Main-Screen Display 0 Live IME Proxy (ZERO blocking modal dialogs!):
+ *   - Invisible 1x1px focusable ImeProxyView hosts Display 0's real keyboard (Gboard / Chinese
+ *     Pinyin / swipe / candidates) locally while streaming committed text, Backspace, and Enter
+ *     to the VD via 1-hop Binder (`TX_COMMIT_TEXT` / `TX_INJECT_KEY`), preserving `0x0001EDCB`
+ *     (`STEAL_TOP_FOCUS_DISABLED`) isolation so background AI never steals Display 0 focus.
+ *   - WindowInsets.Type.ime() pads SurfaceView bottom above Display 0's keyboard -> automatic
+ *     VirtualDisplay.resize(w, h - imeBottom, dpi) keeps VD input boxes visible above keyboard.
+ *   - Short single-taps trigger a debounced 180ms transient `isFocusedEditable(displayId)` check
+ *     to auto-pop Display 0's keyboard when tapping EditTexts and auto-hide when tapping elsewhere.
  * - System side-swipe Back gesture (`OnBackInvokedCallback` + `onBackPressed`) intercepts
  *   Back without collapsing the Bubble and forwards `KEYCODE_BACK` via 1-hop Binder to the VD.
- * - Top control bar stays hidden by default; double-tap top 44dp strip slides down a compact
- *   3-button dark-glass pill (键盘 / PiP / 锁定接管). Native Bubble dismiss (drag-to-X / Don't
- *   bubble) handles VD teardown with remove_task=true.
+ * - Hidden double-tap top-44dp dark-glass pill: ⌨ (manual IME toggle) | PiP | 锁定接管.
  */
 public final class VdBubbleActivity extends Activity implements SurfaceHolder.Callback {
     private static final String TAG = "VdHostBubbleUi";
@@ -63,6 +76,8 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     private static final long BAR_AUTO_HIDE_MS = 6000L;
     private static final long DOUBLE_TAP_WINDOW_MS = 350L;
     private static final long MOVE_MIN_INTERVAL_MS = 16L; // <=60Hz coalescing
+    private static final long EDITABLE_PROBE_DELAY_MS = 180L;
+    private static final long EDITABLE_PROBE_RETRY_MS = 350L;
 
     private static final ConcurrentHashMap<Integer, VdBubbleActivity> sInstances =
             new ConcurrentHashMap<Integer, VdBubbleActivity>();
@@ -70,7 +85,9 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     private final Handler mMain = new Handler(Looper.getMainLooper());
     private final ExecutorService mSurfaceExec = Executors.newSingleThreadExecutor();
     private final ExecutorService mInputExec = Executors.newSingleThreadExecutor();
+    private final ExecutorService mProbeExec = Executors.newSingleThreadExecutor();
     private final Object mSurfaceLock = new Object();
+    private final AtomicLong mProbeSeq = new AtomicLong(0L);
 
     private volatile boolean mVisible = false;
     private volatile int mDisplayId = -1;
@@ -78,6 +95,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     private volatile int mVdWidth = 720;
     private volatile int mVdHeight = 1560;
     private volatile boolean mHumanLocked = false;
+    private volatile boolean mImeVisible = false;
     private volatile long mLastMoveSentMs = 0L;
 
     private Surface mLiveSurface = null;
@@ -88,7 +106,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     private Surface mLastAttachedSurface = null;
     private long mAttachToken = 0L;
 
-    // Top-edge double-tap tracking (zero delay for single taps!)
+    // Top-edge double-tap & single-tap tracking (zero delay for single taps!)
     private float mDensity = 3.0f;
     private int mDensityDpi = 440;
     private long mDownTimeMs = 0L;
@@ -100,19 +118,33 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     private float mLastTopTapX = 0f;
     private float mLastTopTapY = 0f;
 
+    private FrameLayout mSurfaceContainer;
     private SurfaceView mSurfaceView;
+    private ImeProxyView mImeProxyView;
     private TextView mPlaceholderText;
     private LinearLayout mControlBar;
     private TextView mBtnLock;
     private TextView mLockBadge;
-    private FrameLayout mKeyboardOverlay;
-    private EditText mKeyboardInput;
     private OnBackInvokedCallback mBackCallback;
 
     private final Runnable mAutoHideBar = new Runnable() {
         @Override
         public void run() {
             hideControlBar();
+        }
+    };
+
+    private final Runnable mPendingEditableProbe = new Runnable() {
+        @Override
+        public void run() {
+            runEditableProbeAsync(true);
+        }
+    };
+
+    private final Runnable mPendingEditableRetry = new Runnable() {
+        @Override
+        public void run() {
+            runEditableProbeAsync(false);
         }
     };
 
@@ -202,6 +234,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         parseIntent(intent);
         if (oldId > 0 && oldId != mDisplayId) {
             sInstances.remove(Integer.valueOf(oldId), this);
+            hideMainIme(true);
             detachSurfaceSync(oldId);
             sendHumanReleaseAsync(oldId);
         }
@@ -248,7 +281,9 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     @Override
     protected void onPause() {
         mVisible = false;
+        cancelPendingEditableProbe();
         mMain.removeCallbacks(mAutoHideBar);
+        hideMainIme(true);
         if (mDisplayId > 0) {
             sendHumanReleaseAsync(mDisplayId);
         }
@@ -258,6 +293,8 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     @Override
     protected void onStop() {
         mVisible = false;
+        cancelPendingEditableProbe();
+        hideMainIme(true);
         if (mDisplayId > 0) {
             detachSurfaceSync(mDisplayId);
             sendHumanReleaseAsync(mDisplayId);
@@ -268,6 +305,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     @Override
     protected void onDestroy() {
         mVisible = false;
+        cancelPendingEditableProbe();
         unregisterSystemBackInterceptor();
         VdSurfaceProvider.removeReadyListener(mBinderReadyListener);
         mMain.removeCallbacksAndMessages(null);
@@ -280,6 +318,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         }
         mSurfaceExec.shutdownNow();
         mInputExec.shutdownNow();
+        mProbeExec.shutdownNow();
         super.onDestroy();
     }
 
@@ -377,6 +416,9 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
             if (w != null) {
                 w.setStatusBarColor(OBSIDIAN_BG);
                 w.setNavigationBarColor(OBSIDIAN_BG);
+                w.setSoftInputMode(
+                        WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                                | WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
                 View decor = w.getDecorView();
                 if (decor != null) {
                     decor.setBackgroundColor(OBSIDIAN_BG);
@@ -400,7 +442,13 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(OBSIDIAN_BG);
 
-        // 1. Edge-to-edge native 60 FPS GPU SurfaceView
+        // 0. Invisible 1x1px focusable main-screen IME proxy (hosts Display 0 real keyboard cleanly)
+        mImeProxyView = new ImeProxyView(this);
+        root.addView(mImeProxyView, new FrameLayout.LayoutParams(1, 1, Gravity.TOP));
+
+        // 1. Edge-to-edge native 60 FPS GPU SurfaceView container (pads bottom dynamically above Display 0 IME)
+        mSurfaceContainer = new FrameLayout(this);
+        mSurfaceContainer.setBackgroundColor(OBSIDIAN_BG);
         mSurfaceView = new SurfaceView(this);
         mSurfaceView.getHolder().addCallback(this);
         mSurfaceView.setOnTouchListener(new View.OnTouchListener() {
@@ -409,8 +457,32 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
                 return handleViewportTouch(v, event);
             }
         });
-        root.addView(mSurfaceView, new FrameLayout.LayoutParams(
+        mSurfaceContainer.addView(mSurfaceView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        root.addView(mSurfaceContainer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override
+            public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                int imeBottom = 0;
+                boolean imeVisible = false;
+                try {
+                    imeVisible = insets.isVisible(WindowInsets.Type.ime());
+                    if (imeVisible) {
+                        Insets imeInsets = insets.getInsets(WindowInsets.Type.ime());
+                        if (imeInsets != null && imeInsets.bottom > 0) {
+                            imeBottom = imeInsets.bottom;
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                mImeVisible = imeVisible;
+                if (mSurfaceContainer != null) {
+                    mSurfaceContainer.setPadding(0, 0, 0, imeBottom);
+                }
+                return insets;
+            }
+        });
 
         mPlaceholderText = new TextView(this);
         mPlaceholderText.setBackgroundColor(OBSIDIAN_BG);
@@ -439,8 +511,9 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         badgeLp.setMargins(0, dp(8), 0, 0);
         root.addView(mLockBadge, badgeLp);
 
-        // 3. Slide-down compact 3-button dark-glass pill (HIDDEN by default; double-tap top 44dp strip)
-        //    System side-swipe Back forwards KEYCODE_BACK natively; drag-to-X handles VD teardown.
+        // 3. Slide-down ultra-clean dark-glass pill (HIDDEN by default; double-tap top 44dp strip)
+        //    ⌨ toggles Display 0's real native IME (fallback for custom Canvas/Flutter inputs);
+        //    Side-swipe Back forwards KEYCODE_BACK natively; drag-to-X handles VD teardown.
         mControlBar = new LinearLayout(this);
         mControlBar.setOrientation(LinearLayout.HORIZONTAL);
         mControlBar.setGravity(Gravity.CENTER_VERTICAL);
@@ -452,17 +525,22 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         mControlBar.setBackground(barBg);
         mControlBar.setVisibility(View.GONE);
 
-        addPillButton(mControlBar, "键盘", BTN_BG, 0x4494A3B8, TEXT_MAIN, new View.OnClickListener() {
+        addPillButton(mControlBar, "⌨", BTN_BG, 0x4494A3B8, TEXT_MAIN, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 hideControlBar();
-                showKeyboardOverlay();
+                if (mImeVisible) {
+                    hideMainIme(true);
+                } else {
+                    showMainIme();
+                }
             }
         });
         addPillButton(mControlBar, "PiP", 0xFF0369A1, 0x8838BDF8, 0xFFE0F2FE, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 hideControlBar();
+                hideMainIme(true);
                 handoffToPip();
             }
         });
@@ -479,80 +557,6 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
                 Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         barLp.setMargins(dp(12), dp(8), dp(12), 0);
         root.addView(mControlBar, barLp);
-
-        // 4. Lightweight dark-glass CJK keyboard input modal (HIDDEN by default)
-        mKeyboardOverlay = new FrameLayout(this);
-        mKeyboardOverlay.setBackgroundColor(0xB3000000);
-        mKeyboardOverlay.setVisibility(View.GONE);
-        mKeyboardOverlay.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                hideKeyboardOverlay();
-            }
-        });
-
-        LinearLayout modal = new LinearLayout(this);
-        modal.setOrientation(LinearLayout.VERTICAL);
-        modal.setPadding(dp(14), dp(14), dp(14), dp(14));
-        GradientDrawable modalBg = new GradientDrawable();
-        modalBg.setColor(0xFF0F172A);
-        modalBg.setCornerRadius(dp(16));
-        modalBg.setStroke(dp(1), 0x5538BDF8);
-        modal.setBackground(modalBg);
-        modal.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {}
-        });
-
-        TextView modalTitle = new TextView(this);
-        modalTitle.setText("发送到副屏 #" + mDisplayId + "（支持中文粘贴）");
-        modalTitle.setTextColor(TEXT_MAIN);
-        modalTitle.setTextSize(13f);
-        modal.addView(modalTitle);
-
-        mKeyboardInput = new EditText(this);
-        mKeyboardInput.setHint("输入文字或中文...");
-        mKeyboardInput.setTextColor(TEXT_MAIN);
-        mKeyboardInput.setHintTextColor(TEXT_MUTED);
-        mKeyboardInput.setTextSize(14f);
-        mKeyboardInput.setPadding(dp(10), dp(10), dp(10), dp(10));
-        GradientDrawable inputBg = new GradientDrawable();
-        inputBg.setColor(OBSIDIAN_BG);
-        inputBg.setCornerRadius(dp(10));
-        inputBg.setStroke(dp(1), 0x4494A3B8);
-        mKeyboardInput.setBackground(inputBg);
-        LinearLayout.LayoutParams inLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        inLp.setMargins(0, dp(10), 0, dp(10));
-        modal.addView(mKeyboardInput, inLp);
-
-        LinearLayout modalBtns = new LinearLayout(this);
-        modalBtns.setOrientation(LinearLayout.HORIZONTAL);
-        addBarButton(modalBtns, "取消", BTN_BG, 0x4494A3B8, TEXT_MUTED, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                hideKeyboardOverlay();
-            }
-        });
-        addBarButton(modalBtns, "发送文本", 0xFF0369A1, 0x8838BDF8, 0xFFE0F2FE, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                String txt = mKeyboardInput.getText() != null ? mKeyboardInput.getText().toString() : "";
-                if (!txt.isEmpty()) {
-                    sendTextPasteAsync(txt);
-                    mKeyboardInput.setText("");
-                }
-                hideKeyboardOverlay();
-            }
-        });
-        modal.addView(modalBtns, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        FrameLayout.LayoutParams modalLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
-        modalLp.setMargins(dp(16), 0, dp(16), 0);
-        mKeyboardOverlay.addView(modal, modalLp);
-        root.addView(mKeyboardOverlay, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         return root;
     }
@@ -575,27 +579,6 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.setMargins(dp(4), 0, dp(4), 0);
-        row.addView(tv, lp);
-        return tv;
-    }
-
-    private TextView addBarButton(LinearLayout row, String label, int fill, int stroke, int textColor,
-                                  View.OnClickListener listener) {
-        TextView tv = new TextView(this);
-        tv.setText(label);
-        tv.setTextColor(textColor);
-        tv.setTextSize(12f);
-        tv.setSingleLine(true);
-        tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(6), dp(8), dp(6), dp(8));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(fill);
-        bg.setCornerRadius(dp(10));
-        bg.setStroke(dp(1), stroke);
-        tv.setBackground(bg);
-        tv.setOnClickListener(listener);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
-        lp.setMargins(dp(3), 0, dp(3), 0);
         row.addView(tv, lp);
         return tv;
     }
@@ -642,25 +625,73 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         mMain.postDelayed(mAutoHideBar, BAR_AUTO_HIDE_MS);
     }
 
-    private void showKeyboardOverlay() {
-        if (mKeyboardOverlay == null || mKeyboardInput == null) return;
-        mKeyboardOverlay.setVisibility(View.VISIBLE);
-        mKeyboardInput.requestFocus();
+    private void showMainIme() {
+        if (mImeProxyView == null || !mVisible) return;
+        mImeProxyView.requestFocus();
         try {
             InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-            if (imm != null) imm.showSoftInput(mKeyboardInput, InputMethodManager.SHOW_IMPLICIT);
+            if (imm != null) {
+                imm.showSoftInput(mImeProxyView, 0);
+            }
         } catch (Throwable ignored) {}
     }
 
-    private void hideKeyboardOverlay() {
-        if (mKeyboardOverlay == null) return;
+    private void hideMainIme(boolean discardComposing) {
+        if (mImeProxyView == null) return;
+        if (discardComposing) {
+            mImeProxyView.discardComposing();
+        }
         try {
             InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-            if (imm != null && mKeyboardInput != null) {
-                imm.hideSoftInputFromWindow(mKeyboardInput.getWindowToken(), 0);
+            if (imm != null && mImeProxyView.getWindowToken() != null) {
+                imm.hideSoftInputFromWindow(mImeProxyView.getWindowToken(), 0);
             }
         } catch (Throwable ignored) {}
-        mKeyboardOverlay.setVisibility(View.GONE);
+    }
+
+    private void cancelPendingEditableProbe() {
+        mProbeSeq.incrementAndGet();
+        mMain.removeCallbacks(mPendingEditableProbe);
+        mMain.removeCallbacks(mPendingEditableRetry);
+    }
+
+    private void scheduleEditableProbe() {
+        mProbeSeq.incrementAndGet();
+        mMain.removeCallbacks(mPendingEditableProbe);
+        mMain.removeCallbacks(mPendingEditableRetry);
+        mMain.postDelayed(mPendingEditableProbe, EDITABLE_PROBE_DELAY_MS);
+    }
+
+    private void runEditableProbeAsync(final boolean allowRetry) {
+        final int targetId = mDisplayId;
+        final long seq = mProbeSeq.get();
+        if (!mVisible || targetId <= 0 || mProbeExec.isShutdown()) return;
+        try {
+            mProbeExec.execute(new Runnable() {
+                @Override
+                public void run() {
+                    if (!mVisible || mDisplayId != targetId || mProbeSeq.get() != seq) return;
+                    final boolean editable = VdSurfaceProvider.isFocusedEditable(targetId);
+                    if (!mVisible || mDisplayId != targetId || mProbeSeq.get() != seq) return;
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!mVisible || mDisplayId != targetId || mProbeSeq.get() != seq) return;
+                            if (editable) {
+                                Log.i(TAG, "Auto-showing main-screen IME for editable focus on vd=#" + targetId);
+                                showMainIme();
+                            } else if (mImeVisible) {
+                                Log.i(TAG, "Auto-hiding main-screen IME (non-editable focus on vd=#" + targetId + ")");
+                                hideMainIme(true);
+                            } else if (allowRetry) {
+                                // One follow-up check catches Activity-launching search bars (e.g. Bilibili/Taobao)
+                                mMain.postDelayed(mPendingEditableRetry, EDITABLE_PROBE_RETRY_MS);
+                            }
+                        }
+                    });
+                }
+            });
+        } catch (RejectedExecutionException ignored) {}
     }
 
     private boolean handleViewportTouch(View v, MotionEvent ev) {
@@ -670,9 +701,11 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         float vy = ev.getY();
         int topStripPx = dp(44);
         float tapSlop = dp(24);
+        float editableTapSlop = dp(12);
         long now = SystemClock.uptimeMillis();
 
         if (action == MotionEvent.ACTION_DOWN) {
+            cancelPendingEditableProbe();
             if (mControlBar != null && mControlBar.getVisibility() == View.VISIBLE && vy > dp(64)) {
                 hideControlBar();
             }
@@ -682,7 +715,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
             mDownInTopStrip = (vy <= topStripPx);
             mSwallowGesture = false;
 
-            // Detect second tap in top 44dp strip within 350ms -> toggle slide-down bar cleanly!
+            // Detect second tap in top 44dp strip within 350ms -> toggle slide-down pill cleanly!
             if (mDownInTopStrip && (now - mLastTopTapUpMs) <= DOUBLE_TAP_WINDOW_MS) {
                 float dx = vx - mLastTopTapX;
                 float dy = vy - mLastTopTapY;
@@ -726,14 +759,15 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         }
 
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-            if (action == MotionEvent.ACTION_UP && mDownInTopStrip && (now - mDownTimeMs) < 300L) {
-                float dx = vx - mDownX;
-                float dy = vy - mDownY;
-                if ((dx * dx + dy * dy) <= (tapSlop * tapSlop)) {
-                    mLastTopTapUpMs = now;
-                    mLastTopTapX = vx;
-                    mLastTopTapY = vy;
-                }
+            float dx = vx - mDownX;
+            float dy = vy - mDownY;
+            float distSq = dx * dx + dy * dy;
+            long dur = now - mDownTimeMs;
+
+            if (action == MotionEvent.ACTION_UP && mDownInTopStrip && dur < 300L && distSq <= (tapSlop * tapSlop)) {
+                mLastTopTapUpMs = now;
+                mLastTopTapX = vx;
+                mLastTopTapY = vy;
             }
             float[] mapped = mapViewToVd(v, vx, vy);
             if (mapped != null) {
@@ -742,6 +776,10 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
                         mapped[0],
                         mapped[1]
                 );
+            }
+            // Auto-detect focused EditText ONLY after short single taps (never on scroll/drag!)
+            if (action == MotionEvent.ACTION_UP && dur < 350L && distSq <= (editableTapSlop * editableTapSlop)) {
+                scheduleEditableProbe();
             }
             return true;
         }
@@ -794,15 +832,13 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         });
     }
 
-    private void sendTextPasteAsync(final String text) {
+    private void sendCommitTextAsync(final String text) {
         final int did = mDisplayId;
-        if (did <= 0) return;
+        if (did <= 0 || text == null || text.isEmpty()) return;
         submitInput(new Runnable() {
             @Override
             public void run() {
-                String payload = "{\"display_id\":" + did
-                        + ",\"event\":{\"kind\":\"text_paste\",\"text\":" + MiniJson.quote(text) + "}}";
-                VdHostApp.ensureIpc(VdBubbleActivity.this).callUiRpc("vd_input", payload, 5000L);
+                VdSurfaceProvider.commitText(did, text);
             }
         });
     }
@@ -870,8 +906,8 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     }
 
     private void handleSystemBack() {
-        if (mKeyboardOverlay != null && mKeyboardOverlay.getVisibility() == View.VISIBLE) {
-            hideKeyboardOverlay();
+        if (mImeVisible) {
+            hideMainIme(true);
             return;
         }
         if (mControlBar != null && mControlBar.getVisibility() == View.VISIBLE) {
@@ -880,7 +916,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         }
         if (mDisplayId > 0) {
             Log.i(TAG, "System Back intercepted -> 1-hop KEYCODE_BACK to vd=#" + mDisplayId);
-            sendKeyAsync(4); // KeyEvent.KEYCODE_BACK
+            sendKeyAsync(KeyEvent.KEYCODE_BACK);
         }
     }
 
@@ -915,5 +951,204 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
                 }
             }
         });
+    }
+
+    /**
+     * Invisible 1x1px focusable View that hosts Display 0's real native IME (Gboard / Chinese
+     * Pinyin / Sogou / WeChat IME) and streams committed text & control keys to the VirtualDisplay
+     * via 1-hop IVdSurface Binder without any modal dialog or Display 0 focus-stealing!
+     */
+    private final class ImeProxyView extends View {
+        private ProxyInputConnection mConnection;
+
+        ImeProxyView(Context context) {
+            super(context);
+            setFocusable(true);
+            setFocusableInTouchMode(true);
+        }
+
+        @Override
+        public boolean onCheckIsTextEditor() {
+            return true;
+        }
+
+        @Override
+        public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+            outAttrs.inputType = InputType.TYPE_CLASS_TEXT;
+            outAttrs.imeOptions = EditorInfo.IME_ACTION_SEARCH
+                    | EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                    | EditorInfo.IME_FLAG_NO_FULLSCREEN;
+            if (mConnection == null) {
+                mConnection = new ProxyInputConnection(this);
+            }
+            return mConnection;
+        }
+
+        void discardComposing() {
+            if (mConnection != null) {
+                mConnection.discardComposing();
+            }
+        }
+    }
+
+    private final class ProxyInputConnection extends BaseInputConnection {
+        private boolean mInCommitText = false;
+        private boolean mDiscardingComposing = false;
+        private boolean mInDeleteCodePoints = false;
+
+        ProxyInputConnection(View targetView) {
+            super(targetView, true);
+        }
+
+        private boolean hasComposingSpan() {
+            Editable ed = getEditable();
+            if (ed == null) return false;
+            int cs = getComposingSpanStart(ed);
+            int ce = getComposingSpanEnd(ed);
+            return cs >= 0 && ce > cs && ce <= ed.length();
+        }
+
+        private void trimLocalBufferIfIdle() {
+            Editable ed = getEditable();
+            if (ed == null || hasComposingSpan()) return;
+            int len = ed.length();
+            if (len > 64) {
+                ed.delete(0, len - 32);
+            }
+        }
+
+        void discardComposing() {
+            mDiscardingComposing = true;
+            try {
+                Editable ed = getEditable();
+                if (ed != null) {
+                    removeComposingSpans(ed);
+                    ed.clear();
+                }
+            } finally {
+                mDiscardingComposing = false;
+            }
+        }
+
+        @Override
+        public boolean setComposingText(CharSequence text, int newCursorPosition) {
+            // Keep Pinyin / English composing strictly local in Display 0 IME candidate bar
+            return super.setComposingText(text, newCursorPosition);
+        }
+
+        @Override
+        public boolean commitText(CharSequence text, int newCursorPosition) {
+            mInCommitText = true;
+            try {
+                boolean ok = super.commitText(text, newCursorPosition);
+                if (text != null && text.length() > 0) {
+                    sendCommitTextAsync(text.toString());
+                }
+                trimLocalBufferIfIdle();
+                return ok;
+            } finally {
+                mInCommitText = false;
+            }
+        }
+
+        @Override
+        public boolean finishComposingText() {
+            String pending = null;
+            if (!mInCommitText && !mDiscardingComposing) {
+                Editable ed = getEditable();
+                if (ed != null) {
+                    int cs = getComposingSpanStart(ed);
+                    int ce = getComposingSpanEnd(ed);
+                    if (cs >= 0 && ce > cs && ce <= ed.length()) {
+                        pending = ed.subSequence(cs, ce).toString();
+                    }
+                }
+            }
+            boolean ok = super.finishComposingText();
+            if (pending != null && !pending.isEmpty()) {
+                sendCommitTextAsync(pending);
+            }
+            trimLocalBufferIfIdle();
+            return ok;
+        }
+
+        @Override
+        public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+            if (mInDeleteCodePoints) {
+                return super.deleteSurroundingText(beforeLength, afterLength);
+            }
+            boolean hadComposing = hasComposingSpan();
+            boolean ok = super.deleteSurroundingText(beforeLength, afterLength);
+            if (!hadComposing && beforeLength > 0) {
+                int count = Math.min(beforeLength, 16);
+                for (int i = 0; i < count; i++) {
+                    sendKeyAsync(KeyEvent.KEYCODE_DEL);
+                }
+            }
+            return ok;
+        }
+
+        @Override
+        public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {
+            boolean hadComposing = hasComposingSpan();
+            mInDeleteCodePoints = true;
+            boolean ok;
+            try {
+                ok = super.deleteSurroundingTextInCodePoints(beforeLength, afterLength);
+            } finally {
+                mInDeleteCodePoints = false;
+            }
+            if (!hadComposing && beforeLength > 0) {
+                int count = Math.min(beforeLength, 16);
+                for (int i = 0; i < count; i++) {
+                    sendKeyAsync(KeyEvent.KEYCODE_DEL);
+                }
+            }
+            return ok;
+        }
+
+        @Override
+        public boolean sendKeyEvent(KeyEvent event) {
+            if (event != null) {
+                int action = event.getAction();
+                int kc = event.getKeyCode();
+                if (action == KeyEvent.ACTION_DOWN) {
+                    if (kc == KeyEvent.KEYCODE_DEL) {
+                        if (hasComposingSpan()) {
+                            return super.sendKeyEvent(event);
+                        }
+                        Editable ed = getEditable();
+                        if (ed != null && ed.length() > 0) {
+                            ed.delete(ed.length() - 1, ed.length());
+                        }
+                        sendKeyAsync(KeyEvent.KEYCODE_DEL);
+                        return true;
+                    }
+                    if (kc == KeyEvent.KEYCODE_FORWARD_DEL) {
+                        sendKeyAsync(KeyEvent.KEYCODE_FORWARD_DEL);
+                        return true;
+                    }
+                    if (kc == KeyEvent.KEYCODE_ENTER || kc == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+                        finishComposingText();
+                        sendKeyAsync(KeyEvent.KEYCODE_ENTER);
+                        return true;
+                    }
+                } else if (action == KeyEvent.ACTION_UP) {
+                    if (kc == KeyEvent.KEYCODE_FORWARD_DEL
+                            || kc == KeyEvent.KEYCODE_ENTER
+                            || kc == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+                        return true;
+                    }
+                }
+            }
+            return super.sendKeyEvent(event);
+        }
+
+        @Override
+        public boolean performEditorAction(int editorAction) {
+            finishComposingText();
+            sendKeyAsync(KeyEvent.KEYCODE_ENTER);
+            return true;
+        }
     }
 }

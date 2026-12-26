@@ -41,6 +41,8 @@ public final class VdSurfaceProvider extends ContentProvider {
     public static final int TX_DETACH_SURFACE = IBinder.FIRST_CALL_TRANSACTION + 1;
     public static final int TX_INJECT_TOUCH = IBinder.FIRST_CALL_TRANSACTION + 2;
     public static final int TX_INJECT_KEY = IBinder.FIRST_CALL_TRANSACTION + 3;
+    public static final int TX_COMMIT_TEXT = IBinder.FIRST_CALL_TRANSACTION + 4;
+    public static final int TX_IS_FOCUSED_EDITABLE = IBinder.FIRST_CALL_TRANSACTION + 5;
 
     private static final Object LOCK = new Object();
     private static final AtomicLong sAttachTokenSeq = new AtomicLong(1L);
@@ -263,6 +265,55 @@ public final class VdSurfaceProvider extends ContentProvider {
             return reply.readInt() == 1;
         } catch (Throwable t) {
             Log.w(TAG, "injectKey(#" + displayId + ") failed: " + t.getMessage());
+            return false;
+        } finally {
+            data.recycle();
+            reply.recycle();
+        }
+    }
+
+    /** 1-hop direct Binder text commit into active VirtualDisplay `displayId` (ASCII KCM / CJK atomic paste). */
+    public static boolean commitText(int displayId, String text) {
+        if (displayId <= 0 || text == null || text.isEmpty() || text.length() > 4096) return false;
+        IBinder b = getLiveBinder();
+        if (b == null) return false;
+
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(INTERFACE_DESC);
+            data.writeInt(displayId);
+            data.writeString(text);
+            boolean txOk = b.transact(TX_COMMIT_TEXT, data, reply, 0);
+            if (!txOk) return false;
+            reply.readException();
+            return reply.readInt() == 1;
+        } catch (Throwable t) {
+            Log.w(TAG, "commitText(#" + displayId + ") failed: " + t.getMessage());
+            return false;
+        } finally {
+            data.recycle();
+            reply.recycle();
+        }
+    }
+
+    /** 1-hop direct Binder transient check whether active VirtualDisplay `displayId` has a focused editable view. */
+    public static boolean isFocusedEditable(int displayId) {
+        if (displayId <= 0) return false;
+        IBinder b = getLiveBinder();
+        if (b == null) return false;
+
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(INTERFACE_DESC);
+            data.writeInt(displayId);
+            boolean txOk = b.transact(TX_IS_FOCUSED_EDITABLE, data, reply, 0);
+            if (!txOk) return false;
+            reply.readException();
+            return reply.readInt() == 1;
+        } catch (Throwable t) {
+            Log.w(TAG, "isFocusedEditable(#" + displayId + ") failed: " + t.getMessage());
             return false;
         } finally {
             data.recycle();

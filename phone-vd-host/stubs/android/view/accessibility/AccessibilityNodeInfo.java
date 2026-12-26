@@ -1,6 +1,7 @@
 package android.view.accessibility;
 import android.graphics.Rect;
 public class AccessibilityNodeInfo {
+    public static final int FOCUS_INPUT = 1;
     public CharSequence getClassName() { return null; }
     public CharSequence getText() { return null; }
     public CharSequence getContentDescription() { return null; }
@@ -10,9 +11,11 @@ public class AccessibilityNodeInfo {
     public boolean isClickable() { return false; }
     public boolean isScrollable() { return false; }
     public boolean isEditable() { return false; }
+    public boolean isFocused() { return false; }
     public boolean isChecked() { return false; }
     public boolean isEnabled() { return false; }
     public boolean isVisibleToUser() { return false; }
     public int getChildCount() { return 0; }
     public AccessibilityNodeInfo getChild(int index) { return null; }
+    public AccessibilityNodeInfo findFocus(int focus) { return null; }
 }
