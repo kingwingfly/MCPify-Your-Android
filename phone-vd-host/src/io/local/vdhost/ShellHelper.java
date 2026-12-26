@@ -92,7 +92,15 @@ public final class ShellHelper {
 
     private static final int MAX_VIRTUAL_DISPLAYS = 3;
     private static final int VD_FLAGS_LOCKSCREEN_OFF = 0x0001EDCB;
-    private static final int VD_FLAGS_LOCKSCREEN_ON  = 0x0001FDCB;
+    private static final int VD_FLAGS_LOCKSCREEN_FALLBACK = 0x0001FDCB;
+    // VDM lockscreen VD: DEVICE_DISPLAY_GROUP (0x8000) SET, OWN_DISPLAY_GROUP (0x800) CLEARED,
+    // SECURE (0x4) OMITTED; keeps ALWAYS_UNLOCKED (0x1000) + OWN_FOCUS (0x4000) + STEAL_TOP_FOCUS_DISABLED (0x10000)
+    // so Android 17 LogicalDisplayMapper routes to an independent DisplayGroup >= 1 / PowerGroup >= 1.
+    private static final int VD_FLAGS_LOCKSCREEN_VDM = 0x0001F5CB;
+    private static final String VDM_PROFILE_APP_STREAMING = "android.app.role.COMPANION_DEVICE_APP_STREAMING";
+    private static final String VDM_MAC_ADDR = "02:00:00:56:44:01";
+    private static final int POWER_SCREEN_BRIGHT_WAKE_LOCK = 0x0000000a;
+    private static final int POWER_WAKE_REASON_APPLICATION = 2;
     private static final int VD_DEFAULT_WIDTH = 1080;
     private static final int VD_DEFAULT_HEIGHT = 2340;
     private static final int VD_DEFAULT_DPI = 440;
@@ -139,6 +147,9 @@ public final class ShellHelper {
     private static HandlerThread sVdImgHt = null;
     private static Handler sVdImgHandler = null;
     private static final LinkedHashMap<Integer, VdEntry> sVds = new LinkedHashMap<Integer, VdEntry>();
+    // Shared VirtualDeviceManager VirtualDevice for allow_lockscreen=true VDs (guarded by VD_LOCK)
+    private static Object sLockscreenVirtualDevice = null;
+    private static volatile int sVdmAssociationId = -1;
 
     // Real-time TaskStackListener state (taskId -> vdDisplayId)
     private static final ConcurrentHashMap<Integer, Integer> sTaskToVd = new ConcurrentHashMap<Integer, Integer>();
@@ -158,6 +169,9 @@ public final class ShellHelper {
         int height;
         int dpi;
         final boolean allowLockscreen;
+        final boolean usesVdm;
+        int displayGroupId = 0;
+        IBinder wakeLockToken = null;
         final VirtualDisplay vd;
         ImageReader reader;
         Surface attachedSurface = null;
@@ -172,6 +186,7 @@ public final class ShellHelper {
         volatile boolean closed = false;
 
         VdEntry(int displayId, String name, int width, int height, int dpi, boolean allowLockscreen,
+                boolean usesVdm, int displayGroupId, IBinder wakeLockToken,
                 VirtualDisplay vd, ImageReader reader) {
             this.displayId = displayId;
             this.name = name;
@@ -179,6 +194,9 @@ public final class ShellHelper {
             this.height = height;
             this.dpi = dpi;
             this.allowLockscreen = allowLockscreen;
+            this.usesVdm = usesVdm;
+            this.displayGroupId = displayGroupId;
+            this.wakeLockToken = wakeLockToken;
             this.vd = vd;
             this.reader = reader;
         }
@@ -204,6 +222,11 @@ public final class ShellHelper {
         void closeQuietly() {
             destroying = true;
             closed = true;
+            IBinder wl = wakeLockToken;
+            wakeLockToken = null;
+            if (wl != null) {
+                releaseDisplayWakeLockQuietly(wl);
+            }
             clearCachedImagesQuietly();
             if (vd != null) {
                 try { vd.release(); } catch (Throwable ignored) {}
@@ -1881,16 +1904,260 @@ public final class ShellHelper {
     }
 
     private static void cleanupAllVirtualDisplaysQuietly() {
+        List<VdEntry> toClose;
+        Object vdmToClose;
         synchronized (VD_LOCK) {
-            for (VdEntry e : sVds.values()) {
-                e.closeQuietly();
-            }
+            toClose = new ArrayList<VdEntry>(sVds.values());
             sVds.clear();
+            vdmToClose = sLockscreenVirtualDevice;
+            sLockscreenVirtualDevice = null;
         }
+        for (int i = 0; i < toClose.size(); i++) {
+            toClose.get(i).closeQuietly();
+        }
+        closeVirtualDeviceQuietly(vdmToClose);
         sTaskToVd.clear();
         synchronized (INPUT_LOCK) {
             sTouchDownTimeMs.clear();
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Android 14-17 VirtualDeviceManager (Independent PowerGroup >= 1)
+    // ------------------------------------------------------------------
+
+    private static void closeVirtualDeviceQuietly(Object vdDev) {
+        if (vdDev == null) return;
+        try {
+            vdDev.getClass().getMethod("close").invoke(vdDev);
+        } catch (Throwable ignored) {}
+    }
+
+    private static Object popUnusedLockscreenVirtualDeviceLocked() {
+        if (sLockscreenVirtualDevice == null) return null;
+        for (VdEntry e : sVds.values()) {
+            if (e.usesVdm && !e.closed && !e.destroying) {
+                return null;
+            }
+        }
+        Object dev = sLockscreenVirtualDevice;
+        sLockscreenVirtualDevice = null;
+        return dev;
+    }
+
+    private static int findExistingVdmAssociationId() {
+        try {
+            IBinder b = ServiceManager.getService("companiondevice");
+            if (b == null) return -1;
+            Class<?> stubCls = Class.forName("android.companion.ICompanionDeviceManager$Stub");
+            Object icdm = stubCls.getMethod("asInterface", IBinder.class).invoke(null, b);
+            if (icdm == null) return -1;
+            Object res = icdm.getClass().getMethod("getAssociations", String.class, int.class)
+                    .invoke(icdm, CALLING_PKG, Integer.valueOf(0));
+            if (!(res instanceof List)) return -1;
+            List<?> list = (List<?>) res;
+            int fallbackId = -1;
+            for (int i = 0; i < list.size(); i++) {
+                Object ai = list.get(i);
+                if (ai == null) continue;
+                try {
+                    boolean revoked = ((Boolean) ai.getClass().getMethod("isRevoked").invoke(ai)).booleanValue();
+                    if (revoked) continue;
+                    boolean selfManaged = ((Boolean) ai.getClass().getMethod("isSelfManaged").invoke(ai)).booleanValue();
+                    String profile = (String) ai.getClass().getMethod("getDeviceProfile").invoke(ai);
+                    if (!selfManaged || !VDM_PROFILE_APP_STREAMING.equals(profile)) continue;
+                    int id = ((Integer) ai.getClass().getMethod("getId").invoke(ai)).intValue();
+                    if (id <= 0) continue;
+                    String mac = null;
+                    try {
+                        mac = (String) ai.getClass().getMethod("getDeviceMacAddressAsString").invoke(ai);
+                    } catch (Throwable ignored) {}
+                    if (VDM_MAC_ADDR.equalsIgnoreCase(mac)) {
+                        return id;
+                    }
+                    if (fallbackId < 0) {
+                        fallbackId = id;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            return fallbackId;
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    private static int ensureVdmAssociationId() {
+        int cached = sVdmAssociationId;
+        if (cached > 0) {
+            // Confirm cached ID is still active (user might have disassociated)
+            int cur = findExistingVdmAssociationId();
+            if (cur > 0) {
+                sVdmAssociationId = cur;
+                return cur;
+            }
+            sVdmAssociationId = -1;
+        }
+        int existing = findExistingVdmAssociationId();
+        if (existing > 0) {
+            sVdmAssociationId = existing;
+            return existing;
+        }
+        // Idempotently create a single self-managed APP_STREAMING association for com.android.shell (UID 2000)
+        try {
+            ProcessBuilder pb = new ProcessBuilder(
+                    "/system/bin/cmd", "companiondevice", "associate",
+                    "0", CALLING_PKG, VDM_MAC_ADDR, VDM_PROFILE_APP_STREAMING, "true");
+            pb.redirectErrorStream(true);
+            java.lang.Process p = pb.start();
+            try (java.io.InputStream is = p.getInputStream()) {
+                byte[] buf = new byte[512];
+                while (is.read(buf) != -1) {}
+            } catch (Throwable ignored) {}
+            p.waitFor();
+        } catch (Throwable ignored) {}
+        int created = findExistingVdmAssociationId();
+        for (int attempt = 0; attempt < 15 && created <= 0; attempt++) {
+            try { Thread.sleep(50); } catch (InterruptedException ignored) {}
+            created = findExistingVdmAssociationId();
+        }
+        if (created > 0) {
+            sVdmAssociationId = created;
+        }
+        return created;
+    }
+
+    private static Object createLockscreenVirtualDevice(Context fakeCtx, int assocId) throws Exception {
+        IBinder vdmBinder = ServiceManager.getService("virtualdevice");
+        if (vdmBinder == null) {
+            throw new IllegalStateException("virtualdevice_service_unavailable");
+        }
+        Class<?> ivdmStubCls = Class.forName("android.companion.virtual.IVirtualDeviceManager$Stub");
+        Object ivdm = ivdmStubCls.getMethod("asInterface", IBinder.class).invoke(null, vdmBinder);
+        if (ivdm == null) {
+            throw new IllegalStateException("ivirtualdevicemanager_null");
+        }
+        Class<?> ivdmCls = Class.forName("android.companion.virtual.IVirtualDeviceManager");
+        Class<?> vdmCls = Class.forName("android.companion.virtual.VirtualDeviceManager");
+        Constructor<?> vdmCtor = vdmCls.getDeclaredConstructor(ivdmCls, Context.class);
+        vdmCtor.setAccessible(true);
+        Object vdm = vdmCtor.newInstance(ivdm, fakeCtx);
+
+        Class<?> paramsCls = Class.forName("android.companion.virtual.VirtualDeviceParams");
+        int lockStateAlwaysUnlocked = 1;
+        try {
+            lockStateAlwaysUnlocked = paramsCls.getField("LOCK_STATE_ALWAYS_UNLOCKED").getInt(null);
+        } catch (Throwable ignored) {}
+
+        Class<?> builderCls = Class.forName("android.companion.virtual.VirtualDeviceParams$Builder");
+        Object builder = builderCls.getDeclaredConstructor().newInstance();
+        builderCls.getMethod("setName", String.class).invoke(builder, "vdhost_lockscreen");
+        builderCls.getMethod("setLockState", int.class).invoke(builder, Integer.valueOf(lockStateAlwaysUnlocked));
+        Object params = builderCls.getMethod("build").invoke(builder);
+
+        return vdmCls.getMethod("createVirtualDevice", int.class, paramsCls)
+                .invoke(vdm, Integer.valueOf(assocId), params);
+    }
+
+    private static VirtualDisplay createVirtualDisplayViaVdm(
+            Object vdDev, String osVdName, int width, int height, int dpi, Surface surface, int flags) throws Exception {
+        Class<?> cfgBuilderCls = Class.forName("android.hardware.display.VirtualDisplayConfig$Builder");
+        Constructor<?> ctor = cfgBuilderCls.getConstructor(String.class, int.class, int.class, int.class);
+        Object builder = ctor.newInstance(osVdName, Integer.valueOf(width), Integer.valueOf(height), Integer.valueOf(dpi));
+        cfgBuilderCls.getMethod("setSurface", Surface.class).invoke(builder, surface);
+        cfgBuilderCls.getMethod("setFlags", int.class).invoke(builder, Integer.valueOf(flags));
+        Object cfg = cfgBuilderCls.getMethod("build").invoke(builder);
+
+        Class<?> cfgCls = Class.forName("android.hardware.display.VirtualDisplayConfig");
+        Class<?> execCls = Class.forName("java.util.concurrent.Executor");
+        Class<?> cbCls = Class.forName("android.hardware.display.VirtualDisplay$Callback");
+        Method createM = vdDev.getClass().getMethod("createVirtualDisplay", cfgCls, execCls, cbCls);
+        return (VirtualDisplay) createM.invoke(vdDev, cfg, null, null);
+    }
+
+    private static int queryDisplayGroupId(int displayId) {
+        if (displayId <= 0) return 0;
+        try {
+            IBinder db = ServiceManager.getService("display");
+            if (db == null) return 0;
+            Class<?> idmStub = Class.forName("android.hardware.display.IDisplayManager$Stub");
+            Object idm = idmStub.getMethod("asInterface", IBinder.class).invoke(null, db);
+            if (idm == null) return 0;
+            Object info = idm.getClass().getMethod("getDisplayInfo", int.class)
+                    .invoke(idm, Integer.valueOf(displayId));
+            return readIntField(info, "displayGroupId", 0);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static int queryDisplayGroupIdWithRetry(int displayId) {
+        int gid = queryDisplayGroupId(displayId);
+        for (int i = 0; i < 5 && gid <= 0; i++) {
+            try { Thread.sleep(10); } catch (InterruptedException ignored) {}
+            gid = queryDisplayGroupId(displayId);
+        }
+        return gid;
+    }
+
+    private static Object getPowerManagerService() {
+        try {
+            IBinder pb = ServiceManager.getService("power");
+            if (pb == null) return null;
+            Class<?> stubCls = Class.forName("android.os.IPowerManager$Stub");
+            return stubCls.getMethod("asInterface", IBinder.class).invoke(null, pb);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Wakes ONLY an independent PowerGroup (>= 1) for a VDM VirtualDisplay.
+     * Caller MUST verify displayGroupId > 0 before calling so physical Display 0 (PowerGroup 0) is NEVER woken.
+     */
+    private static void wakeIndependentDisplayGroupQuietly(int displayId, int displayGroupId) {
+        if (displayId <= 0 || displayGroupId <= 0) return;
+        try {
+            Object ipm = getPowerManagerService();
+            if (ipm == null) return;
+            Method m = ipm.getClass().getMethod("wakeUpWithDisplayId",
+                    long.class, int.class, String.class, String.class, int.class);
+            m.invoke(ipm, Long.valueOf(SystemClock.uptimeMillis()),
+                    Integer.valueOf(POWER_WAKE_REASON_APPLICATION),
+                    "vdhost:lockscreen_vd", CALLING_PKG, Integer.valueOf(displayId));
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Acquires a per-display SCREEN_BRIGHT_WAKE_LOCK scoped exclusively to displayId's PowerGroup (>= 1).
+     * Uses a dedicated Binder token so kernel binder death auto-releases on crash / kill -9.
+     * Caller MUST verify displayGroupId > 0 so Display 0 (PowerGroup 0) is NEVER kept awake.
+     */
+    private static IBinder acquireIndependentDisplayWakeLockQuietly(int displayId, int displayGroupId) {
+        if (displayId <= 0 || displayGroupId <= 0) return null;
+        try {
+            Object ipm = getPowerManagerService();
+            if (ipm == null) return null;
+            Binder token = new Binder();
+            Class<?> wsCls = Class.forName("android.os.WorkSource");
+            Class<?> cbCls = Class.forName("android.os.IWakeLockCallback");
+            Method acq = ipm.getClass().getMethod("acquireWakeLock",
+                    IBinder.class, int.class, String.class, String.class, wsCls, String.class, int.class, cbCls);
+            acq.invoke(ipm, token, Integer.valueOf(POWER_SCREEN_BRIGHT_WAKE_LOCK),
+                    "vdhost:vd_" + displayId, CALLING_PKG, null, null, Integer.valueOf(displayId), null);
+            return token;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void releaseDisplayWakeLockQuietly(IBinder token) {
+        if (token == null) return;
+        try {
+            Object ipm = getPowerManagerService();
+            if (ipm == null) return;
+            ipm.getClass().getMethod("releaseWakeLock", IBinder.class, int.class)
+                    .invoke(ipm, token, Integer.valueOf(0));
+        } catch (Throwable ignored) {}
     }
 
     private static void setDisplayImePolicyQuietly(int displayId, int policy) {
@@ -1913,7 +2180,12 @@ public final class ShellHelper {
         if (name.length() > 48) {
             name = name.substring(0, 48);
         }
-        int vdFlags = allowLockscreen ? VD_FLAGS_LOCKSCREEN_ON : VD_FLAGS_LOCKSCREEN_OFF;
+
+        Object vdmToCloseAfterReplace = null;
+        VdEntry replacedEntry = null;
+        String earlyResp = null;
+        int wakeExistingDisplayId = -1;
+        int wakeExistingGroupId = 0;
 
         synchronized (VD_LOCK) {
             VdEntry existingByName = null;
@@ -1928,23 +2200,56 @@ public final class ShellHelper {
                         && existingByName.height == height
                         && existingByName.dpi == dpi
                         && existingByName.allowLockscreen == allowLockscreen) {
-                    return "{\"ok\":true,\"display_id\":" + existingByName.displayId
+                    if (existingByName.allowLockscreen && existingByName.usesVdm && existingByName.displayGroupId > 0) {
+                        wakeExistingDisplayId = existingByName.displayId;
+                        wakeExistingGroupId = existingByName.displayGroupId;
+                    }
+                    earlyResp = "{\"ok\":true,\"display_id\":" + existingByName.displayId
                             + ",\"name\":" + MiniJson.quote(existingByName.name)
                             + ",\"width\":" + existingByName.width
                             + ",\"height\":" + existingByName.height
                             + ",\"dpi\":" + existingByName.dpi
                             + ",\"allow_lockscreen\":" + existingByName.allowLockscreen
+                            + ",\"display_group_id\":" + existingByName.displayGroupId
+                            + ",\"vdm\":" + existingByName.usesVdm
                             + ",\"created\":false}";
+                } else {
+                    sVds.remove(Integer.valueOf(existingByName.displayId));
+                    clearTrackedTasksForVd(existingByName.displayId);
+                    replacedEntry = existingByName;
+                    if (!allowLockscreen) {
+                        vdmToCloseAfterReplace = popUnusedLockscreenVirtualDeviceLocked();
+                    }
                 }
-                sVds.remove(Integer.valueOf(existingByName.displayId));
-                clearTrackedTasksForVd(existingByName.displayId);
-                existingByName.closeQuietly();
             } else if (sVds.size() >= MAX_VIRTUAL_DISPLAYS) {
+                return errJson("MAX_VIRTUAL_DISPLAYS_REACHED");
+            }
+        }
+
+        if (earlyResp != null) {
+            if (wakeExistingDisplayId > 0 && wakeExistingGroupId > 0) {
+                wakeIndependentDisplayGroupQuietly(wakeExistingDisplayId, wakeExistingGroupId);
+            }
+            return earlyResp;
+        }
+        if (replacedEntry != null) {
+            replacedEntry.closeQuietly();
+        }
+        closeVirtualDeviceQuietly(vdmToCloseAfterReplace);
+
+        // Resolve/ensure idempotent CompanionDevice association outside VD_LOCK when lockscreen VD is requested
+        int vdmAssocId = allowLockscreen ? ensureVdmAssociationId() : -1;
+
+        synchronized (VD_LOCK) {
+            if (sVds.size() >= MAX_VIRTUAL_DISPLAYS) {
                 return errJson("MAX_VIRTUAL_DISPLAYS_REACHED");
             }
 
             ImageReader reader = null;
             VirtualDisplay vd = null;
+            boolean usesVdm = false;
+            int displayGroupId = 0;
+            IBinder wakeLockToken = null;
             try {
                 Context fakeCtx = getOrCreateFakeShellContextLocked();
                 ensureVdImgThreadLocked();
@@ -1979,14 +2284,45 @@ public final class ShellHelper {
                     }
                 }, sVdImgHandler);
 
-                Constructor<DisplayManager> dmCtor = DisplayManager.class.getDeclaredConstructor(Context.class);
-                dmCtor.setAccessible(true);
-                DisplayManager dm = dmCtor.newInstance(fakeCtx);
-
                 String osVdName = "vdhost_vd_" + name;
-                vd = dm.createVirtualDisplay(osVdName, width, height, dpi, reader.getSurface(), vdFlags);
+
+                if (allowLockscreen && vdmAssocId > 0) {
+                    // Android 14-17 independent PowerGroup >= 1 path via VirtualDeviceManager (UID 2000)
+                    for (int attempt = 0; attempt < 2 && vd == null; attempt++) {
+                        try {
+                            if (sLockscreenVirtualDevice == null) {
+                                sLockscreenVirtualDevice = createLockscreenVirtualDevice(fakeCtx, vdmAssocId);
+                            }
+                            vd = createVirtualDisplayViaVdm(
+                                    sLockscreenVirtualDevice, osVdName, width, height, dpi,
+                                    reader.getSurface(), VD_FLAGS_LOCKSCREEN_VDM);
+                            if (vd != null) {
+                                usesVdm = true;
+                            }
+                        } catch (Throwable vdmErr) {
+                            vd = null;
+                            usesVdm = false;
+                            Object unused = popUnusedLockscreenVirtualDeviceLocked();
+                            if (unused == null) {
+                                break; // Another live VDM VD still owns sLockscreenVirtualDevice; never close it
+                            }
+                            closeVirtualDeviceQuietly(unused);
+                        }
+                    }
+                }
+
+                if (vd == null) {
+                    // Default allow_lockscreen=false path (0x0001EDCB, untouched) OR <Android 14 fallback (0x0001FDCB)
+                    int dmFlags = allowLockscreen ? VD_FLAGS_LOCKSCREEN_FALLBACK : VD_FLAGS_LOCKSCREEN_OFF;
+                    Constructor<DisplayManager> dmCtor = DisplayManager.class.getDeclaredConstructor(Context.class);
+                    dmCtor.setAccessible(true);
+                    DisplayManager dm = dmCtor.newInstance(fakeCtx);
+                    vd = dm.createVirtualDisplay(osVdName, width, height, dpi, reader.getSurface(), dmFlags);
+                }
+
                 if (vd == null || vd.getDisplay() == null) {
                     try { reader.close(); } catch (Throwable ignored) {}
+                    closeVirtualDeviceQuietly(popUnusedLockscreenVirtualDeviceLocked());
                     return errJson("create_virtual_display_returned_null");
                 }
                 Display disp = vd.getDisplay();
@@ -1994,10 +2330,22 @@ public final class ShellHelper {
                 if (displayId <= 0) {
                     try { vd.release(); } catch (Throwable ignored) {}
                     try { reader.close(); } catch (Throwable ignored) {}
+                    closeVirtualDeviceQuietly(popUnusedLockscreenVirtualDeviceLocked());
                     return errJson("invalid_virtual_display_id");
                 }
 
-                VdEntry entry = new VdEntry(displayId, name, width, height, dpi, allowLockscreen, vd, reader);
+                if (allowLockscreen && usesVdm) {
+                    displayGroupId = queryDisplayGroupIdWithRetry(displayId);
+                    // STRICT SAFETY GUARD: NEVER wake or wakelock DisplayGroup 0 (physical Display 0)!
+                    if (displayGroupId > 0) {
+                        wakeIndependentDisplayGroupQuietly(displayId, displayGroupId);
+                        wakeLockToken = acquireIndependentDisplayWakeLockQuietly(displayId, displayGroupId);
+                    }
+                }
+
+                VdEntry entry = new VdEntry(
+                        displayId, name, width, height, dpi, allowLockscreen,
+                        usesVdm, displayGroupId, wakeLockToken, vd, reader);
                 entryHolder[0] = entry;
                 sVds.put(Integer.valueOf(displayId), entry);
 
@@ -2009,14 +2357,20 @@ public final class ShellHelper {
                         + ",\"height\":" + height
                         + ",\"dpi\":" + dpi
                         + ",\"allow_lockscreen\":" + allowLockscreen
+                        + ",\"display_group_id\":" + displayGroupId
+                        + ",\"vdm\":" + usesVdm
                         + ",\"created\":true}";
             } catch (Throwable t) {
+                if (wakeLockToken != null) {
+                    releaseDisplayWakeLockQuietly(wakeLockToken);
+                }
                 if (vd != null) {
                     try { vd.release(); } catch (Throwable ignored) {}
                 }
                 if (reader != null) {
                     try { reader.close(); } catch (Throwable ignored) {}
                 }
+                closeVirtualDeviceQuietly(popUnusedLockscreenVirtualDeviceLocked());
                 Throwable cause = t.getCause() != null ? t.getCause() : t;
                 return errJson("vd_create_failed: " + cause.getClass().getSimpleName() + ": " + cause.getMessage());
             }
@@ -2122,6 +2476,12 @@ public final class ShellHelper {
             e.closeQuietly();
         }
         ids.append(']');
+
+        Object unusedVdm;
+        synchronized (VD_LOCK) {
+            unusedVdm = popUnusedLockscreenVirtualDeviceLocked();
+        }
+        closeVirtualDeviceQuietly(unusedVdm);
 
         int count = targets.size();
         if (singleRequest) {
