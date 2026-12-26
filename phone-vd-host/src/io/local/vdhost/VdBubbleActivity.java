@@ -25,6 +25,8 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 import java.util.List;
 import java.util.Map;
@@ -44,8 +46,11 @@ import java.util.concurrent.RejectedExecutionException;
  * - Sub-millisecond 1-hop Binder touch (<=60Hz MOVE coalescing) & Back key injection;
  *   CJK text paste uses daemon clipboard-mutex IPC (`vd_input` `text_paste`).
  * - Monotonic attachToken eliminates Bubble<->PiP handoff detach races.
- * - Top control bar stays hidden by default; double-tap top 44dp strip slides down the 5-control
- *   dark-glass bar (返回 / 键盘 / PiP / 锁定接管 / 销毁此副屏).
+ * - System side-swipe Back gesture (`OnBackInvokedCallback` + `onBackPressed`) intercepts
+ *   Back without collapsing the Bubble and forwards `KEYCODE_BACK` via 1-hop Binder to the VD.
+ * - Top control bar stays hidden by default; double-tap top 44dp strip slides down a compact
+ *   3-button dark-glass pill (键盘 / PiP / 锁定接管). Native Bubble dismiss (drag-to-X / Don't
+ *   bubble) handles VD teardown with remove_task=true.
  */
 public final class VdBubbleActivity extends Activity implements SurfaceHolder.Callback {
     private static final String TAG = "VdHostBubbleUi";
@@ -102,6 +107,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     private TextView mLockBadge;
     private FrameLayout mKeyboardOverlay;
     private EditText mKeyboardInput;
+    private OnBackInvokedCallback mBackCallback;
 
     private final Runnable mAutoHideBar = new Runnable() {
         @Override
@@ -180,6 +186,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         }
 
         setContentView(buildUi());
+        registerSystemBackInterceptor();
         VdSurfaceProvider.addReadyListener(mBinderReadyListener);
 
         VdBubbleManager.VdSummary cur = VdBubbleManager.get(this).getDisplay(mDisplayId);
@@ -261,6 +268,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     @Override
     protected void onDestroy() {
         mVisible = false;
+        unregisterSystemBackInterceptor();
         VdSurfaceProvider.removeReadyListener(mBinderReadyListener);
         mMain.removeCallbacksAndMessages(null);
         if (mDisplayId > 0) {
@@ -431,57 +439,45 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         badgeLp.setMargins(0, dp(8), 0, 0);
         root.addView(mLockBadge, badgeLp);
 
-        // 3. Slide-down dark-glass top control bar (HIDDEN by default; double-tap top 44dp strip to toggle)
+        // 3. Slide-down compact 3-button dark-glass pill (HIDDEN by default; double-tap top 44dp strip)
+        //    System side-swipe Back forwards KEYCODE_BACK natively; drag-to-X handles VD teardown.
         mControlBar = new LinearLayout(this);
         mControlBar.setOrientation(LinearLayout.HORIZONTAL);
         mControlBar.setGravity(Gravity.CENTER_VERTICAL);
-        mControlBar.setPadding(dp(8), dp(8), dp(8), dp(8));
+        mControlBar.setPadding(dp(8), dp(6), dp(8), dp(6));
         GradientDrawable barBg = new GradientDrawable();
         barBg.setColor(BAR_BG);
-        barBg.setCornerRadius(dp(16));
+        barBg.setCornerRadius(dp(20));
         barBg.setStroke(dp(1), 0x4438BDF8);
         mControlBar.setBackground(barBg);
         mControlBar.setVisibility(View.GONE);
 
-        addBarButton(mControlBar, "返回", BTN_BG, 0x4494A3B8, TEXT_MAIN, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                resetAutoHideBar();
-                sendKeyAsync(4); // KEYCODE_BACK
-            }
-        });
-        addBarButton(mControlBar, "键盘", BTN_BG, 0x4494A3B8, TEXT_MAIN, new View.OnClickListener() {
+        addPillButton(mControlBar, "键盘", BTN_BG, 0x4494A3B8, TEXT_MAIN, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 hideControlBar();
                 showKeyboardOverlay();
             }
         });
-        addBarButton(mControlBar, "PiP", 0xFF0369A1, 0x8838BDF8, 0xFFE0F2FE, new View.OnClickListener() {
+        addPillButton(mControlBar, "PiP", 0xFF0369A1, 0x8838BDF8, 0xFFE0F2FE, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 hideControlBar();
                 handoffToPip();
             }
         });
-        mBtnLock = addBarButton(mControlBar, "锁定", BTN_BG, 0x55FBBF24, 0xFFFDE68A, new View.OnClickListener() {
+        mBtnLock = addPillButton(mControlBar, "锁定", BTN_BG, 0x55FBBF24, 0xFFFDE68A, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 resetAutoHideBar();
                 toggleHumanLock();
             }
         });
-        addBarButton(mControlBar, "销毁", 0xFF7F1D1D, 0x88F87171, 0xFFFECACA, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                hideControlBar();
-                destroyThisVd();
-            }
-        });
 
         FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP);
-        barLp.setMargins(dp(8), dp(8), dp(8), 0);
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        barLp.setMargins(dp(12), dp(8), dp(12), 0);
         root.addView(mControlBar, barLp);
 
         // 4. Lightweight dark-glass CJK keyboard input modal (HIDDEN by default)
@@ -559,6 +555,28 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         return root;
+    }
+
+    private TextView addPillButton(LinearLayout row, String label, int fill, int stroke, int textColor,
+                                   View.OnClickListener listener) {
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextColor(textColor);
+        tv.setTextSize(12f);
+        tv.setSingleLine(true);
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(dp(16), dp(7), dp(16), dp(7));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(fill);
+        bg.setCornerRadius(dp(14));
+        bg.setStroke(dp(1), stroke);
+        tv.setBackground(bg);
+        tv.setOnClickListener(listener);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(dp(4), 0, dp(4), 0);
+        row.addView(tv, lp);
+        return tv;
     }
 
     private TextView addBarButton(LinearLayout row, String label, int fill, int stroke, int textColor,
@@ -819,11 +837,51 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         });
     }
 
-    private void destroyThisVd() {
-        final int did = mDisplayId;
-        if (did <= 0) return;
-        VdHostApp.ensureIpc(this).destroyVdAsync(did, true);
-        try { finishAndRemoveTask(); } catch (Throwable ignored) {}
+    private void registerSystemBackInterceptor() {
+        try {
+            OnBackInvokedDispatcher disp = getOnBackInvokedDispatcher();
+            if (disp != null) {
+                mBackCallback = new OnBackInvokedCallback() {
+                    @Override
+                    public void onBackInvoked() {
+                        handleSystemBack();
+                    }
+                };
+                disp.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, mBackCallback);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void unregisterSystemBackInterceptor() {
+        try {
+            if (mBackCallback != null) {
+                OnBackInvokedDispatcher disp = getOnBackInvokedDispatcher();
+                if (disp != null) {
+                    disp.unregisterOnBackInvokedCallback(mBackCallback);
+                }
+                mBackCallback = null;
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    @Override
+    public void onBackPressed() {
+        handleSystemBack();
+    }
+
+    private void handleSystemBack() {
+        if (mKeyboardOverlay != null && mKeyboardOverlay.getVisibility() == View.VISIBLE) {
+            hideKeyboardOverlay();
+            return;
+        }
+        if (mControlBar != null && mControlBar.getVisibility() == View.VISIBLE) {
+            hideControlBar();
+            return;
+        }
+        if (mDisplayId > 0) {
+            Log.i(TAG, "System Back intercepted -> 1-hop KEYCODE_BACK to vd=#" + mDisplayId);
+            sendKeyAsync(4); // KeyEvent.KEYCODE_BACK
+        }
     }
 
     private void handoffToPip() {
