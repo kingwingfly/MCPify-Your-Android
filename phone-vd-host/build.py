@@ -377,14 +377,7 @@ def build_manifest(include_internet: bool) -> bytes:
     ])
     ax.end_tag("activity")
 
-    # 4. Non-exported PiP RemoteAction Receiver
-    ax.start_tag("receiver", [
-        (ANDROID_NS, "name", TYPE_STRING, ".VdPipActionReceiver"),
-        (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, False),
-    ])
-    ax.end_tag("receiver")
-
-    # 4b. Non-exported Bubble & Notification Dismiss Receiver (Swipe-X / Dismiss / Don't bubble)
+    # 4. Non-exported Bubble & Notification Dismiss Receiver (Swipe-X / Dismiss / Don't bubble)
     ax.start_tag("receiver", [
         (ANDROID_NS, "name", TYPE_STRING, ".VdBubbleDismissReceiver"),
         (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, False),

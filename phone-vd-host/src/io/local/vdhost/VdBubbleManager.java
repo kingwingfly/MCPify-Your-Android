@@ -10,7 +10,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ShortcutInfo;
 import android.content.pm.ShortcutManager;
-import android.graphics.Bitmap;
 import android.graphics.drawable.Icon;
 import android.net.Uri;
 import android.os.Handler;
@@ -618,20 +617,6 @@ public final class VdBubbleManager {
                 sm.removeDynamicShortcuts(Collections.singletonList("vd_" + displayId));
             }
         } catch (Throwable ignored) {}
-    }
-
-    public static Icon makeAccentActionIcon(int accentColor) {
-        Bitmap bmp = Bitmap.createBitmap(72, 72, Bitmap.Config.ARGB_8888);
-        bmp.eraseColor(0xFF090D16);
-        for (int y = 16; y < 56; y++) {
-            int half = (y - 16) / 2;
-            for (int x = 36 - half; x <= 36 + half; x++) {
-                if (x >= 0 && x < 72) {
-                    bmp.setPixel(x, y, accentColor);
-                }
-            }
-        }
-        return Icon.createWithAdaptiveBitmap(bmp);
     }
 
     public static List<VdSummary> parseDisplayList(List<Object> rawList) {

@@ -634,9 +634,9 @@ async fn handle_ui_rpc(
                         bail!("vd_input keycode must be > 0");
                     }
                     VdInputEvent::TextPaste { text }
-                        if text.is_empty() || text.len() > 8_192 =>
+                        if text.is_empty() || text.chars().count() > 4_096 =>
                     {
-                        bail!("vd_input text_paste requires 1..=8192 UTF-8 bytes");
+                        bail!("vd_input text_paste requires 1..=4096 UTF-8 characters");
                     }
                     _ => {}
                 }
@@ -682,7 +682,10 @@ async fn handle_ui_rpc(
                             state.android.inject_key(p.display_id, keycode).await?;
                         }
                         VdInputEvent::TextPaste { text } => {
-                            state.android.clip_paste(&text, p.display_id).await?;
+                            let _ = state
+                                .android
+                                .input_text_unified(p.display_id, &text, false)
+                                .await?;
                         }
                     }
                 }

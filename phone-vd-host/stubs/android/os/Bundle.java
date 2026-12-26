@@ -5,6 +5,7 @@ public final class Bundle implements Parcelable {
     public int getInt(String key, int defaultValue) { return defaultValue; }
     public void putBoolean(String key, boolean value) {}
     public void putString(String key, String value) {}
+    public void putCharSequence(String key, CharSequence value) {}
     public void putBinder(String key, IBinder value) {}
     public IBinder getBinder(String key) { return null; }
     public String getString(String key) { return null; }

@@ -63,7 +63,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *     to auto-pop Display 0's keyboard when tapping EditTexts and auto-hide when tapping elsewhere.
  * - System side-swipe Back gesture (`OnBackInvokedCallback` + `onBackPressed`) intercepts
  *   Back without collapsing the Bubble and forwards `KEYCODE_BACK` via 1-hop Binder to the VD.
- * - Hidden double-tap top-44dp dark-glass pill: ⌨ (manual IME toggle) | PiP | 锁定接管.
+ * - Hidden double-tap top-44dp dark-glass pill: PiP | 锁定接管.
  */
 public final class VdBubbleActivity extends Activity implements SurfaceHolder.Callback {
     private static final String TAG = "VdHostBubbleUi";
@@ -511,9 +511,9 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         badgeLp.setMargins(0, dp(8), 0, 0);
         root.addView(mLockBadge, badgeLp);
 
-        // 3. Slide-down ultra-clean dark-glass pill (HIDDEN by default; double-tap top 44dp strip)
-        //    ⌨ toggles Display 0's real native IME (fallback for custom Canvas/Flutter inputs);
-        //    Side-swipe Back forwards KEYCODE_BACK natively; drag-to-X handles VD teardown.
+        // 3. Slide-down ultra-clean 2-button dark-glass pill (HIDDEN by default; double-tap top 44dp strip)
+        //    Main-screen Display 0 IME auto-pops on tapping EditTexts; side-swipe Back forwards
+        //    KEYCODE_BACK natively; drag-to-X handles VD teardown.
         mControlBar = new LinearLayout(this);
         mControlBar.setOrientation(LinearLayout.HORIZONTAL);
         mControlBar.setGravity(Gravity.CENTER_VERTICAL);
@@ -525,17 +525,6 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         mControlBar.setBackground(barBg);
         mControlBar.setVisibility(View.GONE);
 
-        addPillButton(mControlBar, "⌨", BTN_BG, 0x4494A3B8, TEXT_MAIN, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                hideControlBar();
-                if (mImeVisible) {
-                    hideMainIme(true);
-                } else {
-                    showMainIme();
-                }
-            }
-        });
         addPillButton(mControlBar, "PiP", 0xFF0369A1, 0x8838BDF8, 0xFFE0F2FE, new View.OnClickListener() {
             @Override
             public void onClick(View v) {

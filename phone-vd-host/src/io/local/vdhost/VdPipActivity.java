@@ -1,12 +1,12 @@
 package io.local.vdhost;
 
 import android.app.Activity;
-import android.app.PendingIntent;
 import android.app.PictureInPictureParams;
 import android.app.RemoteAction;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
+import android.graphics.SurfaceTexture;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -14,33 +14,38 @@ import android.util.Log;
 import android.util.Rational;
 import android.view.Gravity;
 import android.view.Surface;
-import android.view.SurfaceHolder;
-import android.view.SurfaceView;
+import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 
-import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 
 /**
- * Native 60 FPS Zero-Copy GPU SurfaceView Picture-in-Picture Activity.
+ * Native 60 FPS Zero-Copy GPU TextureView Picture-in-Picture Activity.
  *
  * Phase 3D architecture:
- * - Zero JPEG polling, zero ImageView, zero Bitmap decode: attaches SurfaceView Surface via
- *   1-hop Binder (IVdSurface) with width=0, height=0, dpi=0 so VD logical resolution is preserved.
+ * - Zero JPEG polling, zero ImageView, zero Bitmap decode: wraps TextureView's SurfaceTexture
+ *   (with setDefaultBufferSize(mVdWidth, mVdHeight)) in a Surface attached via 1-hop Binder
+ *   (IVdSurface) with width=0, height=0, dpi=0 so VD logical resolution is preserved while
+ *   HWUI bilinear-scales the ENTIRE virtual display cleanly inside PiP (ZERO top-left cropping,
+ *   crisp rounded PiP corners!).
+ * - Zero custom RemoteAction dot placeholders: uses Android's crisp built-in Expand (returns to
+ *   Bubble via onPictureInPictureModeChanged(false) -> mPendingExpandFromPip -> expandBubble)
+ *   and native X Close!
  * - Dynamic PiP aspect ratio matches actual VD width/height clamped to Android's [0.42..2.39] bounds.
- * - Seamless in-place channel switching (`openOrSwap` / `swapDisplayInPlace`) detaches old VD
- *   and attaches new VD directly to the live SurfaceView with zero flicker.
- * - Fixes the multi-VD hijack bug: when `mDisplayId` disappears from `notifyDisplaysUpdated()`,
- *   PiP closes cleanly immediately instead of hijacking another active VD!
+ * - Seamless in-place channel switching (`openOrSwap` / `swapDisplayInPlace`) detaches old VD,
+ *   updates buffer size, and attaches new VD directly to the live TextureView Surface with zero flicker.
+ * - No-hijack close: when `mDisplayId` disappears from `notifyDisplaysUpdated()`, PiP closes
+ *   cleanly immediately instead of switching to another active VD.
  */
-public final class VdPipActivity extends Activity implements SurfaceHolder.Callback {
+public final class VdPipActivity extends Activity implements TextureView.SurfaceTextureListener {
     private static final String TAG = "VdHostPip";
     private static final int OBSIDIAN_BG = 0xFF090D16;
 
@@ -56,15 +61,16 @@ public final class VdPipActivity extends Activity implements SurfaceHolder.Callb
     private boolean mPendingExpandFromPip = false;
     private volatile int mDisplayId = -1;
     private volatile String mLabel = "后台副屏";
-    private volatile int mVdWidth = 9;
-    private volatile int mVdHeight = 19;
+    private volatile int mVdWidth = 720;
+    private volatile int mVdHeight = 1560;
 
+    private SurfaceTexture mLiveTexture = null;
     private Surface mLiveSurface = null;
     private Surface mLastAttachedSurface = null;
     private int mLastAttachedDisplayId = -1;
     private long mAttachToken = 0L;
 
-    private SurfaceView mSurfaceView;
+    private TextureView mTextureView;
     private TextView mStatusText;
 
     private final Runnable mBinderReadyListener = new Runnable() {
@@ -116,6 +122,7 @@ public final class VdPipActivity extends Activity implements SurfaceHolder.Callb
                 mDisplayId = newDisplayId;
                 mLabel = (newLabel != null && !newLabel.isEmpty()) ? newLabel : ("副屏 #" + newDisplayId);
                 syncDimsFromManager(newDisplayId);
+                applyTextureBufferSizeLockedCheck(mVdWidth, mVdHeight);
                 updatePipParamsQuietly();
                 rebindSurfaceForSwapAsync(oldDisplayId, newDisplayId);
             }
@@ -160,6 +167,7 @@ public final class VdPipActivity extends Activity implements SurfaceHolder.Callb
                         if (d.width > 0 && d.height > 0 && (d.width != cur.mVdWidth || d.height != cur.mVdHeight)) {
                             cur.mVdWidth = d.width;
                             cur.mVdHeight = d.height;
+                            cur.applyTextureBufferSizeLockedCheck(d.width, d.height);
                             changed = true;
                         }
                         if (changed) {
@@ -204,9 +212,9 @@ public final class VdPipActivity extends Activity implements SurfaceHolder.Callb
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(OBSIDIAN_BG);
 
-        mSurfaceView = new SurfaceView(this);
-        mSurfaceView.getHolder().addCallback(this);
-        root.addView(mSurfaceView, new FrameLayout.LayoutParams(
+        mTextureView = new TextureView(this);
+        mTextureView.setSurfaceTextureListener(this);
+        root.addView(mTextureView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         mStatusText = new TextView(this);
@@ -235,6 +243,7 @@ public final class VdPipActivity extends Activity implements SurfaceHolder.Callb
         int oldId = mDisplayId;
         parseIntent(intent);
         syncDimsFromManager(mDisplayId);
+        applyTextureBufferSizeLockedCheck(mVdWidth, mVdHeight);
         if (oldId > 0 && oldId != mDisplayId) {
             rebindSurfaceForSwapAsync(oldId, mDisplayId);
         }
@@ -260,6 +269,17 @@ public final class VdPipActivity extends Activity implements SurfaceHolder.Callb
             }
             String lbl = d.displayLabel();
             if (!lbl.isEmpty()) mLabel = lbl;
+        }
+    }
+
+    private void applyTextureBufferSizeLockedCheck(int w, int h) {
+        if (w <= 0 || h <= 0) return;
+        synchronized (mSurfaceLock) {
+            if (mLiveTexture != null) {
+                try {
+                    mLiveTexture.setDefaultBufferSize(w, h);
+                } catch (Throwable ignored) {}
+            }
         }
     }
 
@@ -291,7 +311,8 @@ public final class VdPipActivity extends Activity implements SurfaceHolder.Callb
                     if (!mStarted || mClosingOrHandled || isFinishing() || isInPictureInPictureMode()) return;
                     try {
                         boolean ok = enterPictureInPictureMode(buildPipParams());
-                        Log.i(TAG, "enterPictureInPictureMode ok=" + ok + " displayId=" + mDisplayId);
+                        Log.i(TAG, "enterPictureInPictureMode ok=" + ok + " displayId=" + mDisplayId
+                                + " vdDims=" + mVdWidth + "x" + mVdHeight);
                     } catch (Throwable t) {
                         Log.w(TAG, "enterPictureInPictureMode failed: " + t.getMessage());
                     }
@@ -322,9 +343,9 @@ public final class VdPipActivity extends Activity implements SurfaceHolder.Callb
         mStarted = false;
         VdSurfaceProvider.removeReadyListener(mBinderReadyListener);
         mMain.removeCallbacksAndMessages(null);
-        detachSurfaceSync(mDisplayId);
-        if (mSurfaceView != null && mSurfaceView.getHolder() != null) {
-            mSurfaceView.getHolder().removeCallback(this);
+        detachAndReleaseSurfaceSync(mDisplayId);
+        if (mTextureView != null) {
+            mTextureView.setSurfaceTextureListener(null);
         }
         mSurfaceExec.shutdownNow();
         if (sInstance == this) sInstance = null;
@@ -332,34 +353,42 @@ public final class VdPipActivity extends Activity implements SurfaceHolder.Callb
     }
 
     @Override
-    public void surfaceCreated(SurfaceHolder holder) {
-        if (holder == null) return;
+    public void onSurfaceTextureAvailable(SurfaceTexture surfaceTexture, int width, int height) {
+        if (surfaceTexture == null) return;
+        Surface oldSurface;
         synchronized (mSurfaceLock) {
-            mLiveSurface = holder.getSurface();
-        }
-        attachCurrentSurfaceAsync();
-    }
-
-    @Override
-    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-        if (holder == null) return;
-        synchronized (mSurfaceLock) {
-            mLiveSurface = holder.getSurface();
-        }
-        attachCurrentSurfaceAsync();
-    }
-
-    @Override
-    public void surfaceDestroyed(SurfaceHolder holder) {
-        synchronized (mSurfaceLock) {
-            mLiveSurface = null;
+            oldSurface = mLiveSurface;
+            mLiveTexture = surfaceTexture;
+            if (mVdWidth > 0 && mVdHeight > 0) {
+                try {
+                    surfaceTexture.setDefaultBufferSize(mVdWidth, mVdHeight);
+                } catch (Throwable ignored) {}
+            }
+            mLiveSurface = new Surface(surfaceTexture);
             mLastAttachedSurface = null;
             mLastAttachedDisplayId = -1;
-            if (mDisplayId > 0 && mAttachToken > 0L) {
-                VdSurfaceProvider.detachSurface(mDisplayId, mAttachToken);
-                mAttachToken = 0L;
-            }
         }
+        if (oldSurface != null) {
+            try { oldSurface.release(); } catch (Throwable ignored) {}
+        }
+        attachCurrentSurfaceAsync();
+    }
+
+    @Override
+    public void onSurfaceTextureSizeChanged(SurfaceTexture surfaceTexture, int width, int height) {
+        // Keep SurfaceTexture default buffer size pinned to logical VD dims so HWUI scales full-screen cleanly
+        applyTextureBufferSizeLockedCheck(mVdWidth, mVdHeight);
+    }
+
+    @Override
+    public boolean onSurfaceTextureDestroyed(SurfaceTexture surfaceTexture) {
+        detachAndReleaseSurfaceSync(mDisplayId);
+        return true;
+    }
+
+    @Override
+    public void onSurfaceTextureUpdated(SurfaceTexture surfaceTexture) {
+        // Zero-copy GPU frame presented automatically by HWUI
     }
 
     private void detachSurfaceSync(int displayId) {
@@ -370,6 +399,24 @@ public final class VdPipActivity extends Activity implements SurfaceHolder.Callb
                 VdSurfaceProvider.detachSurface(displayId, mAttachToken);
                 mAttachToken = 0L;
             }
+        }
+    }
+
+    private void detachAndReleaseSurfaceSync(int displayId) {
+        Surface toRelease;
+        synchronized (mSurfaceLock) {
+            mLastAttachedSurface = null;
+            mLastAttachedDisplayId = -1;
+            if (displayId > 0 && mAttachToken > 0L) {
+                VdSurfaceProvider.detachSurface(displayId, mAttachToken);
+                mAttachToken = 0L;
+            }
+            toRelease = mLiveSurface;
+            mLiveSurface = null;
+            mLiveTexture = null;
+        }
+        if (toRelease != null) {
+            try { toRelease.release(); } catch (Throwable ignored) {}
         }
     }
 
@@ -397,10 +444,14 @@ public final class VdPipActivity extends Activity implements SurfaceHolder.Callb
                             mLastAttachedDisplayId = targetId;
                             boolean dimsChanged = (actual[0] > 0 && actual[1] > 0
                                     && (actual[0] != mVdWidth || actual[1] != mVdHeight));
-                            if (dimsChanged) {
+                            if (actual[0] > 0 && actual[1] > 0) {
                                 mVdWidth = actual[0];
                                 mVdHeight = actual[1];
+                                if (mLiveTexture != null) {
+                                    try { mLiveTexture.setDefaultBufferSize(actual[0], actual[1]); } catch (Throwable ignored) {}
+                                }
                             }
+                            Log.i(TAG, "Attached TextureView PiP vd=#" + targetId + " buffer=" + mVdWidth + "x" + mVdHeight);
                             final boolean needParamsRefresh = dimsChanged;
                             runOnUiThread(new Runnable() {
                                 @Override
@@ -441,10 +492,14 @@ public final class VdPipActivity extends Activity implements SurfaceHolder.Callb
                             mLastAttachedDisplayId = newDisplayId;
                             boolean dimsChanged = (actual[0] > 0 && actual[1] > 0
                                     && (actual[0] != mVdWidth || actual[1] != mVdHeight));
-                            if (dimsChanged) {
+                            if (actual[0] > 0 && actual[1] > 0) {
                                 mVdWidth = actual[0];
                                 mVdHeight = actual[1];
+                                if (mLiveTexture != null) {
+                                    try { mLiveTexture.setDefaultBufferSize(actual[0], actual[1]); } catch (Throwable ignored) {}
+                                }
                             }
+                            Log.i(TAG, "Swapped TextureView PiP vd=#" + newDisplayId + " buffer=" + mVdWidth + "x" + mVdHeight);
                             final boolean needParamsRefresh = dimsChanged;
                             runOnUiThread(new Runnable() {
                                 @Override
@@ -478,34 +533,9 @@ public final class VdPipActivity extends Activity implements SurfaceHolder.Callb
     }
 
     private PictureInPictureParams buildPipParams() {
-        int did = mDisplayId;
-        Intent expandIntent = new Intent(this, VdPipActionReceiver.class)
-                .setAction(VdPipActionReceiver.ACTION_EXPAND_BUBBLE)
-                .putExtra("display_id", did);
-        PendingIntent expandPi = PendingIntent.getBroadcast(
-                this, 401, expandIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-
-        Intent destroyIntent = new Intent(this, VdPipActionReceiver.class)
-                .setAction(VdPipActionReceiver.ACTION_DESTROY_VD)
-                .putExtra("display_id", did);
-        PendingIntent destroyPi = PendingIntent.getBroadcast(
-                this, 402, destroyIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-
-        List<RemoteAction> actions = new ArrayList<RemoteAction>();
-        actions.add(new RemoteAction(
-                VdBubbleManager.makeAccentActionIcon(0xFF38BDF8),
-                "返回控制",
-                "展开当前副屏气泡",
-                expandPi));
-        actions.add(new RemoteAction(
-                VdBubbleManager.makeAccentActionIcon(0xFFF87171),
-                "关闭此副屏",
-                "销毁当前虚拟副屏",
-                destroyPi));
-
         return new PictureInPictureParams.Builder()
                 .setAspectRatio(clampPipAspectRatio(mVdWidth, mVdHeight))
-                .setActions(actions)
+                .setActions(Collections.<RemoteAction>emptyList())
                 .setTitle(mLabel)
                 .build();
     }

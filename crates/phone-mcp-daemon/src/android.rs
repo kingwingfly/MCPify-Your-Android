@@ -80,12 +80,60 @@ pub struct ClipboardSnapshot {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct ShellClipPasteResponse {
-    ok: bool,
+struct ShellInputTextResponse {
+    pub ok: bool,
     #[serde(default)]
-    restored: bool,
+    pub method: Option<String>,
     #[serde(default)]
-    error: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Text injection tier actually executed by `ShellHelper`'s unified 3-tier `input-text` engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputTextMethod {
+    KeyEvents,
+    ActionSetText,
+    ClipPasteFallback,
+    Other(String),
+}
+
+impl InputTextMethod {
+    pub fn from_wire(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("key_events") => Self::KeyEvents,
+            Some("action_set_text") => Self::ActionSetText,
+            Some("clip_paste_fallback") => Self::ClipPasteFallback,
+            Some(other) if !other.is_empty() => Self::Other(other.to_string()),
+            _ => Self::Other("unknown".to_string()),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::KeyEvents => "key_events",
+            Self::ActionSetText => "action_set_text",
+            Self::ClipPasteFallback => "clip_paste_fallback",
+            Self::Other(s) => s.as_str(),
+        }
+    }
+}
+
+/// Parse `ShellHelper` `input-text` reply, preserving structured lockscreen/clipboard error codes verbatim.
+pub fn parse_input_text_response(line: &str) -> Result<InputTextMethod> {
+    let resp: ShellInputTextResponse = serde_json::from_str(line.trim())
+        .with_context(|| format!("parse ShellHelper input-text JSON: {}", line.trim()))?;
+    if !resp.ok {
+        let err = resp.error.unwrap_or_else(|| "unknown".into());
+        if err.starts_with("DEVICE_LOCKED")
+            || err.starts_with("LOCKSCREEN_VD_DISABLED")
+            || err.starts_with("ORIGINAL_CLIPBOARD_")
+            || err.starts_with("BLOCKED_")
+        {
+            bail!("{err}");
+        }
+        bail!("ShellHelper input-text failed: {err}");
+    }
+    Ok(InputTextMethod::from_wire(resp.method.as_deref()))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1220,28 +1268,27 @@ impl AndroidBridge {
         Ok(())
     }
 
-    /// Atomically paste UTF-8/CJK text via warm ShellHelper `clip-paste`
-    /// targeting `display_id` (0 = primary display, >0 = managed VirtualDisplay).
-    /// Serialized by a global clipboard mutex so concurrent VDs never race on `IClipboard`.
-    pub async fn clip_paste(&self, text: &str, display_id: u32) -> Result<()> {
+    /// Inject UTF-8/CJK text via `ShellHelper`'s unified 3-tier zero-clipboard engine:
+    /// - Tier 1 (`key_events`): printable ASCII via `KeyCharacterMap` (zero clipboard, lockscreen-safe)
+    /// - Tier 2 (`action_set_text`): CJK/Unicode/Emoji & atomic `clear_first` via transient `UiAutomation` (zero clipboard, lockscreen-safe)
+    /// - Tier 3 (`clip_paste_fallback`): sensitive-flagged atomic paste+restore fallback (fails closed with `DEVICE_LOCKED_CLIPBOARD_PROTECTED` when locked).
+    /// Serialized by `clip_mutex` so concurrent VirtualDisplays never race if Tier 3 runs.
+    pub async fn input_text_unified(
+        &self,
+        display_id: u32,
+        text: &str,
+        clear_first: bool,
+    ) -> Result<InputTextMethod> {
         let _clip_guard = self.clip_mutex.lock().await;
         let req = serde_json::json!({
-            "cmd": "clip-paste",
-            "text": text,
+            "cmd": "input-text",
             "display_id": display_id,
+            "text": text,
+            "clear_first": clear_first,
         })
         .to_string();
         let line = self.send_worker_line(&req).await?;
-        let resp: ShellClipPasteResponse = serde_json::from_str(line.trim())
-            .with_context(|| format!("parse ShellHelper clip-paste JSON: {}", line.trim()))?;
-        if !resp.ok {
-            bail!(
-                "ShellHelper clip-paste failed (restored={}): {}",
-                resp.restored,
-                resp.error.unwrap_or_else(|| "unknown".into())
-            );
-        }
-        Ok(())
+        parse_input_text_response(&line)
     }
 
     pub async fn input_tap(
@@ -1855,5 +1902,46 @@ mod tests {
         drop(writer);
         assert!(rx2.await.unwrap().is_err());
         let _ = task.await;
+    }
+
+    #[test]
+    fn parses_unified_input_text_methods_and_lockscreen_clipboard_error() {
+        assert_eq!(
+            parse_input_text_response(r#"{"ok":true,"method":"key_events"}"#).unwrap(),
+            InputTextMethod::KeyEvents
+        );
+        assert_eq!(
+            parse_input_text_response(r#"{"ok":true,"method":"action_set_text"}"#).unwrap(),
+            InputTextMethod::ActionSetText
+        );
+        assert_eq!(
+            parse_input_text_response(r#"{"ok":true,"method":"clip_paste_fallback"}"#).unwrap(),
+            InputTextMethod::ClipPasteFallback
+        );
+        assert_eq!(
+            parse_input_text_response(r#"{"ok":true,"method":"key_events"}"#)
+                .unwrap()
+                .as_str(),
+            "key_events"
+        );
+
+        let locked_err = parse_input_text_response(
+            r#"{"ok":false,"error":"DEVICE_LOCKED_CLIPBOARD_PROTECTED"}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(locked_err, "DEVICE_LOCKED_CLIPBOARD_PROTECTED");
+
+        let vd_disabled_err =
+            parse_input_text_response(r#"{"ok":false,"error":"LOCKSCREEN_VD_DISABLED"}"#)
+                .unwrap_err()
+                .to_string();
+        assert_eq!(vd_disabled_err, "LOCKSCREEN_VD_DISABLED");
+
+        let generic_err =
+            parse_input_text_response(r#"{"ok":false,"error":"no_focused_editable"}"#)
+                .unwrap_err()
+                .to_string();
+        assert!(generic_err.contains("no_focused_editable"), "got: {generic_err}");
     }
 }

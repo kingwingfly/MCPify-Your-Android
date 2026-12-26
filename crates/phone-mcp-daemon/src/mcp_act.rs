@@ -173,7 +173,7 @@ pub struct InputTextParams {
     /// Target Android display ID (default 0, or automatically inherited from `snapshot_id` when using `eid`).
     #[serde(default)]
     pub display_id: Option<u32>,
-    /// UTF-8 / CJK text to input into the focused field via atomic clip-paste.
+    /// UTF-8 / CJK / Emoji text to input via unified 3-tier zero-clipboard engine (key_events -> action_set_text -> clip_paste_fallback).
     pub text: String,
     /// Optional element ID to tap first for focus.
     #[serde(default)]
@@ -181,7 +181,10 @@ pub struct InputTextParams {
     /// Optional snapshot ID for `eid`.
     #[serde(default)]
     pub snapshot_id: Option<String>,
-    /// Send KEYCODE_ENTER after pasting (default false).
+    /// Replace existing text in the focused field instead of inserting at cursor (default false).
+    #[serde(default)]
+    pub clear_first: bool,
+    /// Send KEYCODE_ENTER after inputting text (default false).
     #[serde(default)]
     pub submit: bool,
     /// Optional TOCTOU expected foreground package guard.
@@ -711,7 +714,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "input_text",
-        description = "Input UTF-8/CJK text via atomic ShellHelper clip-paste (optional eid tap-to-focus and submit) on primary display 0 or the active managed VirtualDisplay. ALWAYS requires mandatory MCP Elicitation confirmation.",
+        description = "Input UTF-8/CJK/Emoji text via unified 3-tier zero-clipboard ShellHelper engine (ASCII key_events -> zero-clipboard ACTION_SET_TEXT -> sensitive-flagged clip_paste_fallback; optional eid tap-to-focus, clear_first, and submit) on primary display 0 or the active managed VirtualDisplay. ALWAYS requires mandatory MCP Elicitation confirmation.",
         annotations(
             title = "Input Text (Elicitation Required)",
             read_only_hint = false,
@@ -725,12 +728,7 @@ impl ActMcpServer {
         Parameters(p): Parameters<InputTextParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        if p.text.is_empty() || p.text.len() > 8_192 {
-            return Err(McpError::invalid_params(
-                "input_text requires non-empty UTF-8 text (<= 8192 bytes)",
-                None,
-            ));
-        }
+        validate_input_text_args(&p.text, p.clear_first)?;
         let (resolved_snap, display_id) = if p.eid.is_some() {
             let (snap, did) =
                 resolve_snapshot_for_action(&self.state, p.snapshot_id.as_deref(), p.display_id)
@@ -757,12 +755,14 @@ impl ActMcpServer {
 
         let preview: String = p.text.chars().take(80).collect();
         let prompt = format!(
-            "Confirm INPUT_TEXT on display {display_id} into '{}' (submit={}): \"{}\"",
-            win_state.foreground_pkg, p.submit, preview
+            "Confirm INPUT_TEXT on display {display_id} into '{}' (clear_first={}, submit={}): \"{}\"",
+            win_state.foreground_pkg, p.clear_first, p.submit, preview
         );
         Self::require_elicitation(&ctx, prompt).await?;
 
         // Re-check per-display Layer 2 gate & foreground package after user confirmation
+        // (allows locked VD when allow_lockscreen_vd=true so Tier 1/2 zero-clipboard input works;
+        // Tier 3 clip_paste_fallback still fails closed inside ShellHelper with DEVICE_LOCKED_CLIPBOARD_PROTECTED)
         preflight_act_on_display(
             &self.state,
             display_id,
@@ -785,11 +785,12 @@ impl ActMcpServer {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
 
-        self.state
+        let method = self
+            .state
             .android
-            .clip_paste(&p.text, display_id)
+            .input_text_unified(display_id, &p.text, p.clear_first)
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            .map_err(map_input_text_error)?;
 
         if p.submit {
             tokio::time::sleep(Duration::from_millis(120)).await;
@@ -806,7 +807,12 @@ impl ActMcpServer {
             action: "input_text".into(),
             foreground_pkg: win_state.foreground_pkg,
             resolved_xy,
-            detail: Some(format!("method=bridge_paste submit={}", p.submit)),
+            detail: Some(format!(
+                "method={} clear_first={} submit={}",
+                method.as_str(),
+                p.clear_first,
+                p.submit
+            )),
         };
         let json = serde_json::to_string_pretty(&resp)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
@@ -926,5 +932,66 @@ impl ServerHandler for ActMcpServer {
         McpServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
             "phone-mcpd gated actuation endpoint (/mcp/act). Enforces ML-DSA-87 channel-bound request signatures, kill-switch, per-display Layer 1/2 sensitive-app blocking, managed VirtualDisplay lifecycle, foreground anti-steal guard, TOCTOU guards, and fail-closed MCP Elicitation for high-risk actions.",
         )
+    }
+}
+
+fn validate_input_text_args(text: &str, clear_first: bool) -> Result<(), McpError> {
+    if text.is_empty() && !clear_first {
+        return Err(McpError::invalid_params(
+            "input_text requires non-empty UTF-8 text unless clear_first=true",
+            None,
+        ));
+    }
+    if text.chars().count() > 4_096 {
+        return Err(McpError::invalid_params(
+            "input_text exceeds maximum length of 4096 characters",
+            None,
+        ));
+    }
+    Ok(())
+}
+
+fn map_input_text_error(e: anyhow::Error) -> McpError {
+    let msg = e.to_string();
+    if msg.contains("DEVICE_LOCKED")
+        || msg.contains("LOCKSCREEN_VD_DISABLED")
+        || msg.contains("ORIGINAL_CLIPBOARD_")
+        || msg.contains("BLOCKED_SENSITIVE_CONTEXT")
+    {
+        McpError::invalid_request(msg, None)
+    } else {
+        McpError::internal_error(msg, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_text_params_and_error_mapping_preserve_lockscreen_contracts() {
+        let legacy: InputTextParams =
+            serde_json::from_str(r#"{"text":"你好","submit":true}"#).unwrap();
+        assert!(!legacy.clear_first);
+        assert!(legacy.submit);
+
+        let with_clear: InputTextParams =
+            serde_json::from_str(r#"{"display_id":7,"text":"hello","clear_first":true}"#).unwrap();
+        assert_eq!(with_clear.display_id, Some(7));
+        assert!(with_clear.clear_first);
+        assert!(!with_clear.submit);
+
+        // Contract alignment with ShellHelper (#223): empty text allowed ONLY when clear_first=true; cap 4096 chars
+        assert!(validate_input_text_args("", false).is_err());
+        assert!(validate_input_text_args("", true).is_ok());
+        assert!(validate_input_text_args(&"中".repeat(4_096), false).is_ok());
+        assert!(validate_input_text_args(&"中".repeat(4_097), false).is_err());
+
+        let locked_err = map_input_text_error(anyhow::anyhow!("DEVICE_LOCKED_CLIPBOARD_PROTECTED"));
+        assert_eq!(locked_err.code, rmcp::model::ErrorCode::INVALID_REQUEST);
+        assert!(locked_err.message.contains("DEVICE_LOCKED_CLIPBOARD_PROTECTED"));
+
+        let io_err = map_input_text_error(anyhow::anyhow!("ShellHelper EOF"));
+        assert_eq!(io_err.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
     }
 }

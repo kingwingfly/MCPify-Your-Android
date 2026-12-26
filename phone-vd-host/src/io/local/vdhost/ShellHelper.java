@@ -382,6 +382,12 @@ public final class ShellHelper {
                     int displayId = MiniJson.getInt(req, "display_id", 0);
                     return runClipPaste(text, displayId);
                 }
+                if ("input-text".equals(c)) {
+                    String text = MiniJson.getString(req, "text");
+                    int displayId = MiniJson.getInt(req, "display_id", 0);
+                    boolean clearFirst = MiniJson.getBool(req, "clear_first", false);
+                    return runInputText(displayId, text, clearFirst);
+                }
                 return errJson("unknown_cmd");
             }
 
@@ -872,7 +878,8 @@ public final class ShellHelper {
 
             if (validVd) {
                 emitEvent("{\"event\":\"vd_human_input\",\"display_id\":" + displayId + "}");
-                ok = commitTextToVd(displayId, text);
+                CommitResult res = commitTextUnified(displayId, text, false, true);
+                ok = res.ok;
             }
 
             if (reply != null) {
@@ -891,6 +898,91 @@ public final class ShellHelper {
                 reply.writeNoException();
                 reply.writeInt(editable ? 1 : 0);
             }
+        }
+    }
+
+    private static final class CommitResult {
+        final boolean ok;
+        final String method;
+        final String error;
+
+        private CommitResult(boolean ok, String method, String error) {
+            this.ok = ok;
+            this.method = method;
+            this.error = error;
+        }
+
+        static CommitResult ok(String method) {
+            return new CommitResult(true, method, null);
+        }
+
+        static CommitResult err(String error) {
+            return new CommitResult(false, null, error);
+        }
+    }
+
+    private static String runInputText(int displayId, String text, boolean clearFirst) {
+        if (displayId < 0) {
+            return "{\"ok\":false,\"display_id\":" + displayId + ",\"error\":\"invalid_display_id\"}";
+        }
+        if (text == null || (text.isEmpty() && !clearFirst)) {
+            return "{\"ok\":false,\"display_id\":" + displayId + ",\"error\":\"missing_text\"}";
+        }
+        if (text.length() > MAX_COMMIT_TEXT_LEN) {
+            return "{\"ok\":false,\"display_id\":" + displayId + ",\"error\":\"text_too_long\"}";
+        }
+        if (displayId > 0 && !isActiveVd(displayId)) {
+            return "{\"ok\":false,\"display_id\":" + displayId + ",\"error\":\"no_active_virtual_display\"}";
+        }
+        CommitResult res = commitTextUnified(displayId, text, clearFirst, false);
+        if (res.ok) {
+            return "{\"ok\":true,\"display_id\":" + displayId
+                    + ",\"method\":" + MiniJson.quote(res.method) + "}";
+        }
+        return "{\"ok\":false,\"display_id\":" + displayId
+                + ",\"error\":" + MiniJson.quote(res.error != null ? res.error : "input_text_failed") + "}";
+    }
+
+    /**
+     * Unified 3-Tier Zero-Clipboard Text Engine shared by Human Display 0 IME (TX_COMMIT_TEXT)
+     * and Agent MCP `input_text` (`{"cmd":"input-text",...}`):
+     * - Tier 1 (`key_events`): !clearFirst && pure printable ASCII/\n/\t -> KeyCharacterMap (~1ms/char, zero clipboard, lockscreen-safe).
+     * - Tier 2 (`action_set_text`): transient UiAutomation ACTION_SET_TEXT + cursor splice + ACTION_SET_SELECTION
+     *   (zero clipboard CJK/Emoji & atomic clearFirst, skips isPassword(), respects isShowingHintText(), lockscreen-safe).
+     * - Tier 3 (`clip_paste_fallback`): ONLY when Tier 2 fails -> CLIP_LOCK fail-closed lockscreen + EXTRA_IS_SENSITIVE=true
+     *   temp clip + 1-hop KEYCODE_PASTE (279) + atomic restore.
+     */
+    private static CommitResult commitTextUnified(int displayId, String text, boolean clearFirst, boolean isHuman) {
+        boolean locked = isDeviceKeyguardLocked();
+        if (locked) {
+            if (displayId == 0) {
+                return CommitResult.err("DEVICE_LOCKED");
+            }
+            boolean allowLock = false;
+            synchronized (VD_LOCK) {
+                VdEntry e = sVds.get(Integer.valueOf(displayId));
+                allowLock = (e != null && !e.closed && !e.destroying && e.allowLockscreen);
+            }
+            if (!allowLock) {
+                return CommitResult.err("LOCKSCREEN_VD_DISABLED");
+            }
+        }
+
+        // Tier 1: Zero-clipboard, zero-UiAutomation fast KeyCharacterMap events for pure ASCII (when not clearing)
+        if (!clearFirst && !text.isEmpty() && isPurePrintableAsciiOrControl(text)) {
+            if (injectAsciiTextInternal(displayId, text)) {
+                return CommitResult.ok("key_events");
+            }
+        }
+
+        // Tier 2: Zero-clipboard CJK/Emoji/clearFirst via transient UiAutomation ACTION_SET_TEXT
+        if (commitTextViaActionSetText(displayId, text, clearFirst)) {
+            return CommitResult.ok("action_set_text");
+        }
+
+        // Tier 3: Sensitive-marked atomic clipboard paste fallback (fails closed if device is locked!)
+        synchronized (CLIP_LOCK) {
+            return commitTextViaClipboardLocked(displayId, text, clearFirst);
         }
     }
 
@@ -918,7 +1010,7 @@ public final class ShellHelper {
                             run.setLength(0);
                         }
                         int kc = (c == '\n') ? KeyEvent.KEYCODE_ENTER : KeyEvent.KEYCODE_TAB;
-                        if (!injectKeyLocked(displayId, kc)) return false;
+                        if (!injectKeyLocked(displayId, kc, 0)) return false;
                     } else {
                         run.append(c);
                     }
@@ -937,8 +1029,13 @@ public final class ShellHelper {
         KeyEvent[] events = kcm.getEvents(run.toCharArray());
         if (events == null || events.length == 0) return false;
         for (int i = 0; i < events.length; i++) {
-            KeyEvent ev = events[i];
-            if (ev == null) continue;
+            KeyEvent raw = events[i];
+            if (raw == null) continue;
+            long now = SystemClock.uptimeMillis();
+            KeyEvent ev = new KeyEvent(
+                    now, now, raw.getAction(), raw.getKeyCode(), 0,
+                    raw.getMetaState(), raw.getDeviceId(), raw.getScanCode(),
+                    raw.getFlags(), InputDevice.SOURCE_KEYBOARD);
             sSetDisplayIdMethod.invoke(ev, Integer.valueOf(displayId));
             Object r = sInjectInputEventMethod.invoke(
                     sInputManagerInstance, ev, Integer.valueOf(INJECT_INPUT_EVENT_MODE_ASYNC));
@@ -949,24 +1046,140 @@ public final class ShellHelper {
         return true;
     }
 
-    private static boolean commitTextToVd(int displayId, String text) {
-        if (isPurePrintableAsciiOrControl(text)) {
-            if (injectAsciiTextInternal(displayId, text)) {
-                return true;
+    private static AccessibilityNodeInfo findFocusedEditableNodeLocked(UiAutomation ua, int displayId) throws Exception {
+        if (displayId == 0) {
+            AccessibilityNodeInfo root = null;
+            for (int r = 0; r < 6; r++) {
+                root = ua.getRootInActiveWindow();
+                if (root != null) break;
+                Thread.sleep(10);
+            }
+            if (root != null) {
+                AccessibilityNodeInfo foc = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+                if (foc != null && isNodeEditable(foc)) return foc;
+                int[] budget = new int[] { 500 };
+                AccessibilityNodeInfo rec = findFocusedEditableNodeRec(root, 0, budget);
+                if (rec != null) return rec;
+            }
+            return null;
+        }
+
+        List<AccessibilityWindowInfo> wins = null;
+        for (int r = 0; r < 6; r++) {
+            SparseArray<List<AccessibilityWindowInfo>> all = ua.getWindowsOnAllDisplays();
+            if (all != null) {
+                List<AccessibilityWindowInfo> cands = all.get(displayId);
+                if (cands != null && !cands.isEmpty()) {
+                    wins = cands;
+                    break;
+                }
+            }
+            Thread.sleep(10);
+        }
+        if (wins == null) return null;
+        for (int i = 0; i < wins.size(); i++) {
+            AccessibilityWindowInfo w = wins.get(i);
+            if (w == null) continue;
+            AccessibilityNodeInfo root = w.getRoot();
+            if (root == null) continue;
+            AccessibilityNodeInfo foc = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            if (foc != null && isNodeEditable(foc)) {
+                return foc;
+            }
+            int[] budget = new int[] { 500 };
+            AccessibilityNodeInfo rec = findFocusedEditableNodeRec(root, 0, budget);
+            if (rec != null) {
+                return rec;
             }
         }
-        synchronized (CLIP_LOCK) {
-            return commitTextViaClipboardLocked(displayId, text);
+        return null;
+    }
+
+    /** Tier 2: Zero-clipboard CJK/Emoji/clearFirst via transient UiAutomation ACTION_SET_TEXT. */
+    private static boolean commitTextViaActionSetText(int displayId, String text, boolean clearFirst) {
+        synchronized (UIA_LOCK) {
+            UiAutomation ua = new UiAutomation(ensureUiaLooperLocked(), new UiAutomationConnection());
+            try {
+                ua.connect();
+                AccessibilityServiceInfo info = ua.getServiceInfo();
+                if (info != null) {
+                    info.flags &= ~AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
+                    if (displayId > 0) {
+                        info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
+                    }
+                    ua.setServiceInfo(info);
+                }
+                AccessibilityNodeInfo node = findFocusedEditableNodeLocked(ua, displayId);
+                if (node == null) return false;
+                // Never read/splice password fields via ACTION_SET_TEXT (would echo masked dots!)
+                if (node.isPassword()) return false;
+
+                boolean isHint = false;
+                try {
+                    isHint = node.isShowingHintText();
+                } catch (Throwable ignored) {}
+
+                String existing = (!isHint && node.getText() != null) ? node.getText().toString() : "";
+                final String newText;
+                final int newCursor;
+                if (clearFirst) {
+                    newText = text;
+                    newCursor = newText.length();
+                } else {
+                    int selStart = -1;
+                    int selEnd = -1;
+                    try {
+                        selStart = node.getTextSelectionStart();
+                        selEnd = node.getTextSelectionEnd();
+                    } catch (Throwable ignored) {}
+                    if (selStart < 0 || selStart > existing.length()
+                            || selEnd < 0 || selEnd > existing.length()) {
+                        selStart = existing.length();
+                        selEnd = existing.length();
+                    }
+                    int lo = Math.min(selStart, selEnd);
+                    int hi = Math.max(selStart, selEnd);
+                    newText = existing.substring(0, lo) + text + existing.substring(hi);
+                    newCursor = lo + text.length();
+                }
+
+                Bundle setArgs = new Bundle();
+                setArgs.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, newText);
+                boolean setOk = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs);
+                if (!setOk) {
+                    return false;
+                }
+
+                try {
+                    Bundle selArgs = new Bundle();
+                    selArgs.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, newCursor);
+                    selArgs.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, newCursor);
+                    node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs);
+                } catch (Throwable ignored) {}
+                return true;
+            } catch (Throwable ignored) {
+                return false;
+            } finally {
+                try { ua.disconnect(); } catch (Throwable ignored) {}
+                try { ua.destroy(); } catch (Throwable ignored) {}
+            }
         }
     }
 
-    /** Must hold CLIP_LOCK. Fast 1-hop Binder KEYCODE_PASTE (~71ms) with atomic clipboard restore. */
-    private static boolean commitTextViaClipboardLocked(int displayId, String text) {
+    /** Must hold CLIP_LOCK. Tier 3 fallback: EXTRA_IS_SENSITIVE=true temp clip + 1-hop KEYCODE_PASTE + atomic restore. */
+    private static CommitResult commitTextViaClipboardLocked(int displayId, String text, boolean clearFirst) {
         if (isDeviceKeyguardLocked()) {
-            return false;
+            return CommitResult.err(displayId == 0 ? "DEVICE_LOCKED" : "DEVICE_LOCKED_CLIPBOARD_PROTECTED");
+        }
+        if (clearFirst && text.isEmpty()) {
+            boolean selOk = injectKeyWithMetaInternal(
+                    displayId, KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON);
+            try { Thread.sleep(15); } catch (InterruptedException ignored) {}
+            boolean delOk = injectKeyInternal(displayId, KeyEvent.KEYCODE_DEL);
+            return (selOk && delOk) ? CommitResult.ok("clip_paste_fallback") : CommitResult.err("clear_key_failed");
         }
         IClipboard cb = IClipboard.Stub.asInterface(ServiceManager.getService("clipboard"));
-        if (cb == null) return false;
+        if (cb == null) return CommitResult.err("no_clipboard_service");
         ClipData orig = null;
         boolean hadOrig = false;
         boolean origSensitive = false;
@@ -979,21 +1192,27 @@ public final class ShellHelper {
                 orig = cb.getPrimaryClip(CALLING_PKG, null, 0, 0);
                 if (orig == null) {
                     // Fail closed: never clobber an unreadable / restricted sensitive clipboard
-                    return false;
+                    return CommitResult.err(origSensitive ? "ORIGINAL_CLIPBOARD_SENSITIVE" : "ORIGINAL_CLIPBOARD_UNREADABLE");
                 }
                 if (origSensitive) {
                     ensureSensitiveFlag(orig);
                 }
             }
             ClipData clip = ClipData.newPlainText("vdhost-ime", text);
+            ensureSensitiveFlag(clip); // Suppress Android 13-17 plaintext paste toast/preview
             cb.setPrimaryClip(clip, CALLING_PKG, null, 0, 0);
             mutated = true;
             Thread.sleep(15);
+            if (clearFirst) {
+                injectKeyWithMetaInternal(
+                        displayId, KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON);
+                Thread.sleep(15);
+            }
             boolean pasted = injectKeyInternal(displayId, KeyEvent.KEYCODE_PASTE);
             Thread.sleep(45);
-            return pasted;
-        } catch (Throwable ignored) {
-            return false;
+            return pasted ? CommitResult.ok("clip_paste_fallback") : CommitResult.err("paste_key_failed");
+        } catch (Throwable t) {
+            return CommitResult.err(t.getClass().getSimpleName() + ": " + t.getMessage());
         } finally {
             if (mutated) {
                 try {
@@ -1010,15 +1229,16 @@ public final class ShellHelper {
         return cls != null && cls.toString().contains("EditText");
     }
 
-    private static boolean findFocusedEditableRec(AccessibilityNodeInfo n, int depth, int[] budget) {
-        if (n == null || depth > 24 || budget[0] <= 0) return false;
+    private static AccessibilityNodeInfo findFocusedEditableNodeRec(AccessibilityNodeInfo n, int depth, int[] budget) {
+        if (n == null || depth > 24 || budget[0] <= 0) return null;
         budget[0]--;
-        if (n.isFocused() && isNodeEditable(n)) return true;
+        if (n.isFocused() && isNodeEditable(n)) return n;
         int cc = n.getChildCount();
         for (int i = 0; i < cc; i++) {
-            if (findFocusedEditableRec(n.getChild(i), depth + 1, budget)) return true;
+            AccessibilityNodeInfo found = findFocusedEditableNodeRec(n.getChild(i), depth + 1, budget);
+            if (found != null) return found;
         }
-        return false;
+        return null;
     }
 
     private static boolean isFocusedEditableOnDisplay(int displayId) {
@@ -1032,34 +1252,7 @@ public final class ShellHelper {
                     info.flags &= ~AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
                     ua.setServiceInfo(info);
                 }
-                List<AccessibilityWindowInfo> wins = null;
-                for (int r = 0; r < 6; r++) {
-                    SparseArray<List<AccessibilityWindowInfo>> all = ua.getWindowsOnAllDisplays();
-                    if (all != null) {
-                        List<AccessibilityWindowInfo> cands = all.get(displayId);
-                        if (cands != null && !cands.isEmpty()) {
-                            wins = cands;
-                            break;
-                        }
-                    }
-                    Thread.sleep(10);
-                }
-                if (wins == null) return false;
-                for (int i = 0; i < wins.size(); i++) {
-                    AccessibilityWindowInfo w = wins.get(i);
-                    if (w == null) continue;
-                    AccessibilityNodeInfo root = w.getRoot();
-                    if (root == null) continue;
-                    AccessibilityNodeInfo foc = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-                    if (foc != null && isNodeEditable(foc)) {
-                        return true;
-                    }
-                    int[] budget = new int[] { 500 };
-                    if (findFocusedEditableRec(root, 0, budget)) {
-                        return true;
-                    }
-                }
-                return false;
+                return findFocusedEditableNodeLocked(ua, displayId) != null;
             } catch (Throwable ignored) {
                 return false;
             } finally {
@@ -1330,10 +1523,10 @@ public final class ShellHelper {
         }
     }
 
-    private static boolean injectKeyLocked(int displayId, int keycode) throws Exception {
+    private static boolean injectKeyLocked(int displayId, int keycode, int metaState) throws Exception {
         long now = SystemClock.uptimeMillis();
-        KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keycode, 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD);
-        KeyEvent up = new KeyEvent(now, now + 10L, KeyEvent.ACTION_UP, keycode, 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD);
+        KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keycode, 0, metaState, -1, 0, 0, InputDevice.SOURCE_KEYBOARD);
+        KeyEvent up = new KeyEvent(now, now + 10L, KeyEvent.ACTION_UP, keycode, 0, metaState, -1, 0, 0, InputDevice.SOURCE_KEYBOARD);
         sSetDisplayIdMethod.invoke(down, Integer.valueOf(displayId));
         sSetDisplayIdMethod.invoke(up, Integer.valueOf(displayId));
         Object r1 = sInjectInputEventMethod.invoke(sInputManagerInstance, down, Integer.valueOf(INJECT_INPUT_EVENT_MODE_ASYNC));
@@ -1343,10 +1536,14 @@ public final class ShellHelper {
     }
 
     private static boolean injectKeyInternal(int displayId, int keycode) {
+        return injectKeyWithMetaInternal(displayId, keycode, 0);
+    }
+
+    private static boolean injectKeyWithMetaInternal(int displayId, int keycode, int metaState) {
         try {
             synchronized (INPUT_LOCK) {
                 ensureInputInjectorLocked();
-                return injectKeyLocked(displayId, keycode);
+                return injectKeyLocked(displayId, keycode, metaState);
             }
         } catch (Throwable ignored) {
             return false;
@@ -2446,6 +2643,7 @@ public final class ShellHelper {
                 }
             }
             ClipData clip = ClipData.newPlainText("vdhost-paste", text);
+            ensureSensitiveFlag(clip);
             cb.setPrimaryClip(clip, CALLING_PKG, null, 0, 0);
             mutated = true;
             Thread.sleep(30);
