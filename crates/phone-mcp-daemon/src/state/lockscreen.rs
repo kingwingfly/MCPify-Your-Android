@@ -21,10 +21,11 @@ fn eligible(entry: &ManagedVdEntry, now: i64) -> bool {
 impl DaemonState {
     fn owner_authorized(&self) -> bool {
         AllowedClients::load(&self.paths.allowed_clients_path).is_ok_and(|clients| {
-            clients
-                .clients
-                .iter()
-                .any(|client| client.role == ClientRole::Act && client.is_current() && client.scope() == self.agent_id.as_deref())
+            clients.clients.iter().any(|client| {
+                client.role == ClientRole::Act
+                    && client.is_current()
+                    && client.scope() == self.agent_id.as_deref()
+            })
         })
     }
 
@@ -86,10 +87,7 @@ impl DaemonState {
             gate::probe_and_check_launch_conflicts(pkg, id, &others).await?;
             let (ce, locked) =
                 tokio::join!(gate::probe_ce_unlocked(), gate::probe_keyguard_locked());
-            ensure!(
-                ce && !locked && valid(),
-                "display access changed"
-            );
+            ensure!(ce && !locked && valid(), "display access changed");
             scoped.android.launch_app(pkg, None, id).await?;
             ensure!(valid(), "display owner or policy changed during launch");
             scoped.insert_vd_entry(ManagedVdEntry {

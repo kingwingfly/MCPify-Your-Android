@@ -85,6 +85,15 @@ The stable workspace includes core, daemon, proxy and ctl. Keep both lockfiles c
 Run commands from the repository root. Require zero compiler warnings. With cached dependencies use `--offline` for Cargo or set `CARGO_NET_OFFLINE=true` for build scripts.
 
 ```bash
+cargo fmt --all --check
+cargo clippy --workspace --locked --all-targets -- -D warnings
+cargo +nightly fmt --manifest-path crates/phone-mcp-view/Cargo.toml --check
+cargo +nightly clippy --locked --manifest-path crates/phone-mcp-view/Cargo.toml --target-dir crates/phone-mcp-view/target --all-targets -- -D warnings
+# Review both lockfiles. cargo-audit and cargo-machete are development tools.
+cargo machete crates
+cargo audit --file Cargo.lock
+cargo audit --file crates/phone-mcp-view/Cargo.lock
+
 cargo test --workspace --locked
 # Private loopback only, requires rsvg-convert and zbarimg
 cargo test -p phone-mcp-ctl --locked --test qr -- --ignored
@@ -95,6 +104,9 @@ cargo +nightly test --locked --manifest-path crates/phone-mcp-view/Cargo.toml --
 # Isolated Linux daemons, UID checks, recovery and a real 55-second approval timeout
 cargo build --locked -p phone-mcp-daemon
 python3 scripts/test-gateway.py --approval-timeout
+# Optional Linux resource sampling with local synthetic traffic and repeated reconnects
+python3 scripts/test-gateway.py --soak-seconds 600
+python3 scripts/test-gateway.py --soak-seconds 170 --rapid-reconnect
 # Local Linux archives, staged systemd validation and tests using packaged binaries
 ./scripts/package-linux.sh
 python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-linux-$(uname -m).tar.gz
@@ -117,6 +129,9 @@ node phone-bridge/tests/check-toggle.cjs
 # Set CHROME to the local Chromium executable if it isn't google-chrome-stable.
 node phone-bridge/tests/check-inbox.cjs phone-bridge/dist/phone-bridge-root.apk
 
+# Disposable x86_64 Android 16 guest. Requires Linux KVM. No physical device needed.
+./scripts/test-emulator.sh
+
 # Isolated tests on an authorized Android device with ADB
 python3 scripts/test-adb-linux.py
 # Two Gateway routes and ADB recovery without creating virtual displays
@@ -133,6 +148,8 @@ otool -L target/release/phone-mcp-proxy
 Use `--viewer` from the signed-in desktop to test viewer startup. `--live-preview` opens Calculator on a temporary shell daemon. For the real Bubble and lockscreen workflow use [the managed desktop session](README.md#连接客户端). Keep APK installation, production restarts and enrollment separate from isolated tests. Follow [the deployment instructions](README.md#首次安装) for a fresh device.
 
 Run the [full non-root setup](README.md#非-root-安装) on a separate device or emulator. Both flavors use the same package IDs. Test starting Shizuku with Manager already open, the three authenticated connections after reboot, a synthetic Capture allow/deny pair and an interactive Bubble. The isolated ADB smoke test does not install the APKs.
+
+The [emulator test](README.md#模拟器测试) owns its AVD and selects it by serial after checking its random console name, API level, shell UID and SELinux mode. Never fall back to the default ADB device. Keep the fixed test geometry and DeskClock checks in sync with the pinned image. Keep guest state and test credentials out of reports.
 
 ---
 

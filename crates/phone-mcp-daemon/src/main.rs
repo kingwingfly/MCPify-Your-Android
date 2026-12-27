@@ -7,8 +7,8 @@ mod gate;
 mod image_som;
 mod mcp_act;
 mod mcp_readonly;
-mod peer_cert;
 mod pairing;
+mod peer_cert;
 mod screen_tree;
 mod state;
 mod storage;
@@ -54,11 +54,15 @@ use crate::act_auth::ActAuthGuard;
 use crate::android::AndroidBridge;
 use crate::mcp_act::ActMcpServer;
 use crate::mcp_readonly::ReadonlyMcpServer;
+#[cfg(test)]
+use crate::state::now_epoch_ms;
 use crate::state::{DaemonState, VdCloseReason};
-#[cfg(test)] use crate::state::now_epoch_ms;
 
 #[derive(Debug, Parser)]
-#[command(name = "phone-mcpd", about = "Standalone PQC-secured Android Phone MCP Daemon")]
+#[command(
+    name = "phone-mcpd",
+    about = "Standalone PQC-secured Android Phone MCP Daemon"
+)]
 struct Cli {
     /// Execution mode: "root" (default, /data/adb/phone_mcpd) or "shell" (non-root UID 2000, /data/local/tmp/phone_mcpd).
     #[arg(long, default_value = "root", global = true)]
@@ -108,7 +112,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         from_clipboard: bool,
         /// Import directly from the shell-only Display or Capture provider. Never print its secret.
-        #[arg(long, conflicts_with="from_clipboard")]
+        #[arg(long, conflicts_with = "from_clipboard")]
         from_provider: bool,
     },
     /// Wrap master.key using recipient ML-KEM-1024 public key and print backup capsule JSON to stdout.
@@ -127,13 +131,18 @@ async fn main() -> Result<()> {
     let paths = ModePaths::for_mode(cli.mode, cli.data_dir.as_deref());
 
     match cli.command {
-        Commands::PeerCert {peer,apk_sha384,replace} => peer_cert::run(cli.mode,&paths,peer,apk_sha384,replace).await,
+        Commands::PeerCert {
+            peer,
+            apk_sha384,
+            replace,
+        } => peer_cert::run(cli.mode, &paths, peer, apk_sha384, replace).await,
         Commands::Authority { operation } => authority::run(&paths, operation),
         Commands::InitCsr { cn, sans } => cmd_init_csr(&paths, &cn, sans),
         Commands::ImportNorootKey {
             peer,
-            from_clipboard,from_provider,
-        } => cmd_import_noroot_key(cli.mode, &paths, peer, from_clipboard,from_provider).await,
+            from_clipboard,
+            from_provider,
+        } => cmd_import_noroot_key(cli.mode, &paths, peer, from_clipboard, from_provider).await,
         Commands::ExportMasterKeyBackup { recipient_pub } => {
             cmd_export_master_key_backup(&paths, &recipient_pub)
         }
@@ -279,13 +288,17 @@ async fn cmd_import_noroot_key(
         }
         if snap.locked {
             android.shutdown().await;
-            bail!("device is locked; unlock the phone before running import-noroot-key --from-clipboard");
+            bail!(
+                "device is locked; unlock the phone before running import-noroot-key --from-clipboard"
+            );
         }
         let text = match snap.text {
             Some(t) if !t.trim().is_empty() => Zeroizing::new(t),
             _ => {
                 android.shutdown().await;
-                bail!("Android clipboard is empty or unreadable (ensure the pairing key is copied)");
+                bail!(
+                    "Android clipboard is empty or unreadable (ensure the pairing key is copied)"
+                );
             }
         };
         let secret = match decode_noroot_secret_bytes(&text) {
@@ -348,7 +361,8 @@ fn load_existing_master_key(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
         out.copy_from_slice(&raw);
         return Ok(out);
     }
-    let as_str = std::str::from_utf8(&raw).context("master.key is neither 32 raw bytes nor UTF-8 hex")?;
+    let as_str =
+        std::str::from_utf8(&raw).context("master.key is neither 32 raw bytes nor UTF-8 hex")?;
     let decoded = Zeroizing::new(hex_decode(as_str.trim())?);
     if decoded.len() != 32 {
         bail!("master.key decoded length {} != 32", decoded.len());
@@ -698,8 +712,8 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
         .with_context(|| format!("read CA cert {}", paths.ca_cert_path.display()))?;
     let srv_cert_pem = std::fs::read(&paths.server_cert_path)
         .with_context(|| format!("read server cert {}", paths.server_cert_path.display()))?;
-    let srv_key_pem=authority::server_key(&paths,&srv_cert_pem)?;
-    let mut current_cert=srv_cert_pem.clone();
+    let srv_key_pem = authority::server_key(&paths, &srv_cert_pem)?;
+    let mut current_cert = srv_cert_pem.clone();
     let tls_cfg = build_server_tls_config(&ca_pem, &srv_cert_pem, &srv_key_pem)?;
     let mut acceptor = TlsAcceptor::from(tls_cfg);
 
@@ -707,7 +721,13 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
     let initial_clients = AllowedClients::load(&paths.allowed_clients_path)
         .with_context(|| format!("load allowlist {}", paths.allowed_clients_path.display()))?;
 
-    let state = DaemonState::new(mode, paths.clone(), config.clone(), master_key, rules_file.rules)?;
+    let state = DaemonState::new(
+        mode,
+        paths.clone(),
+        config.clone(),
+        master_key,
+        rules_file.rules,
+    )?;
     state.write_health_file().await?;
 
     let cancel = CancellationToken::new();
@@ -958,7 +978,9 @@ async fn shutdown_signal() {
     };
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
             sig.recv().await;
         }
     };
@@ -979,10 +1001,10 @@ mod tests {
     use http_body_util::{BodyExt, Full};
     use hyper::body::Bytes;
     use phone_mcp_core::pqc::{
-        ACT_MAX_BODY_BYTES, HEADER_ACT_NONCE, HEADER_ACT_SIG, HEADER_ACT_TS,
-        build_act_transcript, build_client_tls_config, export_client_keying_material,
-        generate_act_nonce, generate_root_ca, issue_client_cert, parse_sha384_hex, sha384,
-        sign_act_request, verify_and_sign_server_csr,
+        ACT_MAX_BODY_BYTES, HEADER_ACT_NONCE, HEADER_ACT_SIG, HEADER_ACT_TS, build_act_transcript,
+        build_client_tls_config, export_client_keying_material, generate_act_nonce,
+        generate_root_ca, issue_client_cert, parse_sha384_hex, sha384, sign_act_request,
+        verify_and_sign_server_csr,
     };
     use phone_mcp_core::types::{ClientRole, EventSource, KillSwitch};
     use rustls::pki_types::ServerName;
@@ -1124,7 +1146,10 @@ mod tests {
         });
 
         let cli_tls = TlsConnector::from(cli_cfg)
-            .connect(ServerName::try_from("cas.phone-mcp.internal").unwrap(), cli_io)
+            .connect(
+                ServerName::try_from("cas.phone-mcp.internal").unwrap(),
+                cli_io,
+            )
             .await
             .unwrap();
         assert_eq!(cli_tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
@@ -1207,7 +1232,13 @@ mod tests {
         let list_resp = sender.send_request(list_req).await.unwrap();
         assert_eq!(list_resp.status(), StatusCode::OK);
         let list_body = String::from_utf8(
-            list_resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+            list_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
         )
         .unwrap();
         for expected in [
@@ -1245,7 +1276,13 @@ mod tests {
         let call_resp = sender.send_request(call_req).await.unwrap();
         assert_eq!(call_resp.status(), StatusCode::OK);
         let call_body = String::from_utf8(
-            call_resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+            call_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
         )
         .unwrap();
         assert!(call_body.contains("验证后量子只读接口"));
@@ -1264,7 +1301,13 @@ mod tests {
         let res_resp = sender.send_request(res_req).await.unwrap();
         assert_eq!(res_resp.status(), StatusCode::OK);
         let res_body = String::from_utf8(
-            res_resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+            res_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
         )
         .unwrap();
         assert!(res_body.contains("phone://rules"));
@@ -1343,8 +1386,7 @@ mod tests {
         state.store.shutdown();
     }
 
-    fn sign_http_req(
-        method: &str,
+    fn signed_post(
         uri: &str,
         sid: &str,
         ts: i64,
@@ -1353,6 +1395,7 @@ mod tests {
         body: &[u8],
         key_pem: &str,
     ) -> Request<Full<Bytes>> {
+        let method = "POST";
         let parsed_uri: http::Uri = uri.parse().unwrap();
         let path = parsed_uri.path();
         let query = parsed_uri.query().unwrap_or("");
@@ -1397,14 +1440,8 @@ mod tests {
             90,
         )
         .unwrap();
-        let (act_cert_pem, act_key_pem, act_fp_hex) = issue_client_cert(
-            "mac-act",
-            ClientRole::Act,
-            &ca.ca_key_pem,
-            &ca.ca_meta,
-            30,
-        )
-        .unwrap();
+        let (act_cert_pem, act_key_pem, act_fp_hex) =
+            issue_client_cert("mac-act", ClientRole::Act, &ca.ca_key_pem, &ca.ca_meta, 30).unwrap();
 
         let mut allowlist = AllowedClients::default();
         allowlist.add_or_update("mac-readonly", &ro_fp_hex, ClientRole::Readonly);
@@ -1501,7 +1538,10 @@ mod tests {
             });
 
             let cli_tls = TlsConnector::from(ro_cli_cfg)
-                .connect(ServerName::try_from("cas.phone-mcp.internal").unwrap(), cli_io)
+                .connect(
+                    ServerName::try_from("cas.phone-mcp.internal").unwrap(),
+                    cli_io,
+                )
                 .await
                 .unwrap();
             let ro_exporter = export_client_keying_material(cli_tls.get_ref().1).unwrap();
@@ -1522,8 +1562,7 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
             // client-readonly MUST get 403 on POST /internal/vd/pause AND POST /internal/vd/resume
-            let pause_ro_req = sign_http_req(
-                "POST",
+            let pause_ro_req = signed_post(
                 "https://cas.phone-mcp.internal/internal/vd/pause",
                 "",
                 SystemTime::now()
@@ -1538,8 +1577,7 @@ mod tests {
             let pause_ro_resp = sender.send_request(pause_ro_req).await.unwrap();
             assert_eq!(pause_ro_resp.status(), StatusCode::FORBIDDEN);
 
-            let resume_ro_req = sign_http_req(
-                "POST",
+            let resume_ro_req = signed_post(
                 "https://cas.phone-mcp.internal/internal/vd/resume",
                 "",
                 SystemTime::now()
@@ -1553,8 +1591,7 @@ mod tests {
             );
             let resume_ro_resp = sender.send_request(resume_ro_req).await.unwrap();
             assert_eq!(resume_ro_resp.status(), StatusCode::FORBIDDEN);
-            let reopen = sign_http_req(
-                "POST",
+            let reopen = signed_post(
                 "https://cas.phone-mcp.internal/internal/vd/reopen",
                 "",
                 now_epoch_ms() / 1_000,
@@ -1563,8 +1600,10 @@ mod tests {
                 br#"{"display_id":3,"closed_at_ms":123}"#,
                 &ro_key_pem,
             );
-            assert_eq!(sender.send_request(reopen).await.unwrap().status(), StatusCode::FORBIDDEN);
-
+            assert_eq!(
+                sender.send_request(reopen).await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
 
             // Legacy GET /internal/vd/.../frame endpoints MUST be removed (404 Not Found)
             for removed_uri in [
@@ -1610,7 +1649,10 @@ mod tests {
         });
 
         let cli_tls = TlsConnector::from(act_cli_cfg)
-            .connect(ServerName::try_from("cas.phone-mcp.internal").unwrap(), cli_io)
+            .connect(
+                ServerName::try_from("cas.phone-mcp.internal").unwrap(),
+                cli_io,
+            )
             .await
             .unwrap();
         let cli_exporter = export_client_keying_material(cli_tls.get_ref().1).unwrap();
@@ -1644,8 +1686,7 @@ mod tests {
         .to_string();
         let init_nonce = generate_act_nonce().unwrap();
         let init_ts = now_ts();
-        let init_req = sign_http_req(
-            "POST",
+        let init_req = signed_post(
             act_uri,
             "",
             init_ts,
@@ -1666,8 +1707,7 @@ mod tests {
         let _ = init_resp.into_body().collect().await.unwrap();
 
         // 2. Replayed nonce MUST be rejected 401
-        let replay_req = sign_http_req(
-            "POST",
+        let replay_req = signed_post(
             act_uri,
             "",
             init_ts,
@@ -1680,8 +1720,7 @@ mod tests {
         assert_eq!(replay_resp.status(), StatusCode::UNAUTHORIZED);
 
         // 3. Expired timestamp (-120s) MUST be rejected 401
-        let expired_req = sign_http_req(
-            "POST",
+        let expired_req = signed_post(
             act_uri,
             &sid,
             now_ts() - 120,
@@ -1697,8 +1736,7 @@ mod tests {
 
         // 4. Wrong exporter key (channel binding violation) MUST be rejected 401
         let wrong_exp = [0x00u8; 32];
-        let bad_exp_req = sign_http_req(
-            "POST",
+        let bad_exp_req = signed_post(
             act_uri,
             &sid,
             now_ts(),
@@ -1713,8 +1751,7 @@ mod tests {
         );
 
         // 4b. Tampered ML-DSA-87 signature MUST be rejected 401
-        let mut tampered_req = sign_http_req(
-            "POST",
+        let mut tampered_req = signed_post(
             act_uri,
             &sid,
             now_ts(),
@@ -1743,8 +1780,7 @@ mod tests {
 
         // 5. Oversized body (>256 KiB) MUST be rejected 413
         let big_body = vec![b'x'; ACT_MAX_BODY_BYTES + 64];
-        let big_req = sign_http_req(
-            "POST",
+        let big_req = signed_post(
             act_uri,
             &sid,
             now_ts(),
@@ -1760,8 +1796,7 @@ mod tests {
 
         // 6. Send notifications/initialized & list all 8 /mcp/act tools
         let notif_body = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
-        let notif_req = sign_http_req(
-            "POST",
+        let notif_req = signed_post(
             act_uri,
             &sid,
             now_ts(),
@@ -1770,11 +1805,17 @@ mod tests {
             notif_body,
             &act_key_pem,
         );
-        assert!(sender.send_request(notif_req).await.unwrap().status().is_success());
+        assert!(
+            sender
+                .send_request(notif_req)
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
 
         let list_body = br#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
-        let list_req = sign_http_req(
-            "POST",
+        let list_req = signed_post(
             act_uri,
             &sid,
             now_ts(),
@@ -1786,7 +1827,13 @@ mod tests {
         let list_resp = sender.send_request(list_req).await.unwrap();
         assert_eq!(list_resp.status(), StatusCode::OK);
         let list_text = String::from_utf8(
-            list_resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+            list_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
         )
         .unwrap();
         for tool_name in [
@@ -1800,9 +1847,15 @@ mod tests {
             "press_key",
             "launch_app",
         ] {
-            assert!(list_text.contains(tool_name), "missing /mcp/act tool {tool_name}");
+            assert!(
+                list_text.contains(tool_name),
+                "missing /mcp/act tool {tool_name}"
+            );
         }
-        assert!(list_text.contains("display_id"), "missing display_id in /mcp/act tool schemas");
+        assert!(
+            list_text.contains("display_id"),
+            "missing display_id in /mcp/act tool schemas"
+        );
 
         // 6b. manage_virtual_display(op=status) returns inactive VD info cleanly
         let vd_status_body = serde_json::json!({
@@ -1816,8 +1869,7 @@ mod tests {
         })
         .to_string();
         let vd_status_resp = sender
-            .send_request(sign_http_req(
-                "POST",
+            .send_request(signed_post(
                 act_uri,
                 &sid,
                 now_ts(),
@@ -1839,9 +1891,15 @@ mod tests {
                 .to_vec(),
         )
         .unwrap();
-        assert!(vd_status_txt.contains("idle_timeout_secs"), "got: {vd_status_txt}");
+        assert!(
+            vd_status_txt.contains("idle_timeout_secs"),
+            "got: {vd_status_txt}"
+        );
         assert!(vd_status_txt.contains("600"), "got: {vd_status_txt}");
-        assert!(vd_status_txt.contains("allow_lockscreen_vd"), "got: {vd_status_txt}");
+        assert!(
+            vd_status_txt.contains("allow_lockscreen_vd"),
+            "got: {vd_status_txt}"
+        );
         assert!(vd_status_txt.contains("false"), "got: {vd_status_txt}");
 
         // 6b2. manage_virtual_display(op=create) on non-Android host (fail-closed keyguard locked + default allow_lockscreen_vd=false)
@@ -1857,8 +1915,7 @@ mod tests {
         })
         .to_string();
         let vd_create_locked_resp = sender
-            .send_request(sign_http_req(
-                "POST",
+            .send_request(signed_post(
                 act_uri,
                 &sid,
                 now_ts(),
@@ -1898,8 +1955,7 @@ mod tests {
         })
         .to_string();
         let bad_vd_tap_resp = sender
-            .send_request(sign_http_req(
-                "POST",
+            .send_request(signed_post(
                 act_uri,
                 &sid,
                 now_ts(),
@@ -1920,7 +1976,10 @@ mod tests {
                 .to_vec(),
         )
         .unwrap();
-        assert!(bad_vd_tap_txt.contains("INVALID_DISPLAY_ID"), "got: {bad_vd_tap_txt}");
+        assert!(
+            bad_vd_tap_txt.contains("INVALID_DISPLAY_ID"),
+            "got: {bad_vd_tap_txt}"
+        );
 
         // 7. consume_inbox(action=delete) MUST fail closed (ELICITATION_UNSUPPORTED) and NOT delete event
         let del_body = serde_json::json!({
@@ -1933,8 +1992,7 @@ mod tests {
             }
         })
         .to_string();
-        let del_req = sign_http_req(
-            "POST",
+        let del_req = signed_post(
             act_uri,
             &sid,
             now_ts(),
@@ -1945,10 +2003,19 @@ mod tests {
         );
         let del_resp = sender.send_request(del_req).await.unwrap();
         let del_text = String::from_utf8(
-            del_resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+            del_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
         )
         .unwrap();
-        assert!(del_text.contains("ELICITATION_UNSUPPORTED"), "got: {del_text}");
+        assert!(
+            del_text.contains("ELICITATION_UNSUPPORTED"),
+            "got: {del_text}"
+        );
         assert_eq!(state.store.stats().await.unwrap().total_events, 1);
 
         // 8. consume_inbox(action=mark_read) is auto-allowed without elicitation
@@ -1962,8 +2029,7 @@ mod tests {
             }
         })
         .to_string();
-        let mr_req = sign_http_req(
-            "POST",
+        let mr_req = signed_post(
             act_uri,
             &sid,
             now_ts(),
@@ -1974,7 +2040,13 @@ mod tests {
         );
         let mr_resp = sender.send_request(mr_req).await.unwrap();
         let mr_text = String::from_utf8(
-            mr_resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+            mr_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
         )
         .unwrap();
         assert!(mr_text.contains("affected_count"), "got: {mr_text}");
@@ -1995,8 +2067,7 @@ mod tests {
         })
         .to_string();
         let bank_rule_resp = sender
-            .send_request(sign_http_req(
-                "POST",
+            .send_request(signed_post(
                 act_uri,
                 &sid,
                 now_ts(),
@@ -2033,8 +2104,7 @@ mod tests {
         })
         .to_string();
         let dismiss_rule_resp = sender
-            .send_request(sign_http_req(
-                "POST",
+            .send_request(signed_post(
                 act_uri,
                 &sid,
                 now_ts(),
@@ -2072,8 +2142,7 @@ mod tests {
         })
         .to_string();
         let safe_rule_resp = sender
-            .send_request(sign_http_req(
-                "POST",
+            .send_request(signed_post(
                 act_uri,
                 &sid,
                 now_ts(),
@@ -2113,8 +2182,7 @@ mod tests {
         })
         .to_string();
         let del_rule_resp = sender
-            .send_request(sign_http_req(
-                "POST",
+            .send_request(signed_post(
                 act_uri,
                 &sid,
                 now_ts(),
@@ -2136,7 +2204,10 @@ mod tests {
                 .to_vec(),
         )
         .unwrap();
-        assert!(del_rule_txt.contains("\\\"changed\\\": true"), "got: {del_rule_txt}");
+        assert!(
+            del_rule_txt.contains("\\\"changed\\\": true"),
+            "got: {del_rule_txt}"
+        );
         assert!(state.list_rules().is_empty());
 
         // 9. launch_app on hard-denied bank package MUST fail with BLOCKED_SENSITIVE_CONTEXT
@@ -2150,8 +2221,7 @@ mod tests {
             }
         })
         .to_string();
-        let bank_req = sign_http_req(
-            "POST",
+        let bank_req = signed_post(
             act_uri,
             &sid,
             now_ts(),
@@ -2162,10 +2232,19 @@ mod tests {
         );
         let bank_resp = sender.send_request(bank_req).await.unwrap();
         let bank_text = String::from_utf8(
-            bank_resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+            bank_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
         )
         .unwrap();
-        assert!(bank_text.contains("BLOCKED_SENSITIVE_CONTEXT"), "got: {bank_text}");
+        assert!(
+            bank_text.contains("BLOCKED_SENSITIVE_CONTEXT"),
+            "got: {bank_text}"
+        );
 
         // 10. Kill-switch act_paused blocks launch_app even for benign package
         state.set_kill_switch(KillSwitch {
@@ -2184,8 +2263,7 @@ mod tests {
             }
         })
         .to_string();
-        let paused_req = sign_http_req(
-            "POST",
+        let paused_req = signed_post(
             act_uri,
             &sid,
             now_ts(),
@@ -2196,10 +2274,19 @@ mod tests {
         );
         let paused_resp = sender.send_request(paused_req).await.unwrap();
         let paused_text = String::from_utf8(
-            paused_resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+            paused_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
         )
         .unwrap();
-        assert!(paused_text.contains("ACT_PAUSED_BY_USER"), "got: {paused_text}");
+        assert!(
+            paused_text.contains("ACT_PAUSED_BY_USER"),
+            "got: {paused_text}"
+        );
 
         // 11. Kill-switch act_paused also blocks manage_virtual_display
         let paused_vd_body = serde_json::json!({
@@ -2213,8 +2300,7 @@ mod tests {
         })
         .to_string();
         let paused_vd_resp = sender
-            .send_request(sign_http_req(
-                "POST",
+            .send_request(signed_post(
                 act_uri,
                 &sid,
                 now_ts(),
@@ -2235,7 +2321,10 @@ mod tests {
                 .to_vec(),
         )
         .unwrap();
-        assert!(paused_vd_txt.contains("ACT_PAUSED_BY_USER"), "got: {paused_vd_txt}");
+        assert!(
+            paused_vd_txt.contains("ACT_PAUSED_BY_USER"),
+            "got: {paused_vd_txt}"
+        );
 
         // 12. Phase 3C: legacy GET /internal/vd/.../frame removed (404),
         //     human-priority yield & per-VD lock enforced on /mcp/act,
@@ -2325,8 +2414,7 @@ mod tests {
         })
         .to_string();
         let yield_tap_resp = sender
-            .send_request(sign_http_req(
-                "POST",
+            .send_request(signed_post(
                 act_uri,
                 &sid,
                 now_ts(),
@@ -2365,8 +2453,7 @@ mod tests {
         })
         .to_string();
         let yield_destroy_resp = sender
-            .send_request(sign_http_req(
-                "POST",
+            .send_request(signed_post(
                 act_uri,
                 &sid,
                 now_ts(),
@@ -2387,7 +2474,10 @@ mod tests {
                 .to_vec(),
         )
         .unwrap();
-        assert!(yield_destroy_txt.contains("HUMAN_ACTIVE_YIELD"), "got: {yield_destroy_txt}");
+        assert!(
+            yield_destroy_txt.contains("HUMAN_ACTIVE_YIELD"),
+            "got: {yield_destroy_txt}"
+        );
 
         // 12c. Release yield + lock VD 3 -> blocks VD 3 with VD_HUMAN_LOCKED while sibling VD 4 remains unblocked
         assert!(state.release_human_yield(3).unwrap());
@@ -2403,8 +2493,7 @@ mod tests {
         })
         .to_string();
         let lock_tap_resp = sender
-            .send_request(sign_http_req(
-                "POST",
+            .send_request(signed_post(
                 act_uri,
                 &sid,
                 now_ts(),
@@ -2425,7 +2514,10 @@ mod tests {
                 .to_vec(),
         )
         .unwrap();
-        assert!(lock_tap_txt.contains("VD_HUMAN_LOCKED"), "got: {lock_tap_txt}");
+        assert!(
+            lock_tap_txt.contains("VD_HUMAN_LOCKED"),
+            "got: {lock_tap_txt}"
+        );
 
         // manage_virtual_display(op=destroy, display_id=4) succeeds while VD 3 is locked!
         let destroy_vd4_body = serde_json::json!({
@@ -2439,8 +2531,7 @@ mod tests {
         })
         .to_string();
         let destroy_vd4_resp = sender
-            .send_request(sign_http_req(
-                "POST",
+            .send_request(signed_post(
                 act_uri,
                 &sid,
                 now_ts(),
@@ -2462,7 +2553,10 @@ mod tests {
                 .to_vec(),
         )
         .unwrap();
-        assert!(destroy_vd4_txt.contains("\\\"changed\\\": true"), "got: {destroy_vd4_txt}");
+        assert!(
+            destroy_vd4_txt.contains("\\\"changed\\\": true"),
+            "got: {destroy_vd4_txt}"
+        );
         assert_eq!(state.active_vd_ids(), vec![3]);
 
         // Re-destroying already-destroyed VD 4 reports ExplicitDestroy tombstone cleanly
@@ -2477,8 +2571,7 @@ mod tests {
         })
         .to_string();
         let redestroy_vd4_resp = sender
-            .send_request(sign_http_req(
-                "POST",
+            .send_request(signed_post(
                 act_uri,
                 &sid,
                 now_ts(),
@@ -2551,11 +2644,16 @@ mod tests {
         assert_eq!(state.active_vd_ids().len(), 2);
 
         for (body, status) in [
-            (r#"{"display_id":3,"closed_at_ms":123}"#, StatusCode::NOT_FOUND),
-            (r#"{"display_id":3,"closed_at_ms":123,"package":"pkg"}"#, StatusCode::BAD_REQUEST),
+            (
+                r#"{"display_id":3,"closed_at_ms":123}"#,
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                r#"{"display_id":3,"closed_at_ms":123,"package":"pkg"}"#,
+                StatusCode::BAD_REQUEST,
+            ),
         ] {
-            let req = sign_http_req(
-                "POST",
+            let req = signed_post(
                 "https://cas.phone-mcp.internal/internal/vd/reopen",
                 "",
                 now_ts(),
@@ -2569,8 +2667,7 @@ mod tests {
 
         // 12e. POST /internal/vd/pause with valid channel-bound ML-DSA-87 signature -> 200 OK, sets act_paused=true & destroys all VDs
         let pause_uri = "https://cas.phone-mcp.internal/internal/vd/pause";
-        let ok_pause_req = sign_http_req(
-            "POST",
+        let ok_pause_req = signed_post(
             pause_uri,
             "",
             now_ts(),
@@ -2582,7 +2679,13 @@ mod tests {
         let ok_pause_resp = sender.send_request(ok_pause_req).await.unwrap();
         assert_eq!(ok_pause_resp.status(), StatusCode::OK);
         let ok_pause_txt = String::from_utf8(
-            ok_pause_resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+            ok_pause_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
         )
         .unwrap();
         let pause_json: serde_json::Value = serde_json::from_str(&ok_pause_txt).unwrap();
@@ -2619,8 +2722,7 @@ mod tests {
             if id == 724 {
                 call["params"]["arguments"]["up_to_id"] = serde_json::json!(i64::MAX);
             }
-            let req = sign_http_req(
-                "POST",
+            let req = signed_post(
                 act_uri,
                 &sid,
                 now_ts(),
@@ -2648,8 +2750,7 @@ mod tests {
 
         // 12f. POST /internal/vd/resume MUST succeed while act_paused=true -> 200 OK, sets act_paused=false!
         let resume_uri = "https://cas.phone-mcp.internal/internal/vd/resume";
-        let ok_resume_req = sign_http_req(
-            "POST",
+        let ok_resume_req = signed_post(
             resume_uri,
             "",
             now_ts(),
@@ -2697,8 +2798,7 @@ mod tests {
             })
             .to_string();
             let resp = sender
-                .send_request(sign_http_req(
-                    "POST",
+                .send_request(signed_post(
                     act_uri,
                     &sid,
                     now_ts(),
@@ -2710,7 +2810,12 @@ mod tests {
                 .await
                 .unwrap();
             let txt = String::from_utf8(
-                resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+                resp.into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
             )
             .unwrap();
             assert!(
@@ -2872,7 +2977,10 @@ mod tests {
         });
 
         let cli_tls = TlsConnector::from(act_cli_cfg.clone())
-            .connect(ServerName::try_from("cas.phone-mcp.internal").unwrap(), cli_io)
+            .connect(
+                ServerName::try_from("cas.phone-mcp.internal").unwrap(),
+                cli_io,
+            )
             .await
             .unwrap();
         let cli_exporter = export_client_keying_material(cli_tls.get_ref().1).unwrap();
@@ -2905,8 +3013,7 @@ mod tests {
         })
         .to_string();
         let init_resp = sender
-            .send_request(sign_http_req(
-                "POST",
+            .send_request(signed_post(
                 act_uri,
                 "",
                 now_ts(),
@@ -2928,8 +3035,7 @@ mod tests {
         let _ = init_resp.into_body().collect().await.unwrap();
 
         let notif_resp = sender
-            .send_request(sign_http_req(
-                "POST",
+            .send_request(signed_post(
                 act_uri,
                 &sid,
                 now_ts(),
@@ -2998,7 +3104,8 @@ mod tests {
             .unwrap();
         state.notify_vd_state_changed().await;
 
-        let ev_created = read_next_sse_json(&mut sse_body, &mut sse_buf, Duration::from_secs(3)).await;
+        let ev_created =
+            read_next_sse_json(&mut sse_body, &mut sse_buf, Duration::from_secs(3)).await;
         assert_eq!(ev_created["method"], "notifications/message");
         assert_eq!(ev_created["params"]["logger"], "phone_mcp.vd_state");
         assert_eq!(ev_created["params"]["level"], "info");
@@ -3016,7 +3123,8 @@ mod tests {
                 package: "tv.danmaku.bili".into(),
             })
             .await;
-        let ev_ready = read_next_sse_json(&mut sse_body, &mut sse_buf, Duration::from_secs(3)).await;
+        let ev_ready =
+            read_next_sse_json(&mut sse_body, &mut sse_buf, Duration::from_secs(3)).await;
         assert_eq!(ev_ready["params"]["logger"], "phone_mcp.vd_state");
         assert_eq!(
             ev_ready["params"]["data"]["active_displays"][0]["foreground_pkg"],
@@ -3026,7 +3134,10 @@ mod tests {
         assert!(ev_ready["params"]["data"]["preview_focus_display_id"].is_null());
 
         // 4b. Phone-triggered open_desktop_preview bumps preview_open_seq & broadcasts on /mcp/act SSE!
-        assert_eq!(state.request_desktop_preview(Some(84)).unwrap(), (1, Some(84)));
+        assert_eq!(
+            state.request_desktop_preview(Some(84)).unwrap(),
+            (1, Some(84))
+        );
         state.notify_vd_state_changed().await;
         let ev_preview =
             read_next_sse_json(&mut sse_body, &mut sse_buf, Duration::from_secs(3)).await;
@@ -3051,8 +3162,7 @@ mod tests {
         })
         .to_string();
         let conflict_resp = sender
-            .send_request(sign_http_req(
-                "POST",
+            .send_request(signed_post(
                 act_uri,
                 &sid,
                 now_ts(),
@@ -3094,8 +3204,7 @@ mod tests {
         })
         .to_string();
         let bank_vd_resp = sender
-            .send_request(sign_http_req(
-                "POST",
+            .send_request(signed_post(
                 act_uri,
                 &sid,
                 now_ts(),
@@ -3175,8 +3284,7 @@ mod tests {
         })
         .to_string();
         let destroy_resp = sender
-            .send_request(sign_http_req(
-                "POST",
+            .send_request(signed_post(
                 act_uri,
                 &sid,
                 now_ts(),
@@ -3225,8 +3333,7 @@ mod tests {
             })
             .unwrap();
         let init2_resp = sender
-            .send_request(sign_http_req(
-                "POST",
+            .send_request(signed_post(
                 act_uri,
                 "",
                 now_ts(),
@@ -3247,8 +3354,7 @@ mod tests {
             .to_string();
         let _ = init2_resp.into_body().collect().await.unwrap();
         let notif2_resp = sender
-            .send_request(sign_http_req(
-                "POST",
+            .send_request(signed_post(
                 act_uri,
                 &sid2,
                 now_ts(),
@@ -3357,22 +3463,23 @@ mod tests {
         *state.test_stream_stop_log.lock() = Some(Vec::new());
         *state.test_relaunch_log.lock() = Some(Vec::new());
 
-        let clean_vd_win = |did: u32, pkg: &str, flag_secure: bool| crate::gate::DeviceWindowState {
-            display_id: did,
-            screen_on: false,
-            locked: true,
-            ce_unlocked: true,
-            foreground_pkg: pkg.into(),
-            foreground_activity: format!("{pkg}/.MainActivity"),
-            visible_windows: vec![crate::gate::VisibleWindow {
+        let clean_vd_win =
+            |did: u32, pkg: &str, flag_secure: bool| crate::gate::DeviceWindowState {
                 display_id: did,
-                title: format!("{pkg}/.MainActivity"),
-                package: pkg.into(),
-                is_on_screen: true,
+                screen_on: false,
+                locked: true,
+                ce_unlocked: true,
+                foreground_pkg: pkg.into(),
+                foreground_activity: format!("{pkg}/.MainActivity"),
+                visible_windows: vec![crate::gate::VisibleWindow {
+                    display_id: did,
+                    title: format!("{pkg}/.MainActivity"),
+                    package: pkg.into(),
+                    is_on_screen: true,
+                    flag_secure,
+                }],
                 flag_secure,
-            }],
-            flag_secure,
-        };
+            };
 
         // Enable allow_lockscreen_vd so lockscreen-OFF VD streaming/input passes gate cleanly
         state.set_kill_switch(KillSwitch {
@@ -3505,7 +3612,10 @@ mod tests {
             });
 
             let cli_tls = TlsConnector::from(ro_cli_cfg)
-                .connect(ServerName::try_from("cas.phone-mcp.internal").unwrap(), cli_io)
+                .connect(
+                    ServerName::try_from("cas.phone-mcp.internal").unwrap(),
+                    cli_io,
+                )
                 .await
                 .unwrap();
             let (mut sender, drv) =
@@ -3517,10 +3627,26 @@ mod tests {
             });
 
             for (method, uri, body) in [
-                ("GET", "https://cas.phone-mcp.internal/internal/vd/events", ""),
-                ("GET", "https://cas.phone-mcp.internal/internal/vd/84/stream", ""),
-                ("GET", "https://cas.phone-mcp.internal/internal/vd/0/stream", ""),
-                ("GET", "https://cas.phone-mcp.internal/internal/vd/84/icon", ""),
+                (
+                    "GET",
+                    "https://cas.phone-mcp.internal/internal/vd/events",
+                    "",
+                ),
+                (
+                    "GET",
+                    "https://cas.phone-mcp.internal/internal/vd/84/stream",
+                    "",
+                ),
+                (
+                    "GET",
+                    "https://cas.phone-mcp.internal/internal/vd/0/stream",
+                    "",
+                ),
+                (
+                    "GET",
+                    "https://cas.phone-mcp.internal/internal/vd/84/icon",
+                    "",
+                ),
                 (
                     "POST",
                     "https://cas.phone-mcp.internal/internal/vd/84/input",
@@ -3569,7 +3695,10 @@ mod tests {
         });
 
         let cli_tls = TlsConnector::from(act_cli_cfg)
-            .connect(ServerName::try_from("cas.phone-mcp.internal").unwrap(), cli_io)
+            .connect(
+                ServerName::try_from("cas.phone-mcp.internal").unwrap(),
+                cli_io,
+            )
             .await
             .unwrap();
         let (mut sender, drv) =
@@ -3721,7 +3850,12 @@ mod tests {
 
         // First human input emitted a vd_state SSE update on /internal/vd/events
         let ev_yield = read_next_sse_json(&mut ev_body, &mut ev_buf, Duration::from_secs(3)).await;
-        assert!(ev_yield["active_displays"][0]["human_yield_remaining_ms"].as_u64().unwrap() > 0);
+        assert!(
+            ev_yield["active_displays"][0]["human_yield_remaining_ms"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
 
         // 3. Disallowed keycode (POWER=26), OOB touch, empty text, and inactive VD rejected cleanly
         for (uri, payload, expected_status) in [
@@ -3756,7 +3890,11 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), expected_status, "uri={uri} payload={payload}");
+            assert_eq!(
+                resp.status(),
+                expected_status,
+                "uri={uri} payload={payload}"
+            );
         }
 
         // 4. set_lock toggles human_locked and pushes SSE update
@@ -3795,7 +3933,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unlock_resp.status(), StatusCode::OK);
-        let _ev_unlocked = read_next_sse_json(&mut ev_body, &mut ev_buf, Duration::from_secs(3)).await;
+        let _ev_unlocked =
+            read_next_sse_json(&mut ev_body, &mut ev_buf, Duration::from_secs(3)).await;
 
         // 4b. ShellHelperEvent::VdAppExited sets app_exited=true & broadcasts SSE;
         //     POST /internal/vd/85/input {"action":"relaunch"} clears app_exited & relaunches pkg,
@@ -3804,8 +3943,7 @@ mod tests {
             .handle_shell_event(crate::android::ShellHelperEvent::VdAppExited { display_id: 85 })
             .await;
         assert!(state.active_vd(85).unwrap().app_exited);
-        let ev_exited =
-            read_next_sse_json(&mut ev_body, &mut ev_buf, Duration::from_secs(3)).await;
+        let ev_exited = read_next_sse_json(&mut ev_body, &mut ev_buf, Duration::from_secs(3)).await;
         assert_eq!(ev_exited["active_displays"][1]["app_exited"], true);
 
         let relaunch_ok = sender
@@ -3896,24 +4034,19 @@ mod tests {
         });
 
         // Relaunch blocked with 403 when target package is active on unlocked Display 0 (FOREGROUND_CONFLICT)
-        state
-            .test_window_states
-            .lock()
-            .as_mut()
-            .unwrap()
-            .insert(
-                0,
-                crate::gate::DeviceWindowState {
-                    display_id: 0,
-                    screen_on: true,
-                    locked: false,
-                    ce_unlocked: true,
-                    foreground_pkg: "tv.danmaku.bili".into(),
-                    foreground_activity: "tv.danmaku.bili/.MainActivityV2".into(),
-                    visible_windows: vec![],
-                    flag_secure: false,
-                },
-            );
+        state.test_window_states.lock().as_mut().unwrap().insert(
+            0,
+            crate::gate::DeviceWindowState {
+                display_id: 0,
+                screen_on: true,
+                locked: false,
+                ce_unlocked: true,
+                foreground_pkg: "tv.danmaku.bili".into(),
+                foreground_activity: "tv.danmaku.bili/.MainActivityV2".into(),
+                visible_windows: vec![],
+                flag_secure: false,
+            },
+        );
         assert_eq!(
             sender
                 .send_request(
@@ -3944,7 +4077,11 @@ mod tests {
             .unwrap()
             .insert(84, clean_vd_win(84, "com.android.settings", true)); // FLAG_SECURE!
         for (method, uri, body) in [
-            ("GET", "https://cas.phone-mcp.internal/internal/vd/84/stream", ""),
+            (
+                "GET",
+                "https://cas.phone-mcp.internal/internal/vd/84/stream",
+                "",
+            ),
             (
                 "POST",
                 "https://cas.phone-mcp.internal/internal/vd/84/input",
@@ -3961,7 +4098,11 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(r.status(), StatusCode::FORBIDDEN, "FLAG_SECURE must block {method} {uri}");
+            assert_eq!(
+                r.status(),
+                StatusCode::FORBIDDEN,
+                "FLAG_SECURE must block {method} {uri}"
+            );
         }
         // Restore clean VD 84 window, test act_paused=true -> 403
         state
@@ -4015,35 +4156,35 @@ mod tests {
         //    verifies 32B CSPRNG token handshake, PMV1 header + packet forwarding,
         //    single-stream replacement (Viewer 2 cancels Viewer 1 WITHOUT stopping Viewer 2),
         //    FLAG_PAUSED_SENSITIVE (0x08) emission on bank app transition, AND leak-free vd_stream_stop!
-        let spawn_mock_encoder = |mut enc: tokio::io::DuplexStream,
-                                  token_tx: tokio::sync::oneshot::Sender<[u8; 32]>| {
-            tokio::spawn(async move {
-                let mut tok = [0u8; 32];
-                enc.read_exact(&mut tok).await.unwrap();
-                let _ = token_tx.send(tok);
+        let spawn_mock_encoder =
+            |mut enc: tokio::io::DuplexStream, token_tx: tokio::sync::oneshot::Sender<[u8; 32]>| {
+                tokio::spawn(async move {
+                    let mut tok = [0u8; 32];
+                    enc.read_exact(&mut tok).await.unwrap();
+                    let _ = token_tx.send(tok);
 
-                let mut hdr = [0u8; 16];
-                hdr[0..4].copy_from_slice(b"PMV1");
-                hdr[4] = 1; // h264
-                hdr[5] = 1; // full color range
-                hdr[8..12].copy_from_slice(&1080u32.to_be_bytes());
-                hdr[12..16].copy_from_slice(&2340u32.to_be_bytes());
-                enc.write_all(&hdr).await.unwrap();
+                    let mut hdr = [0u8; 16];
+                    hdr[0..4].copy_from_slice(b"PMV1");
+                    hdr[4] = 1; // h264
+                    hdr[5] = 1; // full color range
+                    hdr[8..12].copy_from_slice(&1080u32.to_be_bytes());
+                    hdr[12..16].copy_from_slice(&2340u32.to_be_bytes());
+                    enc.write_all(&hdr).await.unwrap();
 
-                let payload = b"\x00\x00\x00\x01\x67\x42";
-                let mut pkt = Vec::with_capacity(20 + payload.len());
-                pkt.extend_from_slice(&1000u64.to_be_bytes());
-                pkt.extend_from_slice(&1u32.to_be_bytes()); // FLAG_CONFIG
-                pkt.extend_from_slice(&1080u32.to_be_bytes());
-                pkt.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-                pkt.extend_from_slice(payload);
-                enc.write_all(&pkt).await.unwrap();
-                enc.flush().await.unwrap();
+                    let payload = b"\x00\x00\x00\x01\x67\x42";
+                    let mut pkt = Vec::with_capacity(20 + payload.len());
+                    pkt.extend_from_slice(&1000u64.to_be_bytes());
+                    pkt.extend_from_slice(&1u32.to_be_bytes()); // FLAG_CONFIG
+                    pkt.extend_from_slice(&1080u32.to_be_bytes());
+                    pkt.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                    pkt.extend_from_slice(payload);
+                    enc.write_all(&pkt).await.unwrap();
+                    enc.flush().await.unwrap();
 
-                let mut drain = [0u8; 16];
-                let _ = enc.read(&mut drain).await;
-            })
-        };
+                    let mut drain = [0u8; 16];
+                    let _ = enc.read(&mut drain).await;
+                })
+            };
 
         let (d1, e1) = tokio::io::duplex(64 * 1024);
         let (d2, e2) = tokio::io::duplex(64 * 1024);
@@ -4067,10 +4208,7 @@ mod tests {
         > = HashMap::new();
         pipe_map.insert(
             84,
-            VecDeque::from([
-                (d1, stream_info(1)),
-                (d2, stream_info(2)),
-            ]),
+            VecDeque::from([(d1, stream_info(1)), (d2, stream_info(2))]),
         );
         pipe_map.insert(85, VecDeque::from([(d3, stream_info(3))]));
         *state.test_stream_pipes.lock() = Some(pipe_map);
@@ -4088,7 +4226,10 @@ mod tests {
             .unwrap();
         assert_eq!(stream1_resp.status(), StatusCode::OK);
         let tok1 = tok1_rx.await.unwrap();
-        assert_ne!(tok1, [0u8; 32], "32-byte CSPRNG token must be written to stream");
+        assert_ne!(
+            tok1, [0u8; 32],
+            "32-byte CSPRNG token must be written to stream"
+        );
         let mut stream1_body = stream1_resp.into_body();
         let mut s1_bytes = Vec::new();
         while s1_bytes.len() < 16 + 26 {
@@ -4102,7 +4243,10 @@ mod tests {
             }
         }
         assert_eq!(&s1_bytes[0..4], b"PMV1");
-        assert_eq!(u32::from_be_bytes(s1_bytes[8..12].try_into().unwrap()), 1080);
+        assert_eq!(
+            u32::from_be_bytes(s1_bytes[8..12].try_into().unwrap()),
+            1080
+        );
         assert_eq!(&s1_bytes[36..42], b"\x00\x00\x00\x01\x67\x42");
 
         // 6b. Viewer 2 replaces Viewer 1 on VD 84 -> Viewer 1 closes cleanly (NO FLAG_PAUSED_SENSITIVE, NO vd_stream_stop!)
@@ -4128,10 +4272,19 @@ mod tests {
                 s1_bytes.extend_from_slice(&d);
             }
         }
-        assert_eq!(s1_bytes.len(), 16 + 26, "replaced viewer must close cleanly without FLAG_PAUSED_SENSITIVE");
+        assert_eq!(
+            s1_bytes.len(),
+            16 + 26,
+            "replaced viewer must close cleanly without FLAG_PAUSED_SENSITIVE"
+        );
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(
-            state.test_stream_stop_log.lock().as_ref().unwrap().is_empty(),
+            state
+                .test_stream_stop_log
+                .lock()
+                .as_ref()
+                .unwrap()
+                .is_empty(),
             "replaced stream must NOT invoke vd_stream_stop on replacement stream"
         );
 
@@ -4170,10 +4323,7 @@ mod tests {
         );
         assert_eq!(u32::from_be_bytes(tail[16..20].try_into().unwrap()), 0);
         tokio::time::sleep(Duration::from_millis(40)).await;
-        assert_eq!(
-            *state.test_stream_stop_log.lock(),
-            Some(vec![84])
-        );
+        assert_eq!(*state.test_stream_stop_log.lock(), Some(vec![84]));
         // After VD 84 navigated into bank app, GET /internal/vd/84/icon AND relaunch MUST return 403 Forbidden!
         assert_eq!(
             sender
@@ -4225,10 +4375,7 @@ mod tests {
             .unwrap();
         drop(stream3_body); // abrupt client disconnect!
         tokio::time::sleep(Duration::from_millis(80)).await;
-        assert_eq!(
-            *state.test_stream_stop_log.lock(),
-            Some(vec![84, 85])
-        );
+        assert_eq!(*state.test_stream_stop_log.lock(), Some(vec![84, 85]));
         let _ = enc1.await;
         let _ = enc2.await;
         let _ = enc3.await;
@@ -4250,10 +4397,7 @@ mod tests {
             state.recent_vd_tombstone(85).unwrap().reason,
             VdCloseReason::DismissedByUser
         );
-        assert_eq!(
-            *state.test_destroy_log.lock(),
-            Some(vec![(Some(85), true)])
-        );
+        assert_eq!(*state.test_destroy_log.lock(), Some(vec![(Some(85), true)]));
 
         drop(ev_body);
         drop(sender);

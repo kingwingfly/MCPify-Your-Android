@@ -179,7 +179,10 @@ impl ReadonlyMcpServer {
         }
         gate::check_display_context(display_id, active_vd, allow_lockscreen_vd)
             .await
-            .and_then(|window| { self.state.check_window_apps(&window)?; Ok(window) })
+            .and_then(|window| {
+                self.state.check_window_apps(&window)?;
+                Ok(window)
+            })
             .map_err(|e| McpError::invalid_request(e.to_string(), None))
     }
 
@@ -471,7 +474,9 @@ impl ReadonlyMcpServer {
             })?;
 
         if !dump.package.is_empty() {
-            self.state.check_app(&dump.package).map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+            self.state
+                .check_app(&dump.package)
+                .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
         }
         let fg_pkg = if !dump.package.is_empty() {
             dump.package
@@ -488,8 +493,7 @@ impl ReadonlyMcpServer {
             ));
         }
 
-        let rnd = random_bytes::<6>()
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let rnd = random_bytes::<6>().map_err(|e| McpError::internal_error(e.to_string(), None))?;
         let snapshot_id = format!("snap_{}", hex_encode(rnd.as_ref()));
         let captured_at_ms = now_epoch_ms();
 
@@ -607,9 +611,11 @@ impl ReadonlyMcpServer {
                         }
                     })?;
                 if !dump.package.is_empty() {
-            self.state.check_app(&dump.package).map_err(|e| McpError::invalid_request(e.to_string(), None))?;
-        }
-        let fg_pkg = if !dump.package.is_empty() {
+                    self.state
+                        .check_app(&dump.package)
+                        .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+                }
+                let fg_pkg = if !dump.package.is_empty() {
                     dump.package
                 } else {
                     win_state.foreground_pkg.clone()

@@ -223,7 +223,8 @@ impl AllowedClientEntry {
     }
 
     pub fn is_current(&self) -> bool {
-        self.expires_at.is_none_or(|end| time::OffsetDateTime::now_utc().unix_timestamp() < end)
+        self.expires_at
+            .is_none_or(|end| time::OffsetDateTime::now_utc().unix_timestamp() < end)
     }
 }
 
@@ -261,7 +262,10 @@ impl AllowedClients {
                 anyhow::ensure!(seen.insert(&c.sha384), "duplicate client certificate");
                 if c.role == ClientRole::Act {
                     anyhow::ensure!(id == c.sha384, "invalid agent identity binding");
-                    anyhow::ensure!(scopes.insert(c.scope()) && labels.insert(&c.label), "duplicate agent scope or name");
+                    anyhow::ensure!(
+                        scopes.insert(c.scope()) && labels.insert(&c.label),
+                        "duplicate agent scope or name"
+                    );
                 }
             }
         }
@@ -300,7 +304,12 @@ impl AllowedClients {
             .find(|c| c.is_current() && c.sha384.eq_ignore_ascii_case(&hex_fp))
     }
 
-    pub fn add_or_update(&mut self, label: impl Into<String>, sha384: impl Into<String>, role: ClientRole) {
+    pub fn add_or_update(
+        &mut self,
+        label: impl Into<String>,
+        sha384: impl Into<String>,
+        role: ClientRole,
+    ) {
         let sha384 = sha384.into().trim().to_ascii_lowercase();
         let label = label.into();
         if let Some(existing) = self

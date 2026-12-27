@@ -112,18 +112,7 @@ pub(super) async fn probe(route: &Route) -> Result<Phone> {
         let text = out["contents"][0]["text"].as_str().context("status missing")?;
         summary(serde_json::from_str(text)?)
     }.await;
-    if headers.contains_key("mcp-session-id") {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            client.send_streaming(
-                Method::DELETE,
-                "/mcp/readonly",
-                &headers,
-                Default::default(),
-            ),
-        )
-        .await;
-    }
+    client.close_readonly_session(&headers).await;
     let mut status = response?;
     if status.battery_pct.is_none()
         && let Some(forward) = &profile.forward

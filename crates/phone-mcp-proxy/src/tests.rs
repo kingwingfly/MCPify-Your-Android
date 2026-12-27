@@ -2390,3 +2390,16 @@ async fn dropping_session_stops_a_blocked_stream_reader() {
             .is_err()
     );
 }
+
+#[test]
+fn clean_eof_releases_only_its_own_readonly_session_once() {
+    let mut state = StdioSessionState::default();
+    assert!(take_readonly_session(&mut state, ClientRole::Readonly).is_none());
+    state.session_id = Some("example-session".into());
+    state.protocol_version = Some("2025-03-26".into());
+    assert!(take_readonly_session(&mut state, ClientRole::Act).is_none());
+    let headers = take_readonly_session(&mut state, ClientRole::Readonly).unwrap();
+    assert_eq!(headers["mcp-session-id"], "example-session");
+    assert_eq!(headers["mcp-protocol-version"], "2025-03-26");
+    assert!(take_readonly_session(&mut state, ClientRole::Readonly).is_none());
+}

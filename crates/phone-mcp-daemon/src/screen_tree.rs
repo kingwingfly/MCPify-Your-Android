@@ -110,7 +110,11 @@ impl SnapshotCache {
         let mut guard = self.inner.lock();
         let now = Instant::now();
         guard.retain(|s| now.duration_since(s.created_at) <= SNAPSHOT_TTL);
-        guard.iter().rev().find(|s| s.display_id == display_id).cloned()
+        guard
+            .iter()
+            .rev()
+            .find(|s| s.display_id == display_id)
+            .cloned()
     }
 
     pub fn clear_display(&self, display_id: u32) {
@@ -232,7 +236,9 @@ pub fn prune_shell_nodes(raw: &[RawShellNode], opts: PruneOptions) -> Vec<UiElem
         let hoisted_clickable = n.clk
             || (has_content
                 && (ancestor_clickable[idx]
-                    || clickable_containers.iter().any(|c| bounds_contains(*c, n.b))));
+                    || clickable_containers
+                        .iter()
+                        .any(|c| bounds_contains(*c, n.b))));
         let is_interactive = hoisted_clickable || n.scr || n.ed;
 
         // Drop empty non-interactive layout wrappers
@@ -296,7 +302,10 @@ pub fn prune_shell_nodes(raw: &[RawShellNode], opts: PruneOptions) -> Vec<UiElem
 }
 
 /// Parse & prune fallback `/system/bin/uiautomator dump --compressed /dev/stdout` XML.
-pub fn parse_uiautomator_xml(xml_raw: &str, opts: PruneOptions) -> Result<(String, Vec<UiElement>)> {
+pub fn parse_uiautomator_xml(
+    xml_raw: &str,
+    opts: PruneOptions,
+) -> Result<(String, Vec<UiElement>)> {
     let xml = xml_raw.trim_start();
     if !xml.starts_with("<?xml") && !xml.starts_with("<hierarchy") {
         bail!(
@@ -372,7 +381,12 @@ pub fn parse_bounds_str(s: &str) -> Option<[i32; 4]> {
     let (a, b) = inner.split_once("][")?;
     let (x1, y1) = a.split_once(',')?;
     let (x2, y2) = b.split_once(',')?;
-    Some([x1.parse().ok()?, y1.parse().ok()?, x2.parse().ok()?, y2.parse().ok()?])
+    Some([
+        x1.parse().ok()?,
+        y1.parse().ok()?,
+        x2.parse().ok()?,
+        y2.parse().ok()?,
+    ])
 }
 
 #[cfg(test)]
@@ -458,7 +472,8 @@ mod tests {
 
     #[test]
     fn rejects_non_xml_error_banner() {
-        let err = parse_uiautomator_xml("ERROR: could not get idle state.", PruneOptions::default());
+        let err =
+            parse_uiautomator_xml("ERROR: could not get idle state.", PruneOptions::default());
         assert!(err.is_err());
     }
 }

@@ -30,19 +30,51 @@ macro_rules! glyph {
 }
 
 const ALL_ICONS: &[(&str, &[u8])] = &[
-    ("panel/prism.svg", glyph!("M2 19 12 3l10 16H2ZM7 19l5-8 5 8M12 3v8M3 13l4 2m10 0 4-2")),
+    (
+        "panel/prism.svg",
+        glyph!("M2 19 12 3l10 16H2ZM7 19l5-8 5 8M12 3v8M3 13l4 2m10 0 4-2"),
+    ),
     ("panel/pause.svg", glyph!("M5.5 5h4v14h-4zM14.5 5h4v14h-4z")),
-    ("panel/usb.svg", glyph!("M12 21V3m-3 3 3-3 3 3M12 17l-6-5V9m6 5 6-5V7m-1-1h2v2h-2zM5 8h2v2H5zM10 20a2 2 0 1 1 4 0 2 2 0 1 1-4 0")),
-    ("panel/screen.svg", glyph!("M4 4h16q2 0 2 2v9q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM8 21h8m-4 0v-4")),
-    ("panel/link.svg", glyph!("M8 15l8-7M10 7l3-3a5 5 0 0 1 7 7l-3 3M14 17l-3 3a5 5 0 0 1-7-7l3-3")),
-    ("panel/battery.svg", glyph!("M3 6h14q2 0 2 2v8q0 2-2 2H3q-2 0-2-2V8q0-2 2-2Zm19 4v4M5 10v4m3-4v4m3-4v4")),
-    ("panel/shield.svg", glyph!("M12 2 3.5 5v6q.5 7 8.5 11 8-4 8.5-11V5L12 2ZM8 12l3 3 5-6")),
-    ("panel/person.svg", glyph!("M8 8a4 4 0 1 0 8 0 4 4 0 1 0-8 0ZM4 20q0-6 8-6t8 6")),
-    ("panel/history.svg", glyph!("M3 11a9 9 0 1 1 2 7M3 5v6h5m4-4v6l3 2")),
+    (
+        "panel/usb.svg",
+        glyph!(
+            "M12 21V3m-3 3 3-3 3 3M12 17l-6-5V9m6 5 6-5V7m-1-1h2v2h-2zM5 8h2v2H5zM10 20a2 2 0 1 1 4 0 2 2 0 1 1-4 0"
+        ),
+    ),
+    (
+        "panel/screen.svg",
+        glyph!("M4 4h16q2 0 2 2v9q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM8 21h8m-4 0v-4"),
+    ),
+    (
+        "panel/link.svg",
+        glyph!("M8 15l8-7M10 7l3-3a5 5 0 0 1 7 7l-3 3M14 17l-3 3a5 5 0 0 1-7-7l3-3"),
+    ),
+    (
+        "panel/battery.svg",
+        glyph!("M3 6h14q2 0 2 2v8q0 2-2 2H3q-2 0-2-2V8q0-2 2-2Zm19 4v4M5 10v4m3-4v4m3-4v4"),
+    ),
+    (
+        "panel/shield.svg",
+        glyph!("M12 2 3.5 5v6q.5 7 8.5 11 8-4 8.5-11V5L12 2ZM8 12l3 3 5-6"),
+    ),
+    (
+        "panel/person.svg",
+        glyph!("M8 8a4 4 0 1 0 8 0 4 4 0 1 0-8 0ZM4 20q0-6 8-6t8 6"),
+    ),
+    (
+        "panel/history.svg",
+        glyph!("M3 11a9 9 0 1 1 2 7M3 5v6h5m4-4v6l3 2"),
+    ),
     ("panel/close.svg", glyph!("M6 6l12 12M18 6 6 18")),
     ("panel/bolt.svg", glyph!("M14 2 4 14h7l-1 8 10-12h-7l1-8Z")),
-    ("panel/exit.svg", glyph!("M10 4H4v16h6M9 12h12m-5-5 5 5-5 5")),
-    ("panel/off.svg", glyph!("M4 4l16 16M3 11l1-1m3-3a9 9 0 0 1 14 4M7 15a7 7 0 0 1 6-2m-2 6q1-1 2 0")),
+    (
+        "panel/exit.svg",
+        glyph!("M10 4H4v16h6M9 12h12m-5-5 5 5-5 5"),
+    ),
+    (
+        "panel/off.svg",
+        glyph!("M4 4l16 16M3 11l1-1m3-3a9 9 0 0 1 14 4M7 15a7 7 0 0 1 6-2m-2 6q1-1 2 0"),
+    ),
     ("icons/back.svg", ICON_BACK),
     ("icons/lock.svg", ICON_LOCK),
     ("icons/unlock.svg", ICON_UNLOCK),
@@ -117,7 +149,7 @@ mod tests {
             let raw = rendered
                 .as_bytes(0)
                 .expect("rendered svg must have frame 0");
-            let visible_pixels = raw.chunks_exact(4).filter(|px| px[3] > 0).count();
+            let visible_pixels = raw.as_chunks::<4>().0.iter().filter(|px| px[3] > 0).count();
             assert!(
                 visible_pixels > 40,
                 "{name} rendered too few visible alpha pixels: {visible_pixels}"

@@ -3,9 +3,7 @@ use std::io::Cursor;
 use anyhow::{Context, Result, anyhow};
 use base64::Engine;
 use fast_image_resize::{PixelType, Resizer, images::Image as FirImage};
-use image::{
-    DynamicImage, ImageFormat, Rgba, RgbaImage, codecs::jpeg::JpegEncoder,
-};
+use image::{DynamicImage, ImageFormat, Rgba, RgbaImage, codecs::jpeg::JpegEncoder};
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
 
 use phone_mcp_core::types::UiElement;
@@ -39,12 +37,12 @@ pub struct ProcessedScreenshot {
 }
 
 const SOM_PALETTE: [[u8; 3]; 6] = [
-    [230, 57, 70],   // vivid red
-    [29, 132, 181],  // strong blue
-    [42, 157, 143],  // teal green
-    [233, 138, 21],  // amber orange
-    [131, 56, 236],  // purple
-    [214, 40, 114],  // magenta
+    [230, 57, 70],  // vivid red
+    [29, 132, 181], // strong blue
+    [42, 157, 143], // teal green
+    [233, 138, 21], // amber orange
+    [131, 56, 236], // purple
+    [214, 40, 114], // magenta
 ];
 
 pub fn process_screenshot(
@@ -145,7 +143,15 @@ fn draw_som_overlay(img: &mut RgbaImage, elems: &[UiElement], scale: f32) -> usi
     drawn
 }
 
-fn draw_rect_outline(img: &mut RgbaImage, x1: i32, y1: i32, x2: i32, y2: i32, thickness: i32, color: Rgba<u8>) {
+fn draw_rect_outline(
+    img: &mut RgbaImage,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    thickness: i32,
+    color: Rgba<u8>,
+) {
     let (w, h) = img.dimensions();
     let wi = w as i32;
     let hi = h as i32;
@@ -261,7 +267,8 @@ mod tests {
             enabled: true,
         }];
 
-        let res = process_screenshot(&png_buf, 1024, OutputImageFormat::Jpeg, 78, Some(&elems)).unwrap();
+        let res =
+            process_screenshot(&png_buf, 1024, OutputImageFormat::Jpeg, 78, Some(&elems)).unwrap();
         assert_eq!(res.orig_w, 1080);
         assert_eq!(res.orig_h, 2340);
         assert_eq!(res.out_h, 1024);

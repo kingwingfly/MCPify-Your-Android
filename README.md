@@ -6,7 +6,7 @@
 
 当前版本为开发版 `0.1.0`。root 版在 ARM64 Android 17 真机和 Linux GNOME Wayland 上验证过。非 root 版在 Android 16 模拟器上跑通了 Shizuku 启动、采集通知和副屏气泡，尚待在无 root 的 ARM64 真机上完整验证。
 
-[首次安装](#首次安装) · [非 root 安装](#非-root-安装) · [Linux 安装包](#linux-安装包) · [连接客户端](#连接客户端) · [常驻 Gateway](#常驻-gateway) · [查看投屏](#查看投屏) · [更新已有设备](#更新已有设备) · [开发与测试](AGENTS.md) · [已验证内容和待办](HANDOFF.md)
+[首次安装](#首次安装) · [非 root 安装](#非-root-安装) · [模拟器测试](#模拟器测试) · [Linux 安装包](#linux-安装包) · [连接客户端](#连接客户端) · [常驻 Gateway](#常驻-gateway) · [查看投屏](#查看投屏) · [更新已有设备](#更新已有设备) · [开发与测试](AGENTS.md) · [已验证内容和待办](HANDOFF.md)
 
 ## 手机上装了什么
 
@@ -422,6 +422,20 @@ pin=$(openssl x509 -in "$profile/pki/client-act-cert.pem" -outform DER | sha384s
 ```
 
 `--package` 可重复。`--no-apps` 禁止全部应用，`--all-apps` 恢复全局范围。每次都会重设该 Agent 的续期许可，需要保留时加 `--auto-renew`。
+
+## 模拟器测试
+
+没有备用手机时，可以在 Linux x86_64 上启动一台临时 Android 16 设备。需要当前账号能读写 `/dev/kvm`，并准备好[构建工具](#1-构建-linux-工具和手机组件)、`curl`、`unzip`、`flock` 和 `strip`。无需图形桌面或 Android Studio。
+
+```bash
+./scripts/test-emulator.sh
+```
+
+首次运行会给当前 Rust 工具链补齐 x86_64 musl 目标。缺少 `cargo-zigbuild` 时，脚本会把它安装到测试缓存。Google 模拟器、AOSP 镜像和 Shizuku 安装包共需下载约 1.2 GB，脚本会核对这三个文件的 SHA-256。
+
+脚本在空白设备上安装三个非 root 组件，测试配对、Shizuku 授权、通知筛选、锁屏、副屏气泡和两个 Agent 的隔离与撤销。随后冷启动同一台模拟器，重新启动 Shizuku 和服务，检查原有配对和收件箱计数。测试只使用模拟通知。桌面审批在本次临时连接中关闭，手机的应用范围和锁屏检查照常生效。
+
+每次测试在 `target/emulator-reports/` 下单独生成 JSON 报告和截图。退出后清理临时设备、证书和转发。下载文件、SDK 和构建缓存位于 `target/emulator-cache-<UID>/`，约占 8 GB。代码没有改动时，加 `--skip-build` 可复用上次构建，仍会从空白设备开始。
 
 <details>
 <summary>其他运行方式</summary>

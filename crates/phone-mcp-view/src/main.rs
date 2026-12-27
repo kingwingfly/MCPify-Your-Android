@@ -191,7 +191,10 @@ const FALLBACK_CJK_FONT_PATTERNS: &[&str] = &[
 
 fn pick_cjk_font_family(available: &[String]) -> Option<String> {
     for wanted in PREFERRED_CJK_FONT_FAMILIES {
-        if let Some(found) = available.iter().find(|name| name.eq_ignore_ascii_case(wanted)) {
+        if let Some(found) = available
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(wanted))
+        {
             return Some(found.clone());
         }
     }
@@ -355,12 +358,13 @@ fn render_prism_dock_icon_png() -> Option<Vec<u8>> {
     }
 
     // Vibrant 5-band Google-inspired rainbow light fan refracting out the right face
-    const RAINBOW_RAYS: &[((f32, f32), (f32, f32), [f32; 3])] = &[
-        ((0.08, -0.08), (0.94, -0.42), [234.0, 67.0, 53.0]),   // #EA4335 Red
-        ((0.10, -0.02), (0.95, -0.20), [251.0, 188.0, 4.0]),   // #FBBC04 Amber
-        ((0.12, 0.04), (0.95, 0.02), [52.0, 168.0, 83.0]),     // #34A853 Green
-        ((0.14, 0.10), (0.94, 0.24), [66.0, 133.0, 244.0]),    // #4285F4 Blue
-        ((0.16, 0.16), (0.90, 0.46), [168.0, 85.0, 247.0]),    // #A855F7 Violet
+    type Ray = ((f32, f32), (f32, f32), [f32; 3]);
+    const RAINBOW_RAYS: &[Ray] = &[
+        ((0.08, -0.08), (0.94, -0.42), [234.0, 67.0, 53.0]), // #EA4335 Red
+        ((0.10, -0.02), (0.95, -0.20), [251.0, 188.0, 4.0]), // #FBBC04 Amber
+        ((0.12, 0.04), (0.95, 0.02), [52.0, 168.0, 83.0]),   // #34A853 Green
+        ((0.14, 0.10), (0.94, 0.24), [66.0, 133.0, 244.0]),  // #4285F4 Blue
+        ((0.16, 0.16), (0.90, 0.46), [168.0, 85.0, 247.0]),  // #A855F7 Violet
     ];
 
     let row_stride = (SIZE as usize) * 4;
@@ -429,7 +433,11 @@ fn render_prism_dock_icon_png() -> Option<Vec<u8>> {
 
                 // Soft grounded shadow right beneath the crystal
                 if !inside {
-                    let sh_d = dist_seg((p_bl.0 + 0.04, p_bl.1 + 0.05), (p_br.0 + 0.04, p_br.1 + 0.05), p);
+                    let sh_d = dist_seg(
+                        (p_bl.0 + 0.04, p_bl.1 + 0.05),
+                        (p_br.0 + 0.04, p_br.1 + 0.05),
+                        p,
+                    );
                     let sh = (1.0 - sh_d / 0.11).clamp(0.0, 1.0).powf(2.0);
                     col = blend(col, [56.0, 102.0, 168.0, sh * 0.20]);
                 }
@@ -498,7 +506,10 @@ fn install_macos_dock_icon() {
         unsafe {
             app.setApplicationIconImage(Some(&ns_img));
         }
-        info!(bytes = png_bytes.len(), "installed macOS Dock Prism application icon");
+        info!(
+            bytes = png_bytes.len(),
+            "installed macOS Dock Prism application icon"
+        );
     }
 }
 
@@ -519,7 +530,7 @@ fn main() -> Result<()> {
     {
         bail!("Native preview requires a Wayland or X11 desktop session");
     }
-    #[cfg(target_os="linux")]
+    #[cfg(target_os = "linux")]
     if cli.panel {
         return panel::run(cli.config);
     }
@@ -665,10 +676,7 @@ mod tests {
         );
 
         let st_heiti = vec!["Helvetica".into(), "STHeiti".into()];
-        assert_eq!(
-            pick_cjk_font_family(&st_heiti),
-            Some("STHeiti".to_string())
-        );
+        assert_eq!(pick_cjk_font_family(&st_heiti), Some("STHeiti".to_string()));
 
         let substr_fallback = vec!["Helvetica".into(), "PingFang HK".into()];
         assert_eq!(

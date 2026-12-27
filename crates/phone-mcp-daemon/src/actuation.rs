@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use phone_mcp_core::pqc::random_bytes;
 use phone_mcp_core::safety;
-use phone_mcp_core::types::{McpReadScrollFeedResponse, ScrollDirection, ScrollFeedItem, UiElement};
+use phone_mcp_core::types::{
+    McpReadScrollFeedResponse, ScrollDirection, ScrollFeedItem, UiElement,
+};
 use regex::Regex;
 
 use crate::gate::{self, DeviceWindowState, GateDecision};
@@ -335,13 +337,20 @@ pub fn resolve_eid_from_snapshot(
         .find(|el| el.eid == eid)
         .cloned()
         .ok_or_else(|| {
-            anyhow::anyhow!("EID_NOT_FOUND: eid {eid} not in snapshot '{}'", snap.snapshot_id)
+            anyhow::anyhow!(
+                "EID_NOT_FOUND: eid {eid} not in snapshot '{}'",
+                snap.snapshot_id
+            )
         })
 }
 
 /// Validate `launch_app` target against immutable Layer 1 deny-list, internal `io.local.vdhost`,
 /// cross-package spoofing, and kill-switch.
-pub fn validate_launch_target(act_paused: bool, package: &str, activity: Option<&str>) -> Result<()> {
+pub fn validate_launch_target(
+    act_paused: bool,
+    package: &str,
+    activity: Option<&str>,
+) -> Result<()> {
     if act_paused {
         bail!("ACT_PAUSED_BY_USER: actuation is paused via kill-switch");
     }
@@ -349,7 +358,8 @@ pub fn validate_launch_target(act_paused: bool, package: &str, activity: Option<
     if pkg.is_empty() || pkg.contains('/') {
         bail!("invalid Android package name '{pkg}'");
     }
-    if safety::is_hard_denied_package(pkg) || pkg == phone_mcp_core::config::DEFAULT_VDHOST_PACKAGE {
+    if safety::is_hard_denied_package(pkg) || pkg == phone_mcp_core::config::DEFAULT_VDHOST_PACKAGE
+    {
         bail!("BLOCKED_SENSITIVE_CONTEXT: cannot launch deny-listed package '{pkg}'");
     }
     if let Some(act) = activity.map(str::trim).filter(|s| !s.is_empty()) {
@@ -538,7 +548,8 @@ where
         }
 
         // Mandatory Layer 2 per-display gate, human-priority yield/lock & package check immediately BEFORE injecting swipe!
-        if let Err(e) = preflight_act_on_display(state, display_id, false, Some(&locked_pkg)).await {
+        if let Err(e) = preflight_act_on_display(state, display_id, false, Some(&locked_pkg)).await
+        {
             let msg = e.to_string();
             stopped_reason = if msg.contains("TOCTOU_PACKAGE_MISMATCH") {
                 "package_changed".to_string()
@@ -583,7 +594,12 @@ mod tests {
     use tempfile::tempdir;
     use zeroize::Zeroizing;
 
-    fn sample_el(eid: u32, text: Option<&str>, desc: Option<&str>, res_id: Option<&str>) -> UiElement {
+    fn sample_el(
+        eid: u32,
+        text: Option<&str>,
+        desc: Option<&str>,
+        res_id: Option<&str>,
+    ) -> UiElement {
         UiElement {
             eid,
             class_short: "Button".into(),
@@ -639,49 +655,65 @@ mod tests {
         );
 
         // Overly broad non-destructive words ("Confirm", "Submit") no longer trigger L2 globally
-        assert!(tap_requires_elicitation(
-            Some(&sample_el(6, Some("Confirm"), None, None)),
-            "com.android.settings"
-        )
-        .is_none());
-        assert!(tap_requires_elicitation(
-            Some(&sample_el(7, Some("Submit"), None, None)),
-            "tv.danmaku.bili"
-        )
-        .is_none());
+        assert!(
+            tap_requires_elicitation(
+                Some(&sample_el(6, Some("Confirm"), None, None)),
+                "com.android.settings"
+            )
+            .is_none()
+        );
+        assert!(
+            tap_requires_elicitation(
+                Some(&sample_el(7, Some("Submit"), None, None)),
+                "tv.danmaku.bili"
+            )
+            .is_none()
+        );
 
         // Trigger 2 (OUTBOUND_TAP_PACKAGES): send/post/comment triggers ONLY inside outbound apps
-        assert!(tap_requires_elicitation(
-            Some(&sample_el(1, Some("发送"), None, None)),
-            "com.tencent.mm"
-        )
-        .is_some());
-        assert!(tap_requires_elicitation(
-            Some(&sample_el(8, Some("发布评论"), None, None)),
-            "tv.danmaku.bili"
-        )
-        .is_some());
-        assert!(tap_requires_elicitation(
-            Some(&sample_el(9, None, Some("Post reply"), None)),
-            "com.xingin.xhs"
-        )
-        .is_some());
+        assert!(
+            tap_requires_elicitation(
+                Some(&sample_el(1, Some("发送"), None, None)),
+                "com.tencent.mm"
+            )
+            .is_some()
+        );
+        assert!(
+            tap_requires_elicitation(
+                Some(&sample_el(8, Some("发布评论"), None, None)),
+                "tv.danmaku.bili"
+            )
+            .is_some()
+        );
+        assert!(
+            tap_requires_elicitation(
+                Some(&sample_el(9, None, Some("Post reply"), None)),
+                "com.xingin.xhs"
+            )
+            .is_some()
+        );
         // Outside OUTBOUND_TAP_PACKAGES, "Send"/"发送"/"Reply" does NOT nag with L2
-        assert!(tap_requires_elicitation(
-            Some(&sample_el(10, Some("Send feedback"), None, None)),
-            "com.android.settings"
-        )
-        .is_none());
-        assert!(tap_requires_elicitation(
-            Some(&sample_el(11, Some("搜索"), None, Some("search_btn"))),
-            "tv.danmaku.bili"
-        )
-        .is_none());
-        assert!(tap_requires_elicitation(
-            Some(&sample_el(12, Some("设置"), None, Some("settings_btn"))),
-            "com.android.launcher3"
-        )
-        .is_none());
+        assert!(
+            tap_requires_elicitation(
+                Some(&sample_el(10, Some("Send feedback"), None, None)),
+                "com.android.settings"
+            )
+            .is_none()
+        );
+        assert!(
+            tap_requires_elicitation(
+                Some(&sample_el(11, Some("搜索"), None, Some("search_btn"))),
+                "tv.danmaku.bili"
+            )
+            .is_none()
+        );
+        assert!(
+            tap_requires_elicitation(
+                Some(&sample_el(12, Some("设置"), None, Some("settings_btn"))),
+                "com.android.launcher3"
+            )
+            .is_none()
+        );
 
         // Raw (x, y) without eid requires L2 in SENSITIVE_RAW_TAP_PACKAGES (including PDD), not in Launcher3/Bili
         assert!(tap_requires_elicitation(None, "com.tencent.mm").is_some());
@@ -722,7 +754,9 @@ mod tests {
             }],
             flag_secure: false,
         };
-        assert!(check_act_gate_with_state(false, &clean, false, Some("com.android.launcher3")).is_ok());
+        assert!(
+            check_act_gate_with_state(false, &clean, false, Some("com.android.launcher3")).is_ok()
+        );
         assert!(
             check_act_gate_with_state(true, &clean, false, None)
                 .unwrap_err()
@@ -836,7 +870,10 @@ mod tests {
             .contains("BLOCKED_SENSITIVE_CONTEXT")
         );
         assert!(validate_launch_target(false, "com.android.settings/bad", None).is_err());
-        assert!(validate_launch_target(false, "com.tencent.mm", Some(".plugin.wallet.ui.PayUI")).is_err());
+        assert!(
+            validate_launch_target(false, "com.tencent.mm", Some(".plugin.wallet.ui.PayUI"))
+                .is_err()
+        );
         assert!(validate_launch_target(false, "com.android.settings", Some(".Settings")).is_ok());
         assert!(
             validate_launch_target(

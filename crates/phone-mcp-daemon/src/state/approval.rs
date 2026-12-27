@@ -702,6 +702,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revocation_invalidates_cached_mcp_and_viewer_grants_immediately() {
+        let (_tmp, owner, agent, connection) = setup(AgentApproval::Phone);
+        let approve = async || {
+            owner.resolve_approval(pending(&owner, true).await).unwrap();
+        };
+        let mcp = || connection.authorize_tool(&agent, Some(b"session"), "tap");
+        let viewer = || connection.authorize_viewer(&agent);
+        tokio::join!(mcp(), approve()).0.unwrap();
+        tokio::join!(viewer(), approve()).0.unwrap();
+
+        // No disconnect or expiry. The next use of either grant must recheck the live pins.
+        AllowedClients { clients: vec![] }
+            .save(&owner.paths.allowed_clients_path)
+            .unwrap();
+        for result in [mcp().await, viewer().await] {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "AGENT_AUTHORIZATION_CHANGED"
+            );
+        }
+        assert!(owner.approval_list().is_empty());
+        owner.store.shutdown();
+    }
+
+    #[tokio::test]
     async fn denied_modes_revocation_and_expired_decisions_fail_closed() {
         let (_tmp, owner, agent, connection) = setup(AgentApproval::Phone);
         let mut no_apps = AgentPolicy {

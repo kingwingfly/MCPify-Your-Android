@@ -517,17 +517,14 @@ mod tests {
         .unwrap();
         assert_eq!(tree.display_id, 0);
 
-        let act: McpActExecResponse = serde_json::from_str(
-            r#"{"executed":true,"action":"tap","foreground_pkg":"pkg"}"#,
-        )
-        .unwrap();
+        let act: McpActExecResponse =
+            serde_json::from_str(r#"{"executed":true,"action":"tap","foreground_pkg":"pkg"}"#)
+                .unwrap();
         assert_eq!(act.display_id, 0);
 
         // Legacy KillSwitch & HealthStatus without Phase 3A/3B fields default safely
-        let ks: KillSwitch = serde_json::from_str(
-            r#"{"capture_paused":false,"act_paused":false}"#,
-        )
-        .unwrap();
+        let ks: KillSwitch =
+            serde_json::from_str(r#"{"capture_paused":false,"act_paused":false}"#).unwrap();
         assert!(!ks.allow_lockscreen_vd);
         assert!(ks.vd_bubble_enabled);
 
@@ -542,10 +539,9 @@ mod tests {
         assert!(health.virtual_displays.is_empty());
 
         // Legacy VirtualDisplayInfo without Phase 3B/3C fields defaults cleanly
-        let legacy_vd: VirtualDisplayInfo = serde_json::from_str(
-            r#"{"active":true,"display_id":4,"idle_timeout_secs":600}"#,
-        )
-        .unwrap();
+        let legacy_vd: VirtualDisplayInfo =
+            serde_json::from_str(r#"{"active":true,"display_id":4,"idle_timeout_secs":600}"#)
+                .unwrap();
         assert_eq!(legacy_vd.name, "");
         assert!(!legacy_vd.allow_lockscreen_vd);
         assert!(!legacy_vd.human_locked);
@@ -557,7 +553,10 @@ mod tests {
         assert_eq!("bridge".parse::<PeerRole>().unwrap(), PeerRole::Bridge);
         assert_eq!("vdhost".parse::<PeerRole>().unwrap(), PeerRole::VdHost);
         assert_eq!("vd_host".parse::<PeerRole>().unwrap(), PeerRole::VdHost);
-        assert_eq!(serde_json::to_string(&PeerRole::VdHost).unwrap(), "\"vdhost\"");
+        assert_eq!(
+            serde_json::to_string(&PeerRole::VdHost).unwrap(),
+            "\"vdhost\""
+        );
 
         let touch_ev = VdInputEvent::Touch {
             action: VdTouchAction::Down,
@@ -567,18 +566,38 @@ mod tests {
         let touch_json = serde_json::to_value(&touch_ev).unwrap();
         assert_eq!(touch_json["kind"], "touch");
         assert_eq!(touch_json["action"], "down");
-        assert_eq!(serde_json::from_value::<VdInputEvent>(touch_json).unwrap(), touch_ev);
+        assert_eq!(
+            serde_json::from_value::<VdInputEvent>(touch_json).unwrap(),
+            touch_ev
+        );
 
         let key_ev = VdInputEvent::Key { keycode: 4 };
         assert_eq!(serde_json::to_value(&key_ev).unwrap()["kind"], "key");
-        let paste_ev = VdInputEvent::TextPaste { text: "你好".into() };
-        assert_eq!(serde_json::to_value(&paste_ev).unwrap()["kind"], "text_paste");
+        let paste_ev = VdInputEvent::TextPaste {
+            text: "你好".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&paste_ev).unwrap()["kind"],
+            "text_paste"
+        );
 
         // VirtualDisplayOp (including List & DestroyAll) & McpManageVirtualDisplayResponse round-trip
-        assert_eq!(serde_json::from_str::<VirtualDisplayOp>("\"create\"").unwrap(), VirtualDisplayOp::Create);
-        assert_eq!(serde_json::from_str::<VirtualDisplayOp>("\"list\"").unwrap(), VirtualDisplayOp::List);
-        assert_eq!(serde_json::from_str::<VirtualDisplayOp>("\"destroy_all\"").unwrap(), VirtualDisplayOp::DestroyAll);
-        assert_eq!(serde_json::to_string(&VirtualDisplayOp::DestroyAll).unwrap(), "\"destroy_all\"");
+        assert_eq!(
+            serde_json::from_str::<VirtualDisplayOp>("\"create\"").unwrap(),
+            VirtualDisplayOp::Create
+        );
+        assert_eq!(
+            serde_json::from_str::<VirtualDisplayOp>("\"list\"").unwrap(),
+            VirtualDisplayOp::List
+        );
+        assert_eq!(
+            serde_json::from_str::<VirtualDisplayOp>("\"destroy_all\"").unwrap(),
+            VirtualDisplayOp::DestroyAll
+        );
+        assert_eq!(
+            serde_json::to_string(&VirtualDisplayOp::DestroyAll).unwrap(),
+            "\"destroy_all\""
+        );
 
         let vd1 = VirtualDisplayInfo {
             active: true,

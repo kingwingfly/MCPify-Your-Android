@@ -259,8 +259,13 @@ pub enum IpcMessage {
         battery_opt_ignored: bool,
         queued_shares: i32,
     },
-    ClearShareQueue { req_id: String },
-    ShareQueueCleared { req_id: String, ok: bool },
+    ClearShareQueue {
+        req_id: String,
+    },
+    ShareQueueCleared {
+        req_id: String,
+        ok: bool,
+    },
     NotifPosted {
         req_id: String,
         key: String,
@@ -380,7 +385,9 @@ impl IpcCodec {
         let ct = aes256_gcm_seal(&self.secret, &iv, &aad, &plaintext)?;
         let total_len = IPC_HEADER_LEN + ct.len();
         if !(MIN_FRAME_LEN..=MAX_FRAME_LEN).contains(&total_len) {
-            bail!("encoded IPC frame length {total_len} out of bounds [{MIN_FRAME_LEN}..={MAX_FRAME_LEN}]");
+            bail!(
+                "encoded IPC frame length {total_len} out of bounds [{MIN_FRAME_LEN}..={MAX_FRAME_LEN}]"
+            );
         }
         let mut frame = Vec::with_capacity(4 + total_len);
         frame.extend_from_slice(&(total_len as u32).to_be_bytes());
@@ -402,7 +409,10 @@ impl IpcCodec {
             bail!("unsupported IPC version 0x{ver:02x}");
         }
         if dir != self.rx_dir {
-            bail!("unexpected IPC direction 0x{dir:02x} (expected 0x{:02x})", self.rx_dir);
+            bail!(
+                "unexpected IPC direction 0x{dir:02x} (expected 0x{:02x})",
+                self.rx_dir
+            );
         }
         let seq = u64::from_be_bytes(frame_body[2..10].try_into().unwrap());
         if seq <= self.last_rx_seq {
@@ -441,7 +451,9 @@ impl IpcCodec {
         reader.read_exact(&mut len_buf).await?;
         let total_len = u32::from_be_bytes(len_buf) as usize;
         if !(MIN_FRAME_LEN..=MAX_FRAME_LEN).contains(&total_len) {
-            bail!("incoming IPC frame length {total_len} out of bounds [{MIN_FRAME_LEN}..={MAX_FRAME_LEN}]");
+            bail!(
+                "incoming IPC frame length {total_len} out of bounds [{MIN_FRAME_LEN}..={MAX_FRAME_LEN}]"
+            );
         }
         let mut body = vec![0u8; total_len];
         reader.read_exact(&mut body).await?;
@@ -649,7 +661,7 @@ mod tests {
             all: false,
             remove_task: true,
         };
-        let destroy_val = serde_json::to_value(&destroy_req).unwrap();
+        let destroy_val = serde_json::to_value(destroy_req).unwrap();
         assert_eq!(destroy_val["display_id"], 6);
         assert_eq!(destroy_val["remove_task"], true);
         assert_eq!(
@@ -666,7 +678,10 @@ mod tests {
             cmd: UiRpcCmd::DestroyVd,
             payload: destroy_val,
         };
-        assert_eq!(serde_json::to_value(&rpc_destroy).unwrap()["cmd"], "destroy_vd");
+        assert_eq!(
+            serde_json::to_value(&rpc_destroy).unwrap()["cmd"],
+            "destroy_vd"
+        );
         let frame6 = bridge.encode_frame(&rpc_destroy).unwrap();
         assert_eq!(daemon.decode_frame(&frame6[4..]).unwrap(), rpc_destroy);
     }

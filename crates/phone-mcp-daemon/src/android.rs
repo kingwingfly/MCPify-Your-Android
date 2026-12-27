@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -306,9 +306,7 @@ pub fn parse_vd_stream_start_response(line: &str) -> Result<ShellVdStreamInfo> {
         .ok_or_else(|| anyhow!("ShellHelper vd-stream-start returned empty socket_path"))?
         .to_string();
     if !is_valid_vd_stream_socket_path(&socket_path) {
-        bail!(
-            "SECURITY_REJECTED: unexpected ShellHelper stream socket_path '{socket_path}'"
-        );
+        bail!("SECURITY_REJECTED: unexpected ShellHelper stream socket_path '{socket_path}'");
     }
     let codec = resp
         .codec
@@ -524,17 +522,12 @@ pub fn parse_resolved_launcher_component(stdout: &str, expected_package: &str) -
 
     for raw_line in stdout.lines() {
         let line = raw_line.trim();
-        if line.is_empty()
-            || line.starts_with("priority=")
-            || line.starts_with("No activity found")
+        if line.is_empty() || line.starts_with("priority=") || line.starts_with("No activity found")
         {
             continue;
         }
         if let Some((comp_pkg, comp_cls)) = line.split_once('/') {
-            if !is_safe_android_identifier(line)
-                || comp_cls.is_empty()
-                || comp_cls.contains('/')
-            {
+            if !is_safe_android_identifier(line) || comp_cls.is_empty() || comp_cls.contains('/') {
                 bail!("invalid resolved activity component '{line}'");
             }
             if safety::is_hard_denied_package(comp_pkg) {
@@ -814,9 +807,13 @@ impl AndroidBridge {
     pub async fn resolve_shell_helper_classpath(&self) -> Result<String> {
         let mirror_dir = Path::new(sys_unix::HEADLESS_ROOT_DEX_MIRROR_DIR);
         let apk_path = if self.is_root {
-            crate::peer_cert::verified(&self.shell_helper_dex_fallback,
-                phone_mcp_core::types::PeerRole::VdHost, &self.vdhost_package)
-                .await.map(|id| id.apk)
+            crate::peer_cert::verified(
+                &self.shell_helper_dex_fallback,
+                phone_mcp_core::types::PeerRole::VdHost,
+                &self.vdhost_package,
+            )
+            .await
+            .map(|id| id.apk)
         } else {
             Self::resolve_vdhost_apk_path(&self.vdhost_package).await
         };
@@ -832,18 +829,20 @@ impl AndroidBridge {
         {
             candidates.push(parent.join(SHELL_HELPER_DEX_FILENAME));
         }
-        if !candidates.iter().any(|p| p == &self.shell_helper_dex_fallback) {
+        if !candidates
+            .iter()
+            .any(|p| p == &self.shell_helper_dex_fallback)
+        {
             candidates.push(self.shell_helper_dex_fallback.clone());
         }
         let expected_uid = self.is_root.then_some(0u32);
-        let dex = resolve_fallback_dex_from_candidates(&candidates, expected_uid).with_context(
-            || {
+        let dex =
+            resolve_fallback_dex_from_candidates(&candidates, expected_uid).with_context(|| {
                 format!(
                     "neither {} APK nor valid read-only {} is available",
                     self.vdhost_package, SHELL_HELPER_DEX_FILENAME
                 )
-            },
-        )?;
+            })?;
         let load_path = if self.is_root {
             sys_unix::stage_readonly_dex_mirror(&dex, mirror_dir, expected_uid).with_context(
                 || {
@@ -914,18 +913,30 @@ impl AndroidBridge {
             .stderr(Stdio::null());
 
         let mut child = cmd.spawn().context("spawn ShellHelper worker")?;
-        let stdin = child.stdin.take().ok_or_else(|| anyhow!("missing worker stdin"))?;
-        let stdout = child.stdout.take().ok_or_else(|| anyhow!("missing worker stdout"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("missing worker stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("missing worker stdout"))?;
         let mut reader = BufReader::new(stdout);
 
         let mut ready_line = String::new();
-        let n = match tokio::time::timeout(WORKER_STARTUP_TIMEOUT, reader.read_line(&mut ready_line)).await {
-            Ok(res) => res.context("read ShellHelper ready line")?,
-            Err(_) => {
-                let _ = child.start_kill();
-                bail!("{}", format_shell_helper_timeout("startup", WORKER_STARTUP_TIMEOUT));
-            }
-        };
+        let n =
+            match tokio::time::timeout(WORKER_STARTUP_TIMEOUT, reader.read_line(&mut ready_line))
+                .await
+            {
+                Ok(res) => res.context("read ShellHelper ready line")?,
+                Err(_) => {
+                    let _ = child.start_kill();
+                    bail!(
+                        "{}",
+                        format_shell_helper_timeout("startup", WORKER_STARTUP_TIMEOUT)
+                    );
+                }
+            };
         if n == 0 {
             let _ = child.start_kill();
             bail!("ShellHelper exited before ready handshake");
@@ -1039,8 +1050,13 @@ impl AndroidBridge {
         })
         .to_string();
         let line = self.send_worker_line(&req).await?;
-        let resp: ShellRegisterSurfaceResponse = serde_json::from_str(line.trim())
-            .with_context(|| format!("parse ShellHelper register-surface-host JSON: {}", line.trim()))?;
+        let resp: ShellRegisterSurfaceResponse =
+            serde_json::from_str(line.trim()).with_context(|| {
+                format!(
+                    "parse ShellHelper register-surface-host JSON: {}",
+                    line.trim()
+                )
+            })?;
         if !resp.ok {
             bail!(
                 "ShellHelper register-surface-host failed: {}",
@@ -1132,7 +1148,11 @@ impl AndroidBridge {
         if let Some(removed) = resp.removed_tasks
             && removed > 0
         {
-            tracing::debug!(display_id, removed_tasks = removed, "vd-destroy removed VD tasks");
+            tracing::debug!(
+                display_id,
+                removed_tasks = removed,
+                "vd-destroy removed VD tasks"
+            );
         }
         Ok(resp.destroyed || resp.destroyed_count.unwrap_or(0) > 0)
     }
@@ -1162,9 +1182,7 @@ impl AndroidBridge {
         {
             tracing::debug!(removed_tasks = removed, "vd-destroy(all) removed VD tasks");
         }
-        Ok(resp
-            .destroyed_count
-            .unwrap_or(usize::from(resp.destroyed)))
+        Ok(resp.destroyed_count.unwrap_or(usize::from(resp.destroyed)))
     }
 
     /// Capture raw PNG bytes directly from the target VirtualDisplay via `ShellHelper`
@@ -1454,7 +1472,10 @@ impl AndroidBridge {
         })
     }
 
-    async fn fallback_uiautomator_dump(&self, opts: PruneOptions) -> Result<(String, Vec<UiElement>)> {
+    async fn fallback_uiautomator_dump(
+        &self,
+        opts: PruneOptions,
+    ) -> Result<(String, Vec<UiElement>)> {
         let out = tokio::time::timeout(
             UIAUTOMATOR_FALLBACK_TIMEOUT,
             Command::new("/system/bin/uiautomator")
@@ -1526,6 +1547,7 @@ impl AndroidBridge {
     /// - Tier 1 (`key_events`): printable ASCII via `KeyCharacterMap` (zero clipboard, lockscreen-safe)
     /// - Tier 2 (`action_set_text`): CJK/Unicode/Emoji & atomic `clear_first` via transient `UiAutomation` (zero clipboard, lockscreen-safe)
     /// - Tier 3 (`clip_paste_fallback`): sensitive-flagged atomic paste+restore fallback (fails closed with `DEVICE_LOCKED_CLIPBOARD_PROTECTED` when locked).
+    ///
     /// Serialized by `clip_mutex` so concurrent VirtualDisplays never race if Tier 3 runs.
     pub async fn input_text_unified(
         &self,
@@ -1690,7 +1712,8 @@ impl AndroidBridge {
             bail!("BLOCKED_SENSITIVE_CONTEXT: cannot launch deny-listed package '{package}'");
         }
 
-        let explicit_component = if let Some(act) = activity.map(str::trim).filter(|s| !s.is_empty())
+        let explicit_component = if let Some(act) =
+            activity.map(str::trim).filter(|s| !s.is_empty())
         {
             if !is_safe_android_identifier(act) {
                 bail!("invalid Android activity name '{act}'");
@@ -1918,7 +1941,10 @@ mod tests {
         assert_eq!(bat.battery_pct, Some(87));
         assert!(bat.charging);
 
-        assert_eq!(parse_wm_size("Physical size: 1080x2340\n"), Some((1080, 2340)));
+        assert_eq!(
+            parse_wm_size("Physical size: 1080x2340\n"),
+            Some((1080, 2340))
+        );
         assert_eq!(
             parse_wm_size("Physical size: 1080x2340\nOverride size: 720x1560\n"),
             Some((720, 1560))
@@ -1940,7 +1966,9 @@ mod tests {
         let dex_path = dir.path().join("shell_helper.dex");
 
         // Missing file -> error
-        assert!(resolve_fallback_dex_from_candidates(&[dex_path.clone()], None).is_err());
+        assert!(
+            resolve_fallback_dex_from_candidates(std::slice::from_ref(&dex_path), None).is_err()
+        );
 
         // Empty file -> rejected
         std::fs::write(&dex_path, b"").unwrap();
@@ -1971,7 +1999,8 @@ mod tests {
         assert!(validate_readonly_dex_path(&dex_path, Some(cur_uid)).is_ok());
         assert!(validate_readonly_dex_path(&dex_path, Some(cur_uid.wrapping_add(1))).is_err());
         assert_eq!(
-            resolve_fallback_dex_from_candidates(&[dex_path.clone()], Some(cur_uid)).unwrap(),
+            resolve_fallback_dex_from_candidates(std::slice::from_ref(&dex_path), Some(cur_uid))
+                .unwrap(),
             dex_path
         );
     }
@@ -2041,7 +2070,9 @@ mod tests {
         );
 
         // Empty / not found
-        assert!(parse_resolved_launcher_component("No activity found\n", "com.example.none").is_err());
+        assert!(
+            parse_resolved_launcher_component("No activity found\n", "com.example.none").is_err()
+        );
     }
 
     #[test]
@@ -2090,19 +2121,18 @@ mod tests {
         );
 
         // UI dump reply containing the literal substring `"event"` inside a nested node MUST stay Reply!
-        let dump_reply = r#"{"ok":true,"pkg":"com.example","nodes":[{"t":"handle \"event\" now"}]}"#;
+        let dump_reply =
+            r#"{"ok":true,"pkg":"com.example","nodes":[{"t":"handle \"event\" now"}]}"#;
         assert_eq!(
             classify_worker_stdout_line(dump_reply),
             WorkerStdoutLine::Reply(dump_reply.to_string())
         );
 
         // vd-grab secure=true fails closed with BLOCKED_SENSITIVE_CONTEXT: FLAG_SECURE
-        let sec_err = parse_vd_grab_png_response(
-            r#"{"ok":false,"secure":true,"error":"FLAG_SECURE"}"#,
-            7,
-        )
-        .unwrap_err()
-        .to_string();
+        let sec_err =
+            parse_vd_grab_png_response(r#"{"ok":false,"secure":true,"error":"FLAG_SECURE"}"#, 7)
+                .unwrap_err()
+                .to_string();
         assert!(
             sec_err.contains("BLOCKED_SENSITIVE_CONTEXT") && sec_err.contains("FLAG_SECURE"),
             "got: {sec_err}"
@@ -2115,7 +2145,10 @@ mod tests {
             8,
             image::Rgba([10, 20, 30, 255]),
         ))
-        .write_to(&mut std::io::Cursor::new(&mut sample_png), image::ImageFormat::Png)
+        .write_to(
+            &mut std::io::Cursor::new(&mut sample_png),
+            image::ImageFormat::Png,
+        )
         .unwrap();
         let b64 = base64::engine::general_purpose::STANDARD.encode(&sample_png);
         let resp1 = format!(r#"{{"ok":true,"display_id":7,"png_base64":"{b64}"}}"#);
@@ -2249,7 +2282,10 @@ mod tests {
             parse_input_text_response(r#"{"ok":false,"error":"no_focused_editable"}"#)
                 .unwrap_err()
                 .to_string();
-        assert!(generic_err.contains("no_focused_editable"), "got: {generic_err}");
+        assert!(
+            generic_err.contains("no_focused_editable"),
+            "got: {generic_err}"
+        );
     }
 
     #[tokio::test]
@@ -2277,15 +2313,11 @@ mod tests {
         let pending_reply: PendingReplySlot = Arc::new(SyncMutex::new(None));
         let (tx, rx) = oneshot::channel();
         *pending_reply.lock() = Some(tx);
-        let err = await_worker_reply_with_timeout(
-            "dump",
-            Duration::from_millis(20),
-            rx,
-            &pending_reply,
-        )
-        .await
-        .unwrap_err()
-        .to_string();
+        let err =
+            await_worker_reply_with_timeout("dump", Duration::from_millis(20), rx, &pending_reply)
+                .await
+                .unwrap_err()
+                .to_string();
         assert_eq!(
             err,
             "SHELL_HELPER_TIMEOUT: command 'dump' timed out after 0s"

@@ -223,6 +223,12 @@ struct PqcMtlsClient {
     conn: Mutex<Option<ActiveUpstream>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnectionPolicy {
+    AllowDial,
+    ExistingOnly,
+}
+
 /// Returns `false` ONLY for passive MCP lifecycle/discovery calls (`initialize`, `tools/list`,
 /// `ping`, `GET` SSE) and valid JSON-RPC 2.0 responses (no `"method"` field, e.g. passthrough
 /// elicitation replies) so `/mcp` reload and elicitation replies never stall on an unexpected
@@ -458,8 +464,29 @@ impl PqcMtlsClient {
             base_headers,
             body_bytes,
             self.act_signer.is_some(),
+            ConnectionPolicy::AllowDial,
         )
         .await
+    }
+
+    /// Only release a session we already opened. A dropped link still has
+    /// the server's idle timeout. Never dial or prompt during cleanup.
+    async fn close_readonly_session(&self, headers: &HeaderMap) {
+        if self.role != ClientRole::Readonly || !headers.contains_key("mcp-session-id") {
+            return;
+        }
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            self.send_raw(
+                Method::DELETE,
+                self.endpoint_path(),
+                headers,
+                Bytes::new(),
+                false,
+                ConnectionPolicy::ExistingOnly,
+            ),
+        )
+        .await;
     }
 
     /// Low-level PQC mTLS request sender used by both `/mcp/*` forwarding and `/internal/vd/pause`.
@@ -470,6 +497,7 @@ impl PqcMtlsClient {
         base_headers: &HeaderMap,
         body_bytes: Bytes,
         sign_act: bool,
+        policy: ConnectionPolicy,
     ) -> Result<Response<Incoming>> {
         let host_val = HeaderValue::from_str(&self.config.server_name)
             .context("invalid server_name header value")?;
@@ -491,6 +519,9 @@ impl PqcMtlsClient {
                     Some(u) => !u.is_ready(),
                 };
                 if need_dial {
+                    if policy == ConnectionPolicy::ExistingOnly {
+                        bail!("session connection is no longer available");
+                    }
                     *guard = Some(self.dial().await?);
                 }
                 let active = guard.as_ref().unwrap();
@@ -617,6 +648,7 @@ impl PqcMtlsClient {
                 &hdrs,
                 Bytes::from_static(b"{}"),
                 true,
+                ConnectionPolicy::AllowDial,
             )
             .await?;
         let status = resp.status();
@@ -1092,6 +1124,7 @@ fn spawn_local_elicitation_handler(
                 &headers,
                 Bytes::from(reply_json.into_bytes()),
                 client.act_signer.is_some(),
+                ConnectionPolicy::AllowDial,
             )
             .await
         {
@@ -1785,6 +1818,22 @@ async fn run_stdio(
     .await
 }
 
+// The server retains abandoned sessions for reconnects. An orderly readonly
+// EOF has no consumer left. Act DELETE, on the other hand, can prompt the
+// desktop for authorization and must not be generated during teardown.
+fn take_readonly_session(state: &mut StdioSessionState, role: ClientRole) -> Option<HeaderMap> {
+    if role != ClientRole::Readonly {
+        return None;
+    }
+    let mut headers = HeaderMap::new();
+    let id = state.session_id.take()?;
+    headers.insert("mcp-session-id", HeaderValue::from_str(&id).ok()?);
+    if let Some(version) = &state.protocol_version {
+        headers.insert("mcp-protocol-version", HeaderValue::from_str(version).ok()?);
+    }
+    Some(headers)
+}
+
 async fn run_session<R, W>(
     input: R,
     output: W,
@@ -1891,6 +1940,12 @@ where
         while inflight.join_next().await.is_some() {}
     })
     .await;
+    drop(inflight);
+    drop(_cancel);
+    let cleanup = take_readonly_session(&mut *session_state.lock().await, client.role);
+    if let Some(headers) = cleanup {
+        client.close_readonly_session(&headers).await;
+    }
     Ok(())
 }
 
@@ -2170,9 +2225,10 @@ fn build_preview_manager(
         return None;
     }
     #[cfg(target_os = "linux")]
-    if !linux_auth::user_service() && ["DISPLAY", "WAYLAND_DISPLAY"]
-        .iter()
-        .all(|key| std::env::var_os(key).is_none_or(|s| s.is_empty()))
+    if !linux_auth::user_service()
+        && ["DISPLAY", "WAYLAND_DISPLAY"]
+            .iter()
+            .all(|key| std::env::var_os(key).is_none_or(|s| s.is_empty()))
     {
         warn!("No X11 or Wayland session available. Desktop preview is disabled");
         return None;

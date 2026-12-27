@@ -214,8 +214,8 @@ impl EventStore {
 
         thread::Builder::new()
             .name("sqlite-actor".into())
-            .spawn(move || {
-                match StorageActor::open(&db_path, master_key, initial_cutoff_ms) {
+            .spawn(
+                move || match StorageActor::open(&db_path, master_key, initial_cutoff_ms) {
                     Ok(mut actor) => {
                         let _ = init_tx.send(Ok(()));
                         actor.run(rx);
@@ -223,8 +223,8 @@ impl EventStore {
                     Err(e) => {
                         let _ = init_tx.send(Err(e));
                     }
-                }
-            })
+                },
+            )
             .context("spawn sqlite actor thread")?;
 
         init_rx
@@ -340,8 +340,7 @@ impl EventStore {
                 reply,
             })
             .map_err(|_| anyhow!("sqlite actor closed"))?;
-        rx.await
-            .context("sqlite actor dropped clear_inbox reply")?
+        rx.await.context("sqlite actor dropped clear_inbox reply")?
     }
 
     pub async fn purge_older_than(&self, cutoff_ms: i64, max_events: u64) -> Result<u64> {
@@ -593,8 +592,12 @@ impl StorageActor {
     fn run(&mut self, rx: cb::Receiver<DbCmd>) {
         while let Ok(cmd) = rx.recv() {
             match cmd {
-                DbCmd::Notification {events,rolling,reply}=>{
-                    let _=reply.send(self.handle_notification(events,rolling));
+                DbCmd::Notification {
+                    events,
+                    rolling,
+                    reply,
+                } => {
+                    let _ = reply.send(self.handle_notification(events, rolling));
                 }
                 DbCmd::Insert { event, reply } => {
                     let _ = reply.send(self.handle_insert(event));
@@ -695,7 +698,8 @@ impl StorageActor {
     ) -> Result<([u8; 32], [u8; 12], Vec<u8>)> {
         let salt = random_bytes::<32>()?;
         let nonce = random_bytes::<12>()?;
-        let row_key = hkdf_sha384_aes256_key(self.master_key.as_ref(), salt.as_ref(), EVENT_HKDF_INFO)?;
+        let row_key =
+            hkdf_sha384_aes256_key(self.master_key.as_ref(), salt.as_ref(), EVENT_HKDF_INFO)?;
         let aad = format!("events:{row_id}:v{SCHEMA_VER}");
         let plain = serde_json::to_vec(payload)?;
         let ct = aes256_gcm_seal(&row_key, &nonce, aad.as_bytes(), &plain)?;
@@ -834,9 +838,11 @@ impl StorageActor {
     fn handle_query(&self, q: EventQuery) -> Result<EventQueryResult> {
         let limit = q.limit.clamp(1, 200) as usize;
         let fetch_limit = (limit + 1) as i64;
-        let latest_id: i64 = self
-            .mem
-            .query_row("SELECT COALESCE(MAX(id), 0) FROM mem_events", [], |r| r.get(0))?;
+        let latest_id: i64 =
+            self.mem
+                .query_row("SELECT COALESCE(MAX(id), 0) FROM mem_events", [], |r| {
+                    r.get(0)
+                })?;
 
         let mut sql = String::from(
             "SELECT m.id, m.source, m.package, m.app_label, m.mcp_conv_key, m.mcp_title, m.mcp_sender, m.text, m.category, m.is_group, m.posted_at_ms, m.captured_at_ms, m.silently_dismissed, m.consumed
@@ -901,7 +907,10 @@ impl StorageActor {
         sql.push_str(&format!("ORDER BY m.id ASC LIMIT ?{}", binds.len()));
 
         let mut stmt = self.mem.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), row_to_stored_event)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(binds.iter()),
+            row_to_stored_event,
+        )?;
         let mut items = Vec::with_capacity(limit + 1);
         for r in rows {
             items.push(r?);
@@ -1046,9 +1055,7 @@ impl StorageActor {
 
         match req.action {
             ConsumeInboxAction::MarkRead => conds.push("consumed = 0".to_string()),
-            ConsumeInboxAction::Archive => {
-                conds.push("(consumed = 0 OR archived = 0)".to_string())
-            }
+            ConsumeInboxAction::Archive => conds.push("(consumed = 0 OR archived = 0)".to_string()),
             ConsumeInboxAction::Delete => {}
         }
 
@@ -1083,10 +1090,13 @@ impl StorageActor {
             match req.action {
                 ConsumeInboxAction::MarkRead => {
                     for &id in &target_ids {
-                        affected +=
-                            dtx.execute("UPDATE events SET consumed = 1 WHERE id = ?1", params![id])?
-                                as u64;
-                        mtx.execute("UPDATE mem_events SET consumed = 1 WHERE id = ?1", params![id])?;
+                        affected += dtx
+                            .execute("UPDATE events SET consumed = 1 WHERE id = ?1", params![id])?
+                            as u64;
+                        mtx.execute(
+                            "UPDATE mem_events SET consumed = 1 WHERE id = ?1",
+                            params![id],
+                        )?;
                     }
                 }
                 ConsumeInboxAction::Archive => {
@@ -1157,8 +1167,13 @@ impl StorageActor {
             }
         }
 
-        if let Some(ref pkg) = req.package.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            binds.push(rusqlite::types::Value::Text((*pkg).to_string()));
+        if let Some(pkg) = req
+            .package
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            binds.push(rusqlite::types::Value::Text(pkg.to_string()));
             conds.push(format!("m.package = ?{}", binds.len()));
         }
         if let Some(src) = req.source {
@@ -1168,15 +1183,15 @@ impl StorageActor {
         if !req.include_consumed {
             conds.push("m.consumed = 0 AND m.archived = 0".to_string());
         }
-        for (condition,value) in [
-            ("m.id >",req.after_id),
-            ("m.captured_at_ms >=",req.since_ms),
-            ("m.captured_at_ms <",req.until_ms),
-            ("m.is_group =",req.is_group.map(i64::from)),
+        for (condition, value) in [
+            ("m.id >", req.after_id),
+            ("m.captured_at_ms >=", req.since_ms),
+            ("m.captured_at_ms <", req.until_ms),
+            ("m.is_group =", req.is_group.map(i64::from)),
         ] {
-            if let Some(v)=value {
+            if let Some(v) = value {
                 binds.push(v.into());
-                conds.push(format!("{condition} ?{}",binds.len()));
+                conds.push(format!("{condition} ?{}", binds.len()));
             }
         }
         if let Some(key) = req.thread_id {
@@ -1217,14 +1232,16 @@ impl StorageActor {
                  FROM groups g JOIN mem_events m ON m.id = g.latest ORDER BY g.latest DESC"
             );
             let mut stmt = self.mem.prepare(&sql)?;
-            let mut rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |r| {
-                Ok(InboxThread {
-                    latest: row_to_stored_event(r)?,
-                    thread_id: r.get(14)?,
-                    count: r.get::<_, i64>(15)? as u64,
-                    unread: r.get::<_, i64>(16)? as u64,
-                })
-            })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut rows = stmt
+                .query_map(rusqlite::params_from_iter(binds.iter()), |r| {
+                    Ok(InboxThread {
+                        latest: row_to_stored_event(r)?,
+                        thread_id: r.get(14)?,
+                        count: r.get::<_, i64>(15)? as u64,
+                        unread: r.get::<_, i64>(16)? as u64,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             has_more = rows.len() > limit;
             rows.truncate(limit);
             threads = Some(rows);
@@ -1236,7 +1253,10 @@ impl StorageActor {
                  FROM mem_events m {filter} ORDER BY m.id DESC LIMIT ?{n}"
             );
             let mut stmt = self.mem.prepare(&sql)?;
-            for row in stmt.query_map(rusqlite::params_from_iter(binds.iter()), row_to_stored_event)? {
+            for row in stmt.query_map(
+                rusqlite::params_from_iter(binds.iter()),
+                row_to_stored_event,
+            )? {
                 items.push(row?);
             }
             has_more = items.len() > limit;
@@ -1282,7 +1302,11 @@ impl StorageActor {
 
         let mut ck_set = HashSet::new();
         let mut unique_conv_keys = Vec::new();
-        if let Some(single) = req.conv_key.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        if let Some(single) = req
+            .conv_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             && ck_set.insert(single.to_string())
         {
             unique_conv_keys.push(single.to_string());
@@ -1302,7 +1326,11 @@ impl StorageActor {
             bail!("delete_event accepts at most {MAX_DELETE_CONV_KEYS} conv_keys per call");
         }
 
-        if unique_ids.is_empty() && clean_pkg.is_none() && unique_conv_keys.is_empty() && req.thread_id.is_none() {
+        if unique_ids.is_empty()
+            && clean_pkg.is_none()
+            && unique_conv_keys.is_empty()
+            && req.thread_id.is_none()
+        {
             bail!(
                 "delete_event requires at least one selector: id, ids, package, thread_id, conv_key, or conv_keys"
             );
@@ -1545,16 +1573,29 @@ fn insert_mem_row(
     // Notes and shares each have a single history, as in the original inbox UI.
     let (pkg, key) = if e.source == EventSource::Notification {
         let key = crate::bridge_ipc::normalize_notif_conv_key(
-            &e.package, &e.title, &crate::bridge_ipc::normalize_notif_title(&e.title), &e.conv_key,
+            &e.package,
+            &e.title,
+            &crate::bridge_ipc::normalize_notif_title(&e.title),
+            &e.conv_key,
         );
-        (e.package.as_str(), if key.is_empty() { e.title.clone() } else { key })
+        (
+            e.package.as_str(),
+            if key.is_empty() { e.title.clone() } else { key },
+        )
     } else {
         ("", String::new())
     };
-    let thread = hmac_sha384(anon_key, &[
-        b"phone-mcp/local-thread/v1\0", e.source.as_str().as_bytes(), b"\0",
-        pkg.as_bytes(), b"\0", key.as_bytes(),
-    ]);
+    let thread = hmac_sha384(
+        anon_key,
+        &[
+            b"phone-mcp/local-thread/v1\0",
+            e.source.as_str().as_bytes(),
+            b"\0",
+            pkg.as_bytes(),
+            b"\0",
+            key.as_bytes(),
+        ],
+    );
     let local_thread = phone_mcp_core::pqc::hex_encode(&thread[..16]);
     conn.execute(
         "INSERT OR REPLACE INTO mem_events (id, source, package, app_label, conv_key, title, sender, mcp_sender, text, category, is_group, posted_at_ms, captured_at_ms, silently_dismissed, consumed, archived, mcp_title, mcp_conv_key, local_thread)
@@ -1669,8 +1710,14 @@ mod tests {
         store.shutdown();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let raw = std::fs::read(&db_path).unwrap();
-        assert!(!raw.windows("后量子".len()).any(|w| w == "后量子".as_bytes()));
-        assert!(!raw.windows("技术交流群".len()).any(|w| w == "技术交流群".as_bytes()));
+        assert!(
+            !raw.windows("后量子".len())
+                .any(|w| w == "后量子".as_bytes())
+        );
+        assert!(
+            !raw.windows("技术交流群".len())
+                .any(|w| w == "技术交流群".as_bytes())
+        );
 
         let store2 = EventStore::open(db_path, master, 0).unwrap();
         let q3 = store2
@@ -1708,10 +1755,16 @@ mod tests {
         assert_eq!(page.next_after_id, Some(2));
         assert_eq!(page.latest_id, 2);
 
-        let convs = store2.list_conversations(None, true, None, 20).await.unwrap();
+        let convs = store2
+            .list_conversations(None, true, None, 20)
+            .await
+            .unwrap();
         assert_eq!(convs.len(), 2);
 
-        let purged = store2.purge_older_than(1_700_000_005_000, 50_000).await.unwrap();
+        let purged = store2
+            .purge_older_than(1_700_000_005_000, 50_000)
+            .await
+            .unwrap();
         assert_eq!(purged, 1);
         assert_eq!(store2.stats().await.unwrap().total_events, 1);
         store2.shutdown();
@@ -1724,7 +1777,10 @@ mod tests {
         let master = Zeroizing::new([0x44u8; 32]);
         let store = EventStore::open(db_path.clone(), master.clone(), 0).unwrap();
 
-        for (idx, txt) in ["消息一号后量子", "消息二号后量子", "消息三号后量子"].iter().enumerate() {
+        for (idx, txt) in ["消息一号后量子", "消息二号后量子", "消息三号后量子"]
+            .iter()
+            .enumerate()
+        {
             store
                 .insert_event(NewEvent {
                     source: EventSource::Notification,
@@ -1897,7 +1953,8 @@ mod tests {
     #[tokio::test]
     async fn manager_pages_threads_before_events_and_deletes_only_the_selected_history() {
         let dir = tempdir().unwrap();
-        let store = EventStore::open(dir.path().join("events.db"), Zeroizing::new([0x78; 32]), 0).unwrap();
+        let store =
+            EventStore::open(dir.path().join("events.db"), Zeroizing::new([0x78; 32]), 0).unwrap();
         for id in 1..=126_i64 {
             let key = if id == 2 { "second" } else { "first" };
             let event = NewEvent::builder()
@@ -1913,7 +1970,11 @@ mod tests {
                 .build();
             store.insert_event(event).await.unwrap();
         }
-        let request = InboxListRequest { group_by_thread: true, limit: 1, ..Default::default() };
+        let request = InboxListRequest {
+            group_by_thread: true,
+            limit: 1,
+            ..Default::default()
+        };
         let first = store.list_inbox(request.clone()).await.unwrap();
         assert!(first.has_more);
         let thread = first.threads.unwrap().pop().unwrap();
@@ -1921,31 +1982,48 @@ mod tests {
         assert_eq!(thread.unread, 125);
         assert_eq!(thread.latest.text.chars().count(), 180);
         assert_eq!(thread.thread_id.len(), 32);
-        let second = store.list_inbox(InboxListRequest {
-            before_id: Some(thread.latest.id), ..request
-        }).await.unwrap();
+        let second = store
+            .list_inbox(InboxListRequest {
+                before_id: Some(thread.latest.id),
+                ..request
+            })
+            .await
+            .unwrap();
         assert!(!second.has_more);
         let second = second.threads.unwrap().pop().unwrap();
         assert_eq!(second.latest.id, 2);
         assert_ne!(thread.thread_id, second.thread_id);
         let history = InboxListRequest {
-            thread_id: Some(thread.thread_id.clone()), limit: 120, ..Default::default()
+            thread_id: Some(thread.thread_id.clone()),
+            limit: 120,
+            ..Default::default()
         };
         let head = store.list_inbox(history.clone()).await.unwrap();
         assert_eq!(head.items.len(), 120);
         assert!(head.has_more);
         assert!(head.items[0].text.chars().count() > 300);
-        let rest = store.list_inbox(InboxListRequest {
-            before_id: Some(head.items.last().unwrap().id), ..history
-        }).await.unwrap();
+        let rest = store
+            .list_inbox(InboxListRequest {
+                before_id: Some(head.items.last().unwrap().id),
+                ..history
+            })
+            .await
+            .unwrap();
         assert_eq!(rest.items.len(), 5);
         assert!(!rest.has_more);
         assert!(rest.items.iter().all(|ev| ev.id != 2));
-        let result = store.delete_events(InboxDeleteRequest {
-            thread_id: Some(thread.thread_id), ..Default::default()
-        }).await.unwrap();
+        let result = store
+            .delete_events(InboxDeleteRequest {
+                thread_id: Some(thread.thread_id),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         assert_eq!(result.deleted, 125);
-        assert_eq!(store.list_inbox(Default::default()).await.unwrap().items[0].id, 2);
+        assert_eq!(
+            store.list_inbox(Default::default()).await.unwrap().items[0].id,
+            2
+        );
         store.shutdown();
     }
 
@@ -1991,9 +2069,18 @@ mod tests {
             .captured_at_ms(1_700_000_003_100)
             .build();
 
-        assert_eq!(store.insert_event(e1).await.unwrap(), InsertOutcome::Inserted(1));
-        assert_eq!(store.insert_event(e2).await.unwrap(), InsertOutcome::Inserted(2));
-        assert_eq!(store.insert_event(e3).await.unwrap(), InsertOutcome::Inserted(3));
+        assert_eq!(
+            store.insert_event(e1).await.unwrap(),
+            InsertOutcome::Inserted(1)
+        );
+        assert_eq!(
+            store.insert_event(e2).await.unwrap(),
+            InsertOutcome::Inserted(2)
+        );
+        assert_eq!(
+            store.insert_event(e3).await.unwrap(),
+            InsertOutcome::Inserted(3)
+        );
 
         // Mark event 1 read
         store
@@ -2052,7 +2139,10 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(page2.items.iter().map(|e| e.id).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(
+            page2.items.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![1]
+        );
         assert!(!page2.has_more);
 
         // Filter by source=ShareIntent & FTS query
@@ -2090,7 +2180,12 @@ mod tests {
         assert_eq!(bq.items[0].id, 3);
 
         // DeleteEvent rejects empty selectors, >200 ids, & >50 conv_keys
-        assert!(store.delete_events(InboxDeleteRequest::default()).await.is_err());
+        assert!(
+            store
+                .delete_events(InboxDeleteRequest::default())
+                .await
+                .is_err()
+        );
         assert!(
             store
                 .delete_events(InboxDeleteRequest {
@@ -2250,7 +2345,10 @@ mod tests {
             .unwrap();
         assert_eq!(mcp_q.items.len(), 1);
         let pseudo = mcp_q.items[0].sender.clone();
-        assert!(pseudo.starts_with("User_") && pseudo.len() == 13, "got {pseudo}");
+        assert!(
+            pseudo.starts_with("User_") && pseudo.len() == 13,
+            "got {pseudo}"
+        );
         assert_ne!(pseudo, "张伟明");
 
         let mcp_convs = store

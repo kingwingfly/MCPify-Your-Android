@@ -902,10 +902,10 @@ fn cmd_backup_master_key(
 fn format_health_status_line(mode: RuntimeMode, h: &HealthStatus) -> String {
     let mut active_vds: Vec<&phone_mcp_core::types::VirtualDisplayInfo> =
         h.virtual_displays.iter().filter(|vd| vd.active).collect();
-    if active_vds.is_empty() {
-        if let Some(vd) = h.virtual_display.as_ref().filter(|vd| vd.active) {
-            active_vds.push(vd);
-        }
+    if active_vds.is_empty()
+        && let Some(vd) = h.virtual_display.as_ref().filter(|vd| vd.active)
+    {
+        active_vds.push(vd);
     }
     let vd_str = if active_vds.is_empty() {
         " vds=0".to_string()
@@ -1390,13 +1390,13 @@ fn cmd_deploy(
             artifacts.shell_helper_dex.display()
         );
     }
-    if let Some(ref apk) = artifacts.vdhost_apk {
-        if !apk.is_file() {
-            bail!(
-                "missing phone-vd-host APK at {} (build first with python3 phone-vd-host/build.py or pass --skip-vdhost)",
-                apk.display()
-            );
-        }
+    if let Some(ref apk) = artifacts.vdhost_apk
+        && !apk.is_file()
+    {
+        bail!(
+            "missing phone-vd-host APK at {} (build first with python3 phone-vd-host/build.py or pass --skip-vdhost)",
+            apk.display()
+        );
     }
     if let Some(apk) = &artifacts.capture_apk
         && !apk.is_file()
@@ -1406,13 +1406,13 @@ fn cmd_deploy(
             apk.display()
         );
     }
-    if let Some(ref apk) = artifacts.bridge_apk {
-        if !apk.is_file() {
-            bail!(
-                "missing phone-bridge APK at {} (build first with python3 phone-bridge/build.py or pass --skip-bridge)",
-                apk.display()
-            );
-        }
+    if let Some(ref apk) = artifacts.bridge_apk
+        && !apk.is_file()
+    {
+        bail!(
+            "missing phone-bridge APK at {} (build first with python3 phone-bridge/build.py or pass --skip-bridge)",
+            apk.display()
+        );
     }
 
     let adb = Adb { serial };
@@ -1523,15 +1523,10 @@ fn cmd_deploy(
                 }
             }
 
-            if let Some(ref boot) = artifacts.boot_script {
-                if boot.is_file() {
-                    adb.install_device_file(
-                        mode,
-                        boot,
-                        "/data/adb/service.d/90-phone-mcpd.sh",
-                        "755",
-                    )?;
-                }
+            if let Some(ref boot) = artifacts.boot_script
+                && boot.is_file()
+            {
+                adb.install_device_file(mode, boot, "/data/adb/service.d/90-phone-mcpd.sh", "755")?;
             }
 
             if !no_restart {

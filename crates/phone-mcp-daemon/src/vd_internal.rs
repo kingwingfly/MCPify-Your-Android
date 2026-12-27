@@ -224,7 +224,8 @@ async fn check_internal_vd_gate(
         };
     }
 
-    let window = gate::check_display_context(display_id, Some(display_id), effective_lockscreen).await?;
+    let window =
+        gate::check_display_context(display_id, Some(display_id), effective_lockscreen).await?;
     state.check_window_apps(&window)?;
     state.publish_gate_check(&vd, stream, &permit)
 }
@@ -334,7 +335,11 @@ async fn handle_vd_events(req: Request<Incoming>, state: DaemonState) -> Respons
 
     tokio::spawn(async move {
         let init_frame = format!("event: vd_state\ndata: {initial_json}\n\n");
-        if tx.send(Ok(Frame::data(Bytes::from(init_frame)))).await.is_err() {
+        if tx
+            .send(Ok(Frame::data(Bytes::from(init_frame))))
+            .await
+            .is_err()
+        {
             return;
         }
         let mut keepalive = tokio::time::interval(SSE_KEEPALIVE_INTERVAL);
@@ -431,9 +436,7 @@ pub async fn read_pmv1_packet<R: AsyncRead + Unpin>(
     let width = u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
     let payload_len = u32::from_be_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]) as usize;
     if payload_len > PMV1_MAX_PAYLOAD_LEN {
-        bail!(
-            "PMV1_FRAME_TOO_LARGE: payload_len={payload_len} exceeds cap {PMV1_MAX_PAYLOAD_LEN}"
-        );
+        bail!("PMV1_FRAME_TOO_LARGE: payload_len={payload_len} exceeds cap {PMV1_MAX_PAYLOAD_LEN}");
     }
     let mut packet = vec![0u8; PMV1_PACKET_HEADER_LEN + payload_len];
     packet[..PMV1_PACKET_HEADER_LEN].copy_from_slice(&hdr);
@@ -466,8 +469,7 @@ async fn connect_vd_stream_socket(socket_path: &str) -> Result<UnixStream> {
             let name = abstract_name.to_string();
             let std_stream = tokio::task::spawn_blocking(
                 move || -> std::io::Result<std::os::unix::net::UnixStream> {
-                    let addr =
-                        std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
+                    let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
                     let stream = std::os::unix::net::UnixStream::connect_addr(&addr)?;
                     stream.set_nonblocking(true)?;
                     Ok(stream)
@@ -489,11 +491,7 @@ async fn connect_vd_stream_socket(socket_path: &str) -> Result<UnixStream> {
 /// `GET /internal/vd/{display_id}/stream?codec=h264|hevc&bitrate=6000000&fps=60`
 /// Streams raw `PMV1` packets over CNSA 2.0 PQC mTLS HTTP/2 with single-stream ownership,
 /// per-packet `<= 4 MiB` cap, live Layer 1/2 sensitive-context shielding, and leak-free encoder stop.
-async fn handle_vd_stream(
-    req: Request<Incoming>,
-    state: DaemonState,
-    display_id: u32,
-) -> Response {
+async fn handle_vd_stream(req: Request<Incoming>, state: DaemonState, display_id: u32) -> Response {
     if req.method() != http::Method::GET {
         return json_error(StatusCode::METHOD_NOT_ALLOWED, "expected GET");
     }
@@ -665,12 +663,8 @@ where
             "invalid PMV1 stream header magic from ShellHelper",
         );
     }
-    let initial_width = u32::from_be_bytes([
-        header_buf[8],
-        header_buf[9],
-        header_buf[10],
-        header_buf[11],
-    ]);
+    let initial_width =
+        u32::from_be_bytes([header_buf[8], header_buf[9], header_buf[10], header_buf[11]]);
     tracing::debug!(
         display_id,
         codec = %stream_info.codec,
@@ -814,9 +808,7 @@ pub fn validate_and_clamp_vd_xy(x: f32, y: f32, width: u32, height: u32) -> Resu
     let max_x = width as f32;
     let max_y = height as f32;
     if x < 0.0 || y < 0.0 || x > max_x || y > max_y {
-        bail!(
-            "coordinates ({x:.1}, {y:.1}) out of bounds for VirtualDisplay ({width}x{height})"
-        );
+        bail!("coordinates ({x:.1}, {y:.1}) out of bounds for VirtualDisplay ({width}x{height})");
     }
     Ok((
         x.clamp(0.0, width.saturating_sub(1) as f32),
@@ -1272,10 +1264,7 @@ mod tests {
             u32::from_be_bytes(paused[8..12].try_into().unwrap()),
             PMV1_FLAG_PAUSED_SENSITIVE
         );
-        assert_eq!(
-            u32::from_be_bytes(paused[12..16].try_into().unwrap()),
-            1080
-        );
+        assert_eq!(u32::from_be_bytes(paused[12..16].try_into().unwrap()), 1080);
         assert_eq!(u32::from_be_bytes(paused[16..20].try_into().unwrap()), 0);
 
         // Oversized payload_len (> 4 MiB) MUST fail closed!
@@ -1302,10 +1291,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn split_chunk_pmv1_packet_survives_multiple_gate_ticks_and_watcher_pauses_on_flag_secure() {
-        use std::collections::HashMap;
+    async fn split_chunk_pmv1_packet_survives_multiple_gate_ticks_and_watcher_pauses_on_flag_secure()
+     {
         use phone_mcp_core::config::{DaemonConfig, ModePaths};
         use phone_mcp_core::types::{KillSwitch, RuntimeMode};
+        use std::collections::HashMap;
         use zeroize::Zeroizing;
 
         let dir = tempfile::tempdir().unwrap();

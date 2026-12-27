@@ -49,7 +49,9 @@
 
 ### 依赖检查
 
-使用 [RustSec 2026-12-24 快照](https://github.com/RustSec/advisory-db/tree/bc59f0e1a3b483937cc168f612e1fee83e0216ec) 的 `patched` 和 `unaffected` 版本范围，本地比对两份 Cargo.lock 中 752 个去重的 crates.io 包和版本组合。未命中有效的漏洞公告，命中 6 条停止维护提醒。范围只覆盖这份公告库和 Rust 依赖，未覆盖系统 FFmpeg、Android 系统库及容器镜像。
+本轮用 cargo-audit 0.23.0 和 [RustSec 2026-12-27 快照](https://github.com/RustSec/advisory-db/tree/3efcfee55d810116c8a14adfd04077b56cf006b0) 检查两份 Cargo.lock，合计 760 个不同的 crates.io 包和版本组合。工具报告 6 条停止维护提醒。另用 cargo-machete 0.10.1 和编译检查确认并移除了 7 处未使用的直接依赖声明。保留 `rustls-webpki`，在清单中按代码实际使用的名称 `webpki` 引入。
+
+**Linux 查看器仍有一项已知风险。** [zbus 公告 GHSA-pw6x-mf6v-82h4](https://github.com/RustSec/advisory-db/commit/3efcfee55d810116c8a14adfd04077b56cf006b0) 在此次快照中仍用占位编号，cargo-audit 未报告它。旧版本可能因未知 D-Bus 消息头停止接收消息。查看器的 `gpui_platform_linux 0.3.0` 通过 `accesskit_unix 0.22.1`、`ashpd 0.13.13` 和 AT-SPI 引入 `zbus 5.19.0`，这些依赖要求 5.x。锁文件中另一条路径已使用修复版 6.9.0。等待上游提供兼容版本，升级后用 `cargo +nightly tree --manifest-path crates/phone-mcp-view/Cargo.toml -i zbus@5.19.0` 复查。无窗口 Gateway 与 daemon 的锁文件不含 zbus。本次检查未覆盖系统 FFmpeg、Android 系统库或容器镜像。
 
 - daemon 和 Linux 工具通过 rmcp、schemars 等引入 [chrono](https://rustsec.org/advisories/RUSTSEC-2026-0543.html)。
 - Linux GPUI 的字体和桌面集成依赖引入 [ttf-parser](https://rustsec.org/advisories/RUSTSEC-2026-0192.html)、[zbus_names](https://rustsec.org/advisories/RUSTSEC-2026-0371.html)、[zvariant](https://rustsec.org/advisories/RUSTSEC-2026-0370.html) 和 [zvariant_derive](https://rustsec.org/advisories/RUSTSEC-2026-0372.html)。
@@ -59,11 +61,11 @@
 
 | 环境 | 本轮结果 |
 | --- | --- |
-| Linux x86_64 | Rust 工作区通过 147 项，5 项默认忽略。另行通过二维码、两项签名续期集成测试及 18 项 GPUI 测试。续期覆盖预授权拒绝、待确认标记、临时端口及只读路由自动换证。Linux 发布构建、动态库检查和 ARM64 静态构建通过。工作区仍有存量 rustfmt 差异及 Clippy 告警，严格检查未通过 |
+| Linux x86_64 | Rust 工作区通过 149 项，5 项默认忽略。另行通过二维码、两项签名续期集成测试及 18 项 GPUI 测试。续期覆盖预授权拒绝、待确认标记、临时端口及只读路由自动换证。Linux 发布构建、动态库检查和 ARM64 静态构建通过。工作区和独立 GPUI 的 rustfmt 与全目标 Clippy 严格检查通过 |
 | Linux 安装包 | Arch 0.1.0-3 桌面版、通用桌面版和通用无窗口版均核对内容、权限、用户服务语法，在隔离根目录验证启用、停用和双服务回环测试。桌面入口通过 desktop-file-validate。已从 Arch 0.1.0-2 升级到 0.1.0-3，系统中的代理、CLI、面板和用户服务文件与发布构建逐字节一致，Gateway 在账号的 systemd 用户服务中运行。未开启 linger，未注销图形桌面或最后一次 SSH 登录 |
 | Gateway 回环测试 | `scripts/test-gateway.py` 使用两个独立 daemon、四个身份配置。覆盖按 UID 导出、拒绝冒用、只读和操作并发、大输入和连接数限制、第二台离线启动、单台中断与原客户端恢复、退出清理。面板验证了断开、按路由暂停和恢复、全部暂停及重启后仍保持暂停。另在无 DISPLAY、WAYLAND_DISPLAY 的测试中核验自动操作、手机待办、只读和旧版授权。运行 `scripts/test-gateway.py --approval-timeout`，验证同一身份的第二次请求被拒绝，其他身份继续工作，暂停后前一连接结束，恢复后新连接的待办在 55 秒后超时。未使用两台实体手机 |
 | SSH 和图形会话 | 用临时凭据和独立的 systemd 用户服务启动无窗口 Gateway，连接本机回环 daemon。通过临时 SSH 终端接入 Zellij，在同一个 MCP 进程中查询副屏列表。用快捷键 detach 并断开 SSH，停止隔离的 GNOME Shell，重新启动 GNOME Shell，每步后原连接均能查询。已清理临时会话。真实用户管理器保持运行，未开启 linger，也未测试最后一条登录会话退出 |
-| 手机审批回归 | daemon 测试覆盖手动控制与 MCP 独立授权、暂停和断开时撤销待办、拒绝过期决定、锁屏状态未知时拒绝访问。测试还验证加密历史的数量上限、重启、篡改处理和单独清空。用 Android 测试桩执行 Manager 的实际通知回调，关闭应用通知或审批渠道后旧按钮失效，恢复后新按钮可用。两种 APK 的 WebView 测试覆盖待办入口、关闭后晚到响应、锁屏提示和清空二次确认。另用模拟数据检查英文 360 像素和中文 320 像素布局 |
+| 手机审批回归 | 新增用例覆盖撤销配对后，两个已生效的十分钟许可立即失效。Java 测试已纳入系统关闭通知、关闭渠道、恢复和过期按钮。daemon 测试覆盖手动控制与 MCP 独立授权、暂停和断开时撤销待办、拒绝过期决定、锁屏状态未知时拒绝访问。测试还验证加密历史的数量上限、重启、篡改处理和单独清空。用 Android 测试桩执行 Manager 的实际通知回调，关闭应用通知或审批渠道后旧按钮失效，恢复后新按钮可用。两种 APK 的 WebView 测试覆盖待办入口、关闭后晚到响应、锁屏提示和清空二次确认。另用模拟数据检查英文 360 像素和中文 320 像素布局 |
 | Linux GPUI 面板 | Xvfb 下以发布版连接临时 Gateway，点击暂停后连接数由 2 降至 0，恢复后可接入，关闭面板保留服务。中英文布局、离线状态和缩放已检查。带副屏的界面使用模拟数据，投屏子进程生命周期有独立测试。用户确认升级后面板可以打开。尚未验证从新面板在 GNOME Wayland 上打开真实手机副屏 |
 | Android 构建 | 移除 37 个无引用编译桩，把 27 对相同桩合并到 `android-common/stubs`。清理编译桩前后六个 APK 和独立 DEX 逐字节一致。随后更新 Manager 授权页和通知接收器。Agent 列表展示已生效的模式，底部面板直接选择授权方式、显示未保存状态和固定保存按钮。中文和英文的明暗主题通过浏览器模拟验证。通知按钮的单次授权、过期回调和敏感操作限制通过测试。v2/v3 签名、中英文名称、权限、Java 和 Manager 界面逻辑检查通过 |
 | ADB 隔离实例 | `scripts/test-adb-linux.py` 和 `--agents` 通过。覆盖签名暂停和恢复、本机 HTTP、会话撤销、双 Agent 隔离，以及提交、审批、取回、按期跳过与主动续期。新证书能接回原副屏，旧连接失效。临时服务上更换服务端指纹后重连成功。收紧权限后，原代理及新进程都收到 `APP_NOT_ALLOWED`，没有创建副屏。无窗口共享两次握手通过。临时数据已清理 |
@@ -91,9 +93,34 @@ Android 17 真机覆盖安装 root Manager 后，配对、授权和开关状态�
 
 此前在 Android 17 和 GNOME Wayland 上确认过系统亮色、导航抽屉和会话手势、窗口移动、计算器气泡、锁屏开关连续切换、主屏接手和手动恢复。Capture 电池策略变更时，Manager 检查结果从 4/4 变为 3/4，恢复后回到 4/4。本轮没有重做桌面人工交互、macOS 或 Windows 验证。
 
+### Linux 只读连接的资源占用
+
+使用独立的 debug daemon 和 release Gateway 读取 `phone://status`。修复前跑了 600.7 秒，40 次连接共读 588 次。daemon 和 Gateway 的常驻内存峰值分别为 79.1 和 41.2 MiB，累计 CPU 时间分别为 3.64 和 0.56 秒。随后改成每读一次就重连，发现 daemon 仍保留已正常退出的只读会话，等待空闲超时。
+
+现在 Gateway 收到正常 EOF 后会通过现有连接结束本次只读会话，限时一秒，不重试。意外断线仍由服务端超时清理。操作端点沿用原授权流程，退出时不会额外发起操作请求。
+
+用 `python3 scripts/test-gateway.py --soak-seconds 170 --rapid-reconnect` 分别复测同一类负载。下表为每次断开后采样的 RSS，单位为 MiB。
+
+| 版本 | 只读连接次数 | daemon 首次 / 结束 / 峰值 | Gateway 首次 / 结束 / 峰值 |
+| --- | ---: | ---: | ---: |
+| 修复前 | 1074 | 55.8 / 211.5 / 211.5 | 22.4 / 42.3 / 43.7 |
+| 修复后 | 1067 | 55.2 / 93.5 / 95.1 | 23.3 / 47.7 / 47.7 |
+
+两次采样中 daemon 和 Gateway 分别保持 14 和 13 个线程，Gateway 采样时有 11 个打开的文件描述符。daemon 限制读取 `/proc/<pid>/fd`，只能确认描述符表容量保持 64。
+
+随后让面板查询和只读 stdio 共用退出逻辑，在同一把连接锁内禁止清理时重新拨号。最终版在用户服务退出后直接从终端复跑，170.1 秒完成 1062 次连接，daemon 和 Gateway 的 RSS 峰值为 87.3 和 45.7 MiB，累计 CPU 时间为 12.23 和 6.14 秒。此次线程数为 11 和 10，单独列出以免与上表混淆。结果仅覆盖 Linux 回环只读请求，未测量 Android 真机或持续投屏的开销。正式 Gateway 未更新。
+
 ### 非 root 端到端验证
 
-在一次性 Android 16 AOSP 模拟器上使用 x86_64 musl 测试构建、六个 APK 中的三个非 root 版和独立 DEX。SELinux 为 Enforcing，ADB、Shizuku 和 daemon 均以 shell UID 2000 运行。没有使用 `su` 或 `adb root`。Android 17 ARM64 正式机仅运行临时 shell 测试和 `--gateway-only`，未切换已安装的应用或重启正式服务。
+运行 [模拟器测试](README.md#模拟器测试) 会创建独立的 Android 16 AOSP 设备，使用 x86_64 musl 测试构建、三个非 root APK 和独立 DEX。模拟器版本为 37.3.10，系统镜像为 API 36 r02，Shizuku 版本为 13.6.0。SELinux 为 Enforcing，ADB、Shizuku 和 daemon 均以 shell UID 2000 运行。没有使用 `su` 或 `adb root`。界面测试依赖该镜像的英文布局、900 × 1860 分辨率和 360 dpi。
+
+两名 Agent 各自使用独立证书和同名副屏。检查锁屏时创建被拒绝、解锁后恢复、跨 Agent 读取失败、撤销一方后其现有只读与操作连接失效且另一方可继续读取。Bubble 测试打开时钟、切到计时器再切回来，校验选中页的变化。每次运行只生成模拟通知，截图和逐项结果写在 `target/emulator-reports/<UTC>/`。
+
+调试中直接终止宿主机上的模拟器进程，曾在下一次启动时读到空库。SQLite 使用 WAL 和 `synchronous=NORMAL`。冷启动用例现在先同步文件系统并让 Android 正常关机。关机前和冷启动后通过只读 SQL 核对两条模拟记录，随后检查服务恢复的计数。此用例不保证突然断电时最近写入的记录都能恢复。
+
+完整构建和运行通过后，改用正常关机，再从两台空白设备分别运行 `./scripts/test-emulator.sh --skip-build`。连续两轮各通过 9 项，耗时 146.76 和 146.40 秒，各保存 7 张截图。结束后没有残留临时设备或测试转发。另测连续两次 SIGTERM，退出码为 130，报告标记中断，临时设备已清理。
+
+以下还包含此前的手工验证。Android 17 ARM64 正式机只做过临时 shell 测试和 `--gateway-only` 验证，未为非 root 测试切换已安装的应用或重启正式服务。
 
 - 首次部署、手机建 CA、登记独立 Agent、Manager 复制配对码和 `shell-pair` 均成功。三个配对文件独立且权限为 `0600`。重新部署后保留配对，逐项重配成功。剪贴板已清空时再次导入失败，原有配对仍可连接。误用 root 部署时在安装第一个 APK 前被拒绝。
 - 通过 Shizuku 授权弹窗后从 Manager 启动 daemon。重启模拟器后重新启动 Shizuku 和服务，无需重新登记。另验证前台 ADB 启动。Manager、Display、Capture 和通知监听都已连接，环境检查 4/4。服务停止后旧的健康文件不会被当作在线凭据。
@@ -104,5 +131,5 @@ Android 17 真机覆盖安装 root Manager 后，配对、授权和开关状态�
 
 1. **非 root 真机。** 在独立的无 root ARM64 手机上复测首次安装、无线调试启动 Shizuku、重启恢复和厂商后台限制。保留现用 root 设备的服务与配对。
 2. **手机授权补测。** 验证真实锁屏和系统禁用通知时的手动审批、投屏输入与 Agent 的并行审批。另用测试账号验证最后一个登录会话退出时的系统行为，不改现用账号的 linger 设置。
-3. **依赖维护。** 跟踪 rmcp、schemars、GPUI 的上游更新，给两份锁文件加入定期 RustSec 检查。升级后复测 Linux 原生窗口、无头代理和 ARM64 构建。
+3. **依赖维护。** 优先跟踪 GPUI 依赖链中 zbus 的兼容修复。给两份锁文件加入定期 RustSec 检查。升级后复测 Linux 原生窗口、无头代理和 ARM64 构建。
 4. **发布前回归。** 用实际设备验证 Keystore 队列迁移、编辑框输入与独立高风险授权弹窗。保留三个 APK 的签名材料，按 [更新步骤](README.md#更新已有设备) 升级。

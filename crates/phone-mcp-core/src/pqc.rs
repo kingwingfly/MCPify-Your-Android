@@ -57,12 +57,12 @@ pub fn hex_decode(hex_str: &str) -> Result<Vec<u8>> {
         .chars()
         .filter(|c| !c.is_whitespace() && *c != ':' && *c != '-')
         .collect();
-    if clean.len() % 2 != 0 {
+    if !clean.len().is_multiple_of(2) {
         bail!("hex string must have even length");
     }
     let mut out = Vec::with_capacity(clean.len() / 2);
     let bytes = clean.as_bytes();
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = hex_nibble(pair[0])?;
         let lo = hex_nibble(pair[1])?;
         out.push((hi << 4) | lo);
@@ -150,7 +150,11 @@ pub fn aes256_gcm_seal(
     let mut buf = Vec::with_capacity(plaintext.len() + AES_256_GCM.tag_len());
     buf.extend_from_slice(plaintext);
     sealing_key
-        .seal_in_place_append_tag(Nonce::assume_unique_for_key(*nonce), Aad::from(aad), &mut buf)
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(*nonce),
+            Aad::from(aad),
+            &mut buf,
+        )
         .map_err(|_| anyhow!("AES-256-GCM seal failed"))?;
     Ok(buf)
 }
@@ -169,7 +173,11 @@ pub fn aes256_gcm_open(
     );
     let mut buf = ciphertext_and_tag.to_vec();
     let plain = opening_key
-        .open_in_place(Nonce::assume_unique_for_key(*nonce), Aad::from(aad), &mut buf)
+        .open_in_place(
+            Nonce::assume_unique_for_key(*nonce),
+            Aad::from(aad),
+            &mut buf,
+        )
         .map_err(|_| anyhow!("AES-256-GCM authentication failed"))?;
     Ok(plain.to_vec())
 }
@@ -184,20 +192,27 @@ pub fn create_private_dir_all(dir: &Path) -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(dir).with_context(|| format!("create directory {}", dir.display()))
+    builder
+        .create(dir)
+        .with_context(|| format!("create directory {}", dir.display()))
 }
 
 /// Publish a complete file atomically. Each writer has its own same-directory
 /// temporary file (0600 on Unix), removed on error by NamedTempFile.
 pub fn write_secret_file(path: &Path, content: &[u8]) -> Result<()> {
     use std::io::Write;
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     create_private_dir_all(parent)?;
     let mut output = tempfile::NamedTempFile::new_in(parent)
         .with_context(|| format!("create private file in {}", parent.display()))?;
     output.write_all(content)?;
     output.as_file().sync_all()?;
-    output.persist(path).with_context(|| format!("publish {}", path.display()))?;
+    output
+        .persist(path)
+        .with_context(|| format!("publish {}", path.display()))?;
     Ok(())
 }
 
@@ -301,7 +316,10 @@ impl PublicKeyData for MlDsa87PublicKey {
     }
 }
 
-pub fn generate_server_key_and_csr(cn: &str, sans: &[String]) -> Result<(Zeroizing<String>, ServerCsr)> {
+pub fn generate_server_key_and_csr(
+    cn: &str,
+    sans: &[String],
+) -> Result<(Zeroizing<String>, ServerCsr)> {
     let kp = KeyPair::generate_for(&PKCS_ML_DSA_87)?;
     let pub_raw = kp.public_key_raw().to_vec();
     let transcript = csr_pop_transcript(cn, sans, &pub_raw);
@@ -329,7 +347,10 @@ pub fn verify_and_sign_server_csr(
         bail!("unsupported CSR version {}", csr.version);
     }
     if csr.alg != PQC_SIG_NAME {
-        bail!("unsupported CSR algorithm '{}' (expected ML-DSA-87)", csr.alg);
+        bail!(
+            "unsupported CSR algorithm '{}' (expected ML-DSA-87)",
+            csr.alg
+        );
     }
     if csr.sans.is_empty() {
         bail!("CSR must include at least one SAN");
@@ -413,7 +434,8 @@ impl ClientCsr {
     pub fn matches_leaf_key(&self, pem: &[u8]) -> Result<bool> {
         let certs = load_certs_pem(pem)?;
         let (_, cert) = x509_parser::parse_x509_certificate(certs[0].as_ref())?;
-        Ok(cert.public_key().subject_public_key.data.as_ref() == B64.decode(&self.public_key_b64)?)
+        Ok(cert.public_key().subject_public_key.data.as_ref()
+            == B64.decode(&self.public_key_b64)?)
     }
 }
 
@@ -634,9 +656,12 @@ pub fn extract_server_session_auth(
         .first()
         .ok_or_else(|| anyhow!("empty mTLS client certificate chain"))?;
     let fp = sha384(leaf.as_ref());
-    let entry = allowlist
-        .find_by_sha384(&fp)
-        .ok_or_else(|| anyhow!("client certificate SHA-384 {}.. not in allowlist", &hex_encode(&fp)[..16]))?;
+    let entry = allowlist.find_by_sha384(&fp).ok_or_else(|| {
+        anyhow!(
+            "client certificate SHA-384 {}.. not in allowlist",
+            &hex_encode(&fp)[..16]
+        )
+    })?;
 
     let mut exporter_key = Zeroizing::new([0u8; 32]);
     conn.export_keying_material(exporter_key.as_mut(), EXPORTER_LABEL_ACT, None)
@@ -726,8 +751,8 @@ pub struct ActRequestSigner {
 
 impl ActRequestSigner {
     pub fn from_pem(client_key_pem: &str) -> Result<Self> {
-        let key_pair =
-            KeyPair::from_pem(client_key_pem).context("failed to parse ML-DSA-87 client key PEM")?;
+        let key_pair = KeyPair::from_pem(client_key_pem)
+            .context("failed to parse ML-DSA-87 client key PEM")?;
         if key_pair.algorithm() != &PKCS_ML_DSA_87 {
             bail!("act request signer requires an ML-DSA-87 private key");
         }
@@ -841,7 +866,10 @@ pub fn unwrap_master_key_mlkem1024(
     capsule: &MlKem1024BackupCapsule,
 ) -> Result<Zeroizing<[u8; 32]>> {
     if capsule.version != 1 {
-        bail!("unsupported ML-KEM backup capsule version {}", capsule.version);
+        bail!(
+            "unsupported ML-KEM backup capsule version {}",
+            capsule.version
+        );
     }
     let sk_bytes = Zeroizing::new(
         B64.decode(secret_key_b64.trim())
@@ -852,8 +880,12 @@ pub fn unwrap_master_key_mlkem1024(
     let ct_bytes = B64
         .decode(capsule.kem_ciphertext_b64.trim())
         .context("invalid kem_ciphertext_b64")?;
-    let salt = B64.decode(capsule.salt_b64.trim()).context("invalid salt_b64")?;
-    let nonce_vec = B64.decode(capsule.nonce_b64.trim()).context("invalid nonce_b64")?;
+    let salt = B64
+        .decode(capsule.salt_b64.trim())
+        .context("invalid salt_b64")?;
+    let nonce_vec = B64
+        .decode(capsule.nonce_b64.trim())
+        .context("invalid nonce_b64")?;
     let wrapped = B64
         .decode(capsule.wrapped_key_b64.trim())
         .context("invalid wrapped_key_b64")?;
@@ -874,7 +906,7 @@ pub fn unwrap_master_key_mlkem1024(
         .try_into()
         .map_err(|_| anyhow!("unwrapped master key is not 32 bytes"))?;
     let key = Zeroizing::new(key_arr);
-    if &sha384_hex(key.as_ref())[..16] != capsule.key_sha384_prefix {
+    if sha384_hex(key.as_ref())[..16] != capsule.key_sha384_prefix {
         bail!("unwrapped master key SHA-384 prefix mismatch");
     }
     Ok(key)
@@ -935,16 +967,24 @@ mod tests {
         .unwrap();
         let (srv_cert_pem, srv_fp_hex) =
             verify_and_sign_server_csr(&csr, &ca.ca_key_pem, &ca.ca_meta, 180).unwrap();
-        let (cli_cert_pem, cli_key_pem, cli_fp_hex) =
-            issue_client_cert("client-readonly", ClientRole::Readonly, &ca.ca_key_pem, &ca.ca_meta, 90)
-                .unwrap();
+        let (cli_cert_pem, cli_key_pem, cli_fp_hex) = issue_client_cert(
+            "client-readonly",
+            ClientRole::Readonly,
+            &ca.ca_key_pem,
+            &ca.ca_meta,
+            90,
+        )
+        .unwrap();
 
         let mut allowlist = AllowedClients::default();
         allowlist.add_or_update("client-readonly", &cli_fp_hex, ClientRole::Readonly);
 
-        let srv_cfg =
-            build_server_tls_config(ca.ca_cert_pem.as_bytes(), srv_cert_pem.as_bytes(), srv_key_pem.as_bytes())
-                .unwrap();
+        let srv_cfg = build_server_tls_config(
+            ca.ca_cert_pem.as_bytes(),
+            srv_cert_pem.as_bytes(),
+            srv_key_pem.as_bytes(),
+        )
+        .unwrap();
         let srv_pin = parse_sha384_hex(&srv_fp_hex).unwrap();
         let cli_cfg = build_client_tls_config(
             ca.ca_cert_pem.as_bytes(),
@@ -977,9 +1017,14 @@ mod tests {
     #[test]
     fn act_detached_mldsa87_roundtrip_and_full_field_tamper_rejection() {
         let ca = generate_root_ca("Act Sig Test CA", 365).unwrap();
-        let (act_cert_pem, act_key_pem, _) =
-            issue_client_cert("client-act", ClientRole::Act, &ca.ca_key_pem, &ca.ca_meta, 30)
-                .unwrap();
+        let (act_cert_pem, act_key_pem, _) = issue_client_cert(
+            "client-act",
+            ClientRole::Act,
+            &ca.ca_key_pem,
+            &ca.ca_meta,
+            30,
+        )
+        .unwrap();
         let (ro_cert_pem, _, _) = issue_client_cert(
             "client-readonly",
             ClientRole::Readonly,
@@ -1024,20 +1069,44 @@ mod tests {
             build_act_transcript("GET", path, query, sid, ts, &nonce, &exporter, &body_hash);
         assert!(verify_act_request(&act_cert_der, &bad_method, &sig_b64).is_err());
 
-        let bad_path =
-            build_act_transcript(method, "/mcp/readonly", query, sid, ts, &nonce, &exporter, &body_hash);
+        let bad_path = build_act_transcript(
+            method,
+            "/mcp/readonly",
+            query,
+            sid,
+            ts,
+            &nonce,
+            &exporter,
+            &body_hash,
+        );
         assert!(verify_act_request(&act_cert_der, &bad_path, &sig_b64).is_err());
 
         let bad_query =
             build_act_transcript(method, path, "v=2", sid, ts, &nonce, &exporter, &body_hash);
         assert!(verify_act_request(&act_cert_der, &bad_query, &sig_b64).is_err());
 
-        let bad_sid =
-            build_act_transcript(method, path, query, "sess-9999", ts, &nonce, &exporter, &body_hash);
+        let bad_sid = build_act_transcript(
+            method,
+            path,
+            query,
+            "sess-9999",
+            ts,
+            &nonce,
+            &exporter,
+            &body_hash,
+        );
         assert!(verify_act_request(&act_cert_der, &bad_sid, &sig_b64).is_err());
 
-        let bad_ts =
-            build_act_transcript(method, path, query, sid, ts + 1, &nonce, &exporter, &body_hash);
+        let bad_ts = build_act_transcript(
+            method,
+            path,
+            query,
+            sid,
+            ts + 1,
+            &nonce,
+            &exporter,
+            &body_hash,
+        );
         assert!(verify_act_request(&act_cert_der, &bad_ts, &sig_b64).is_err());
 
         let bad_nonce = build_act_transcript(

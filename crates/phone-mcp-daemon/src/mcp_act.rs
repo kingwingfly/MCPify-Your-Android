@@ -360,18 +360,16 @@ fn map_elicitation_error(err: ElicitationError) -> McpError {
             "ELICITATION_DECLINED: user declined or biometric verification failed",
             None,
         ),
-        ElicitationError::NoContent => McpError::invalid_request(
-            "ELICITATION_DECLINED: empty confirmation payload",
-            None,
-        ),
+        ElicitationError::NoContent => {
+            McpError::invalid_request("ELICITATION_DECLINED: empty confirmation payload", None)
+        }
         ElicitationError::CapabilityNotSupported => McpError::invalid_request(
             "ELICITATION_UNSUPPORTED: client does not support MCP Elicitation (fail-closed)",
             None,
         ),
-        other => McpError::invalid_request(
-            format!("ELICITATION_FAILED (fail-closed): {other}"),
-            None,
-        ),
+        other => {
+            McpError::invalid_request(format!("ELICITATION_FAILED (fail-closed): {other}"), None)
+        }
     }
 }
 
@@ -444,9 +442,9 @@ impl ActMcpServer {
         let changed = match p.op {
             ManageRuleOp::List => false,
             ManageRuleOp::Upsert => {
-                let r = p
-                    .rule
-                    .ok_or_else(|| McpError::invalid_params("missing 'rule' for op=upsert", None))?;
+                let r = p.rule.ok_or_else(|| {
+                    McpError::invalid_params("missing 'rule' for op=upsert", None)
+                })?;
                 // Check Layer 1 & self-package capture deny-list BEFORE prompting user
                 if phone_mcp_core::safety::is_capture_denied_package(&r.package) {
                     return Err(McpError::invalid_request(
@@ -551,7 +549,9 @@ impl ActMcpServer {
 
                 // Fail-closed pre-create validation when `package` is requested (zero orphan VDs!)
                 if let Some(pkg) = clean_pkg {
-                    self.state.check_app(pkg).map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+                    self.state
+                        .check_app(pkg)
+                        .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
                     validate_launch_target(ks.act_paused, pkg, clean_activity)
                         .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
@@ -824,10 +824,14 @@ impl ActMcpServer {
             (None, p.display_id.unwrap_or(0))
         };
 
-        let win_state =
-            preflight_act_on_display(&self.state, display_id, false, p.expected_package.as_deref())
-                .await
-                .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        let win_state = preflight_act_on_display(
+            &self.state,
+            display_id,
+            false,
+            p.expected_package.as_deref(),
+        )
+        .await
+        .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
         let (resolved_el, rx, ry) = if let Some(eid) = p.eid {
             let snap = resolved_snap.as_ref().expect("resolved above");
@@ -931,10 +935,14 @@ impl ActMcpServer {
         Parameters(p): Parameters<SwipeParams>,
     ) -> Result<CallToolResult, McpError> {
         let display_id = p.display_id.unwrap_or(0);
-        let win_state =
-            preflight_act_on_display(&self.state, display_id, false, p.expected_package.as_deref())
-                .await
-                .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        let win_state = preflight_act_on_display(
+            &self.state,
+            display_id,
+            false,
+            p.expected_package.as_deref(),
+        )
+        .await
+        .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
         let (disp_w, disp_h) = resolve_display_dimensions(&self.state, display_id).await;
         let (x1, y1, x2, y2, dur) =
             actuation::humanize_swipe(p.x1, p.y1, p.x2, p.y2, p.duration_ms, disp_w, disp_h);
@@ -996,10 +1004,14 @@ impl ActMcpServer {
             .state
             .active_vd(display_id)
             .map(|vd| (vd.created_seq, vd.worker_gen, vd.app_epoch));
-        let win_state =
-            preflight_act_on_display(&self.state, display_id, false, p.expected_package.as_deref())
-                .await
-                .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        let win_state = preflight_act_on_display(
+            &self.state,
+            display_id,
+            false,
+            p.expected_package.as_deref(),
+        )
+        .await
+        .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
         let focus_el = if let Some(eid) = p.eid {
             let snap = resolved_snap.as_ref().expect("resolved above");
@@ -1126,8 +1138,7 @@ impl ActMcpServer {
             resolved_xy,
             detail: Some(format!(
                 "method=action_set_text clear_first={} submit={}",
-                p.clear_first,
-                p.submit
+                p.clear_first, p.submit
             )),
         };
         let json = serde_json::to_string_pretty(&resp)
@@ -1200,7 +1211,9 @@ impl ActMcpServer {
     ) -> Result<CallToolResult, McpError> {
         let _launch = self.state.launch_lock.lock().await;
         let display_id = p.display_id.unwrap_or(0);
-        self.state.check_app(p.package.trim()).map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        self.state
+            .check_app(p.package.trim())
+            .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
         validate_launch_target(
             self.state.kill_switch().act_paused,
             &p.package,
@@ -1481,7 +1494,11 @@ mod tests {
 
         let locked_err = map_input_text_error(anyhow::anyhow!("DEVICE_LOCKED_CLIPBOARD_PROTECTED"));
         assert_eq!(locked_err.code, rmcp::model::ErrorCode::INVALID_REQUEST);
-        assert!(locked_err.message.contains("DEVICE_LOCKED_CLIPBOARD_PROTECTED"));
+        assert!(
+            locked_err
+                .message
+                .contains("DEVICE_LOCKED_CLIPBOARD_PROTECTED")
+        );
 
         let io_err = map_input_text_error(anyhow::anyhow!("ShellHelper EOF"));
         assert_eq!(io_err.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
@@ -1498,7 +1515,11 @@ mod tests {
         for bad in [0, 49, 10_001, 60_000] {
             let err = validate_long_press_ms(Some(bad)).unwrap_err();
             assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-            assert!(err.message.contains("between 50 and 10000"), "got: {}", err.message);
+            assert!(
+                err.message.contains("between 50 and 10000"),
+                "got: {}",
+                err.message
+            );
         }
 
         // Raw (x, y) bounds check against display dimensions
@@ -1509,7 +1530,11 @@ mod tests {
         for (x, y) in [(1080, 100), (100, 2340), (1080, 2340), (9999, 9999)] {
             let err = validate_raw_tap_bounds(0, x, y, 1080, 2340).unwrap_err();
             assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-            assert!(err.message.contains("out of bounds"), "got: {}", err.message);
+            assert!(
+                err.message.contains("out of bounds"),
+                "got: {}",
+                err.message
+            );
         }
     }
 
@@ -1526,20 +1551,23 @@ mod tests {
         assert_eq!(wire_timeout.code, ErrorCode::INVALID_REQUEST);
         assert!(
             wire_timeout.message.starts_with("ELICITATION_TIMED_OUT:")
-                && wire_timeout.message.contains("notify the user before retrying"),
+                && wire_timeout
+                    .message
+                    .contains("notify the user before retrying"),
             "got: {}",
             wire_timeout.message
         );
 
         // rmcp's own 60s server timeout -> ELICITATION_TIMED_OUT
-        let server_timeout = map_elicitation_error(ElicitationError::Service(
-            ServiceError::Timeout {
+        let server_timeout =
+            map_elicitation_error(ElicitationError::Service(ServiceError::Timeout {
                 timeout: ELICITATION_TIMEOUT,
-            },
-        ));
+            }));
         assert!(
             server_timeout.message.starts_with("ELICITATION_TIMED_OUT:")
-                && server_timeout.message.contains("notify the user before retrying"),
+                && server_timeout
+                    .message
+                    .contains("notify the user before retrying"),
             "got: {}",
             server_timeout.message
         );
@@ -1588,7 +1616,9 @@ mod tests {
         // Unknown service error -> ELICITATION_FAILED (fail-closed)
         let other = map_elicitation_error(ElicitationError::Service(ServiceError::TransportClosed));
         assert!(
-            other.message.starts_with("ELICITATION_FAILED (fail-closed):"),
+            other
+                .message
+                .starts_with("ELICITATION_FAILED (fail-closed):"),
             "got: {}",
             other.message
         );

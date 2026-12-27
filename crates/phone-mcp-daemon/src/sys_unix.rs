@@ -1,15 +1,15 @@
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 #[cfg(target_os = "linux")]
 use std::ffi::CString;
-#[cfg(target_os = "linux")]
-use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::fs::OpenOptions;
 #[cfg(unix)]
 use std::io::Write;
+#[cfg(target_os = "linux")]
+use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -161,7 +161,10 @@ pub fn stage_readonly_dex_mirror(
     let bytes = std::fs::read(src_dex)
         .with_context(|| format!("read validated source dex {}", src_dex.display()))?;
     if bytes.is_empty() {
-        bail!("SECURITY_REJECTED: source dex {} is empty", src_dex.display());
+        bail!(
+            "SECURITY_REJECTED: source dex {} is empty",
+            src_dex.display()
+        );
     }
 
     let tmp_name = format!(
@@ -302,8 +305,7 @@ fn set_selinux_shell_data_file_fd(fd: std::os::fd::RawFd) {
 
 /// Ensure a directory exists with strict `0700` permissions.
 pub fn ensure_dir_0700(path: &Path) -> Result<()> {
-    std::fs::create_dir_all(path)
-        .with_context(|| format!("create dir {}", path.display()))?;
+    std::fs::create_dir_all(path).with_context(|| format!("create dir {}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -530,15 +532,27 @@ mod tests {
         let sample = "\
 com.android.shell 2000 0 /data/user/0/com.android.shell default:privapp:targetSdkVersion=37 none 0 37\n\
 io.local.phonebridge 10220 0 /data/user/0/io.local.phonebridge default:targetSdkVersion=37 none 0 37\n";
-        assert_eq!(parse_package_uid(sample, "io.local.phonebridge"), Some(10220));
+        assert_eq!(
+            parse_package_uid(sample, "io.local.phonebridge"),
+            Some(10220)
+        );
         assert_eq!(parse_package_uid(sample, "com.nonexistent"), None);
     }
 
     #[test]
     fn validates_exact_or_subprocess_cmdline() {
-        assert!(matches_expected_cmdline("io.local.phonebridge", "io.local.phonebridge"));
-        assert!(matches_expected_cmdline("io.local.phonebridge:remote", "io.local.phonebridge"));
-        assert!(!matches_expected_cmdline("io.local.phonebridge.evil", "io.local.phonebridge"));
+        assert!(matches_expected_cmdline(
+            "io.local.phonebridge",
+            "io.local.phonebridge"
+        ));
+        assert!(matches_expected_cmdline(
+            "io.local.phonebridge:remote",
+            "io.local.phonebridge"
+        ));
+        assert!(!matches_expected_cmdline(
+            "io.local.phonebridge.evil",
+            "io.local.phonebridge"
+        ));
         assert!(!matches_expected_cmdline("", "io.local.phonebridge"));
     }
 

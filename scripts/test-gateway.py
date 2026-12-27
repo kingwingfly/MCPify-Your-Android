@@ -1,25 +1,25 @@
 #!/usr/bin/env python3
 """Two private loopback daemons, concurrent MCP clients and simulated link loss. No ADB."""
 import argparse
-from contextlib import ExitStack
 import hashlib
 import json
 import os
-from pathlib import Path
 import secrets
 import socket
 import subprocess
 import tempfile
 import time
 import tomllib
+from contextlib import ExitStack
+from pathlib import Path
 
-from mcp_test import BIN, ROOT, INIT, call, panel, process, require
+from mcp_test import BIN, INIT, ROOT, call, panel, process, require
 
 DAEMON = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug/phone-mcpd"
 
 
 def run(*args, data=None, expect=True):
-    result = subprocess.run(args, input=data, capture_output=True, timeout=15)
+    result = subprocess.run(args, input=data, capture_output=True, timeout=15, check=False)
     require((result.returncode == 0) == expect, f"unexpected {Path(args[0]).name} result")
     return result.stdout
 
@@ -238,7 +238,7 @@ def prepare_headless(root, binaries):
     clients = tomllib.loads((home / "pki/allowed_clients.toml").read_text())["clients"]
     for name, mode in roles.items():
         identity = next(c for c in clients if c["label"] == name and c["role"] == "act")
-        policy = json.dumps(dict(approval=mode, packages=["org.example.calculator"])).encode()
+        policy = json.dumps({"approval": mode, "packages": ["org.example.calculator"]}).encode()
         run(*phone[0], "authority", "policy", "--name", name, "--sha384", identity["sha384"],
             "--set-approval", data=policy)
         routes.append(f'[[route]]\nname="{prefix}-{name}"\nprofile="../{name}/proxy.toml"\n'
@@ -271,7 +271,7 @@ def check_headless(root, binaries, wait_for_expiry=False):
                 require("result" in call(p, "tools/list", {}, 2), "discovery failed in SSH")
             return p
 
-        params = dict(name="manage_virtual_display", arguments=dict(op="list"))
+        params = {"name": "manage_virtual_display", "arguments": {"op": "list"}}
         client("off", allowed=False)
         client("off", "readonly")
         limited = client("limited")
@@ -280,8 +280,8 @@ def check_headless(root, binaries, wait_for_expiry=False):
         require("DESKTOP_UNAVAILABLE" in json.dumps(call(old, "tools/call", params, 3)),
                 "legacy pairing lost desktop protection")
         waiting = client("owner-check")
-        waiting.stdin.write(json.dumps(dict(jsonrpc="2.0", method="tools/call", id=3,
-                                            params=params)).encode() + b"\n")
+        waiting.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "tools/call", "id": 3,
+                                            "params": params}).encode() + b"\n")
         time.sleep(.4)
         other = client("owner-check")
         reply = call(other, "tools/call", params, 4, timeout=5)
@@ -302,6 +302,73 @@ def check_headless(root, binaries, wait_for_expiry=False):
                     "unanswered phone approval did not expire safely")
             require("result" in call(limited, "tools/call", params, 5), "timeout blocked another route")
             print("Fresh connection after cancellation and real phone approval timeout passed")
+
+
+def check_resources(root, binaries, seconds, rapid):
+    """Sample only the two disposable Linux processes under steady MCP traffic."""
+    phone = prepare(root, "soak", ["sampler"], binaries)
+    name = "soak-" + secrets.token_hex(5)
+    cfg = root / "soak/gateway.toml"
+    cfg.touch(mode=0o600)
+    cfg.write_text(f'[[route]]\nname="{name}"\nprofile="../sampler/proxy.toml"\ntransport="direct"\n')
+    proxy = binaries / "phone-mcp-proxy"
+    reads, read_gap, drain_gap = (1, .04, .10) if rapid else (15, 1, .25)
+
+    def sample(child):
+        require(child.poll() is None, "process exited during resource test")
+        proc = Path("/proc") / str(child.pid)
+        status = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines())
+        ticks = sum(map(int, (proc / "stat").read_text().split()[13:15]))
+        # The daemon disables ptrace access to /proc/<pid>/fd. FDSize is table
+        # capacity, not the number of open handles. Keep both metrics distinct.
+        row = {"rss_kib": int(status["VmRSS"].split()[0]), "threads": int(status["Threads"]),
+               "fd_capacity": int(status["FDSize"]), "cpu_ticks": ticks}
+        try:
+            row["fds"] = len(list((proc / "fd").iterdir()))
+        except PermissionError:
+            pass
+        return row
+
+    with ExitStack() as stack:
+        daemon = start(stack, phone)
+        gateway = stack.enter_context(process(proxy, "gateway", "--config", cfg, "--headless"))
+        for _ in range(100):
+            if (root / "sampler/desktop-client.uid").is_file():
+                break
+            time.sleep(.05)
+        started = time.monotonic()
+        next_report = started + 30
+        samples = {"daemon": [], "gateway": []}
+        count = sessions = 0
+        while time.monotonic() - started < seconds:
+            with process(proxy, "connect", "--route", name, "--endpoint", "readonly") as client:
+                require("result" in call(client, "initialize", INIT, 1), "sample handshake failed")
+                call(client, "notifications/initialized", {})
+                sessions += 1
+                for i in range(reads):
+                    reply = call(client, "resources/read", {"uri": "phone://status"}, i + 2)
+                    require(reply.get("result", {}).get("contents"), "status polling failed")
+                    count += 1
+                    time.sleep(read_gap)
+                    if time.monotonic() - started >= seconds:
+                        break
+                client.stdin.close()
+                require(client.wait(timeout=5) == 0, "sample client did not drain")
+            time.sleep(drain_gap)
+            for label, child in (("daemon", daemon), ("gateway", gateway)):
+                samples[label].append(sample(child))
+            if time.monotonic() >= next_report:
+                print("Connections", sessions, "RSS in KiB",
+                      {key: rows[-1]["rss_kib"] for key, rows in samples.items()}, flush=True)
+                next_report += 30
+        elapsed = time.monotonic() - started
+        print(f"Resource test ran {elapsed:.1f}s with {count} reads and {sessions} connections")
+        for label, rows in samples.items():
+            peak = {key: max(row[key] for row in rows if key in row) for key in rows[0] if key != "cpu_ticks"}
+            cpu = rows[-1]["cpu_ticks"] / os.sysconf("SC_CLK_TCK")
+            print(label, json.dumps({"first": rows[0], "last": rows[-1], "peak": peak, "cpu_seconds": cpu}))
+            if "fds" in rows[0] and "fds" in rows[-1]:
+                require(rows[-1]["fds"] <= rows[0]["fds"] + 4, f"{label} file descriptors grew")
 
 
 def check_package(archive, root):
@@ -355,9 +422,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", type=Path, help="test a trusted local build from scripts/package-linux.sh")
     parser.add_argument("--approval-timeout", action="store_true", help="also wait 55s for a phone request to expire")
+    parser.add_argument("--soak-seconds", type=int, help="sample Linux daemon and Gateway after reconnects")
+    parser.add_argument("--rapid-reconnect", action="store_true",
+                        help="open a new client for every read in the resource test")
     args = parser.parse_args()
+    if args.soak_seconds is not None and args.soak_seconds < 30:
+        parser.error("--soak-seconds requires at least 30 seconds")
+    if args.rapid_reconnect and not args.soak_seconds:
+        parser.error("--rapid-reconnect requires --soak-seconds")
     with tempfile.TemporaryDirectory(prefix="prism-gateway-") as tmp:
         root = Path(tmp)
         binaries = check_package(args.package, root) if args.package else BIN
         test(root, binaries)
         check_headless(root, binaries, args.approval_timeout)
+        if args.soak_seconds:
+            check_resources(root, binaries, args.soak_seconds, args.rapid_reconnect)

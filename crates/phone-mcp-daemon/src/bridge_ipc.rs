@@ -28,8 +28,6 @@ use crate::state::{
 use crate::storage::{InsertOutcome, NewEvent};
 use crate::sys_unix;
 
-
-
 fn notif_title_unread_suffix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -121,7 +119,10 @@ mod manager_wake {
 }
 
 fn peer_files(state: &DaemonState, role: PeerRole) -> PathBuf {
-    PathBuf::from(format!("/data/user/0/{}/files", state.config.peer_package(role)))
+    PathBuf::from(format!(
+        "/data/user/0/{}/files",
+        state.config.peer_package(role)
+    ))
 }
 
 fn spawn_peer_supervisor(state: DaemonState, role: PeerRole, cancel: CancellationToken) {
@@ -246,7 +247,8 @@ async fn connect_root_uds(
             }
         }
         Ok(Err(e)) => {
-            return Err(e).with_context(|| format!("connect to {role} UDS {}", sock_path.display()));
+            return Err(e)
+                .with_context(|| format!("connect to {role} UDS {}", sock_path.display()));
         }
         Err(_) => bail!("{role} UDS connect timeout"),
     };
@@ -290,8 +292,7 @@ async fn connect_shell_loopback(
             match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await {
                 Ok(Ok(s)) => s,
                 Ok(Err(e)) => {
-                    return Err(e)
-                        .with_context(|| format!("connect to noroot {role} at {addr}"));
+                    return Err(e).with_context(|| format!("connect to noroot {role} at {addr}"));
                 }
                 Err(_) => {
                     let _ = first_err;
@@ -415,9 +416,12 @@ where
         .await
         .context("send IPC hello")?;
 
-    let ack = tokio::time::timeout(Duration::from_secs(5), rx_codec.read_message(&mut read_half))
-        .await
-        .context("timeout waiting for IPC hello_ack")??;
+    let ack = tokio::time::timeout(
+        Duration::from_secs(5),
+        rx_codec.read_message(&mut read_half),
+    )
+    .await
+    .context("timeout waiting for IPC hello_ack")??;
 
     match ack {
         IpcMessage::HelloAck {
@@ -496,12 +500,15 @@ pub async fn handle_peer_message(
     msg: IpcMessage,
 ) -> Option<IpcMessage> {
     match msg {
-        IpcMessage::CaptureStatus { listener_connected, battery_opt_ignored, queued_shares }
-            if role == PeerRole::Capture => {
-                state.capture_status(listener_connected, battery_opt_ignored, queued_shares);
-                let _ = state.write_health_file().await;
-                None
-            }
+        IpcMessage::CaptureStatus {
+            listener_connected,
+            battery_opt_ignored,
+            queued_shares,
+        } if role == PeerRole::Capture => {
+            state.capture_status(listener_connected, battery_opt_ignored, queued_shares);
+            let _ = state.write_health_file().await;
+            None
+        }
         IpcMessage::ShareQueueCleared { req_id, ok } if role == PeerRole::Capture => {
             state.queue_clear_result(&req_id, ok);
             None
@@ -1375,24 +1382,37 @@ mod tests {
 
         // A management UI cannot inject a notification, even for a matching rule.
         let notification = IpcMessage::NotifPosted {
-                    req_id: "n1".into(),
-                    key: "0|com.tencent.mm|1".into(),
-                    package: "com.tencent.mm".into(),
-                    app_label: "WeChat".into(),
-                    conv_key: "com.tencent.mm:tech".into(),
-                    title: "Rust 技术群".into(),
-                    sender: "张三".into(),
-                    text: "验证码：889900 讨论后量子方案".into(),
-                    category: Some("msg".into()),
-                    is_group: true,
-                    posted_at_ms: 1_700_000_000_000,
-                    messages: vec![],
-                };
-        bridge.write_message(&mut bridge_io, &notification).await.unwrap();
-        assert!(matches!(bridge.read_message(&mut bridge_io).await.unwrap(),
-            IpcMessage::NotifDecision {action: RuleAction::Ignore, ..}));
-        assert!(matches!(handle_peer_message(&state, PeerRole::Capture, notification).await,
-            Some(IpcMessage::NotifDecision {action: RuleAction::CaptureAndDismiss, ..})));
+            req_id: "n1".into(),
+            key: "0|com.tencent.mm|1".into(),
+            package: "com.tencent.mm".into(),
+            app_label: "WeChat".into(),
+            conv_key: "com.tencent.mm:tech".into(),
+            title: "Rust 技术群".into(),
+            sender: "张三".into(),
+            text: "验证码：889900 讨论后量子方案".into(),
+            category: Some("msg".into()),
+            is_group: true,
+            posted_at_ms: 1_700_000_000_000,
+            messages: vec![],
+        };
+        bridge
+            .write_message(&mut bridge_io, &notification)
+            .await
+            .unwrap();
+        assert!(matches!(
+            bridge.read_message(&mut bridge_io).await.unwrap(),
+            IpcMessage::NotifDecision {
+                action: RuleAction::Ignore,
+                ..
+            }
+        ));
+        assert!(matches!(
+            handle_peer_message(&state, PeerRole::Capture, notification).await,
+            Some(IpcMessage::NotifDecision {
+                action: RuleAction::CaptureAndDismiss,
+                ..
+            })
+        ));
 
         let q = state
             .store
@@ -1406,7 +1426,10 @@ mod tests {
         assert_eq!(q.items.len(), 1);
         assert!(q.items[0].sender.starts_with("User_"));
 
-        assert!(matches!(bridge.read_message(&mut bridge_io).await.unwrap(), IpcMessage::CaptureChanged{}));
+        assert!(matches!(
+            bridge.read_message(&mut bridge_io).await.unwrap(),
+            IpcMessage::CaptureChanged {}
+        ));
         // 4. Bridge receives VdStateEvent WITHOUT icons even when VD carries icon_png_b64
         let wgen = state.android.worker_generation();
         let mut vd3 = sample_vd(3, "bili", wgen, false);
@@ -1425,7 +1448,10 @@ mod tests {
             } => {
                 assert_eq!(active_displays.len(), 1);
                 assert_eq!(active_displays[0].app_label.as_deref(), Some("哔哩哔哩"));
-                assert!(icons.is_empty(), "Bridge must NEVER receive icon PNG payloads");
+                assert!(
+                    icons.is_empty(),
+                    "Bridge must NEVER receive icon PNG payloads"
+                );
             }
             other => panic!("expected VdStateEvent on Bridge, got: {other:?}"),
         }
@@ -1482,13 +1508,17 @@ mod tests {
         let mut saw_vd_ev = !evs_d1.is_empty();
         if !saw_vd_ev {
             let ev = bridge.read_message(&mut bridge_io).await.unwrap();
-            assert!(matches!(ev, IpcMessage::VdStateEvent { active_displays, .. } if active_displays.is_empty()));
+            assert!(
+                matches!(ev, IpcMessage::VdStateEvent { active_displays, .. } if active_displays.is_empty())
+            );
             saw_vd_ev = true;
         }
         assert!(saw_vd_ev);
 
         // 4d. act_paused=true tears down active VD
-        state.insert_vd_entry(sample_vd(3, "default", wgen, false)).unwrap();
+        state
+            .insert_vd_entry(sample_vd(3, "default", wgen, false))
+            .unwrap();
         bridge
             .write_message(
                 &mut bridge_io,
@@ -1518,7 +1548,9 @@ mod tests {
             allow_lockscreen_vd: false,
             vd_bubble_enabled: true,
         });
-        state.insert_vd_entry(sample_vd(3, "default", wgen, false)).unwrap();
+        state
+            .insert_vd_entry(sample_vd(3, "default", wgen, false))
+            .unwrap();
         bridge
             .write_message(
                 &mut bridge_io,
@@ -1559,7 +1591,9 @@ mod tests {
         assert!(state.kill_switch().allow_lockscreen_vd);
         assert!(state.kill_switch().vd_bubble_enabled);
 
-        state.insert_vd_entry(sample_vd(4, "locked", wgen, true)).unwrap();
+        state
+            .insert_vd_entry(sample_vd(4, "locked", wgen, true))
+            .unwrap();
         assert!(state.is_active_vd(4));
 
         // Transitioning allow_lockscreen_vd true -> false tears down VD immediately
@@ -1616,7 +1650,9 @@ mod tests {
         vd3.icon_sha256 = Some("sha_bili_abc".into());
         vd3.icon_png_b64 = Some("iVBORw0KGgoBILI=".into());
         state.insert_vd_entry(vd3).unwrap();
-        state.insert_vd_entry(sample_vd(4, "settings", wgen, false)).unwrap();
+        state
+            .insert_vd_entry(sample_vd(4, "settings", wgen, false))
+            .unwrap();
 
         let secret = [0x77u8; 32];
         let (daemon_io, mut vdhost_io) = tokio::io::duplex(64 * 1024);
@@ -1653,13 +1689,21 @@ mod tests {
                 ..
             } => {
                 assert_eq!(active_displays.len(), 2);
-                assert_eq!(icons.get("sha_bili_abc").map(String::as_str), Some("iVBORw0KGgoBILI="));
+                assert_eq!(
+                    icons.get("sha_bili_abc").map(String::as_str),
+                    Some("iVBORw0KGgoBILI=")
+                );
             }
             other => panic!("expected initial VdStateEvent on VdHost, got: {other:?}"),
         }
         assert!(state.health_status().await.vdhost_connected);
         assert_eq!(
-            state.test_register_surface_calls.lock().as_ref().unwrap().len(),
+            state
+                .test_register_surface_calls
+                .lock()
+                .as_ref()
+                .unwrap()
+                .len(),
             1,
             "VdHost handshake with active VDs must bootstrap register-surface-host before initial VdStateEvent"
         );
@@ -1669,7 +1713,10 @@ mod tests {
         let second_ev = vh.read_message(&mut vdhost_io).await.unwrap();
         match second_ev {
             IpcMessage::VdStateEvent { icons, .. } => {
-                assert!(icons.is_empty(), "expected icon dedup on same VdHost connection, got {icons:?}");
+                assert!(
+                    icons.is_empty(),
+                    "expected icon dedup on same VdHost connection, got {icons:?}"
+                );
             }
             other => panic!("expected second VdStateEvent, got: {other:?}"),
         }
@@ -1685,10 +1732,7 @@ mod tests {
                 UiRpcCmd::UpsertRule,
                 serde_json::json!({ "package": "com.tencent.mm", "action": "capture_only" }),
             ),
-            (
-                UiRpcCmd::DeleteRule,
-                serde_json::json!({ "id": "r1" }),
-            ),
+            (UiRpcCmd::DeleteRule, serde_json::json!({ "id": "r1" })),
             (
                 UiRpcCmd::SubmitInboxNote,
                 serde_json::json!({ "text": "spoof" }),
@@ -1788,10 +1832,7 @@ mod tests {
             evs_dst4.push(vh.read_message(&mut vdhost_io).await.unwrap());
         }
         assert!(matches!(evs_dst4[0], IpcMessage::VdStateEvent { .. }));
-        assert_eq!(
-            *state.test_destroy_log.lock(),
-            Some(vec![(Some(4), true)])
-        );
+        assert_eq!(*state.test_destroy_log.lock(), Some(vec![(Some(4), true)]));
         // VdHost DestroyVd (Bubble dismiss / Disable_Bubble) records DismissedByUser tombstone!
         assert_eq!(
             state.recent_vd_tombstone(4).unwrap().reason,
@@ -1803,7 +1844,9 @@ mod tests {
                 .starts_with("VD_DISMISSED_BY_USER:")
         );
         // Re-insert VD 4 for remaining sibling isolation checks
-        state.insert_vd_entry(sample_vd(4, "settings", wgen, false)).unwrap();
+        state
+            .insert_vd_entry(sample_vd(4, "settings", wgen, false))
+            .unwrap();
 
         // 4. VdInput (Touch Down/Move, Key, TextPaste) + SnapshotCache invalidation + VdHumanRelease
         state.snapshots.insert(crate::screen_tree::make_snapshot(
@@ -1882,7 +1925,10 @@ mod tests {
         .unwrap();
         let (rin2, evs_in2) = read_rpc_resp(&mut vh, &mut vdhost_io).await;
         assert!(matches!(rin2, IpcMessage::UiRpcResp { ok: true, .. }));
-        assert!(evs_in2.is_empty(), "ACTION_MOVE must not flood VdStateEvent");
+        assert!(
+            evs_in2.is_empty(),
+            "ACTION_MOVE must not flood VdStateEvent"
+        );
 
         // Key + TextPaste work through VdInput
         vh.write_message(
@@ -2089,7 +2135,12 @@ mod tests {
             other => panic!("expected reconnect VdStateEvent, got: {other:?}"),
         }
         assert_eq!(
-            state.test_register_surface_calls.lock().as_ref().unwrap().len(),
+            state
+                .test_register_surface_calls
+                .lock()
+                .as_ref()
+                .unwrap()
+                .len(),
             2,
             "fresh VdHost reconnect must re-register IVdSurface IBinder"
         );
@@ -2122,8 +2173,7 @@ mod tests {
         let srv_state = state.clone();
         let srv_cancel = cancel.clone();
         let srv_task = tokio::spawn(async move {
-            run_peer_ipc_session(daemon_io, secret, PeerRole::Bridge, &srv_state, &srv_cancel)
-                .await
+            run_peer_ipc_session(daemon_io, secret, PeerRole::Bridge, &srv_state, &srv_cancel).await
         });
 
         let (mut b_read, mut b_write) = tokio::io::split(bridge_io);
@@ -2191,7 +2241,10 @@ mod tests {
         pusher.await.unwrap();
         let b_write = writer.await.unwrap();
         assert_eq!(rpc_seen, total_rpcs);
-        assert!(push_seen > 0, "expected interleaved VdStateEvents during RPC burst");
+        assert!(
+            push_seen > 0,
+            "expected interleaved VdStateEvents during RPC burst"
+        );
 
         cancel.cancel();
         drop(b_write);
@@ -2499,18 +2552,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn notif_title_and_conv_key_normalization_merges_unread_badges_and_supports_conv_keys_delete() {
+    async fn notif_title_and_conv_key_normalization_merges_unread_badges_and_supports_conv_keys_delete()
+     {
         assert_eq!(normalize_notif_title("Dev 交流群"), "Dev 交流群");
         assert_eq!(normalize_notif_title("Dev 交流群(2条新消息)"), "Dev 交流群");
         assert_eq!(normalize_notif_title("Dev 交流群（3条消息）"), "Dev 交流群");
         assert_eq!(normalize_notif_title("Dev 交流群[4条]"), "Dev 交流群");
-        assert_eq!(normalize_notif_title("Dev 交流群【12条未读消息】"), "Dev 交流群");
+        assert_eq!(
+            normalize_notif_title("Dev 交流群【12条未读消息】"),
+            "Dev 交流群"
+        );
         assert_eq!(
             normalize_notif_title("Team Chat (5 new messages)"),
             "Team Chat"
         );
-        assert_eq!(normalize_notif_title("Team Chat (1 new message)"), "Team Chat");
-        assert_eq!(normalize_notif_title("Dev 交流群 (2026)"), "Dev 交流群 (2026)");
+        assert_eq!(
+            normalize_notif_title("Team Chat (1 new message)"),
+            "Team Chat"
+        );
+        assert_eq!(
+            normalize_notif_title("Dev 交流群 (2026)"),
+            "Dev 交流群 (2026)"
+        );
         assert_eq!(normalize_notif_title("(2条新消息)"), "(2条新消息)");
         assert_eq!(
             normalize_notif_conv_key(
@@ -2714,7 +2777,12 @@ mod regressions {
     async fn shell_connections_have_independent_traffic_keys() {
         let secret = [0x55u8; 32];
         let mut last = None;
-        for role in [PeerRole::Bridge, PeerRole::Bridge, PeerRole::VdHost, PeerRole::Capture] {
+        for role in [
+            PeerRole::Bridge,
+            PeerRole::Bridge,
+            PeerRole::VdHost,
+            PeerRole::Capture,
+        ] {
             let (mut daemon, mut app) = tokio::io::duplex(128);
             let peer = async {
                 let mut hello = [0; 36];
@@ -2826,29 +2894,55 @@ mod regressions {
     #[tokio::test]
     async fn manager_status_only_reports_known_battery_state_and_keeps_unread_private() {
         let (_dir, state) = fixture();
-        let status = |role| handle_ui_rpc(
-            &state, role, "check".into(), UiRpcCmd::GetStatus, serde_json::json!({}),
-        );
-        let IpcMessage::UiRpcResp { data: Some(manager), .. } = status(PeerRole::Bridge).await else {
+        let status = |role| {
+            handle_ui_rpc(
+                &state,
+                role,
+                "check".into(),
+                UiRpcCmd::GetStatus,
+                serde_json::json!({}),
+            )
+        };
+        let IpcMessage::UiRpcResp {
+            data: Some(manager),
+            ..
+        } = status(PeerRole::Bridge).await
+        else {
             panic!("missing Manager status");
         };
         assert_eq!(manager["unread_events"], 0);
         assert!(manager["capture_battery_exempt"].is_null());
-        state.set_peer_connected(PeerRole::Capture, BridgeConnInfo {
-            connected: true,
-            ..Default::default()
-        });
+        state.set_peer_connected(
+            PeerRole::Capture,
+            BridgeConnInfo {
+                connected: true,
+                ..Default::default()
+            },
+        );
         state.capture_status(true, false, 0);
-        let IpcMessage::UiRpcResp { data: Some(manager), .. } = status(PeerRole::Bridge).await else {
+        let IpcMessage::UiRpcResp {
+            data: Some(manager),
+            ..
+        } = status(PeerRole::Bridge).await
+        else {
             panic!("missing Capture report");
         };
         assert_eq!(manager["capture_battery_exempt"], false);
-        let IpcMessage::UiRpcResp { data: Some(display), .. } = status(PeerRole::VdHost).await else {
+        let IpcMessage::UiRpcResp {
+            data: Some(display),
+            ..
+        } = status(PeerRole::VdHost).await
+        else {
             panic!("missing Display status");
         };
         assert!(display.get("unread_events").is_none());
         assert!(display.get("capture_battery_exempt").is_none());
-        assert!(serde_json::to_value(state.health_status().await).unwrap().get("unread_events").is_none());
+        assert!(
+            serde_json::to_value(state.health_status().await)
+                .unwrap()
+                .get("unread_events")
+                .is_none()
+        );
     }
 
     #[tokio::test]

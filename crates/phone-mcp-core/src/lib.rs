@@ -2,8 +2,8 @@ pub mod config;
 #[cfg(target_os = "linux")]
 pub mod desktop;
 pub mod enrollment;
-pub mod ipc;
 pub mod invitation;
+pub mod ipc;
 pub mod pqc;
 pub mod safety;
 pub mod types;

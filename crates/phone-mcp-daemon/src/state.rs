@@ -1,22 +1,25 @@
-mod retention;
-mod capture;
 mod access;
 pub(crate) mod approval;
+mod capture;
 mod lockscreen;
+mod retention;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use parking_lot::{Mutex as SyncMutex, RwLock};
 use phone_mcp_core::config::{DaemonConfig, ModePaths, RulesFile};
 use phone_mcp_core::ipc::IpcMessage;
-use phone_mcp_core::pqc::{PQC_KEX_NAME, PQC_SIG_NAME, hex_encode, random_bytes, write_secret_file};
+use phone_mcp_core::pqc::{
+    PQC_KEX_NAME, PQC_SIG_NAME, hex_encode, random_bytes, write_secret_file,
+};
 use phone_mcp_core::safety;
 use phone_mcp_core::types::{
-    CaptureRule, HealthStatus, KillSwitch, PeerRole, RuleAction, RuntimeMode, VdHandoff, VirtualDisplayInfo,
+    CaptureRule, HealthStatus, KillSwitch, PeerRole, RuleAction, RuntimeMode, VdHandoff,
+    VirtualDisplayInfo,
 };
 use regex::Regex;
 #[allow(deprecated)]
@@ -186,13 +189,18 @@ impl ActCommit {
     }
 }
 
+#[cfg(test)]
+type TestFixture<T> = Arc<SyncMutex<Option<T>>>;
+#[cfg(test)]
+type TestStreamQueue = VecDeque<(tokio::io::DuplexStream, crate::android::ShellVdStreamInfo)>;
+
 type ActPeer = (u64, Peer<RoleServer>, Option<String>);
 
 #[derive(Clone)]
 pub struct DaemonState {
     // Set only from the policy entry matched by the authenticated TLS leaf.
     agent_id: Option<String>,
-    activity: Arc<SyncMutex<HashMap<String,access::Activity>>>,
+    activity: Arc<SyncMutex<HashMap<String, access::Activity>>>,
     approvals: Arc<approval::Queue>,
     pub lan: tokio::sync::watch::Sender<Option<Arc<tokio::net::TcpListener>>>,
     vd_lifecycle: Arc<AsyncMutex<()>>,
@@ -231,25 +239,19 @@ pub struct DaemonState {
     pub vd_ready_notify: Arc<Notify>,
     pub started_at_ms: i64,
     #[cfg(test)]
-    pub test_vd_input_log: Arc<SyncMutex<Option<Vec<(u32, String)>>>>,
+    pub test_vd_input_log: TestFixture<Vec<(u32, String)>>,
     #[cfg(test)]
-    pub test_destroy_log: Arc<SyncMutex<Option<Vec<(Option<u32>, bool)>>>>,
+    pub test_destroy_log: TestFixture<Vec<(Option<u32>, bool)>>,
     #[cfg(test)]
-    pub test_register_surface_calls: Arc<SyncMutex<Option<Vec<u64>>>>,
+    pub test_register_surface_calls: TestFixture<Vec<u64>>,
     #[cfg(test)]
-    pub test_window_states: Arc<SyncMutex<Option<HashMap<u32, gate::DeviceWindowState>>>>,
+    pub test_window_states: TestFixture<HashMap<u32, gate::DeviceWindowState>>,
     #[cfg(test)]
-    pub test_stream_pipes: Arc<
-        SyncMutex<
-            Option<
-                HashMap<u32, VecDeque<(tokio::io::DuplexStream, crate::android::ShellVdStreamInfo)>>,
-            >,
-        >,
-    >,
+    pub test_stream_pipes: TestFixture<HashMap<u32, TestStreamQueue>>,
     #[cfg(test)]
-    pub test_stream_stop_log: Arc<SyncMutex<Option<Vec<u32>>>>,
+    pub test_stream_stop_log: TestFixture<Vec<u32>>,
     #[cfg(test)]
-    pub test_relaunch_log: Arc<SyncMutex<Option<Vec<(u32, String)>>>>,
+    pub test_relaunch_log: TestFixture<Vec<(u32, String)>>,
 }
 
 pub fn sanitize_vd_name(raw: Option<&str>) -> String {
@@ -315,8 +317,8 @@ impl DaemonState {
         master_key: Zeroizing<[u8; 32]>,
         rules: Vec<CaptureRule>,
     ) -> Result<Self> {
-        let limits=retention::Limits::load(&paths,&config)?;
-        let initial_cutoff=limits.cutoff();
+        let limits = retention::Limits::load(&paths, &config)?;
+        let initial_cutoff = limits.cutoff();
 
         // Persist pauses only. Lockscreen access must always default to disabled.
         let mut switches = KillSwitch::default();
@@ -356,8 +358,8 @@ impl DaemonState {
             mode,
             paths,
             config,
-            retention:Arc::new(RwLock::new(limits)),
-            retention_lock:Default::default(),
+            retention: Arc::new(RwLock::new(limits)),
+            retention_lock: Default::default(),
             store,
             android,
             snapshots: SnapshotCache::default(),
@@ -522,9 +524,7 @@ impl DaemonState {
     /// Return current `(preview_open_seq, preview_focus_display_id)` for desktop preview reopen/focus.
     pub fn preview_open_state(&self) -> (u64, Option<u32>) {
         let seq = self.preview_open_seq.load(Ordering::Acquire);
-        let focus = *self
-            .preview_focus_display_id
-            .read();
+        let focus = *self.preview_focus_display_id.read();
         if self.is_agent() && !focus.is_some_and(|id| self.is_active_vd(id)) {
             return (0, None);
         }
@@ -551,9 +551,7 @@ impl DaemonState {
             }
             None => active.first().map(|v| v.display_id),
         };
-        *self
-            .preview_focus_display_id
-            .write() = focus_id;
+        *self.preview_focus_display_id.write() = focus_id;
         let seq = self.preview_open_seq.fetch_add(1, Ordering::AcqRel) + 1;
         Ok((seq, focus_id))
     }
@@ -571,14 +569,16 @@ impl DaemonState {
     pub fn register_vd_stream(
         &self,
         display_id: u32,
-    ) -> (u64, CancellationToken, Arc<SyncMutex<Option<StreamStopReason>>>) {
+    ) -> (
+        u64,
+        CancellationToken,
+        Arc<SyncMutex<Option<StreamStopReason>>>,
+    ) {
         let stream_id = self.stream_seq.fetch_add(1, Ordering::Relaxed);
         let cancel = CancellationToken::new();
         let stop_reason = Arc::new(SyncMutex::new(None));
         let prev = {
-            let mut guard = self
-                .active_vd_streams
-                .lock();
+            let mut guard = self.active_vd_streams.lock();
             guard.insert(
                 display_id,
                 ActiveVdStream {
@@ -589,8 +589,7 @@ impl DaemonState {
             )
         };
         if let Some(old) = prev {
-            *old.stop_reason.lock() =
-                Some(StreamStopReason::Replaced);
+            *old.stop_reason.lock() = Some(StreamStopReason::Replaced);
             old.cancel.cancel();
         }
         (stream_id, cancel, stop_reason)
@@ -658,10 +657,11 @@ impl DaemonState {
     /// Release the stream slot for `display_id` ONLY if `stream_id` is still the current owner.
     /// Returns `true` when this caller still owns the encoder and must call `vd_stream_stop`.
     pub fn clear_vd_stream_if_current(&self, display_id: u32, stream_id: u64) -> bool {
-        let mut guard = self
-            .active_vd_streams
-            .lock();
-        if guard.get(&display_id).is_some_and(|s| s.stream_id == stream_id) {
+        let mut guard = self.active_vd_streams.lock();
+        if guard
+            .get(&display_id)
+            .is_some_and(|s| s.stream_id == stream_id)
+        {
             guard.remove(&display_id);
             true
         } else {
@@ -671,11 +671,7 @@ impl DaemonState {
 
     pub fn is_recent_vd_gate_ok(&self, display_id: u32) -> bool {
         #[cfg(test)]
-        if self
-            .test_window_states
-            .lock()
-            .is_some()
-        {
+        if self.test_window_states.lock().is_some() {
             return false;
         }
         let guard = self.vd_move_gate_ok_at.lock();
@@ -739,7 +735,9 @@ impl DaemonState {
                 *link = capture::CaptureLink::default();
                 link.connected = info.connected;
                 drop(link);
-                if changed { self.capture_changed(); }
+                if changed {
+                    self.capture_changed();
+                }
             }
             PeerRole::VdHost => {
                 // Reset surface-host registration generation on every VdHost connect/disconnect
@@ -767,9 +765,7 @@ impl DaemonState {
             PeerRole::VdHost => {
                 // Reset per-connection icon dedup table whenever VdHost connects or disconnects
                 // so a fresh VdHost connection immediately receives all active VD icons.
-                let mut sent = self
-                    .vdhost_sent_icons
-                    .lock();
+                let mut sent = self.vdhost_sent_icons.lock();
                 sent.clear();
                 *self.vdhost_push_tx.write() = tx;
             }
@@ -815,7 +811,10 @@ impl DaemonState {
     }
 
     pub fn active_vd_ids(&self) -> Vec<u32> {
-        self.active_vds().into_iter().map(|e| e.display_id).collect()
+        self.active_vds()
+            .into_iter()
+            .map(|e| e.display_id)
+            .collect()
     }
 
     #[allow(dead_code)]
@@ -859,9 +858,7 @@ impl DaemonState {
         guard.insert(new_id, entry);
         drop(guard);
         // Clear any stale tombstone if Android reuses this display_id for a newly created VD.
-        let mut tombs = self
-            .vd_tombstones
-            .write();
+        let mut tombs = self.vd_tombstones.write();
         tombs.retain(|t| t.display_id != new_id);
         for tomb in tombs.iter_mut().filter(|t| t.owner == self.agent_id) {
             tomb.handoff = None;
@@ -870,9 +867,7 @@ impl DaemonState {
     }
 
     fn record_vd_tombstone(&self, entry: &ManagedVdEntry, reason: VdCloseReason) {
-        let mut tombs = self
-            .vd_tombstones
-            .write();
+        let mut tombs = self.vd_tombstones.write();
         tombs.retain(|t| t.display_id != entry.display_id);
         while tombs.len() >= MAX_VD_TOMBSTONES {
             tombs.pop_front();
@@ -913,7 +908,8 @@ impl DaemonState {
     }
 
     pub fn has_handoff(&self, key: VdHandoff) -> bool {
-        self.last_phone_handoff().is_some_and(|(current, _)| current == key)
+        self.last_phone_handoff()
+            .is_some_and(|(current, _)| current == key)
             && self.active_vds().is_empty()
     }
 
@@ -923,7 +919,8 @@ impl DaemonState {
         let permit = self.act_permit()?;
         let _launch = self.launch_lock.lock().await;
         let _lifecycle = self.vd_lifecycle.lock().await;
-        let (_, entry) = self.last_phone_handoff()
+        let (_, entry) = self
+            .last_phone_handoff()
             .filter(|(current, _)| *current == key && self.active_vds().is_empty())
             .ok_or_else(|| anyhow!("HANDOFF_EXPIRED"))?;
         if self.all_vd_ids_for_conflict_check().len() >= MAX_VIRTUAL_DISPLAYS {
@@ -1011,6 +1008,7 @@ impl DaemonState {
     /// - Extends 5s `HUMAN_ACTIVE_YIELD` window (`now + 5_000ms`),
     /// - Refreshes `last_used_ms` so idle reaper doesn't destroy an actively used VD,
     /// - Immediately clears `SnapshotCache` for THIS `display_id` ONLY so AI never acts on stale coords.
+    ///
     /// Returns `Ok(true)` ONLY on initial transition into the yield window (caller skips redundant
     /// `VdStateEvent` spam during `ACTION_MOVE` drags).
     pub fn record_human_input(&self, display_id: u32) -> Result<bool> {
@@ -1021,7 +1019,9 @@ impl DaemonState {
         let newly_yielding = {
             let mut guard = self.vds.write();
             let Some(vd) = guard.get_mut(&display_id) else {
-                bail!("INVALID_DISPLAY_ID: display_id {display_id} is not an active VirtualDisplay");
+                bail!(
+                    "INVALID_DISPLAY_ID: display_id {display_id} is not an active VirtualDisplay"
+                );
             };
             if vd.worker_gen != cur_gen || !self.can_see(&vd.owner) {
                 bail!("INVALID_DISPLAY_ID: display_id {display_id} belongs to a stale worker");
@@ -1066,7 +1066,9 @@ impl DaemonState {
         let changed = {
             let mut guard = self.vds.write();
             let Some(vd) = guard.get_mut(&display_id) else {
-                bail!("INVALID_DISPLAY_ID: display_id {display_id} is not an active VirtualDisplay");
+                bail!(
+                    "INVALID_DISPLAY_ID: display_id {display_id} is not an active VirtualDisplay"
+                );
             };
             if vd.worker_gen != cur_gen || !self.can_see(&vd.owner) {
                 bail!("INVALID_DISPLAY_ID: display_id {display_id} belongs to a stale worker");
@@ -1116,9 +1118,7 @@ impl DaemonState {
     /// SSE notifications (`notifications/message` consumed silently by `phone-mcp-proxy`).
     pub fn register_act_mcp_peer(&self, peer: Peer<RoleServer>) -> u64 {
         let peer_id = self.act_peer_seq.fetch_add(1, Ordering::Relaxed);
-        let mut guard = self
-            .act_mcp_peers
-            .lock();
+        let mut guard = self.act_mcp_peers.lock();
         guard.retain(|(_, p, _)| !p.is_transport_closed());
         while guard.len() >= MAX_ACT_MCP_PEERS {
             guard.remove(0);
@@ -1257,9 +1257,7 @@ impl DaemonState {
         act_paused: bool,
     ) {
         let peers: Vec<ActPeer> = {
-            let mut guard = self
-                .act_mcp_peers
-                .lock();
+            let mut guard = self.act_mcp_peers.lock();
             guard.retain(|(_, p, _)| !p.is_transport_closed());
             guard.clone()
         };
@@ -1413,9 +1411,7 @@ impl DaemonState {
         let handled_by_test = {
             #[cfg(test)]
             {
-                let mut guard = self
-                    .test_relaunch_log
-                    .lock();
+                let mut guard = self.test_relaunch_log.lock();
                 if let Some(ref mut log) = *guard {
                     log.push((display_id, pkg.clone()));
                     true
@@ -1628,12 +1624,9 @@ impl DaemonState {
             .collect();
 
         match role {
-            PeerRole::Capture => return,
+            PeerRole::Capture => (),
             PeerRole::Bridge => {
-                let tx_opt = self
-                    .bridge_push_tx
-                    .read()
-                    .clone();
+                let tx_opt = self.bridge_push_tx.read().clone();
                 if let Some(tx) = tx_opt {
                     // NEVER attach icon PNG bytes on PeerRole::Bridge
                     let _ = tx.send(IpcMessage::VdStateEvent {
@@ -1647,13 +1640,8 @@ impl DaemonState {
             PeerRole::VdHost => {
                 // Hold vdhost_sent_icons mutex across dedup + unbounded channel send
                 // so concurrent pushes never race or duplicate icons on the wire.
-                let mut sent = self
-                    .vdhost_sent_icons
-                    .lock();
-                let tx_opt = self
-                    .vdhost_push_tx
-                    .read()
-                    .clone();
+                let mut sent = self.vdhost_sent_icons.lock();
+                let tx_opt = self.vdhost_push_tx.read().clone();
                 if let Some(tx) = tx_opt {
                     let mut icons = BTreeMap::new();
                     for e in entries {
@@ -1699,18 +1687,10 @@ impl DaemonState {
     }
 
     async fn notify_phone_and_subscribers(&self) {
-        let has_bridge = self
-            .bridge_push_tx
-            .read()
-            .is_some();
-        let has_vdhost = self
-            .vdhost_push_tx
-            .read()
-            .is_some();
+        let has_bridge = self.bridge_push_tx.read().is_some();
+        let has_vdhost = self.vdhost_push_tx.read().is_some();
         let has_act_peers = {
-            let mut guard = self
-                .act_mcp_peers
-                .lock();
+            let mut guard = self.act_mcp_peers.lock();
             guard.retain(|(_, p, _)| !p.is_transport_closed());
             !guard.is_empty()
         };
@@ -1884,26 +1864,36 @@ impl DaemonState {
             let mut changed = false;
             match self.android.vd_list_if_running().await {
                 Ok(Some(info)) if info.ok => {
-                    let live_list: Vec<(u32, String, u32, u32, u32, bool)> = if !info.displays.is_empty() {
-                        info.displays
-                            .into_iter()
-                            .filter(|d| d.display_id > 0)
-                            .map(|d| (d.display_id, d.name, d.width, d.height, d.dpi, d.allow_lockscreen))
-                            .collect()
-                    } else if info.active
-                        && let Some(did) = info.display_id.filter(|&id| id > 0)
-                    {
-                        vec![(
-                            did,
-                            DEFAULT_VD_NAME.to_string(),
-                            info.width.unwrap_or(1080),
-                            info.height.unwrap_or(2340),
-                            info.dpi.unwrap_or(440),
-                            info.allow_lockscreen,
-                        )]
-                    } else {
-                        Vec::new()
-                    };
+                    let live_list: Vec<(u32, String, u32, u32, u32, bool)> =
+                        if !info.displays.is_empty() {
+                            info.displays
+                                .into_iter()
+                                .filter(|d| d.display_id > 0)
+                                .map(|d| {
+                                    (
+                                        d.display_id,
+                                        d.name,
+                                        d.width,
+                                        d.height,
+                                        d.dpi,
+                                        d.allow_lockscreen,
+                                    )
+                                })
+                                .collect()
+                        } else if info.active
+                            && let Some(did) = info.display_id.filter(|&id| id > 0)
+                        {
+                            vec![(
+                                did,
+                                DEFAULT_VD_NAME.to_string(),
+                                info.width.unwrap_or(1080),
+                                info.height.unwrap_or(2340),
+                                info.dpi.unwrap_or(440),
+                                info.allow_lockscreen,
+                            )]
+                        } else {
+                            Vec::new()
+                        };
 
                     let live_ids: std::collections::HashSet<u32> =
                         live_list.iter().map(|t| t.0).collect();
@@ -1951,7 +1941,9 @@ impl DaemonState {
                                         .and_then(|e| e.foreground_pkg.clone()),
                                     app_label: prev.as_ref().and_then(|e| e.app_label.clone()),
                                     icon_sha256: prev.as_ref().and_then(|e| e.icon_sha256.clone()),
-                                    icon_png_b64: prev.as_ref().and_then(|e| e.icon_png_b64.clone()),
+                                    icon_png_b64: prev
+                                        .as_ref()
+                                        .and_then(|e| e.icon_png_b64.clone()),
                                     human_yield_until_ms: prev
                                         .as_ref()
                                         .map(|e| e.human_yield_until_ms)
@@ -2032,9 +2024,7 @@ impl DaemonState {
         self.cancel_vd_stream(target_id, stream_reason);
         self.clear_vd_gate_cache(Some(target_id));
         {
-            let mut focus = self
-                .preview_focus_display_id
-                .write();
+            let mut focus = self.preview_focus_display_id.write();
             if *focus == Some(target_id) {
                 *focus = None;
             }
@@ -2053,10 +2043,7 @@ impl DaemonState {
 
         #[cfg(test)]
         {
-            if let Some(ref mut log) = *self
-                .test_destroy_log
-                .lock()
-            {
+            if let Some(ref mut log) = *self.test_destroy_log.lock() {
                 log.push((Some(target_id), remove_task));
             }
         }
@@ -2086,11 +2073,7 @@ impl DaemonState {
     }
 
     /// Destroy ALL active VirtualDisplays cleanly (idempotent), recording `reason` tombstones.
-    pub async fn destroy_all_vds(
-        &self,
-        remove_task: bool,
-        reason: VdCloseReason,
-    ) -> Result<usize> {
+    pub async fn destroy_all_vds(&self, remove_task: bool, reason: VdCloseReason) -> Result<usize> {
         if self.is_agent() {
             let mut count = 0;
             for id in self.active_vd_ids() {
@@ -2115,9 +2098,7 @@ impl DaemonState {
         };
         self.cancel_all_vd_streams(stream_reason);
         self.clear_vd_gate_cache(None);
-        *self
-            .preview_focus_display_id
-            .write() = None;
+        *self.preview_focus_display_id.write() = None;
 
         let removed_entries: Vec<ManagedVdEntry> = {
             let mut guard = self.vds.write();
@@ -2134,10 +2115,7 @@ impl DaemonState {
 
         #[cfg(test)]
         {
-            if let Some(ref mut log) = *self
-                .test_destroy_log
-                .lock()
-            {
+            if let Some(ref mut log) = *self.test_destroy_log.lock() {
                 log.push((None, remove_task));
             }
         }
@@ -2239,9 +2217,7 @@ impl DaemonState {
 
         #[cfg(test)]
         {
-            let mut hook = self
-                .test_register_surface_calls
-                .lock();
+            let mut hook = self.test_register_surface_calls.lock();
             if let Some(ref mut calls) = *hook {
                 calls.push(cur_gen);
                 self.surface_host_registered_gen
@@ -2338,7 +2314,13 @@ impl DaemonState {
                 dpi,
             } => {
                 if self.update_vd_dimensions(display_id, width, height, dpi) {
-                    tracing::debug!(display_id, width, height, dpi, "updated VD dimensions from SurfaceView resize");
+                    tracing::debug!(
+                        display_id,
+                        width,
+                        height,
+                        dpi,
+                        "updated VD dimensions from SurfaceView resize"
+                    );
                     let _ = self.write_health_file().await;
                     self.notify_vd_state_changed().await;
                 }
@@ -2392,7 +2374,10 @@ impl DaemonState {
             }
             ShellHelperEvent::WorkerStarted { worker_gen } => {
                 if self.vdhost_info().connected {
-                    tracing::debug!(worker_gen, "ShellHelper worker started while VdHost connected; registering surface host");
+                    tracing::debug!(
+                        worker_gen,
+                        "ShellHelper worker started while VdHost connected; registering surface host"
+                    );
                     if let Err(e) = self.ensure_surface_host_registered().await {
                         tracing::warn!(
                             worker_gen,
@@ -2535,11 +2520,15 @@ impl DaemonState {
     // The Manager needs the global unread count, which the stats query already
     // computed. Keep it out of the shared health file and other peer responses.
     pub(crate) async fn health_with_unread(&self) -> (HealthStatus, u64) {
-        let stats = self.store.stats().await.unwrap_or(crate::storage::StorageStats {
-            total_events: 0,
-            unread_events: 0,
-            latest_id: 0,
-        });
+        let stats = self
+            .store
+            .stats()
+            .await
+            .unwrap_or(crate::storage::StorageStats {
+                total_events: 0,
+                unread_events: 0,
+                latest_id: 0,
+            });
         let ks = self.kill_switch();
         let bridge = self.bridge_info();
         let vdhost = self.vdhost_info();
@@ -2684,28 +2673,49 @@ mod tests {
         assert!(beta.recent_vd_tombstone(3).is_none());
 
         phone.set_vd_human_lock(4, false).unwrap();
-        phone.handle_shell_event(ShellHelperEvent::VdTaskHandoff {
-            display_id: 4,
-            task_id: 22,
-            new_display_id: 0,
-        }).await;
+        phone
+            .handle_shell_event(ShellHelperEvent::VdTaskHandoff {
+                display_id: 4,
+                task_id: 22,
+                new_display_id: 0,
+            })
+            .await;
         let (key, original) = beta.last_phone_handoff().unwrap();
         assert_eq!(key.display_id, 4);
         assert_eq!(original.owner, beta.agent_id);
         assert!(alpha.last_phone_handoff().is_none());
         let snapshot = |state: &DaemonState| -> serde_json::Value {
-            serde_json::from_str(&state.format_vd_events_json(&[], &HashMap::new(), true, false)).unwrap()
+            serde_json::from_str(&state.format_vd_events_json(&[], &HashMap::new(), true, false))
+                .unwrap()
         };
         assert_eq!(snapshot(&beta)["phone_handoff"]["display_id"], 4);
         assert!(snapshot(&alpha)["phone_handoff"].is_null());
         assert!(snapshot(&phone)["phone_handoff"].is_null());
-        assert!(alpha.reopen_handoff(key).await.unwrap_err().to_string().contains("HANDOFF_EXPIRED"));
-        let stale = VdHandoff { closed_at_ms: key.closed_at_ms - 1, ..key };
-        assert!(beta.reopen_handoff(stale).await.unwrap_err().to_string().contains("HANDOFF_EXPIRED"));
-        phone.set_kill_switch(KillSwitch { act_paused: true, ..Default::default() });
+        assert!(
+            alpha
+                .reopen_handoff(key)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("HANDOFF_EXPIRED")
+        );
+        let stale = VdHandoff {
+            closed_at_ms: key.closed_at_ms - 1,
+            ..key
+        };
+        assert!(
+            beta.reopen_handoff(stale)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("HANDOFF_EXPIRED")
+        );
+        phone.set_kill_switch(KillSwitch {
+            act_paused: true,
+            ..Default::default()
+        });
         assert!(beta.last_phone_handoff().is_none());
         assert!(beta.reopen_handoff(key).await.is_err());
-
     }
 
     #[tokio::test]
@@ -2729,7 +2739,9 @@ mod tests {
 
         // Default deny when no rules exist
         assert_eq!(
-            state.evaluate_notification("com.tencent.mm", "群聊", "你好").action,
+            state
+                .evaluate_notification("com.tencent.mm", "群聊", "你好")
+                .action,
             RuleAction::Ignore
         );
 
@@ -2768,7 +2780,9 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            state.evaluate_notification("com.tencent.mm", "AI 技术群", "开会").action,
+            state
+                .evaluate_notification("com.tencent.mm", "AI 技术群", "开会")
+                .action,
             RuleAction::CaptureAndDismiss
         );
 
@@ -2780,14 +2794,19 @@ mod tests {
             vd_bubble_enabled: true,
         });
         assert_eq!(
-            state.evaluate_notification("com.tencent.mm", "AI 技术群", "开会").action,
+            state
+                .evaluate_notification("com.tencent.mm", "AI 技术群", "开会")
+                .action,
             RuleAction::Ignore
         );
         assert!(state.delete_rule(&ok_rule.id).unwrap());
 
         // 3-VD pool tracking + MAX_VIRTUAL_DISPLAYS_REACHED enforcement
         let wgen = state.android.worker_generation();
-        for (idx, (did, name)) in [(3, "qq"), (4, "bili"), (5, "settings")].into_iter().enumerate() {
+        for (idx, (did, name)) in [(3, "qq"), (4, "bili"), (5, "settings")]
+            .into_iter()
+            .enumerate()
+        {
             state
                 .insert_vd_entry(ManagedVdEntry {
                     owner: None,
@@ -2881,7 +2900,10 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(err_multi.contains("MULTIPLE_VIRTUAL_DISPLAYS_ACTIVE"), "got: {err_multi}");
+        assert!(
+            err_multi.contains("MULTIPLE_VIRTUAL_DISPLAYS_ACTIVE"),
+            "got: {err_multi}"
+        );
 
         // Effective lockscreen guard stays false for a non-lockscreen VD even if KillSwitch flips
         state.set_kill_switch(KillSwitch {
@@ -2896,7 +2918,10 @@ mod tests {
         // HealthStatus exposes all 3 VDs + first VD backward compat
         let h1 = state.health_status().await;
         assert_eq!(h1.virtual_displays.len(), 3);
-        assert_eq!(h1.virtual_display.as_ref().and_then(|v| v.display_id), Some(3));
+        assert_eq!(
+            h1.virtual_display.as_ref().and_then(|v| v.display_id),
+            Some(3)
+        );
         assert!(h1.vd_bubble_enabled);
 
         // Phase 3D async ShellHelperEvent handling:
@@ -2928,7 +2953,10 @@ mod tests {
             })
             .await;
         let vd4_resized = state.active_vd(4).unwrap();
-        assert_eq!((vd4_resized.width, vd4_resized.height, vd4_resized.dpi), (992, 1748, 440));
+        assert_eq!(
+            (vd4_resized.width, vd4_resized.height, vd4_resized.dpi),
+            (992, 1748, 440)
+        );
         assert!(state.snapshots.latest_for_display(4).is_none());
         assert!(state.snapshots.latest_for_display(5).is_some());
 
@@ -2958,9 +2986,7 @@ mod tests {
             explicit_resize_err.contains("VD_HUMAN_LOCKED"),
             "explicit dim change on locked resized VD must fail with VD_HUMAN_LOCKED, got: {explicit_resize_err}"
         );
-        let omitted_dim_res = state
-            .create_or_get_vd(Some("bili"), None, None, None)
-            .await;
+        let omitted_dim_res = state.create_or_get_vd(Some("bili"), None, None, None).await;
         if let Err(e) = omitted_dim_res {
             assert!(
                 !e.to_string().contains("VD_HUMAN_LOCKED"),
@@ -3000,10 +3026,7 @@ mod tests {
             .await;
         assert!(!state.is_active_vd(4));
         assert_eq!(state.active_vd_ids(), vec![3, 5]);
-        assert_eq!(
-            *state.test_destroy_log.lock(),
-            Some(vec![(Some(4), false)])
-        );
+        assert_eq!(*state.test_destroy_log.lock(), Some(vec![(Some(4), false)]));
         let handoff_err = state.format_inactive_vd_error(4);
         assert!(
             handoff_err.contains("VD_HANDED_OFF_TO_USER")
@@ -3029,7 +3052,15 @@ mod tests {
         state
             .handle_shell_event(ShellHelperEvent::WorkerStarted { worker_gen: 1 })
             .await;
-        assert_eq!(state.test_register_surface_calls.lock().as_ref().unwrap().len(), 1);
+        assert_eq!(
+            state
+                .test_register_surface_calls
+                .lock()
+                .as_ref()
+                .unwrap()
+                .len(),
+            1
+        );
 
         // 5. Idle reaper destroys expired VD with remove_task=true & records IdleExpired tombstone,
         //    then destroy_all(true, ClosedByPause) records ClosedByPause tombstone.
@@ -3043,7 +3074,9 @@ mod tests {
         assert_eq!(state.active_vd_ids(), vec![5]);
         let idle_err = state.format_inactive_vd_error(3);
         assert!(
-            idle_err.contains("VD_IDLE_EXPIRED") && idle_err.contains("600s") && idle_err.contains("'qq'"),
+            idle_err.contains("VD_IDLE_EXPIRED")
+                && idle_err.contains("600s")
+                && idle_err.contains("'qq'"),
             "got: {idle_err}"
         );
         assert_eq!(
@@ -3106,13 +3139,20 @@ mod tests {
         // 1. Unknown display_id (never existed)
         let unknown_err = state.format_inactive_vd_error(99);
         assert!(
-            unknown_err.starts_with("INVALID_DISPLAY_ID:") && !unknown_err.contains("previously destroyed"),
+            unknown_err.starts_with("INVALID_DISPLAY_ID:")
+                && !unknown_err.contains("previously destroyed"),
             "got: {unknown_err}"
         );
 
         // 2. All VdCloseReason variants produce exact structured error prefixes
         let cases = [
-            (10, "idle_vd", None, VdCloseReason::IdleExpired, "VD_IDLE_EXPIRED:"),
+            (
+                10,
+                "idle_vd",
+                None,
+                VdCloseReason::IdleExpired,
+                "VD_IDLE_EXPIRED:",
+            ),
             (
                 11,
                 "handoff_vd",
@@ -3127,8 +3167,20 @@ mod tests {
                 VdCloseReason::DismissedByUser,
                 "VD_DISMISSED_BY_USER:",
             ),
-            (13, "pause_vd", None, VdCloseReason::ClosedByPause, "VD_CLOSED_BY_PAUSE:"),
-            (15, "policy_vd", None, VdCloseReason::LockscreenPolicyChanged, "VD_POLICY_CHANGED:"),
+            (
+                13,
+                "pause_vd",
+                None,
+                VdCloseReason::ClosedByPause,
+                "VD_CLOSED_BY_PAUSE:",
+            ),
+            (
+                15,
+                "policy_vd",
+                None,
+                VdCloseReason::LockscreenPolicyChanged,
+                "VD_POLICY_CHANGED:",
+            ),
             (
                 14,
                 "explicit_vd",
@@ -3139,13 +3191,19 @@ mod tests {
         ];
         for (did, name, pkg, reason, expected_prefix) in cases {
             state.insert_vd_entry(mk(did, name, pkg)).unwrap();
-            let (destroyed, _) = state.destroy_vd_by_id(Some(did), true, reason).await.unwrap();
+            let (destroyed, _) = state
+                .destroy_vd_by_id(Some(did), true, reason)
+                .await
+                .unwrap();
             assert!(destroyed);
             let tomb = state.recent_vd_tombstone(did).unwrap();
             assert_eq!(tomb.reason, reason);
             assert!(tomb.closed_at_ms > 0);
             let msg = state.format_inactive_vd_error(did);
-            assert!(msg.starts_with(expected_prefix), "expected {expected_prefix}, got: {msg}");
+            assert!(
+                msg.starts_with(expected_prefix),
+                "expected {expected_prefix}, got: {msg}"
+            );
             assert!(msg.contains(name), "expected name '{name}' in: {msg}");
         }
         assert!(
@@ -3189,13 +3247,21 @@ mod tests {
         // 100 and 101 were evicted; 102..111 (10 entries) remain
         assert!(state.recent_vd_tombstone(100).is_none());
         assert!(state.recent_vd_tombstone(101).is_none());
-        assert!(state.format_inactive_vd_error(100).starts_with("INVALID_DISPLAY_ID:"));
+        assert!(
+            state
+                .format_inactive_vd_error(100)
+                .starts_with("INVALID_DISPLAY_ID:")
+        );
         for did in 102u32..112u32 {
             assert_eq!(
                 state.recent_vd_tombstone(did).unwrap().reason,
                 VdCloseReason::DismissedByUser
             );
-            assert!(state.format_inactive_vd_error(did).starts_with("VD_DISMISSED_BY_USER:"));
+            assert!(
+                state
+                    .format_inactive_vd_error(did)
+                    .starts_with("VD_DISMISSED_BY_USER:")
+            );
         }
 
         state.store.shutdown();
@@ -3363,7 +3429,11 @@ mod tests {
         assert!(!state.active_vd(84).unwrap().app_exited);
 
         // 3. Tracked VD conflict check detects conflict on other VD, ignores excluded VD
-        assert!(state.check_tracked_vd_app_conflict("tv.danmaku.bili", Some(84)).is_ok());
+        assert!(
+            state
+                .check_tracked_vd_app_conflict("tv.danmaku.bili", Some(84))
+                .is_ok()
+        );
         let conf = state
             .check_tracked_vd_app_conflict("tv.danmaku.bili", Some(85))
             .unwrap_err()
@@ -3508,7 +3578,10 @@ mod tests {
         assert_eq!(state.preview_open_state(), (0, None));
         assert!(state.request_desktop_preview(Some(0)).is_err());
         assert!(state.request_desktop_preview(Some(999)).is_err());
-        assert_eq!(state.request_desktop_preview(Some(84)).unwrap(), (1, Some(84)));
+        assert_eq!(
+            state.request_desktop_preview(Some(84)).unwrap(),
+            (1, Some(84))
+        );
         assert_eq!(state.preview_open_state(), (1, Some(84)));
         assert_eq!(state.request_desktop_preview(None).unwrap(), (2, Some(84)));
         assert_eq!(state.preview_open_state(), (2, Some(84)));

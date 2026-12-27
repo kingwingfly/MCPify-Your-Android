@@ -38,7 +38,11 @@ pub const HARD_DENIED_PACKAGES: &[&str] = &[
 /// Phone MCP's own helper packages. Never allowed in notification capture rules (to prevent
 /// self-capture loops on Bubble/VD notifications), while intentionally NOT in `HARD_DENIED_PACKAGES`
 /// so opening an `io.local.vdhost` Bubble on Display 0 does not block Display 0 `get_screen_tree`.
-pub const SELF_PACKAGES: &[&str] = &["io.local.vdhost", "io.local.phonebridge", "io.local.phonecapture"];
+pub const SELF_PACKAGES: &[&str] = &[
+    "io.local.vdhost",
+    "io.local.phonebridge",
+    "io.local.phonecapture",
+];
 
 /// Immutable Layer 1 package prefixes.
 pub const HARD_DENIED_PREFIXES: &[&str] = &[
@@ -75,10 +79,12 @@ pub fn is_hard_denied_package(pkg: &str) -> bool {
     if p.is_empty() {
         return false;
     }
-    if HARD_DENIED_PACKAGES.iter().any(|&exact| exact == p) {
+    if HARD_DENIED_PACKAGES.contains(&p) {
         return true;
     }
-    HARD_DENIED_PREFIXES.iter().any(|&prefix| p.starts_with(prefix))
+    HARD_DENIED_PREFIXES
+        .iter()
+        .any(|&prefix| p.starts_with(prefix))
 }
 
 /// Returns true if `pkg` is one of Phone MCP's own helper packages (`io.local.vdhost`, `io.local.phonebridge`).
@@ -87,7 +93,7 @@ pub fn is_self_package(pkg: &str) -> bool {
     if p.is_empty() {
         return false;
     }
-    SELF_PACKAGES.iter().any(|&exact| exact == p)
+    SELF_PACKAGES.contains(&p)
 }
 
 /// Returns true if `pkg` is forbidden in notification capture rules (immutable Layer 1 deny-list
@@ -110,10 +116,10 @@ pub fn is_sensitive_context(pkg: &str, component_or_window: Option<&str>) -> boo
     if is_hard_denied_package(pkg) {
         return true;
     }
-    if let Some(comp) = component_or_window {
-        if is_sensitive_activity(comp) {
-            return true;
-        }
+    if let Some(comp) = component_or_window
+        && is_sensitive_activity(comp)
+    {
+        return true;
     }
     false
 }
@@ -129,8 +135,10 @@ fn otp_context_regex() -> &'static Regex {
 fn otp_reverse_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(^|[^0-9])(\d{4,8})(\s*(?:为您的|是您的|为|是)?\s*(?:验证码|校验码|动态码|安全码))")
-            .expect("valid reverse otp regex")
+        Regex::new(
+            r"(^|[^0-9])(\d{4,8})(\s*(?:为您的|是您的|为|是)?\s*(?:验证码|校验码|动态码|安全码))",
+        )
+        .expect("valid reverse otp regex")
     })
 }
 
@@ -145,8 +153,7 @@ fn cn_id_card_regex() -> &'static Regex {
 fn bank_card_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(^|[^0-9])((?:\d[ -]?){15,18}\d)([^0-9]|$)")
-            .expect("valid bank card regex")
+        Regex::new(r"(^|[^0-9])((?:\d[ -]?){15,18}\d)([^0-9]|$)").expect("valid bank card regex")
     })
 }
 
@@ -175,7 +182,7 @@ fn passes_luhn(digits: &str) -> bool {
         sum += d;
         double = !double;
     }
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 // Keep both boundaries available for the next match. Two adjacent numbers
@@ -221,7 +228,11 @@ pub fn pseudonymize_sender(anon_key: &[u8; 32], conv_key: &str, sender: &str) ->
     }
     let tag = hmac_sha384(
         anon_key,
-        &[b"phone-mcp:v1:pseudonym", conv_key.as_bytes(), trimmed.as_bytes()],
+        &[
+            b"phone-mcp:v1:pseudonym",
+            conv_key.as_bytes(),
+            trimmed.as_bytes(),
+        ],
     );
     format!("User_{}", &hex_encode(&tag)[..8])
 }

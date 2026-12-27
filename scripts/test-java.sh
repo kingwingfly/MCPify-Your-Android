@@ -5,7 +5,8 @@ tar cf - android-common/src android-common/tests \
   phone-vd-host/src/io/local/vdhost/CaptureGuard.java phone-vd-host/tests/CaptureGuardTest.java \
   phone-bridge/src/io/local/phonebridge/MiniJson.java phone-capture/src/io/local/phonecapture/ShareQueue.java \
   phone-bridge/src_root/io/local/phonebridge/ApprovalPrompt.java phone-bridge/tests/ApprovalPromptTest.java \
-  phone-bridge/stubs/android/security/keystore/KeyGenParameterSpec.java \
+  android-common/stubs phone-bridge/stubs \
+  phone-bridge/src_root/io/local/phonebridge/ApprovalNotifications.java phone-bridge/tests/ApprovalNotificationsTest.java \
   phone-capture/tests/ShareQueueTest.java |
   podman run --rm -i docker.io/library/eclipse-temurin:21-jdk-alpine sh -ec '
     cd /tmp
@@ -13,6 +14,7 @@ tar cf - android-common/src android-common/tests \
     javac --release 11 -d classes $(find android-common phone-bridge phone-vd-host phone-capture -name "*.java")
     java -cp classes io.local.phonemcp.ShellSessionTest
     java -cp classes io.local.phonebridge.ApprovalPromptTest
+    java -cp classes io.local.phonebridge.ApprovalNotificationsTest
     java -cp classes io.local.phonecapture.ShareQueueTest
     java -cp classes io.local.vdhost.CaptureGuardTest
   '

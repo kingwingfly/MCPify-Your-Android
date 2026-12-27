@@ -514,9 +514,7 @@ pub fn parse_foreground_for_display(
     let re_focus = Regex::new(r"mCurrentFocus=Window\{[^\s]+\s+u\d+\s+([^\}]+)\}").unwrap();
     let re_app = Regex::new(r"mFocusedApp=ActivityRecord\{[^\s]+\s+u\d+\s+([^\s\}]+)").unwrap();
 
-    let has_display_headers = dumpsys_window_displays
-        .lines()
-        .any(|l| re_disp.is_match(l));
+    let has_display_headers = dumpsys_window_displays.lines().any(|l| re_disp.is_match(l));
 
     if !has_display_headers && target_display_id != 0 {
         return (String::new(), String::new());
@@ -554,12 +552,7 @@ pub fn parse_foreground_for_display(
         focus_str.clone()
     };
 
-    let pkg = component
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let pkg = component.split('/').next().unwrap_or("").trim().to_string();
 
     (pkg, component)
 }
@@ -618,7 +611,8 @@ pub fn parse_windows(dump: &str) -> Result<Vec<VisibleWindow>> {
             has_flags |= flags.is_match(field);
             flag_secure |= line_has_flag_secure(field);
         }
-        let (Some(display_id), Some(is_on_screen), true) = (display_id, on_screen, has_flags) else {
+        let (Some(display_id), Some(is_on_screen), true) = (display_id, on_screen, has_flags)
+        else {
             bail!("BLOCKED_SENSITIVE_CONTEXT: incomplete window flags");
         };
         windows.push(VisibleWindow {
@@ -635,10 +629,7 @@ pub fn parse_windows(dump: &str) -> Result<Vec<VisibleWindow>> {
 fn line_has_flag_secure(line: &str) -> bool {
     if let Some(idx) = line.find("fl=") {
         let rest = &line[idx + 3..];
-        let fl_section = rest
-            .split(|c| c == '}' || c == ')')
-            .next()
-            .unwrap_or(rest);
+        let fl_section = rest.split(['}', ')']).next().unwrap_or(rest);
         // Symbolic token "SECURE" (word boundary) or hex flag containing 0x2000
         for tok in fl_section.split_whitespace() {
             if tok == "SECURE" || tok == "FLAG_SECURE" {
@@ -762,8 +753,11 @@ mod tests {
         assert_eq!(all_wins[1].display_id, 3);
 
         // Locked + allow_lockscreen_vd=false MUST return LOCKSCREEN_VD_DISABLED with user guidance
-        let vd3_wins: Vec<VisibleWindow> =
-            all_wins.iter().filter(|w| w.display_id == 3).cloned().collect();
+        let vd3_wins: Vec<VisibleWindow> = all_wins
+            .iter()
+            .filter(|w| w.display_id == 3)
+            .cloned()
+            .collect();
         let vd3_state = DeviceWindowState {
             display_id: 3,
             screen_on: false,
@@ -813,13 +807,17 @@ mod tests {
 
         // Wrong display ID rejected with INVALID_DISPLAY_ID
         let bad_id = evaluate_display_gate(&vd3_state, Some(4), true, |_| false, |_| false);
-        assert!(matches!(bad_id, GateDecision::Block { reason } if reason.contains("INVALID_DISPLAY_ID")));
+        assert!(
+            matches!(bad_id, GateDecision::Block { reason } if reason.contains("INVALID_DISPLAY_ID"))
+        );
 
         // Pre-first-unlock (ce_unlocked=false) rejected even when allow_lockscreen_vd=true
         let mut pre_unlock = vd3_state.clone();
         pre_unlock.ce_unlocked = false;
         let pre_dec = evaluate_display_gate(&pre_unlock, Some(3), true, |_| false, |_| false);
-        assert!(matches!(pre_dec, GateDecision::Block { reason } if reason.contains("pre-first-unlock")));
+        assert!(
+            matches!(pre_dec, GateDecision::Block { reason } if reason.contains("pre-first-unlock"))
+        );
 
         // Bank app or FLAG_SECURE on VD 3 still hard-blocked even when allow_lockscreen_vd=true!
         let vd3_bank = DeviceWindowState {
@@ -845,7 +843,9 @@ mod tests {
             |p| p == "com.chinamworld.bocmbci",
             |_| false,
         );
-        assert!(matches!(bank_dec, GateDecision::Block { reason } if reason.contains("BLOCKED_SENSITIVE_CONTEXT")));
+        assert!(
+            matches!(bank_dec, GateDecision::Block { reason } if reason.contains("BLOCKED_SENSITIVE_CONTEXT"))
+        );
     }
 
     #[test]
@@ -877,7 +877,9 @@ mod tests {
         // Main display locked -> allowed (user not actively viewing display 0)
         let mut main_locked = main_qq_active.clone();
         main_locked.locked = true;
-        assert!(check_main_display_foreground_conflict(&main_locked, "com.tencent.mobileqq").is_ok());
+        assert!(
+            check_main_display_foreground_conflict(&main_locked, "com.tencent.mobileqq").is_ok()
+        );
 
         // Main display screen OFF -> allowed
         let mut main_off = main_qq_active;
@@ -916,7 +918,10 @@ mod tests {
         let err = check_cross_vd_app_conflict(wdisp, &wins, "com.tencent.mobileqq", 4, &[3])
             .unwrap_err()
             .to_string();
-        assert!(err.contains("VD_APP_CONFLICT") && err.contains("3"), "got: {err}");
+        assert!(
+            err.contains("VD_APP_CONFLICT") && err.contains("3"),
+            "got: {err}"
+        );
 
         // Launching QQ on VD 3 itself (same VD) -> allowed
         assert!(check_cross_vd_app_conflict(wdisp, &wins, "com.tencent.mobileqq", 3, &[4]).is_ok());
@@ -937,8 +942,10 @@ Display Power Controller:
   mDisplayId=3
   mScreenState=ON
 ";
-        let policy_off = "    KeyguardServiceDelegate\n      showing=true\n      screenState=SCREEN_STATE_OFF\n";
-        let policy_on = "    KeyguardServiceDelegate\n      showing=false\n      screenState=SCREEN_STATE_ON\n";
+        let policy_off =
+            "    KeyguardServiceDelegate\n      showing=true\n      screenState=SCREEN_STATE_OFF\n";
+        let policy_on =
+            "    KeyguardServiceDelegate\n      showing=false\n      screenState=SCREEN_STATE_ON\n";
 
         // Primary policy wins cleanly
         assert!(!parse_screen_on(disp_d0_off_vd_on, policy_off));

@@ -424,13 +424,19 @@ impl PqcViewerClient {
         let ca_pem = std::fs::read(&cfg.ca_cert_path)
             .with_context(|| format!("failed to read CA cert {}", cfg.ca_cert_path.display()))?;
         let act_cert_pem = std::fs::read(&cfg.act_cert_path).with_context(|| {
-            format!("failed to read client-act cert {}", cfg.act_cert_path.display())
+            format!(
+                "failed to read client-act cert {}",
+                cfg.act_cert_path.display()
+            )
         })?;
         let act_key_pem = Zeroizing::new(std::fs::read(&cfg.act_key_path).with_context(|| {
-            format!("failed to read client-act key {}", cfg.act_key_path.display())
+            format!(
+                "failed to read client-act key {}",
+                cfg.act_key_path.display()
+            )
         })?);
-        let key_str = std::str::from_utf8(&act_key_pem)
-            .context("client-act key PEM is not valid UTF-8")?;
+        let key_str =
+            std::str::from_utf8(&act_key_pem).context("client-act key PEM is not valid UTF-8")?;
         let signer = Arc::new(ActRequestSigner::from_pem(key_str)?);
         let pin = parse_sha384_hex(&cfg.server_cert_sha384)
             .context("invalid server_cert_sha384 / --ca-pin")?;
@@ -515,13 +521,17 @@ impl PqcViewerClient {
         body_bytes: Bytes,
         sign_act: bool,
     ) -> Result<Response<Incoming>> {
-        let host_val = HeaderValue::from_str(&self.cfg.server_name)
-            .context("invalid server_name header")?;
+        let host_val =
+            HeaderValue::from_str(&self.cfg.server_name).context("invalid server_name header")?;
         let parsed_pq = Uri::try_from(path_and_query)
             .with_context(|| format!("invalid path_and_query '{path_and_query}'"))?;
         let path_str = parsed_pq.path();
         let query_str = parsed_pq.query().unwrap_or("");
-        let body_hash = if sign_act { Some(sha384(&body_bytes)) } else { None };
+        let body_hash = if sign_act {
+            Some(sha384(&body_bytes))
+        } else {
+            None
+        };
 
         for attempt in 0..2 {
             let (h2_sender, alpn, exporter_key) = {
@@ -597,7 +607,9 @@ impl PqcViewerClient {
                         ..
                     }) => {
                         s.ready().await.context("viewer h1 not ready")?;
-                        s.send_request(req).await.context("viewer h1 send_request failed")
+                        s.send_request(req)
+                            .await
+                            .context("viewer h1 send_request failed")
                     }
                     _ => Err(anyhow!("viewer h1 connection missing")),
                 }
@@ -619,7 +631,12 @@ impl PqcViewerClient {
         unreachable!()
     }
 
-    async fn post_json(&self, path: &str, payload: serde_json::Value, sign_act: bool) -> Result<()> {
+    async fn post_json(
+        &self,
+        path: &str,
+        payload: serde_json::Value,
+        sign_act: bool,
+    ) -> Result<()> {
         let mut hdrs = HeaderMap::new();
         hdrs.insert(
             http::header::CONTENT_TYPE,
@@ -646,7 +663,11 @@ impl PqcViewerClient {
             .map(|c| String::from_utf8_lossy(&c.to_bytes()).into_owned())
             .unwrap_or_default();
         if !status.is_success() {
-            bail!("POST {path} returned HTTP {}: {}", status.as_u16(), body.trim());
+            bail!(
+                "POST {path} returned HTTP {}: {}",
+                status.as_u16(),
+                body.trim()
+            );
         }
         Ok(())
     }
@@ -1432,7 +1453,8 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn ordered_input_worker_preserves_fifo_coalesces_moves_and_discards_stale_move_before_up() {
+    async fn ordered_input_worker_preserves_fifo_coalesces_moves_and_discards_stale_move_before_up()
+    {
         let (tx, rx) = mpsc::unbounded_channel();
         let (sd_tx, sd_rx) = watch::channel(false);
         let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1536,7 +1558,8 @@ mod tests {
         assert_eq!(legacy.phone_handoff, None);
         let transferred: VdEventsSnapshot = serde_json::from_str(
             r#"{"active_displays":[],"phone_handoff":{"display_id":12,"closed_at_ms":123}}"#,
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(transferred.phone_handoff.unwrap().display_id, 12);
         assert_eq!(legacy.preview_focus_display_id, None);
     }

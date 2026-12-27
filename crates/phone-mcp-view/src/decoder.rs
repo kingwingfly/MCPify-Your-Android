@@ -8,9 +8,9 @@ use ffmpeg_next::ffi;
 use ffmpeg_next::format::Pixel;
 use ffmpeg_next::software::scaling::{Context as SwsContext, Flags as SwsFlags};
 use rayon::prelude::*;
-use tracing::{debug, info};
 #[cfg(target_os = "macos")]
 use tracing::warn;
+use tracing::{debug, info};
 
 pub const PMV1_MAGIC: &[u8; 4] = b"PMV1";
 pub const PMV1_STREAM_HEADER_LEN: usize = 16;
@@ -284,7 +284,10 @@ pub fn map_window_point_to_vd(
     let ny = norm_y.clamp(0.0, 1.0);
     let max_x = (vd_w.saturating_sub(1)) as f32;
     let max_y = (vd_h.saturating_sub(1)) as f32;
-    Some(((nx * vd_w as f32).clamp(0.0, max_x), (ny * vd_h as f32).clamp(0.0, max_y)))
+    Some((
+        (nx * vd_w as f32).clamp(0.0, max_x),
+        (ny * vd_h as f32).clamp(0.0, max_y),
+    ))
 }
 
 #[cfg(target_os = "macos")]
@@ -357,7 +360,10 @@ impl VideoDecoder {
                     (*raw).get_format = Some(select_videotoolbox_format);
                     hw_active = true;
                 } else {
-                    warn!(rc, "VideoToolbox hwdevice unavailable; falling back to software FFmpeg decode");
+                    warn!(
+                        rc,
+                        "VideoToolbox hwdevice unavailable; falling back to software FFmpeg decode"
+                    );
                 }
             }
         }
@@ -474,9 +480,8 @@ impl VideoDecoder {
             // Hardware pixel format isn't `420f` (e.g. limited-range `420v` or 10-bit `p010`);
             // transfer to CPU frame and convert cleanly to BGRA.
             let mut sw_frame = ffmpeg::frame::Video::empty();
-            let rc = unsafe {
-                ffi::av_hwframe_transfer_data(sw_frame.as_mut_ptr(), frame.as_ptr(), 0)
-            };
+            let rc =
+                unsafe { ffi::av_hwframe_transfer_data(sw_frame.as_mut_ptr(), frame.as_ptr(), 0) };
             if rc < 0 {
                 bail!("av_hwframe_transfer_data failed: {rc}");
             }
@@ -497,8 +502,10 @@ impl VideoDecoder {
 
         let key = (fmt, w, h);
         if self.sws_key != Some(key) || self.sws.is_none() {
-            let ctx = SwsContext::get(fmt, w, h, Pixel::BGRA, w, h, SwsFlags::BILINEAR)
-                .map_err(|e| anyhow!("failed to create SwsContext ({fmt:?} {w}x{h} -> BGRA): {e}"))?;
+            let ctx =
+                SwsContext::get(fmt, w, h, Pixel::BGRA, w, h, SwsFlags::BILINEAR).map_err(|e| {
+                    anyhow!("failed to create SwsContext ({fmt:?} {w}x{h} -> BGRA): {e}")
+                })?;
             self.sws = Some(ctx);
             self.sws_key = Some(key);
         }
@@ -561,12 +568,22 @@ mod tests {
     fn pmv1_incremental_reader_parses_split_chunks_and_enforces_caps() {
         let mut wire = Vec::new();
         wire.extend_from_slice(&encode_stream_header(PMV1_CODEC_H264, 0x01, 1080, 2340));
-        wire.extend_from_slice(&encode_packet(1000, PMV1_FLAG_CONFIG, 1080, &[0, 0, 0, 1, 0x67]));
+        wire.extend_from_slice(&encode_packet(
+            1000,
+            PMV1_FLAG_CONFIG,
+            1080,
+            &[0, 0, 0, 1, 0x67],
+        ));
         wire.extend_from_slice(&encode_packet(2000, PMV1_FLAG_PAUSED_SENSITIVE, 1080, &[]));
         let mut dim_payload = Vec::new();
         dim_payload.extend_from_slice(&720u32.to_be_bytes());
         dim_payload.extend_from_slice(&1560u32.to_be_bytes());
-        wire.extend_from_slice(&encode_packet(3000, PMV1_FLAG_DIMENSION_CHANGE, 720, &dim_payload));
+        wire.extend_from_slice(&encode_packet(
+            3000,
+            PMV1_FLAG_DIMENSION_CHANGE,
+            720,
+            &dim_payload,
+        ));
 
         // Feed 3 bytes at a time to stress chunk boundaries
         let mut reader = Pmv1StreamReader::default();
@@ -602,7 +619,10 @@ mod tests {
         match &events[3] {
             Pmv1Event::Packet { header, payload } => {
                 assert_eq!(header.flags, PMV1_FLAG_DIMENSION_CHANGE);
-                assert_eq!(parse_dimension_change_payload(payload).unwrap(), (720, 1560));
+                assert_eq!(
+                    parse_dimension_change_payload(payload).unwrap(),
+                    (720, 1560)
+                );
             }
             _ => panic!("expected packet 3"),
         }
@@ -633,8 +653,7 @@ mod tests {
             None
         );
         let (cx, cy) =
-            map_window_point_to_vd(100.0, 300.0, 0.0, 0.0, 800.0, 600.0, 1080, 2160, true)
-                .unwrap();
+            map_window_point_to_vd(100.0, 300.0, 0.0, 0.0, 800.0, 600.0, 1080, 2160, true).unwrap();
         assert!((cx - 0.0).abs() < 0.01);
         assert!((cy - 1080.0).abs() < 1.0);
 
@@ -654,10 +673,16 @@ mod tests {
 
         // Exercise rayon parallel path (>= 16 KiB)
         let mut large = vec![0u8; 32 * 1024];
-        for px in large.chunks_exact_mut(4) {
+        for px in large.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
         }
         rgba_to_bgra_in_place(&mut large);
-        assert!(large.chunks_exact(4).all(|px| px == [0xCC, 0xBB, 0xAA, 0xDD]));
+        assert!(
+            large
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&px| px == [0xCC, 0xBB, 0xAA, 0xDD])
+        );
     }
 }
