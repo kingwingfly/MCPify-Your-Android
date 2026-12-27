@@ -14,6 +14,7 @@ See [README.md](README.md) for setup and [HANDOFF.md](HANDOFF.md) for verified b
 | `phone-bridge` | Prism Manager (`io.local.phonebridge`), offline WebView, owner controls, inbox UI. Its `build.py` builds Manager and Capture |
 | `phone-capture` | Prism Capture (`io.local.phonecapture`), notification listener, Android text shares and encrypted queue |
 | `phone-vd-host` | Prism Display (`io.local.vdhost`), Bubble, PiP, ShellHelper and the standalone trusted `shell_helper.dex` |
+| `artwork` | Prism Manager, Capture and Display SVGs. Android adaptive layers, themed icons and notification masks are built by `android-common/apk_icons.py`. GPUI reuses the Display SVG and the Gateway SVG from `packaging/linux` |
 | `android-common` | Localized APK resources, shell session protocol, tests and shared compile-only stubs. Keep project-specific stubs local |
 | `scripts` | Linux, Android and macOS builds, APK verification, tests, Linux packaging, polkit actions and root service startup |
 | `packaging` | Linux desktop launcher and icon, systemd user service, example Gateway config and local Arch PKGBUILD |
@@ -65,6 +66,8 @@ The stable workspace includes core, daemon, proxy and ctl. Keep both lockfiles c
 5. **Private virtual displays and three safety layers**
    - Layer 1 keeps an immutable deny-list for financial apps, password managers and all project packages in `crates/phone-mcp-core/src/safety.rs`.
    - Layer 2 checks `FLAG_SECURE` per display, FBE credential-encrypted storage and Keyguard. Fail closed on unknown windows, secure layers or failure of `ScreenshotHardwareBuffer.containsSecureLayers()`. The stream watcher checks every 600 ms, sends `FLAG_PAUSED_SENSITIVE` when blocked and refreshes the 1500 ms input cache. Invalidate the cache on pause, app change, destruction or watcher error.
+   - A missing private-display tree is not evidence of absence. Use only that display's top active application root. Fail on ambiguous, stale or incomplete element matches. Keep screenshots, feedback and waits under the same scope and window gates. Never fall back to display 0. Update the standalone DEX with the daemon.
+   - Restrict batches to one owned virtual display and expected package. Charge each step, preserve the usual confirmations and stop on the first failure. Never retry a partial sequence. Handoff reopening must use the exact display and closing time, with a new observation before further action.
    - Layer 3 defaults `allow_lockscreen_vd` to false. Omit `VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED` and fail locked operations with `LOCKSCREEN_VD_DISABLED`. Even with explicit opt-in, isolate the VD in an independent VirtualDeviceManager display and power group (`0x0001F5CA`, both group IDs positive). Verify `displayGroupId > 0` before waking or acquiring a per-VD Binder-tokenized wakelock. Keep physical display 0 off and locked.
    - Omit `VIRTUAL_DISPLAY_FLAG_SECURE (0x4)` and `VIRTUAL_DISPLAY_FLAG_PUBLIC (0x1)` for every VD. Keep Tier 3 clipboard fallback disabled while locked (`DEVICE_LOCKED_CLIPBOARD_PROTECTED`).
 
@@ -104,6 +107,8 @@ cargo +nightly test --locked --manifest-path crates/phone-mcp-view/Cargo.toml --
 # Isolated Linux daemons, UID checks, recovery and a real 55-second approval timeout
 cargo build --locked -p phone-mcp-daemon
 python3 scripts/test-gateway.py --approval-timeout
+# Offline panel edits and USB approval with a fake ADB transport and a real local authority
+python3 scripts/test-panel-setup.py
 # Optional Linux resource sampling with local synthetic traffic and repeated reconnects
 python3 scripts/test-gateway.py --soak-seconds 600
 python3 scripts/test-gateway.py --soak-seconds 170 --rapid-reconnect
@@ -112,8 +117,8 @@ python3 scripts/test-gateway.py --soak-seconds 170 --rapid-reconnect
 python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-linux-$(uname -m).tar.gz
 # On Arch x86_64
 ./scripts/package-linux.sh --arch --with-view
-python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-3-x86_64.pkg.tar.zst
-desktop-file-validate packaging/linux/io.local.phonemcp.Gateway.desktop
+python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-5-x86_64.pkg.tar.zst
+desktop-file-validate packaging/linux/io.local.phonemcp.{Gateway,Viewer}.desktop
 # Local temporary shell daemon with test certificates and the release CLI
 cargo test -p phone-mcp-daemon --locked --test renewal -- --ignored
 ./scripts/build-android.sh
@@ -160,6 +165,7 @@ The [emulator test](README.md#模拟器测试) owns its AVD and selects it by se
 - The Gateway is an MCP server to clients and a pinned mTLS client to the phone. Linux `gateway` defaults to `--headless`. Use `--preview` for automatic preview. The desktop owner can open `phone-mcp-view --panel` and start a viewer explicitly on an Act route in either mode. Closing either window must leave the Gateway running. The single-profile stdio command uses `--preview silent` to suppress GPUI. Preview settings never change approval policy.
 - The stdio transports use session-based MCP. Handle a client's initial `server/discover` probe locally with a correlated MethodNotFound reply so it can fall back to `initialize`. Exercise both the probe and direct initialization in regression tests.
 - Keep Wayland and X11 enabled on Linux. Start window moves from the initiating pointer press. Run the viewer and approval prompts as the signed-in desktop user. For a separate client account, use [Gateway routes](README.md#常驻-gateway). Keep Python out of the runtime. The optional systemd user service uses default.target and requires an owner-supplied config. Resolve GUI variables from the owner user manager on demand, never from the connecting client.
+- Keep pairing and route changes in the desktop owner's local subprocesses, separate from live control and client sockets. Route changes require explicit restart. Never include a profile, key, pairing link or token in exported MCP commands.
 - GPUI expects BGRA pixels. Swap R/B via `rgba_to_bgra_in_place`. Call `window.drop_image(old)` on every replaced, evicted or closed `RenderImage` to avoid GPU atlas leaks.
 - Set `.timer(hyper_util::rt::TokioTimer::new())` when configuring HTTP/2 `.keep_alive_interval(...)` on a hyper 1.x client builder.
 - On Apple Silicon always unlink a binary before copying its replacement (`rm -f "$OUT" && cp "$SRC" "$OUT"`). Reusing a Mach-O inode can cause an AMFI `SIGKILL 137`. Preserve this in `scripts/build-view.sh` and `scripts/build-mac.sh`.
@@ -172,7 +178,9 @@ The [emulator test](README.md#模拟器测试) owns its AVD and selects it by se
 - Retain Tokio with epoll and mimalloc. Linux 4.19 lacks io_uring and newer Android SELinux policies can restrict io_uring_setup.
 - During teardown or handoff, preserve `sDestroyingVds` to suppress spurious `vd_app_exited` events. Keep monotonic per-VD `app_epoch` checks so the 350 ms follow-up after `KEYCODE_BACK` cannot close a relaunched app.
 - When the main screen takes an app, stop streaming, remove the Bubble and wait for explicit reopen. Reject reopen while the phone still uses that app. Rebuild eligible displays on lockscreen policy changes, preserving the owner and respecting any concurrent pause.
-- Escape captured fields with `escapeHtml()`. Guard WebView 157+ HTML-in-Canvas (`<canvas content="drawable">` and `drawElementImage`) with feature detection, try/catch and a DOM fallback watchdog. Unregister `OnBackInvokedCallback` at the root Overview for Android 17 Predictive Back. Keep `syncScrollLock()` synchronized across the drawer and bottom sheets.
+- During lockscreen tests, check Keyguard and the wakefulness of the physical and virtual power groups separately. An active virtual display can keep global `mWakefulness` at `Awake` while display 0 is dozing.
+- Escape captured fields with `escapeHtml()`. Guard WebView 157+ HTML-in-Canvas (`<canvas content="drawable">` and `drawElementImage`) with feature detection, try/catch and a DOM fallback watchdog. Unregister `OnBackInvokedCallback` at the root Overview for Android 17 Predictive Back.
+- Keep `syncScrollLock()` synchronized across the drawer and all sheets. Lock only the document root. Setting overflow on the padded body changes the scroll container for sticky tabs. Check header positions and scroll offsets at the actual mobile viewport width.
 
 ---
 

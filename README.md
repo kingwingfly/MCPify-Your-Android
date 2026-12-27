@@ -6,15 +6,15 @@
 
 当前版本为开发版 `0.1.0`。root 版在 ARM64 Android 17 真机和 Linux GNOME Wayland 上验证过。非 root 版在 Android 16 模拟器上跑通了 Shizuku 启动、采集通知和副屏气泡，尚待在无 root 的 ARM64 真机上完整验证。
 
-[首次安装](#首次安装) · [非 root 安装](#非-root-安装) · [模拟器测试](#模拟器测试) · [Linux 安装包](#linux-安装包) · [连接客户端](#连接客户端) · [常驻 Gateway](#常驻-gateway) · [查看投屏](#查看投屏) · [更新已有设备](#更新已有设备) · [开发与测试](AGENTS.md) · [已验证内容和待办](HANDOFF.md)
+[首次安装](#首次安装) · [非 root 安装](#非-root-安装) · [模拟器测试](#模拟器测试) · [Linux 安装包](#linux-安装包) · [连接客户端](#连接客户端) · [常驻 Gateway](#常驻-gateway) · [管理面板](#gpui-管理面板) · [操作副屏](#通过-mcp-操作副屏) · [查看投屏](#查看投屏) · [更新已有设备](#更新已有设备) · [开发与测试](AGENTS.md) · [已验证内容和待办](HANDOFF.md)
 
 ## 手机上装了什么
 
-| 系统设置里的名称 | 类型和包名 | 用途 |
-| --- | --- | --- |
-| 棱镜管理 · Prism Manager | 管理界面 `io.local.phonebridge` | 查看状态，批准或撤销 Agent，管理全部副屏、锁屏策略、采集规则和收件箱 |
-| 棱镜采集 · Prism Capture | 无桌面图标的系统适配器 `io.local.phonecapture` | 接收 Android 通知和系统文本分享，交给守护进程 |
-| 棱镜副屏 · Prism Display | 无桌面图标的副屏宿主 `io.local.vdhost` | 显示气泡和画中画，把人的触摸传给副屏 |
+| 图标 | 系统设置里的名称 | 类型和包名 | 用途 |
+| :---: | --- | --- | --- |
+| <img src="artwork/manager.svg" width="42" alt=""> | 棱镜管理 · Prism Manager | 管理界面 `io.local.phonebridge` | 查看状态，批准或撤销 Agent，管理全部副屏、锁屏策略、采集规则和收件箱 |
+| <img src="artwork/capture.svg" width="42" alt=""> | 棱镜采集 · Prism Capture | 无桌面图标的系统适配器 `io.local.phonecapture` | 接收 Android 通知和系统文本分享，交给守护进程 |
+| <img src="artwork/display.svg" width="42" alt=""> | 棱镜副屏 · Prism Display | 无桌面图标的副屏宿主 `io.local.vdhost` | 显示气泡和画中画，把人的触摸传给副屏 |
 
 真正处理请求的是手机上的 Rust 守护进程 `phone-mcpd`。它管理证书、副屏归属、操作授权、通知过滤和加密存储。Manager 的收件箱展示其中的记录。停用 Manager 后，已配置的采集和副屏可以继续工作。
 
@@ -116,6 +116,8 @@ adb shell "su -c '/data/adb/service.d/90-phone-mcpd.sh'"
 
 在持有配对凭据的 Linux 账号下启动一个 `phone-mcp-proxy`。每条路由对应**一台手机上的一个 Agent**，在 MCP 客户端里有固定名称。一个客户端可以同时连接多台手机。某台离线时，其他路由仍能使用。使用 USB 连接可保持手机局域网监听关闭。
 
+使用桌面版时，可在[管理面板](#gpui-管理面板)完成配对、路由配置和导出。以下为命令行步骤。
+
 1. 为各路由分别完成一次[手机登记](#用-adb-登记-agent)。保留每个 Agent 的 `proxy.toml` 和 `pki` 目录。跨账号共享使用手机签发的独立 Agent 凭据。
 2. 在桌面账号下创建 `~/.config/phone-mcp/gateway.toml`，权限设为 `600`。安装包提供 `/usr/share/doc/phone-mcp-gateway/gateway.example.toml`。下面两条示例可以单独使用。把名称、路径和 UID 换成实际值。运行 `id -u CLIENT_USER` 可查指定用户的 UID。
 
@@ -187,7 +189,21 @@ Gateway 创建监听 socket，连接双方都核对内核提供的 UID。手机�
 
 ### GPUI 管理面板
 
-在运行 Gateway 的桌面账号下打开应用菜单中的 **Prism Gateway**，或运行 `phone-mcp-view --panel`。自定义配置时加上与服务相同的 `--config /path/to/gateway.toml`。面板按需打开，关闭它不影响服务或已连接的客户端。只需要 MCP 时可一直使用无窗口版。
+在运行 Gateway 的桌面账号下打开应用菜单中的 <img src="packaging/linux/io.local.phonemcp.Gateway.svg" width="24" align="center" alt=""> **Prism Gateway**，或运行 `phone-mcp-view --panel`。自定义配置时加上与服务相同的 `--config /path/to/gateway.toml`。面板按需打开，关闭它不影响服务或已连接的客户端。只需要 MCP 时可一直使用无窗口版。
+
+**第一次接入**可以先开面板，无需事先创建配置或启动 Gateway。点「添加设备」，选择一种接入方式。
+
+| 接入方式 | 步骤 |
+| --- | --- |
+| USB 配对 | 连接一台已授权 ADB 的手机，填写新 Agent 名称并提交。核对电脑和 root Manager 中的请求摘要，在手机批准后回面板取回授权。手机无需开启局域网监听 |
+| 二维码 | 输入电脑的局域网 IPv4 地址，使用 root Manager 扫码，核对地址、名称和摘要后批准。在电脑输入手机显示的服务端指纹前 16 位。二维码有效期 3 分钟，请勿转发 |
+| 已有配置 | 填写已有身份的 `proxy.toml` 路径，适用于已经配对的设备或经 CLI 登记的非 root 设备 |
+
+填写路由名和运行 Agent 的 Linux 账号 UID，按需开启「读取和操作」或自动续期。默认只读。保存后可确认重启默认的 systemd 用户服务，自定义配置或前台服务请手动重启。重启会断开现有会话。第一次安装还需按[登录自启动](#登录自启动)启用服务。
+
+选中路由，点 **MCP 配置**，复制 Codex TOML 或通用 MCP JSON 到客户端。导出只包含连接命令和路由信息，凭据留在桌面账号。**编辑**可更名、切换传输方式和移除路由。移除路由不会撤销手机上的身份，原有的 UID 绑定也会保留。如需让该身份失效，请在手机撤销相应的 Agent。
+
+**运行中**可以随时打开面板查看或管理连接。
 
 - 每行对应本机配置的一条路由。可查看接入账号、证书剩余时间、连接数、授权方式和该身份可见的副屏。电量不可用时显示「—」。面板打开期间通过独立只读会话获取状态，点「刷新」可立即检查连接。
 - **断开**只结束当前客户端连接，客户端可重新连接。**暂停接入**同时拒绝后续连接，重启后仍生效。**暂停全部接入**作用于这一个 Gateway 的全部路由。恢复后按需重新连接客户端。其他电脑、手机上已经执行的操作和副屏均不受影响。
@@ -331,9 +347,42 @@ profile="$HOME/.config/phone-mcp/agents/workstation-a"
 | 想结束一个副屏 | 点击工具栏的显示器与垃圾桶图标，确认 **End display**。这会结束该任务和气泡，其他副屏及 MCP 共享继续运行 |
 | 只想试一下投屏 | 在桌面运行 `python3 scripts/test-adb-linux.py --live-preview`。它使用临时服务，不接入正式气泡和锁屏策略 |
 
+## 通过 MCP 操作副屏
+
+创建副屏后，给每个工具传返回的 `display_id`。下面用 Android 时钟举例，假定副屏编号为 2。控件文字和描述随应用及系统语言变化。
+
+| 目的 | 工具与参数示例 |
+| --- | --- |
+| 确认应用已在前台 | 只读 `wait_for` 传 `{"display_id":2,"condition":"foreground","package":"com.android.deskclock"}` |
+| 找到按钮 | 只读 `wait_for` 传 `{"display_id":2,"selector":{"desc":"Start","enabled":true},"timeout_ms":0}` |
+| 点按并查看画面 | 操作端 `tap` 传 `{"display_id":2,"expected_package":"com.android.deskclock","selector":{"desc":"Start","enabled":true},"feedback":{"image":true}}` |
+
+`wait_for` 默认等控件出现，也能等控件消失（`gone`）或与已知 `snapshot_id` 相比界面发生变化（`changed`）。默认等 3 秒，最大 15 秒，传 0 只查一次。检查返回的 `matched`。选择器可组合 `text`、`text_contains`、`desc`、`desc_contains`、`res_id`、`class_short` 和交互状态，各条件必须同时满足。
+
+`tap` 和 `input_text` 只接受唯一、可用的选择器目标。用快照里的 `eid` 时同时传原 `snapshot_id`。控件移动或内容变化后，重新观察再操作。点击、输入、滑动和按键均可加 `feedback: {}` 获取变化摘要，或指定选择器检查结果。反馈只采样一次，遇到动画可再用 `wait_for`。已执行但反馈不可用时，先核实状态，避免重复操作。
+
+**控件描述可能滞后。** 有些版本的时钟已经开始倒计时，按钮仍报告 `Start`。上例随点击返回一张 JPEG。若画面还在过渡，用 `get_screen_image` 再看一次，确认剩余时间是否在减少。等不到 `Stop` 时不要直接再点一次。
+
+**私有副屏可能没有控件树。** 收到 `SCREEN_TREE_UNAVAILABLE` 或 `SCREEN_TREE_INCOMPLETE` 时，可继续按前台包名等待。用 `get_screen_image` 读取该副屏，按 `scale` 换算回原始坐标，再用 `x` 和 `y` 点击。助手不会改读手机主屏。
+
+### 批量操作与接手
+
+操作端 `batch` 在同一个副屏和应用内依次执行 1 至 8 步。每一步都要通过权限、限速和安全检查。每步可选择点击、滑动、输入或按键。批量操作不接受单步反馈。下面的示例在笔记应用中打开搜索框并输入文字。
+
+```json
+{"display_id":2,"expected_package":"com.example.notes","steps":[
+  {"op":"tap","selector":{"res_id":"search"},"settle_ms":300},
+  {"op":"input_text","selector":{"editable":true},"text":"周末"}
+]}
+```
+
+遇错即停。检查 `completed` 和从 1 起算的 `stopped_at`，已完成的步骤不会回滚。若 `uncertain` 为真，先观察结果，切勿自动重放。
+
+主屏接手后，用操作端 `handoff` 查询 `{"op":"status","display_id":2}`。`status` 为 `on_phone` 且 `can_reopen` 为真时，有可恢复的记录。只有该 Agent 最近一次关闭的副屏可能恢复，且该身份不能有其他活动副屏。等机主离开该应用，带上返回的 `closed_at_ms` 和旧编号，显式调用 `op: "reopen"`。主屏仍在使用时会拒绝。成功后使用新编号重新观察，旧步骤不会续跑。
+
 ## 权限和数据
 
-- `phone-readonly` 提供本 Agent 的界面树、截图和 `phone://status`。`phone-act` 提供副屏管理、点击、滑动、按键、输入、启动应用和滚动阅读。手机最多同时运行三个副屏，同名副屏也按证书身份区分。
+- `phone-readonly` 提供本 Agent 的界面树、条件等待、截图和 `phone://status`。`phone-act` 提供副屏管理、点击、滑动、按键、输入、启动应用、滚动阅读、批量操作和接手恢复。手机最多同时运行三个副屏，同名副屏也按证书身份区分。
 - 手机签发的 Agent 无权读取主屏、剪贴板、通知或采集规则，也不能暂停整台手机的服务。主人可以在 Manager 统一管理。普通 Agent 不能签发证书或批准自己的续期。
 - 电脑和手机使用 TLS 1.3 双向认证并核对双方叶证书的 SHA-384 指纹。Act 请求另有绑定当前连接的签名。手机的 root 权限和管理员 ADB 连接都属于信任边界。
 - 守护进程对 SQLite 中的事件内容加密，搜索索引驻留内存。部分元数据仍可见。授权的机主客户端按规则读取脱敏内容，Manager 可显示真实发送人。Capture 无法立即投递的分享由 Android Keystore 保护，最多 100 条、1 MiB，读取时清理超过 7 天的记录。
@@ -433,7 +482,9 @@ pin=$(openssl x509 -in "$profile/pki/client-act-cert.pem" -outform DER | sha384s
 
 首次运行会给当前 Rust 工具链补齐 x86_64 musl 目标。缺少 `cargo-zigbuild` 时，脚本会把它安装到测试缓存。Google 模拟器、AOSP 镜像和 Shizuku 安装包共需下载约 1.2 GB，脚本会核对这三个文件的 SHA-256。
 
-脚本在空白设备上安装三个非 root 组件，测试配对、Shizuku 授权、通知筛选、锁屏、副屏气泡和两个 Agent 的隔离与撤销。随后冷启动同一台模拟器，重新启动 Shizuku 和服务，检查原有配对和收件箱计数。测试只使用模拟通知。桌面审批在本次临时连接中关闭，手机的应用范围和锁屏检查照常生效。
+脚本先在空白模拟器上用一次性机主身份，在主屏设置一分钟计时器，确认启动再取消。分别测量完整读屏和按控件操作的调用次数、文本字节和耗时。若已安装 `tiktoken` 且准备好 `o200k_base` 词表缓存，设置 `PRISM_TIMER_TOKENS=1` 可一起估算工具参数及返回文本的 Token 数。
+
+随后脚本在同一设备上安装三个非 root 组件，测试配对、Shizuku 授权、通知筛选、锁屏、副屏截图与气泡、批量中断、主屏接手和两个 Agent 的隔离与撤销。随后冷启动同一台模拟器，重新启动 Shizuku 和服务，检查原有配对和收件箱计数。测试只使用模拟通知。桌面审批在本次临时连接中关闭，手机的应用范围和锁屏检查照常生效。
 
 每次测试在 `target/emulator-reports/` 下单独生成 JSON 报告和截图。退出后清理临时设备、证书和转发。下载文件、SDK 和构建缓存位于 `target/emulator-cache-<UID>/`，约占 8 GB。代码没有改动时，加 `--skip-build` 可复用上次构建，仍会从空白设备开始。
 
