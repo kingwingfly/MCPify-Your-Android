@@ -81,6 +81,7 @@
   html:not(.owner) .owner-only { display: none !important; }
   html {
     overflow-x: clip;
+    scrollbar-gutter: stable;
     background: var(--bg);
     color: var(--text);
     font: 100%/1.45 system-ui, Roboto, "Noto Sans CJK SC", sans-serif;
@@ -92,7 +93,9 @@
     padding-top: var(--bar);
     padding-bottom: calc(max(22px, env(safe-area-inset-bottom)) + 24px);
   }
-  html.drawer-open, body.drawer-open { overflow: hidden; overscroll-behavior: none; }
+  /* Lock the viewport only. A scrollable body would re-anchor sticky tabs
+     and the conversation header below the body's top padding. */
+  html.drawer-open { overflow: hidden; overscroll-behavior: none; }
   button, input, select, textarea { font: inherit; color: inherit; min-width: 0; }
   button, summary { cursor: pointer; }
   button { background: none; padding: 0; border: 0; }
@@ -2418,7 +2421,6 @@
     cancelSwipe();
     const locked = !!document.querySelector('.drawer.open, .sheet-scrim.open');
     document.documentElement.classList.toggle('drawer-open', locked);
-    document.body.classList.toggle('drawer-open', locked);
     syncCanGoBack();
   }
 

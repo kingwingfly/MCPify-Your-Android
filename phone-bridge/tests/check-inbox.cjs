@@ -11,12 +11,24 @@ const html = process.argv[2]
   ? execFileSync('unzip', ['-p', process.argv[2], 'assets/ui.html'], {encoding:'utf8'})
   : readFileSync('phone-bridge/assets/ui.html', 'utf8')
 
-async function exercise() {
+async function exercise(width) {
   function check(ok, name) {
     if (!ok) throw new Error(name)
   }
+  check(innerWidth === width, 'expected mobile viewport width ' + width)
   const $ = selector => document.querySelector(selector)
   const all = selector => document.querySelectorAll(selector)
+  const scrollLocked = () => getComputedStyle(document.documentElement).overflowY === 'hidden'
+  function trackHeader(selector) {
+    const header = $(selector)
+    const top = header.getBoundingClientRect().top
+    const y = scrollY
+    check(header.offsetHeight > 0, selector + ' is visible')
+    return (label) => {
+      check(header.getBoundingClientRect().top === top && scrollY === y,
+        selector + ' stays in place ' + label)
+    }
+  }
   const touch = (el, type, x, y, time) => {
     const point = new Touch({identifier:1, target:el, clientX:x, clientY:y})
     const event = new TouchEvent(type, {
@@ -175,11 +187,11 @@ async function exercise() {
   await refreshAll()
   openDrawer()
   $('.drawer-foot button').click()
-  check(!$('#navDrawer.open') && $('#noteScrim.open') && document.body.classList.contains('drawer-open'),
+  check(!$('#navDrawer.open') && $('#noteScrim.open') && scrollLocked(),
     'drawer opens quick note in place')
   $('#noteText').value = 'Unsent example'
   drag($('#noteHeading'), 0, 160)
-  check(!$('.sheet-scrim.open') && currentView === 'overview' && !document.body.classList.contains('drawer-open'),
+  check(!$('.sheet-scrim.open') && currentView === 'overview' && !scrollLocked(),
     'dismissing note returns to originating screen')
   for (const [month, season] of [[0,'winter'], [3,'spring'], [6,'summer'], [10,'autumn']]) {
     for (const hour of [0, 6, 12, 18, 23]) {
@@ -309,9 +321,12 @@ async function exercise() {
   check(currentView === 'rules' && !$('#navDrawer.open'), 'last page does not wrap')
   drag($('#view-rules'), 235)
   check($('#view-messages.active') && !$('#navDrawer.open'), 'right swipe steps back a single page')
+  const inboxHeader = trackHeader('#inboxTabs')
   drag(title, 150)
   check($('#navDrawer.open') && !$('.paging,.view-panel[inert]'), 'second right swipe opens drawer')
+  inboxHeader('behind the drawer')
   drag($('#drawerScrim'), -130)
+  inboxHeader('after dismissing the drawer')
   check(currentView === 'messages' && !$('#navDrawer.open'), 'swipe from drawer returns to first page')
   await loadMessages()
   const virtualChats = Array.from({length:79}, (_, i) => ({...conversationRows()[0],key:String(i)}))
@@ -370,6 +385,11 @@ async function exercise() {
   check($('#inboxTabs.hidden') && $('#inboxTools.hidden'), 'thread keeps its own actions')
   check(all('.chat-row').length === 126 && $('.bubble-text').textContent === 'Full message 3', 'auto history')
   check(document.documentElement.scrollHeight - innerHeight - scrollY < 4, 'initial scroll position')
+  const threadHeader = trackHeader('.thread-bar')
+  openDrawer()
+  threadHeader('over a scrolled conversation')
+  closeDrawer()
+  threadHeader('after closing the drawer')
   history.unshift(event(129))
   chats[0].latest = history[0]
   chats[0].count++
@@ -488,6 +508,11 @@ async function exercise() {
   drag($('#remoteTabs'), 44, 2, 90, 'touchend', 42)
   check(currentView === 'agents' && scrollY === 230 && !$('#navDrawer.open'),
     'flick restores independent agent scroll position')
+  const scrolledTabs = trackHeader('#remoteTabs')
+  openAccessSheet(0)
+  scrolledTabs('over the scrolled agent list')
+  closeAccessSheet()
+  scrolledTabs('after closing the agent editor')
   window.scrollTo(0,0)
   await loadAgents()
   const centerY = el => {
@@ -521,7 +546,7 @@ async function exercise() {
   check(!$('#accessScrim.open') && !$('#inviteCode').value, 'handle dismisses and clears pairing code')
   openAccessSheet('pair')
   window.__bridgeHandleBack()
-  check(!$('#accessScrim.open') && !document.body.classList.contains('drawer-open'), 'back closes editor')
+  check(!$('#accessScrim.open') && !scrollLocked(), 'back closes editor')
   drag($('#agentList .agent-line'), 115, 8)
   check($('#navDrawer.open') && !$('#accessScrim.open'), 'navigation can start from agent row')
   closeDrawer()
@@ -550,11 +575,11 @@ async function exercise() {
   check($('.access-sheet').style.transform.includes('44px') &&
     Number($('#accessScrim').style.getPropertyValue('--shade')) < 1, 'only the extra distance moves sheet and fades backdrop')
   touch(body, 'touchend', 160, 330, 135)
-  check(!$('#accessScrim.open') && !$('.dragging') && !document.body.classList.contains('drawer-open'),
+  check(!$('#accessScrim.open') && !$('.dragging') && !scrollLocked(),
     'short flick at top closes and unlocks')
   body.style.maxHeight = ''
   $('#agentList .agent-line').click()
-  check($('#accessScrim.open') && document.body.classList.contains('drawer-open'), 'access sheet opened')
+  check($('#accessScrim.open') && scrollLocked(), 'access sheet opened')
   check(all('.agent-policy .limited').length === 1 && $('.agent-policy .limited').checked &&
     $('.agent-policy .renew').checked, 'agent policy retained')
   check($('#enrollmentList .approval-mode:checked').value === 'phone' &&
@@ -575,7 +600,7 @@ async function exercise() {
   check($('#confirmSheetScrim.open') && $('#confirmDesc').textContent.includes('org.example.chat'), 'policy consent')
   drag($('#confirmDesc'), 5, 160)
   check($('#accessScrim.open') && !$('#confirmSheetScrim.open') && !pendingConfirmFn &&
-    document.body.classList.contains('drawer-open') && apps.value.includes('edited') &&
+    scrollLocked() && apps.value.includes('edited') &&
     !requests.includes('set_agent_policy'), 'pull cancels only top confirmation, preserving draft and scroll lock')
   $('#saveAccessBtn').click()
   window.__bridgeHandleBack()
@@ -589,7 +614,7 @@ async function exercise() {
   }
   await runConfirmAction()
   check(saved?.policy.approval === 'phone' && saved.policy.auto_renew && saved.policy.packages.length === 2 &&
-    saved.sha384 === 'cd'.repeat(48) && !$('#accessScrim.open') && !document.body.classList.contains('drawer-open'),
+    saved.sha384 === 'cd'.repeat(48) && !$('#accessScrim.open') && !scrollLocked(),
     'new mode committed to the displayed identity, other settings preserved')
   let decision
   callRpc = async (method, query) => {
@@ -610,16 +635,21 @@ async function exercise() {
     ? {ok:true,data:{pending_operations:queue,unread_events:0}}
     : {ok:true,data:{...inventory,operations:queue}}
   meta.approval_alerts = false
+  const remoteHeader = trackHeader('#remoteTabs')
   window.__reviewOperations()
   await refreshAll()
   check($('#view-agents.active') && $('#requestsScrim.open .approval-request') &&
     $('#requestCount').textContent === '1' && !$('#operationBanner.hidden'), 'notification opens pending requests')
+  remoteHeader('behind pending requests')
+  check($('#remoteTabs').getBoundingClientRect().bottom <= top('.approval-links') &&
+    scrollLocked(), 'requests stay below tabs while locked')
   check(!$('#enableApprovals.hidden') && $('#requestsScrim.open .approval-request .btn-primary:not(:disabled)'),
     'disabled notifications still allow review inside Manager')
   meta.approval_alerts = true
   await refreshAll()
   check($('#enableApprovals.hidden'), 'hide settings shortcut when alerts return')
   drag($('#requestsHeading'), 0, 175)
+  remoteHeader('after dismissing pending requests')
   check(!$('.sheet-scrim.open') && !decision.allow && $('#operationBanner:not(.hidden)'),
     'dismissing review sheet leaves approval pending')
   renderOperations([])
@@ -629,6 +659,15 @@ async function exercise() {
   renderAgents({...inventory,approval_history:true})
   check($('.approval-links').scrollWidth <= $('.approval-links').clientWidth &&
     $('#historyLink').offsetWidth > 0, 'history and requests both fit')
+  callRpc = async () => ({ok:true, data:{...inventory,approval_history:true}})
+  const requestsTop = top('.approval-links')
+  $('.review-link').click()
+  await Promise.resolve()
+  remoteHeader('behind an empty requests sheet')
+  check($('#requestsScrim.open #noRequests:not(.hidden)') && top('.approval-links') === requestsTop &&
+    $('#remoteTabs').getBoundingClientRect().bottom <= requestsTop, 'empty requests leave both links visible')
+  window.__bridgeHandleBack()
+  remoteHeader('after closing empty requests')
   const entries = ['allowed','denied','timed_out','cancelled'].map((outcome,i) => ({
     name:'<img src=x>', outcome, at_ms:Date.now(),fingerprint:'ed'.repeat(6),
     action:{kind:['session','viewer','tap','input'][i],tool:'manage_virtual_display'}
@@ -639,10 +678,12 @@ async function exercise() {
     return {ok:true,data:{entries:cleared ? [] : entries}}
   }
   await showHistory()
+  remoteHeader('behind history')
   check($('#historyScrim.open') && all('.history-entry').length === 4 && !$('#historyRows img') &&
     $('#historyRows').textContent.includes('Manual display control') && $('#historyRows').textContent.includes('MCP'),
     'phone decisions have separate labels and escaped content')
   $('#clearHistory').click()
+  remoteHeader('behind the nested confirmation')
   window.__bridgeHandleBack()
   check(!cleared && $('#historyScrim.open') && $('#historyRows .allowed'), 'cancel keeps history')
   $('#clearHistory').click()
@@ -660,21 +701,31 @@ async function exercise() {
   check(!$('#historyScrim.open') && !$('#historyRows').textContent, 'ignore late history after dismissal')
 }
 
-const dir = mkdtempSync(join(tmpdir(), 'prism-inbox-'))
-try {
+function checkViewport(dir, width, height) {
+  // Chromium may clamp the outer window to 500px. Give the actual document
+  // its own viewport so narrow layouts and the sticky offsets are exercised.
   const file = join(dir, 'test.html')
-  const script = `<script>(${exercise.toString()})().then(
-    () => document.body.dataset.result = 'pass',
-    err => document.body.dataset.result = err.message
+  const script = `<script>(${exercise.toString()})(${width}).then(
+    () => parent.document.body.dataset.result = 'pass',
+    err => parent.document.body.dataset.result = err.message
   )</script>`
-  writeFileSync(file, html.replace('</body>', () => script + '</body>'))
+  const page = html.replace('</body>', () => script + '</body>')
+  const src = page.replaceAll('&', '&amp;').replaceAll('"', '&quot;')
+  writeFileSync(file, `<!doctype html><meta charset="utf-8"><body>
+    <iframe width="${width}" height="${height}" srcdoc="${src}"></iframe></body>`)
   const dom = execFileSync(process.env.CHROME || 'google-chrome-stable', [
     '--headless', '--no-first-run', '--disable-background-networking', '--disable-component-update',
-    '--disable-gpu', '--window-size=412,860', '--virtual-time-budget=1200',
+    '--disable-gpu', '--window-size=640,1000', '--virtual-time-budget=1200',
     '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(file).href
   ], {encoding:'utf8', timeout:25000, stdio:['ignore', 'pipe', 'pipe']})
-  assert.equal(dom.match(/<body[^>]*data-result="([^"]+)"/)?.[1], 'pass')
-  console.log('Manager theme, navigation, gestures, pinning, pagination and deletion passed')
+  const result = dom.match(/<body[^>]*data-result="([^"]+)"/)?.[1]
+  assert.equal(result, 'pass', `${width}×${height}: ${result || 'test did not finish'}`)
+}
+
+const dir = mkdtempSync(join(tmpdir(), 'prism-inbox-'))
+try {
+  for (const [width, height] of [[320,760], [360,780], [412,860]]) checkViewport(dir, width, height)
+  console.log('Manager layout, gestures, approvals and inbox passed at 320, 360 and 412px')
 } finally {
   rmSync(dir, {recursive:true, force:true, maxRetries:3})
 }
