@@ -112,6 +112,32 @@ pub struct RouteInfo {
     pub checking: bool,
     pub connection: Connection,
     pub events: Vec<Activity>,
+    #[serde(default)]
+    pub current: Option<CurrentTask>,
+}
+
+/// Only fixed categories and relative time cross the local panel socket.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CurrentTask {
+    pub action: ToolAction,
+    pub seconds: u64,
+    pub concurrent: usize,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ToolAction {
+    Tap,
+    Swipe,
+    Type,
+    Key,
+    Scroll,
+    Batch,
+    ReadScreen,
+    ReadMessages,
+    WaitFor,
+    Display,
+    Handoff,
+    Launch,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -124,6 +150,8 @@ pub enum Connection {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Phone {
+    #[serde(default)]
+    pub approval_pending: bool,
     #[serde(default)]
     pub approval: Option<crate::config::AgentApproval>,
     pub battery_pct: Option<u8>,
@@ -140,6 +168,8 @@ pub struct Display {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub human_locked: bool,
+    #[serde(default)]
+    pub human_active: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

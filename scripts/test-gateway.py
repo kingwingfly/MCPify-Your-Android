@@ -306,7 +306,20 @@ def check_headless(root, binaries, wait_for_expiry=False):
         reply = call(other, "tools/call", params, 4, timeout=5)
         require("PHONE_APPROVAL_PENDING" in json.dumps(reply), "unanswered request did not wait on the phone")
         require("result" in call(limited, "tools/call", params, 4), "phone prompt blocked unrelated route")
+        for _ in range(80):
+            state = panel(cfg)
+            route = next(r for r in state["routes"] if r["name"] == prefix + "-owner-check")
+            require(all(not r["current"] for r in state["routes"] if r is not route),
+                    "in-flight request crossed routes")
+            if (route["current"] and route["current"]["action"] == "Display"
+                    and isinstance(route["connection"], dict)
+                    and route["connection"].get("Online", {}).get("approval_pending")):
+                break
+            time.sleep(.1)
+        else:
+            raise RuntimeError("panel did not reflect pending phone approval")
         require(panel(cfg, "pause", prefix + "-owner-check")["outcome"] == "Ok", "pause failed")
+        require(all(not r["current"] for r in panel(cfg)["routes"]), "cancelled task survived")
         require(waiting.wait(timeout=4) == 0, "pending access not cancelled")
         print("No desktop: delegated control, phone approval, read-only and legacy limits passed")
         if wait_for_expiry:

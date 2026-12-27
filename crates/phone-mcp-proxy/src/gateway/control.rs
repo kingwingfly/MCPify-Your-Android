@@ -8,7 +8,8 @@ use anyhow::{Result, ensure};
 use parking_lot::Mutex;
 use phone_mcp_core::{
     desktop::{
-        Activity, Connection, Event, MAX_COMMAND, MAX_REPLY, Outcome, Request, RouteInfo, Snapshot,
+        Activity, Connection, CurrentTask, Event, MAX_COMMAND, MAX_REPLY, Outcome, Request,
+        RouteInfo, Snapshot, ToolAction,
     },
     enrollment::certificate_expiry,
     pqc::write_secret_file,
@@ -26,8 +27,14 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+pub(crate) struct InFlight {
+    started: Instant,
+    action: ToolAction,
+}
+
 #[derive(Default)]
 struct Local {
+    tasks: Vec<Weak<InFlight>>,
     paused: bool,
     stop: CancellationToken,
     sessions: Vec<(ClientRole, Weak<BiometricGate>)>,
@@ -38,6 +45,16 @@ struct Local {
 }
 
 impl Local {
+    fn current(&self) -> Option<CurrentTask> {
+        let mut outstanding = self.tasks.iter().rev().filter_map(Weak::upgrade);
+        let latest = outstanding.next()?;
+        Some(CurrentTask {
+            action: latest.action,
+            seconds: latest.started.elapsed().as_secs(),
+            concurrent: 1 + outstanding.count(),
+        })
+    }
+
     fn record(&mut self, event: Event) {
         let at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -57,6 +74,7 @@ impl Local {
         self.stop.cancel();
         self.stop = CancellationToken::new();
         self.sessions.clear();
+        self.tasks.clear();
     }
 }
 
@@ -115,20 +133,38 @@ impl Control {
 
     // Only fixed categories enter the bounded activity list. Never retain a
     // JSON body, free-form method, typed text, session ID or display content.
-    pub(crate) fn request(&self, value: &serde_json::Value) {
+    pub(crate) fn request(&self, value: &serde_json::Value) -> Option<Arc<InFlight>> {
         if value["method"] != "tools/call" {
-            return;
+            return None;
         }
-        let event = match value["params"]["name"].as_str() {
-            Some("tap" | "input_text" | "swipe" | "press_key" | "read_scroll_feed" | "batch") => {
-                Event::InputRequested
+        let (action, event) = match value["params"]["name"].as_str()? {
+            "tap" => (ToolAction::Tap, Event::InputRequested),
+            "swipe" => (ToolAction::Swipe, Event::InputRequested),
+            "input_text" => (ToolAction::Type, Event::InputRequested),
+            "press_key" => (ToolAction::Key, Event::InputRequested),
+            "read_scroll_feed" => (ToolAction::Scroll, Event::InputRequested),
+            "batch" => (ToolAction::Batch, Event::InputRequested),
+            "get_screen_tree" | "get_screen_image" => {
+                (ToolAction::ReadScreen, Event::ReadRequested)
             }
-            Some("get_screen_tree" | "get_screen_image" | "wait_for") => Event::ReadRequested,
-            Some("manage_virtual_display" | "handoff") => Event::DisplayRequested,
-            Some("launch_app") => Event::LaunchRequested,
-            _ => return,
+            "list_shared_conversations" | "read_shared_messages" => {
+                (ToolAction::ReadMessages, Event::ReadRequested)
+            }
+            "wait_for" => (ToolAction::WaitFor, Event::ReadRequested),
+            "manage_virtual_display" => (ToolAction::Display, Event::DisplayRequested),
+            "handoff" => (ToolAction::Handoff, Event::DisplayRequested),
+            "launch_app" => (ToolAction::Launch, Event::LaunchRequested),
+            _ => return None,
         };
-        self.record(event);
+        let task = Arc::new(InFlight {
+            started: Instant::now(),
+            action,
+        });
+        let mut local = self.0.lock();
+        local.record(event);
+        local.tasks.retain(|w| w.strong_count() > 0);
+        local.tasks.push(Arc::downgrade(&task));
+        Some(task)
     }
 }
 
@@ -210,6 +246,7 @@ impl Route {
             can_set_auto_preview: profile.access.allows_act() && self.preview_override.is_none(),
             checking: local.checking,
             connection: local.connection.clone(),
+            current: local.current(),
             events: local.activity.iter().copied().collect(),
         }
     }
@@ -247,11 +284,18 @@ impl Route {
 
     fn schedule(self: &Arc<Self>, work: &mut JoinSet<()>, force: bool) {
         let mut local = self.control.0.lock();
+        let interval = if local.current().is_some()
+            || matches!(&local.connection, Connection::Online(phone) if phone.approval_pending || phone.displays.iter().any(|v| v.human_active))
+        {
+            2
+        } else {
+            8
+        };
         if local.checking
             || (!force
                 && local
                     .checked
-                    .is_some_and(|last| last.elapsed() < Duration::from_secs(8)))
+                    .is_some_and(|last| last.elapsed() < Duration::from_secs(interval)))
         {
             return;
         }
@@ -391,5 +435,32 @@ pub(super) async fn serve(listener: UnixListener, routes: Vec<Arc<Route>>) -> Re
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn inflight_follows_the_lifetime_of_each_call_and_excludes_parameters() {
+        let control = Control::new(false);
+        let call = |name| {
+            control.request(&serde_json::json!({"method":"tools/call", "params":{"name":name,"arguments":{"text":"private"}}}))
+        };
+        let first = call("wait_for").unwrap();
+        let next = call("input_text").unwrap();
+        assert!(call("unknown").is_none());
+        let current = control.0.lock().current().unwrap();
+        assert_eq!(current.action, ToolAction::Type);
+        assert_eq!(current.concurrent, 2);
+        assert!(!serde_json::to_string(&current).unwrap().contains("private"));
+        drop(next);
+        assert_eq!(
+            control.0.lock().current().unwrap().action,
+            ToolAction::WaitFor
+        );
+        control.0.lock().disconnect();
+        assert!(control.0.lock().current().is_none());
+        drop(first);
     }
 }

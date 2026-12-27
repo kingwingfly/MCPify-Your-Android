@@ -1888,9 +1888,9 @@ where
             continue;
         }
         #[cfg(target_os = "linux")]
-        if let (Some(activity), Some(value)) = (activity, parsed.as_ref()) {
-            activity.request(value);
-        }
+        let task = activity
+            .zip(parsed.as_ref())
+            .and_then(|(a, value)| a.request(value));
         let method = parsed
             .as_ref()
             .and_then(|v| v.get("method"))
@@ -1928,14 +1928,19 @@ where
             }
         } else {
             // An open tool POST must not prevent a reply to elicitation/create.
-            inflight.spawn(dispatch_stdio_line(
+            let dispatch = dispatch_stdio_line(
                 client.clone(),
                 stdout.clone(),
                 session_state.clone(),
                 preview.clone(),
                 elicitation_mode,
                 prepared,
-            ));
+            );
+            inflight.spawn(async move {
+                #[cfg(target_os = "linux")]
+                let _task = task;
+                dispatch.await
+            });
         }
     }
 

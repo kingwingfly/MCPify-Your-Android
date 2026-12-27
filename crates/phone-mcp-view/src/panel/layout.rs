@@ -5,7 +5,7 @@ use gpui::{
     img, prelude::*, px, rgb, svg,
 };
 use phone_mcp_core::config::AgentApproval;
-use phone_mcp_core::desktop::{Connection, Event, Outcome, Request, RouteInfo};
+use phone_mcp_core::desktop::{Connection, Event, Outcome, Request, RouteInfo, ToolAction};
 use std::time::{SystemTime, UNIX_EPOCH};
 #[path = "input.rs"]
 mod input;
@@ -423,6 +423,23 @@ impl Panel {
         }
     }
 
+    fn action_label(&self, action: ToolAction) -> &'static str {
+        match action {
+            ToolAction::Tap => self.tr("点按", "Tapping"),
+            ToolAction::Swipe => self.tr("滑动", "Swiping"),
+            ToolAction::Type => self.tr("输入文字", "Entering text"),
+            ToolAction::Key => self.tr("按键", "Pressing a key"),
+            ToolAction::Scroll => self.tr("滚动阅读", "Scrolling"),
+            ToolAction::Batch => self.tr("连续操作", "Running steps"),
+            ToolAction::ReadScreen => self.tr("读取画面", "Reading screen"),
+            ToolAction::ReadMessages => self.tr("读取已分享的消息", "Reading shared messages"),
+            ToolAction::WaitFor => self.tr("等待界面", "Waiting for UI"),
+            ToolAction::Display => self.tr("管理副屏", "Managing displays"),
+            ToolAction::Handoff => self.tr("移交应用", "Handing off app"),
+            ToolAction::Launch => self.tr("打开应用", "Opening app"),
+        }
+    }
+
     fn details(&self, r: &RouteInfo, t: Palette, cx: &Context<Self>) -> impl IntoElement + use<> {
         let phone = match &r.connection {
             Connection::Online(s) => Some(s),
@@ -697,6 +714,9 @@ impl Panel {
                                 .truncate(),
                             ),
                     )
+                    .when(display.human_active && !display.human_locked, |s| {
+                        s.child(pill(self.tr("机主操作中", "In use"), t.accent, t.soft))
+                    })
                     .when(display.human_locked, |s| {
                         s.child(pill(
                             self.tr("手动接管", "Manual control"),
@@ -706,6 +726,48 @@ impl Panel {
                     })
             }))
         };
+        let waiting = phone.is_some_and(|p| p.approval_pending);
+        let active = r.current.is_some() || waiting;
+        let action = if waiting {
+            self.tr("等待手机确认", "Waiting for phone approval")
+        } else if let Some(task) = r.current {
+            self.action_label(task.action)
+        } else if r.paused || phone.is_some_and(|p| p.act_paused) {
+            self.tr("操作已暂停", "Control paused")
+        } else {
+            self.tr("暂无进行中的调用", "No active calls")
+        };
+        let detail = r
+            .current
+            .map(|task| {
+                let mut segments = Vec::new();
+                if waiting {
+                    segments.push(self.action_label(task.action).to_owned());
+                }
+                if task.concurrent > 1 {
+                    segments.push(format!(
+                        "{} {}",
+                        task.concurrent,
+                        self.tr("项并行", "in progress")
+                    ));
+                }
+                segments.push(format!("{}s", task.seconds));
+                segments.join("  ·  ")
+            })
+            .unwrap_or_default();
+        let current = row()
+            .h(px(36.))
+            .gap(px(10.))
+            .min_w_0()
+            .child(dot(if waiting {
+                t.amber
+            } else if active {
+                t.green
+            } else {
+                t.muted
+            }))
+            .child(bold(action, 16., if active { t.text } else { t.muted }).flex_shrink_0())
+            .child(label(detail, 14., t.muted).min_w_0().truncate());
         let access = col()
             .flex_1()
             .gap(px(13.))
@@ -842,7 +904,7 @@ impl Panel {
             ));
         }
         body = body
-            .child(summary)
+            .child(col().gap(px(6.)).child(summary).child(current))
             .child(col().gap(px(10.)).child(screen_header).child(screen_body))
             .child(footer);
         div()

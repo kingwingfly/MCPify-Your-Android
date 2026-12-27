@@ -33,11 +33,13 @@ fn summary(status: Value) -> Result<Phone> {
                 width: v.width,
                 height: v.height,
                 human_locked: v.human_locked,
+                human_active: v.human_yield_remaining_ms > 0,
             })
         })
         .take(3)
         .collect();
     Ok(Phone {
+        approval_pending: status["approval_pending"].as_bool().unwrap_or(false),
         approval: serde_json::from_value(status["approval"].clone()).ok(),
         battery_pct: status["battery_pct"]
             .as_u64()
