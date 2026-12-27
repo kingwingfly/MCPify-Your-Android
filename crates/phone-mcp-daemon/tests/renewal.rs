@@ -83,6 +83,7 @@ async fn run_renewal(gateway: bool) -> Result<()> {
                 approval: Default::default(),
                 packages: Some(vec!["org.example.chat".into()]),
                 auto_renew: false,
+                shared_threads: vec![],
             },
         });
     }

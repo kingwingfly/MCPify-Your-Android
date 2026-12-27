@@ -1504,7 +1504,7 @@ impl ServerHandler for ActMcpServer {
     fn get_info(&self) -> McpServerConfig {
         if self.state.is_agent() {
             return McpServerConfig::new(ServerCapabilities::builder().enable_tools().enable_logging().build())
-                .with_instructions("Use only your own virtual displays. Create one on the Act endpoint and pass its display_id for all screen operations. Phone-wide actions are reserved for the owner.");
+                .with_instructions("For chat summaries use the Readonly shared conversation tools. If unavailable, explain that the owner must share conversations in Prism Manager. Do not create displays, open apps or search local files as a fallback. For explicit screen tasks, create your own virtual display and pass its display_id for all screen operations. Phone-wide actions are reserved for the owner.");
         }
         McpServerConfig::new(
             ServerCapabilities::builder()

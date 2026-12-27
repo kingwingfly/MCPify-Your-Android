@@ -31,8 +31,15 @@ use crate::sys_unix;
 fn notif_title_unread_suffix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
+        // Only tolerate a clipped closing bracket for the explicit over-limit
+        // badge. A number or a parenthesized year can be part of the chat name.
         Regex::new(
-            r"(?i)\s*[\(\[（【]\s*\d+\s*(?:条(?:新|未读)?(?:消息)?|new(?:\s+messages?)?|unread(?:\s+messages?)?|messages?)\s*[\)\]）】]\s*$",
+            r"(?ix)\s*[(\[（【]\s*\d+\s*(?:[+＋]\s*)?
+              (?:
+                  条\s*以上\s*(?:新|未读)?消息\s*(?:…+|\.{3})?\s*[)\]）】]?
+                | (?:条(?:新|未读)?(?:消息)?|个?未读|new(?:\s+messages?)?|unread(?:\s+messages?)?|messages?)
+                  \s*[)\]）】]
+              )\s*$",
         )
         .expect("valid notification unread suffix regex")
     })
@@ -548,6 +555,12 @@ pub async fn handle_peer_message(
 
             let norm_title = normalize_notif_title(&title);
             let norm_conv_key = normalize_notif_conv_key(&package, &title, &norm_title, &conv_key);
+            // Capture uses the title as a fallback when the sender is missing.
+            let sender = if sender == title {
+                norm_title.clone()
+            } else {
+                sender
+            };
 
             let matched = state.evaluate_notification(&package, &norm_title, &body_for_match);
             if matched.action == RuleAction::Ignore {
@@ -2558,6 +2571,28 @@ mod tests {
         assert_eq!(normalize_notif_title("Dev 交流群(2条新消息)"), "Dev 交流群");
         assert_eq!(normalize_notif_title("Dev 交流群（3条消息）"), "Dev 交流群");
         assert_eq!(normalize_notif_title("Dev 交流群[4条]"), "Dev 交流群");
+        for badge in [
+            "（100条以上新消息）",
+            "（100条以上新消息...",
+            "（100条以上新消息…",
+            "（100条以上新消息",
+            "(100 条以上未读消息)",
+            "【99+条新消息】",
+            "（99＋条新消息）",
+            "[99+ new messages]",
+            "(2条新消息)（100条以上新消息）",
+        ] {
+            assert_eq!(normalize_notif_title(&format!("测试群 {badge}")), "测试群");
+        }
+        for name in [
+            "测试群（100条以上新消息提醒设置）",
+            "测试群（100条以上新消息）备份",
+            "（100条以上新消息）",
+            "测试群（100+）",
+            "测试群（100条以上规则）",
+        ] {
+            assert_eq!(normalize_notif_title(name), name);
+        }
         assert_eq!(
             normalize_notif_title("Dev 交流群【12条未读消息】"),
             "Dev 交流群"
@@ -2603,7 +2638,7 @@ mod tests {
             DaemonConfig::default(),
             Zeroizing::new([0x69u8; 32]),
             vec![CaptureRule {
-                id: "qq_hpc".into(),
+                id: "qq_test_group".into(),
                 package: "com.tencent.mobileqq".into(),
                 title_regex: Some("^Dev 交流群$".into()),
                 body_regex: None,
@@ -2618,7 +2653,7 @@ mod tests {
         for (idx, (raw_title, body)) in [
             ("Dev 交流群", "消息一"),
             ("Dev 交流群(2条新消息)", "消息二"),
-            ("Dev 交流群（3条消息）", "消息三"),
+            ("Dev 交流群（100条以上新消息）", "消息三"),
         ]
         .into_iter()
         .enumerate()
@@ -2661,7 +2696,9 @@ mod tests {
                     .app_label("QQ".into())
                     .conv_key("com.tencent.mobileqq:Dev 交流群(4条新消息)".into())
                     .title("Dev 交流群(4条新消息)".into())
-                    .sender("User_legacy".into())
+                    .sender("小陈".into())
+                    .is_group(true)
+                    .pseudonymize(true)
                     .text("旧版未归并消息".into())
                     .posted_at_ms(1_700_000_005_000)
                     .captured_at_ms(1_700_000_005_100)
@@ -2712,7 +2749,9 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(mcp_q.items.len(), 3);
+        // The local legacy key remains selectable for deletion. The remote
+        // projection and the inbox must not split off its history.
+        assert_eq!(mcp_q.items.len(), 4);
         let pseudo = mcp_q.items[0].sender.clone();
         assert!(pseudo.starts_with("User_") && pseudo.len() == 13);
         assert!(mcp_q.items.iter().all(|e| e.sender == pseudo));
@@ -2721,17 +2760,15 @@ mod tests {
             .list_conversations(Some("com.tencent.mobileqq".into()), true, None, 10)
             .await
             .unwrap();
-        let hpc_conv = mcp_convs
-            .iter()
-            .find(|c| c.conv_key == "com.tencent.mobileqq:Dev 交流群")
-            .unwrap();
-        assert_eq!(hpc_conv.last_sender, pseudo);
+        assert_eq!(mcp_convs.len(), 1);
+        assert_eq!(mcp_convs[0].conv_key, "com.tencent.mobileqq:Dev 交流群");
+        assert_eq!(mcp_convs[0].last_sender, pseudo);
         let mcp_thread = state
             .store
             .get_conversation("com.tencent.mobileqq:Dev 交流群".into(), 10)
             .await
             .unwrap();
-        assert_eq!(mcp_thread.len(), 3);
+        assert_eq!(mcp_thread.len(), 4);
         assert!(mcp_thread.iter().all(|e| e.sender == pseudo));
 
         // Delete normalized + legacy fragmented conv_keys in a single Bridge UiRpc DeleteEvent!

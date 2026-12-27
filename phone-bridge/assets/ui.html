@@ -1023,6 +1023,22 @@
   .agent-policy .packages { resize: vertical; min-height: 76px; }
   .agent-policy .danger { margin-top: 8px; }
   .agent-policy .renewal + .access-sub { margin-top: 12px; }
+  .share-entry { width: 100%; text-align: start; background: none; color: var(--text); border-top: 1px solid var(--border); }
+  .share-entry .glyph { color: var(--muted); }
+  #sharePicker { display: flex; flex-direction: column; min-height: 0; height: min(60dvh, 510px); }
+  .share-note { padding: 0 20px 12px; font-size: .9375rem; line-height: 1.45; color: var(--muted); }
+  .share-search { display: flex; align-items: center; gap: 6px; margin: 0 18px 12px; }
+  .share-search input { padding: 0 14px; background: var(--surface-container); border-radius: 20px; min-width: 0; }
+  .share-search .btn { flex: none; padding-inline: 8px; }
+  .share-search .btn:disabled { opacity: .45; }
+  #shareOptions { flex: 1; min-height: 0; }
+  .share-option { margin-bottom: 6px; }
+  .share-option strong { overflow-wrap: anywhere; }
+  .share-option input { border-radius: 6px; }
+  .share-option input:checked { border: 2px solid var(--primary); background: var(--primary); }
+  .share-option input:checked::after { content: ""; display: block; width: 5px; height: 10px;
+    border: solid var(--primary-ink); border-width: 0 2px 2px 0; transform: translate(5px, 1px) rotate(45deg); }
+  .share-option:has(:disabled) { opacity: .58; }
   .access-save-note { color: var(--primary); }
   #pairApproval { margin-top: 18px; }
   #enableApprovals { margin-bottom: 12px; }
@@ -1721,6 +1737,7 @@
         </div>
         <div id="agentEditor"></div>
       </div>
+      <div id="sharePicker" class="hidden"></div>
       <div class="access-footer">
         <button class="btn btn-primary btn-full" id="saveAccessBtn" onclick="commitAccessSheet()"></button>
       </div>
@@ -4689,7 +4706,7 @@
       phone: [localText('手机确认','Confirm on phone'),localText('每次授权 10 分钟，无需电脑桌面。','10 min, even over SSH.')],
       allowed_apps: [localText('指定应用自动操作','Allow listed apps'),localText('敏感操作仍需手机确认。','Review sensitive actions.')],
       desktop: [localText('电脑确认','Confirm on computer'), localText('需要电脑桌面在线。','Requires a desktop.')],
-      read_only: [localText('仅限读取','Read only'), localText('可以查看自己的副屏，无法操作。','View own displays only.')],
+      read_only: [localText('仅限读取','Read only'), localText('只读自己的副屏和已共享消息。','View own displays and shared messages.')],
     };
     return `<div class="access-section mode-heading" id="${group}">${localText('操作授权','Approval mode')}</div>
       <div class="approval-choice" role="radiogroup" aria-labelledby="${group}">
@@ -4708,12 +4725,185 @@
     if (card) updateAccessEditor(card);
   }
 
+  let hasConversationSharing = false;
+  let resolvesGroups = false;
+  let sharePicker = null;
+  const shareId = /^[gcr]_[0-9a-f]{32}$/;
+
+  function sharingLabel(count) {
+    return count ? localText('已选 ' + count + ' 个会话',count + ' selected')
+      : localText('未共享','Off');
+  }
+
+  function shareButton(policy) {
+    if (!hasConversationSharing) return '';
+    const ids = (policy.shared_threads || []).filter(id => shareId.test(id)).sort();
+    return `<button class="share-entry access-setting" data-ids="${ids.join(',')}" onclick="openSharePicker(this)">
+      <span><strong>${localText('共享捕获消息','Share captured messages')}</strong>
+        <span class="access-sub">${sharingLabel(ids.length)}</span></span>${accessIcon('next')}</button>`;
+  }
+
+  function chosenThreads(button) {
+    return button.dataset.ids.split(',').filter(id => shareId.test(id));
+  }
+
+  function finishSharePicker(apply) {
+    if (!sharePicker) return;
+    const {button, selected, scroll} = sharePicker;
+    sharePicker = null;
+    if (apply) {
+      button.dataset.ids = [...selected].sort().join(',');
+      button.querySelector('.access-sub').textContent = sharingLabel(selected.size);
+    }
+    const panel = document.getElementById('sharePicker');
+    panel.classList.add('hidden');
+    panel.replaceChildren();
+    const body = button.closest('.access-body');
+    body.classList.remove('hidden');
+    body.scrollTop = scroll;
+    document.getElementById('accessTitle').textContent = editingAgent.name;
+    updateAccessEditor(button.closest('.agent-policy'));
+  }
+
+  function updateShareCount() {
+    const count = sharePicker.selected.size;
+    document.getElementById('accessSubtitle').textContent = editingAgent.name + ' · ' + sharingLabel(count);
+    document.getElementById('clearShared').disabled = !count;
+  }
+
+  function toggleShared(input) {
+    if (!sharePicker) return;
+    const {selected} = sharePicker;
+    if (!input.checked) {
+      selected.delete(input.value);
+      // A legacy marked-only grant is still revocable on the same row.
+      if (input.value.startsWith('r_')) selected.delete('g_' + input.value.slice(2));
+      if (input.dataset.revokeOnly !== undefined) input.disabled = true;
+    } else if (selected.size < 64) selected.add(input.value);
+    else {
+      input.checked = false;
+      showToast(localText('最多可选 64 个会话','Select up to 64 conversations'));
+    }
+    updateShareCount();
+  }
+
+  // Older daemons may return a group and a second row without a group
+  // marker. Prefer the group. A matching title alone is never a grant.
+  function shareCards(entries, selected) {
+    const rows = [];
+    const visible = new Set();
+    for (const row of entries.values()) {
+      const thread = row.id.slice(2);
+      if (row.id.startsWith('c_')) {
+        const group = entries.get('g_' + thread) || entries.get('r_' + thread);
+        if (group && group.pkg === row.pkg && group.title === row.title) continue;
+      }
+      rows.push(row);
+      visible.add(row.id);
+      if (row.id.startsWith('r_')) visible.add('g_' + thread);
+    }
+    rows.sort((a,b) => b.latest - a.latest);
+    // A deleted chat or obsolete grant can still be revoked, never reissued.
+    for (const id of selected) {
+      if (!visible.has(id)) rows.unshift({id,title:localText('会话已不可用','Chat unavailable'),app:'#' + id.slice(-8)});
+    }
+    return rows;
+  }
+
+  function shareCard({id, title, app, pkg}) {
+    const {selected, packages} = sharePicker;
+    const blocked = pkg && packages && !packages.includes(pkg);
+    const legacy = id.startsWith('r_') && selected.has('g_' + id.slice(2));
+    const checked = selected.has(id) || legacy;
+    const kind = id.startsWith('c_') ? localText('联系人','Contact') : localText('群聊','Group');
+    const detail = blocked ? localText('不在允许的应用中','Outside app limits') : kind;
+    return `<label class="approval-option share-option">
+      <span><strong>${escapeHtml(title)}</strong>
+        <span class="access-sub">${escapeHtml(app)} · ${detail}</span></span>
+      <input type="checkbox" value="${id}" aria-label="${escapeHtml(title + ' · ' + kind)}"
+        ${checked ? 'checked' : ''} ${blocked || !pkg ? (checked ? 'data-revoke-only' : 'disabled') : ''}
+        onchange="toggleShared(this)">
+    </label>`;
+  }
+
+  function renderShareOptions() {
+    const {selected, entries, loading, failed} = sharePicker;
+    const filter = document.getElementById('shareSearch').value.trim().toLowerCase();
+    const list = document.getElementById('shareOptions');
+    updateShareCount();
+    // Wait for both classifications so a row cannot change under a tap.
+    if (loading) {
+      list.textContent = localText('正在读取会话…','Loading conversations…');
+      return;
+    }
+    const html = shareCards(entries, selected).filter(({title,app,pkg}) => !filter ||
+      [title,app,pkg].some(s => s?.toLowerCase().includes(filter))).map(shareCard);
+    if (failed || !html.length) {
+      const note = failed ? localText('会话列表未能完整载入，请重新打开。','Could not load all conversations. Reopen to retry.')
+        : filter ? localText('未找到匹配的会话','No matching conversations')
+        : localText('还没有捕获的会话','No conversations captured yet');
+      html.push(`<div class="access-sub">${note}</div>`);
+    }
+    list.innerHTML = html.join('');
+  }
+
+  async function openSharePicker(button) {
+    if (!editingAgent || agentSaving || sharePicker || !lastMeta.local_uds || !hasConversationSharing) return;
+    const card = button.closest('.agent-policy');
+    const body = button.closest('.access-body');
+    const panel = document.getElementById('sharePicker');
+    const state = sharePicker = {button, scroll:body.scrollTop, groupPrefix:resolvesGroups ? 'r_' : 'g_',
+      packages:policyDraft(card).packages,
+      selected:new Set(chosenThreads(button)), entries:new Map(), loading:true, failed:false};
+    body.classList.add('hidden');
+    document.getElementById('accessTitle').textContent = localText('选择会话','Choose conversations');
+    document.getElementById('accessSubtitle').classList.remove('access-save-note');
+    panel.innerHTML = `<div class="share-note">${localText(
+      'Agent 可随时读取已选的历史和新消息，无需逐次确认。发送人用化名，群名和正文可见。',
+      'Read-only access to past and new messages without prompts. Senders use aliases. Group names and message text are visible.')}</div>
+      <div class="share-search">
+        <input id="shareSearch" class="search-input" type="search" autocomplete="off" oninput="renderShareOptions()"
+          placeholder="${localText('搜索会话或应用','Search chats')}" aria-label="${localText('搜索会话或应用','Search chats or apps')}">
+        <button class="btn" id="clearShared" onclick="sharePicker.selected.clear(); renderShareOptions()">${localText('清空选择','Clear all')}</button>
+      </div>
+      <div class="access-body" id="shareOptions"></div>`;
+    panel.classList.remove('hidden');
+    const done = document.getElementById('saveAccessBtn');
+    done.disabled = false;
+    done.textContent = localText('完成选择','Done');
+    renderShareOptions();
+    const current = () => sharePicker === state;
+    try {
+      // Filter before grouping so a contact and a group with the same title
+      // cannot authorize each other. Never put a message preview in the picker.
+      for (const group of [true,false]) {
+        await readInboxPages({group_by_thread:true,source:'notification',is_group:group,include_consumed:true,limit:100},
+          current, rows => {
+            for (const {thread_id,latest} of rows) {
+              const id = (group ? state.groupPrefix : 'c_') + thread_id;
+              if (!shareId.test(id) || latest?.source !== 'notification' || !latest.package || latest.is_group !== group) continue;
+              const app = appLabelFor(latest.package,latest.app_label);
+              const title = stripUnreadSuffix(latest.title || '') || app;
+              state.entries.set(id, {id,title,app,pkg:latest.package,latest:Number(latest.id)});
+            }
+          });
+      }
+    } catch { state.failed = true; }
+    if (current()) {
+      state.loading = false;
+      renderShareOptions();
+    }
+  }
+
   function policyDraft(card) {
     const packages = card.querySelector('.limited').checked
       ? [...new Set(card.querySelector('textarea').value.split(/[\s,，]+/).filter(Boolean))] : null;
     const auto_renew = card.querySelector('.renew').checked;
     const approval = card.querySelector('.approval-mode:checked')?.value;
-    return {packages, auto_renew, approval};
+    const share = card.querySelector('.share-entry');
+    const policy = {packages, auto_renew, approval};
+    if (share) policy.shared_threads = chosenThreads(share);
+    return policy;
   }
 
   let registeredAgents = [];
@@ -4813,6 +5003,7 @@
   }
 
   function closeAccessSheet() {
+    if (sharePicker) return finishSharePicker(false);
     editingAgent = null;
     const scrim = document.getElementById('accessScrim');
     scrim.classList.remove('open');
@@ -4829,6 +5020,7 @@
   }
 
   function commitAccessSheet() {
+    if (sharePicker) return finishSharePicker(true);
     if (editingAgent) saveAgentPolicy();
     else window.__bridgeInvite(document.getElementById('inviteCode').value);
   }
@@ -5009,6 +5201,7 @@
           aria-label="${localText('允许的应用','Allowed apps')}" placeholder="com.android.calculator2">${escapeHtml(packages.join('\n'))}</textarea>
         <div class="hint"></div>
       </div>
+      ${shareButton(policy)}
       <label class="access-setting renewal">
         <span><strong>${localText('自动续期','Auto-renew')}</strong>
           <span class="access-sub">${localText('允许在到期前 7 天内续期','Allow renewal in the last 7 days.')}</span>
@@ -5077,7 +5270,8 @@
   function saveAgentPolicy() {
     if (!editingAgent || agentSaving || pendingConfirmFn) return;
     const {name,sha384} = editingAgent;
-    const {packages,auto_renew,approval} = policyDraft(document.querySelector('#agentEditor .agent-policy'));
+    const policy = policyDraft(document.querySelector('#agentEditor .agent-policy'));
+    const {packages,auto_renew,approval,shared_threads} = policy;
     if (approval === 'allowed_apps' && !packages?.length) {
       showToast(localText('请先指定允许的应用','List at least one allowed app'));
       return;
@@ -5086,8 +5280,12 @@
       (packages.join(', ') || localText('禁止所有应用','Block all apps'));
     const summary = [approval && approvalLabel(approval), apps,
       auto_renew ? localText('允许自动续期','Renewal allowed') : localText('关闭自动续期','Renewal off')];
+    if (shared_threads?.length) summary.push(localText(
+      '共享 ' + shared_threads.length + ' 个会话，允许随时读取历史和新消息',
+      'Read past and future messages without prompts (' + shared_threads.length + ' selected)'));
+    else if (editingAgent.policy?.shared_threads?.length) summary.push(localText('撤销全部消息共享','Stop sharing all conversations'));
     openConfirm(name, summary.filter(Boolean).join(' · '),
-      () => saveAccess('set_agent_policy', {name, sha384, policy:{packages,auto_renew,approval}}),
+      () => saveAccess('set_agent_policy', {name, sha384, policy}),
       groupedFingerprint(sha384), true);
   }
 
@@ -5144,6 +5342,8 @@
     }
     const capable = data.phone_approval === true;
     hasPhoneApproval = capable;
+    hasConversationSharing = data.conversation_sharing === true;
+    resolvesGroups = data.resolved_groups === true;
     if (capable) renderOperations(data.operations);
     const members = data.agents.map((item, index) => {
       const mode = capable ? approvalLabel(item.policy?.approval || 'desktop', true) : localText('管理授权','Manage access');

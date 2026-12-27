@@ -2650,10 +2650,12 @@ mod tests {
         let event = alpha.format_vd_events_json(&alpha.active_vds(), &HashMap::new(), true, false);
         assert!(event.contains("app.3"));
         assert!(!event.contains("app.4"));
-        let ro = crate::mcp_readonly::ReadonlyMcpServer::new(alpha.clone());
+        let ro = crate::mcp_readonly::ReadonlyMcpServer::new(alpha.clone(), None);
         assert!(ro.get_tool("get_screen_tree").is_some());
         assert!(ro.get_tool("wait_for").is_some());
         assert!(ro.get_tool("query_notifications").is_none());
+        assert!(ro.get_tool("list_shared_conversations").is_none());
+        assert!(ro.get_tool("read_shared_messages").is_none());
         let act = crate::mcp_act::ActMcpServer::new(alpha.clone());
         assert!(act.get_tool("manage_virtual_display").is_some());
         assert!(act.get_tool("batch").is_some());

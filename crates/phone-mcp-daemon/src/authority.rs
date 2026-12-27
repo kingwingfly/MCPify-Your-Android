@@ -71,6 +71,8 @@ pub enum Operation {
         #[arg(long)]
         set_approval: bool,
         #[arg(long)]
+        set_shared_threads: bool,
+        #[arg(long)]
         name: String,
         #[arg(long)]
         sha384: String,
@@ -204,11 +206,19 @@ pub fn run(paths: &ModePaths, operation: Operation) -> Result<()> {
             name,
             sha384,
             set_approval,
+            set_shared_threads,
         } => {
             let mut policy: AgentPolicy = serde_json::from_slice(&input(32768)?)?;
-            if !set_approval {
+            // Older Managers and the app-policy CLI do not edit message grants.
+            if !set_approval || !set_shared_threads {
                 let clients = AllowedClients::load(&paths.allowed_clients_path)?;
-                policy.approval = active(&clients, &name, ClientRole::Act)?.policy.approval;
+                let current = &active(&clients, &name, ClientRole::Act)?.policy;
+                if !set_approval {
+                    policy.approval = current.approval;
+                }
+                if !set_shared_threads {
+                    policy.shared_threads.clone_from(&current.shared_threads);
+                }
             }
             update_policy(paths, &name, &sha384, policy)
         }
@@ -340,6 +350,7 @@ struct PolicyChange {
 
 pub async fn change_policy(paths: &ModePaths, value: serde_json::Value) -> Result<()> {
     let change_approval = value["policy"].get("approval").is_some();
+    let change_sharing = value["policy"].get("shared_threads").is_some();
     let p: PolicyChange = serde_json::from_value(value)?;
     validate_name(&p.name)?;
     parse_sha384_hex(&p.sha384)?;
@@ -347,6 +358,9 @@ pub async fn change_policy(paths: &ModePaths, value: serde_json::Value) -> Resul
     let mut args = vec!["policy", "--name", &p.name, "--sha384", &p.sha384];
     if change_approval {
         args.push("--set-approval");
+    }
+    if change_sharing {
+        args.push("--set-shared-threads");
     }
     local_command(
         paths,
@@ -774,6 +788,7 @@ mod tests {
             approval: AgentApproval::AllowedApps,
             packages: Some(vec!["org.example.chat".into()]),
             auto_renew: true,
+            shared_threads: vec![format!("g_{}", "01".repeat(16))],
         };
         assert!(update_policy(&paths, name, &"00".repeat(48), policy.clone()).is_err());
         assert!(
@@ -784,7 +799,8 @@ mod tests {
                 AgentPolicy {
                     approval: AgentApproval::Desktop,
                     packages: Some(vec!["*".into()]),
-                    auto_renew: true
+                    auto_renew: true,
+                    shared_threads: vec![],
                 }
             )
             .is_err()

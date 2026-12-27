@@ -386,6 +386,7 @@ fn load_or_create_master_key(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
 
 fn build_dual_mcp_router(
     state: DaemonState,
+    pin: Option<[u8; 48]>,
     allowed_hosts: Vec<String>,
     cancel: &CancellationToken,
 ) -> Router {
@@ -394,7 +395,7 @@ fn build_dual_mcp_router(
         .with_cancellation_token(cancel.child_token());
     let ro_state = state.clone();
     let readonly_svc = StreamableHttpService::new(
-        move || Ok(ReadonlyMcpServer::new(ro_state.clone())),
+        move || Ok(ReadonlyMcpServer::new(ro_state.clone(), pin)),
         LocalSessionManager::default().into(),
         ro_cfg,
     );
@@ -780,7 +781,11 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
     // leaf. A valid client can never resume another client's session.
     type Sessions = std::collections::HashMap<
         ([u8; 48], phone_mcp_core::types::ClientRole, Option<String>),
-        (Router, CancellationToken),
+        (
+            Router,
+            CancellationToken,
+            phone_mcp_core::config::AgentPolicy,
+        ),
     >;
     let sessions = Arc::new(parking_lot::Mutex::new(Sessions::new()));
     let act_guard = ActAuthGuard::default();
@@ -821,8 +826,9 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                 }
                 // A handshake can observe a temporary file update between two identical
                 // polls. Revalidate its pin even if this snapshot matches the last poll.
-                sessions.lock().retain(|(pin, role, agent_id), (_, token)| {
-                    let keep = still_authorized(&latest, pin, *role, agent_id.as_deref());
+                sessions.lock().retain(|(pin, role, agent_id), (_, token, policy)| {
+                    let keep = still_authorized(&latest, pin, *role, agent_id.as_deref())
+                        && latest.find_by_sha384(pin).is_some_and(|entry| &entry.policy == policy);
                     if !keep {
                         token.cancel();
                     }
@@ -909,12 +915,24 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                     let agent_id = session_auth.agent_id.clone();
                     let conn_state = conn_state.for_agent(agent_id.clone());
                     let _session = conn_state.session_open();
-                    let original_policy = allowlist.find_by_sha384(&pin).map(|c| c.policy.clone());
-                    let app = sessions.lock().entry((pin, role, agent_id.clone())).or_insert_with(|| {
-                        let token = parent.child_token();
-                        let router = build_dual_mcp_router(conn_state.clone(), allowed_hosts, &token);
-                        (router, token)
-                    }).0.clone();
+                    let Some(original_policy) = allowlist.find_by_sha384(&pin).map(|c| c.policy.clone()) else { return };
+                    // Never reuse a tool catalog or queued notifications from an
+                    // earlier policy, even before the next allowlist poll.
+                    let app = {
+                        let mut sessions = sessions.lock();
+                        let key = (pin, role, agent_id.clone());
+                        if let Some((_, token, policy)) = sessions.get(&key)
+                            && *policy != original_policy
+                        {
+                            token.cancel();
+                            sessions.remove(&key);
+                        }
+                        sessions.entry(key).or_insert_with(|| {
+                            let token = parent.child_token();
+                            let router = build_dual_mcp_router(conn_state.clone(), Some(pin), allowed_hosts, &token);
+                            (router, token, original_policy.clone())
+                        }).0.clone()
+                    };
                     // The initial connection check read the current file, which may be
                     // newer than the watch channel. Only apply subsequent updates.
                     let revoked = CancellationToken::new();
@@ -943,7 +961,7 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                             changed = clients.changed() => {
                                 let latest = clients.borrow_and_update();
                                 if changed.is_err()
-                                    || latest.find_by_sha384(&pin).map(|c| &c.policy) != original_policy.as_ref()
+                                    || latest.find_by_sha384(&pin).map(|c| &c.policy) != Some(&original_policy)
                                     || !still_authorized(&latest, &pin, role, agent_id.as_deref())
                                 {
                                     tracing::info!("closing connection after client authorization change");
@@ -1111,7 +1129,7 @@ mod tests {
         ]);
         let factory_state = state.clone();
         let ro_svc = StreamableHttpService::new(
-            move || Ok(ReadonlyMcpServer::new(factory_state.clone())),
+            move || Ok(ReadonlyMcpServer::new(factory_state.clone(), None)),
             LocalSessionManager::default().into(),
             mcp_cfg,
         );
@@ -1503,6 +1521,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let app = build_dual_mcp_router(
             state.clone(),
+            None,
             vec![
                 "cas.phone-mcp.internal".into(),
                 "localhost".into(),
@@ -3058,6 +3077,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let app = build_dual_mcp_router(
             state.clone(),
+            None,
             vec![
                 "cas.phone-mcp.internal".into(),
                 "localhost".into(),
@@ -3695,6 +3715,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let app = build_dual_mcp_router(
             state.clone(),
+            None,
             vec!["cas.phone-mcp.internal".into(), "localhost".into()],
             &cancel,
         );

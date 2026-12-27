@@ -429,6 +429,7 @@ mod tests {
                 approval,
                 packages: Some(vec!["org.example.calculator".into()]),
                 auto_renew: false,
+                shared_threads: vec![],
             },
         };
         let mut reader = client.clone();

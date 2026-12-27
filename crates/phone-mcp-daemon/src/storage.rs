@@ -17,6 +17,7 @@ use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 pub(crate) mod approval_history;
+pub(crate) mod shared;
 use approval_history::Entry;
 
 const SCHEMA_VER: u32 = 1;
@@ -136,6 +137,11 @@ struct EncryptedEventPayload {
 }
 
 enum DbCmd {
+    Shared {
+        policy: phone_mcp_core::config::AgentPolicy,
+        read: Option<shared::ReadMessages>,
+        reply: oneshot::Sender<Result<serde_json::Value>>,
+    },
     RecordApproval(Entry),
     ApprovalHistory {
         clear: bool,
@@ -468,6 +474,32 @@ impl StorageActor {
              );
              CREATE INDEX idx_mem_conv ON mem_events(conv_key, id);
              CREATE INDEX idx_mem_thread ON mem_events(local_thread, id);
+             CREATE INDEX idx_mem_thread_post ON mem_events(local_thread, posted_at_ms)
+                 WHERE source='notification';
+             CREATE INDEX idx_group_members ON mem_events(local_thread, title, sender)
+                 WHERE source='notification' AND is_group=1;
+             -- The owner sees one chat even when a newer notification lacks
+             -- the group flag. That alone never permits sharing the message.
+             CREATE VIEW inbox_events AS
+             SELECT m.*,
+                (m.is_group OR (m.source='notification' AND m.title<>'' AND EXISTS (
+                    SELECT 1 FROM mem_events g WHERE g.source='notification' AND g.is_group=1
+                     AND g.local_thread=m.local_thread AND g.title=m.title
+                ))) AS chat_group,
+                -- Capture falls back to the title for an unknown sender.
+                -- Only an actual sender also seen in a marked group post
+                -- can corroborate membership. Keep the evidence in RAM.
+                CASE WHEN m.is_group THEN m.id
+                     WHEN m.source='notification' AND trim(m.sender)<>'' AND trim(m.title)<>''
+                          AND trim(m.sender)<>trim(m.title)
+                          AND instr(m.sender,'[REDACTED_')=0 AND instr(m.title,'[REDACTED_')=0 THEN (
+                         SELECT g.id FROM mem_events g
+                          WHERE g.source='notification' AND g.is_group=1
+                            AND g.local_thread=m.local_thread AND g.title=m.title AND g.sender=m.sender
+                          ORDER BY g.id LIMIT 1
+                     )
+                END AS group_evidence_id
+             FROM mem_events m;
              CREATE INDEX idx_mcp_conv ON mem_events(mcp_conv_key, id);
              CREATE INDEX idx_mem_pkg ON mem_events(package, id);
              CREATE VIRTUAL TABLE fts_events USING fts5(
@@ -605,6 +637,15 @@ impl StorageActor {
                 DbCmd::Query { query, reply } => {
                     let _ = reply.send(self.handle_query(query));
                 }
+                DbCmd::Shared {
+                    policy,
+                    read,
+                    reply,
+                } => {
+                    if !reply.is_closed() {
+                        let _ = reply.send(self.shared_messages(&policy, read));
+                    }
+                }
                 DbCmd::ListConversations {
                     package,
                     only_unread,
@@ -713,16 +754,23 @@ impl StorageActor {
         let Some(first) = events.first() else {
             return Ok(0);
         };
+        let thread = local_thread_id(
+            &self.anon_key,
+            &first.source,
+            &first.package,
+            &first.conv_key,
+            &first.title,
+        );
         let mut skip = 0;
         if rolling && events.len() > 1 {
-            let mut stmt=self.mem.prepare(
-                "SELECT sender,text FROM mem_events WHERE source='notification' AND package=?1 AND conv_key=?2
-                 AND captured_at_ms>=?3 ORDER BY id DESC LIMIT ?4")?;
+            let mut stmt = self.mem.prepare(
+                "SELECT sender,text FROM mem_events WHERE local_thread=?1
+                 AND captured_at_ms>=?2 ORDER BY id DESC LIMIT ?3",
+            )?;
             let mut recent = stmt
                 .query_map(
                     params![
-                        &first.package,
-                        &first.conv_key,
+                        thread,
                         first.captured_at_ms - 86_400_000,
                         events.len() as i64
                     ],
@@ -743,9 +791,29 @@ impl StorageActor {
         let mut occurrences = std::collections::HashMap::new();
         for (i, ev) in events.into_iter().enumerate() {
             let base = self.compute_dedup_key(&ev);
-            let count = occurrences.entry(base).or_insert(0u64);
+            let count = occurrences.entry(base).or_insert(0i64);
             *count += 1;
             if i < skip {
+                continue;
+            }
+            // After reconnect, Capture can replay an active notification whose
+            // encrypted row still has a dedup key derived from the old badge.
+            // Match its exact timestamp and occurrence within the same thread.
+            if !rolling
+                && self
+                    .mem
+                    .prepare_cached(
+                        "SELECT 1 FROM mem_events WHERE source='notification' AND local_thread=?1
+                         AND posted_at_ms=?2 AND sender=?3 AND text=?4 LIMIT 1 OFFSET ?5",
+                    )?
+                    .exists(params![
+                        thread,
+                        ev.posted_at_ms,
+                        ev.sender,
+                        ev.text,
+                        *count - 1
+                    ])?
+            {
                 continue;
             }
             let key = if *count == 1 {
@@ -1187,7 +1255,7 @@ impl StorageActor {
             ("m.id >", req.after_id),
             ("m.captured_at_ms >=", req.since_ms),
             ("m.captured_at_ms <", req.until_ms),
-            ("m.is_group =", req.is_group.map(i64::from)),
+            ("m.chat_group =", req.is_group.map(i64::from)),
         ] {
             if let Some(v) = value {
                 binds.push(v.into());
@@ -1222,14 +1290,14 @@ impl StorageActor {
             let sql = format!(
                 "WITH groups AS (
                     SELECT MAX(m.id) AS latest, COUNT(*) AS total, SUM(m.consumed = 0) AS unread
-                    FROM mem_events m {filter} GROUP BY m.local_thread {having}
+                    FROM inbox_events m {filter} GROUP BY m.local_thread {having}
                     ORDER BY latest DESC LIMIT ?{n}
                  )
                  SELECT m.id, m.source, m.package, m.app_label, m.conv_key, m.title, m.sender,
-                        substr(m.text, 1, 180), m.category, m.is_group, m.posted_at_ms,
+                        substr(m.text, 1, 180), m.category, m.chat_group, m.posted_at_ms,
                         m.captured_at_ms, m.silently_dismissed, m.consumed, m.local_thread,
                         g.total, g.unread
-                 FROM groups g JOIN mem_events m ON m.id = g.latest ORDER BY g.latest DESC"
+                 FROM groups g JOIN inbox_events m ON m.id = g.latest ORDER BY g.latest DESC"
             );
             let mut stmt = self.mem.prepare(&sql)?;
             let mut rows = stmt
@@ -1248,9 +1316,9 @@ impl StorageActor {
         } else {
             let sql = format!(
                 "SELECT m.id, m.source, m.package, m.app_label, m.conv_key, m.title, m.sender,
-                        m.text, m.category, m.is_group, m.posted_at_ms, m.captured_at_ms,
+                        m.text, m.category, m.chat_group, m.posted_at_ms, m.captured_at_ms,
                         m.silently_dismissed, m.consumed
-                 FROM mem_events m {filter} ORDER BY m.id DESC LIMIT ?{n}"
+                 FROM inbox_events m {filter} ORDER BY m.id DESC LIMIT ?{n}"
             );
             let mut stmt = self.mem.prepare(&sql)?;
             for row in stmt.query_map(
@@ -1535,6 +1603,34 @@ fn compute_mcp_sender(
     }
 }
 
+// Pins and per-agent grants use this opaque identity. Notes and shares
+// each retain a single local history independent of their titles.
+fn local_thread_id(
+    anon_key: &[u8; 32],
+    source: &EventSource,
+    package: &str,
+    conv_key: &str,
+    title: &str,
+) -> String {
+    let (pkg, key) = if *source == EventSource::Notification {
+        (package, if conv_key.is_empty() { title } else { conv_key })
+    } else {
+        ("", "")
+    };
+    let thread = hmac_sha384(
+        anon_key,
+        &[
+            b"phone-mcp/local-thread/v1\0",
+            source.as_str().as_bytes(),
+            b"\0",
+            pkg.as_bytes(),
+            b"\0",
+            key.as_bytes(),
+        ],
+    );
+    phone_mcp_core::pqc::hex_encode(&thread[..16])
+}
+
 fn insert_mem_row(
     conn: &Connection,
     e: &StoredEvent,
@@ -1542,13 +1638,29 @@ fn insert_mem_row(
     pseudonymize: bool,
     archived: bool,
 ) -> rusqlite::Result<()> {
+    // Old Capture versions sometimes included an unread count in both the
+    // title and the conversation key. Preserve the original key for exact
+    // local deletion, but group and display historical rows like live posts.
+    let (title, key) = if e.source == EventSource::Notification {
+        let title = crate::bridge_ipc::normalize_notif_title(&e.title);
+        let key =
+            crate::bridge_ipc::normalize_notif_conv_key(&e.package, &e.title, &title, &e.conv_key);
+        (title, key)
+    } else {
+        (e.title.clone(), e.conv_key.clone())
+    };
+    let sender = if e.sender == e.title {
+        &title
+    } else {
+        &e.sender
+    };
+    let local_thread = local_thread_id(anon_key, &e.source, &e.package, &key, &title);
     // Derive the complete remote projection here for both insertion and restart.
     // In direct chats the notification title and key often ARE the sender.
-    let mcp_sender = compute_mcp_sender(anon_key, &e.conv_key, &e.sender, pseudonymize);
-    let name = e.sender.trim();
+    let mcp_sender = compute_mcp_sender(anon_key, &key, sender, pseudonymize);
+    let name = sender.trim();
     let private = pseudonymize
-        && (!e.is_group
-            || (!name.is_empty() && (e.title.contains(name) || e.conv_key.contains(name))));
+        && (!e.is_group || (!name.is_empty() && (title.contains(name) || key.contains(name))));
     let (mcp_title, mcp_conv_key) = if private {
         let digest = hmac_sha384(
             anon_key,
@@ -1556,7 +1668,7 @@ fn insert_mem_row(
                 b"phone-mcp/conversation/v1\0",
                 e.package.as_bytes(),
                 b"\0",
-                e.conv_key.as_bytes(),
+                key.as_bytes(),
             ],
         );
         let key = format!("chat_{}", phone_mcp_core::pqc::hex_encode(&digest[..16]));
@@ -1567,36 +1679,8 @@ fn insert_mem_row(
         };
         (title, key)
     } else {
-        (e.title.clone(), e.conv_key.clone())
+        (title.clone(), key)
     };
-    // Manager pins an opaque ID. Display names and conversation keys stay out of preferences.
-    // Notes and shares each have a single history, as in the original inbox UI.
-    let (pkg, key) = if e.source == EventSource::Notification {
-        let key = crate::bridge_ipc::normalize_notif_conv_key(
-            &e.package,
-            &e.title,
-            &crate::bridge_ipc::normalize_notif_title(&e.title),
-            &e.conv_key,
-        );
-        (
-            e.package.as_str(),
-            if key.is_empty() { e.title.clone() } else { key },
-        )
-    } else {
-        ("", String::new())
-    };
-    let thread = hmac_sha384(
-        anon_key,
-        &[
-            b"phone-mcp/local-thread/v1\0",
-            e.source.as_str().as_bytes(),
-            b"\0",
-            pkg.as_bytes(),
-            b"\0",
-            key.as_bytes(),
-        ],
-    );
-    let local_thread = phone_mcp_core::pqc::hex_encode(&thread[..16]);
     conn.execute(
         "INSERT OR REPLACE INTO mem_events (id, source, package, app_label, conv_key, title, sender, mcp_sender, text, category, is_group, posted_at_ms, captured_at_ms, silently_dismissed, consumed, archived, mcp_title, mcp_conv_key, local_thread)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
@@ -1606,8 +1690,8 @@ fn insert_mem_row(
             e.package,
             e.app_label,
             e.conv_key,
-            e.title,
-            e.sender,
+            title,
+            sender,
             mcp_sender,
             e.text,
             e.category,

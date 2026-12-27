@@ -43,6 +43,23 @@ impl DaemonState {
         }
     }
 
+    /// Message reads require the exact live Readonly leaf, even if an old MCP
+    /// session survives a policy edit or renewal on the same display scope.
+    pub(crate) fn shared_policy(&self, pin: &[u8; 48]) -> Option<AgentPolicy> {
+        let id = self.agent_id.as_deref()?;
+        if self.mode != phone_mcp_core::types::RuntimeMode::Root
+            || !self.paths.pki_dir.join("authority.json").is_file()
+        {
+            return None;
+        }
+        let clients = AllowedClients::load(&self.paths.allowed_clients_path).ok()?;
+        let leaf = clients.find_by_sha384(pin)?;
+        (leaf.role == ClientRole::Readonly
+            && leaf.scope() == Some(id)
+            && !leaf.policy.shared_threads.is_empty())
+        .then(|| leaf.policy.clone())
+    }
+
     pub(crate) fn agent_policy(&self) -> Result<AgentPolicy> {
         let Some(id) = self.agent_id.as_deref() else {
             return Ok(AgentPolicy::default());
@@ -83,6 +100,9 @@ impl DaemonState {
         let mut report = crate::authority::inventory(&self.paths)?;
         report["operations"] = serde_json::Value::Array(self.approval_list());
         report["phone_approval"] = true.into();
+        report["conversation_sharing"] =
+            (self.mode == phone_mcp_core::types::RuntimeMode::Root).into();
+        report["resolved_groups"] = (self.mode == phone_mcp_core::types::RuntimeMode::Root).into();
         report["approval_history"] = (self.mode == phone_mcp_core::types::RuntimeMode::Root).into();
         let clients = AllowedClients::load(&self.paths.allowed_clients_path)?;
         let displays = self.active_vds();

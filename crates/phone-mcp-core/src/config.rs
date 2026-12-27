@@ -183,10 +183,28 @@ pub struct AgentPolicy {
     pub packages: Option<Vec<String>>,
     #[serde(default)]
     pub auto_renew: bool,
+    /// Exact notification thread identifiers selected in the phone Manager.
+    /// c = contact, g = legacy marked group only, r = resolved group.
+    /// Never store a contact name, group title or raw conversation key here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_threads: Vec<String>,
 }
 
 impl AgentPolicy {
     pub fn validate(&self) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        anyhow::ensure!(
+            self.shared_threads.len() <= 64
+                && self.shared_threads.iter().all(|id| {
+                    id.len() == 34
+                        && matches!(id.as_bytes(), [b'g' | b'c' | b'r', b'_', ..])
+                        && id.as_bytes()[2..]
+                            .iter()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+                        && seen.insert((id.starts_with("c_"), &id[2..]))
+                }),
+            "invalid or duplicate shared conversation"
+        );
         anyhow::ensure!(
             self.approval != AgentApproval::AllowedApps
                 || self.packages.as_ref().is_some_and(|p| !p.is_empty()),

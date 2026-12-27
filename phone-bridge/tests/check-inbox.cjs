@@ -476,7 +476,11 @@ async function exercise(width) {
   activity.dispatchEvent(new Event('scroll'))
   check(activity.classList.contains('scrolling') && !$('#accessScrim .access-body.scrolling'),
     'only the scrolling list reveals a scrollbar')
-  await new Promise(resolve => setTimeout(resolve, 720))
+  // Chromium may deliver a pending layout scroll after the synthetic event.
+  // The idle timer starts over on that last event.
+  for (let i = 0; i < 20 && activity.classList.contains('scrolling'); i++) {
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
   check(!activity.classList.contains('scrolling') && activity.clientWidth === activityWidth,
     'idle scrollbar hides without resizing the list')
   activity.scrollTop = 120
@@ -533,7 +537,7 @@ async function exercise(width) {
       [state,$('#agentList .agent-copy'),$('#agentList .agent-line > .glyph')].every(el => Math.abs(centerY(el)-centerY(row)) < 1),
       'agent state, text block and arrow centered on the same row')
   }
-  renderAgents({managed:true, phone_approval:true, operations:queue,
+  renderAgents({managed:true, phone_approval:true, conversation_sharing:true, resolved_groups:true, operations:queue,
     pending:[{name:'new',sha384:'ef'.repeat(48)}], server_sha384:'ab'.repeat(48), agents:[{
     name:'desktop',sha384:'cd'.repeat(48),online:true,last_ms:Date.now(),
     displays:[{id:1,package:'<img src=x>'}],policy:{packages:['org.example.chat'],auto_renew:true}
@@ -590,6 +594,104 @@ async function exercise(width) {
   check($('#enrollmentList .approval-mode:checked').value === 'phone' &&
     $('.agent-policy .approval-mode:checked').value === 'desktop' && $('#saveAccessBtn').disabled,
     'phone approval for new pairings, desktop retained on existing profiles')
+  const originalRpc = callRpc
+  const grant = 'r_'+'a'.repeat(32)
+  const fetchOptions = async (method, q) => {
+    check(method === 'list_inbox' && q.group_by_thread && q.source === 'notification', 'only notification summaries')
+    const item = (id, key, app, title) => ({thread_id:key.repeat(32),latest:{
+      id, package:app, app_label:app, title, text:'private preview', source:'notification', is_group:q.is_group
+    }})
+    return {ok:true, data:{threads:q.is_group
+      ? q.before_id ? [item(4,'b','org.example.other','Blocked')] : [item(7,'a','org.example.chat','Test <img src=x> group')]
+      : [item(2,'a','org.example.chat','Test contact')],has_more:q.is_group && !q.before_id}}
+  }
+  const shareButton = $('.share-entry')
+  check(shareButton && !shareButton.dataset.ids, 'no conversations shared by default')
+  const mixedTitle = 'Sample <img src=x> room'
+  const unmarked = 'c_'+'a'.repeat(32)
+  const previous = 'g_'+'a'.repeat(32)
+  callRpc = async (method, q) => {
+    check(!$('.share-option'), 'no partial rows while loading both types')
+    return {ok:true, data:{threads:[{thread_id:'a'.repeat(32), count:q.is_group ? 24 : 3, latest:{
+      id:q.is_group ? 7 : 9, package:'org.example.chat', app_label:'Lab', title:mixedTitle,
+      source:'notification', is_group:q.is_group
+    }}]}}
+  }
+  await openSharePicker(shareButton)
+  check(all('.share-option').length === 1 && $('.share-option strong').textContent === mixedTitle &&
+    !$('#shareOptions img') && all('.share-option input').length === 1 &&
+    $('.share-option .access-sub').textContent === 'Lab · Group',
+    'one group, one checkbox even when the latest notification lacks the group marker')
+  check($('.share-option input').value === grant &&
+    $('#shareOptions').scrollWidth === $('#shareOptions').clientWidth && $('.share-option').clientHeight >= 44,
+    'group fits on a single tappable row')
+  $('.share-option').click()
+  $('#shareSearch').value = 'sample'
+  $('#shareSearch').dispatchEvent(new Event('input',{bubbles:true}))
+  check(all('.share-option input:checked').length === 1 && $('.share-option input:checked').value === grant,
+    'filter preserves the single group selection')
+  $('#saveAccessBtn').click()
+  check(shareButton.dataset.ids === grant && !shareButton.dataset.ids.includes(unmarked),
+    'group selection never grants the entire contact history')
+  await openSharePicker(shareButton)
+  check($('.share-option input').checked, 'restore group draft')
+  $('#clearShared').click()
+  $('#saveAccessBtn').click()
+  shareButton.dataset.ids = previous
+  await openSharePicker(shareButton)
+  check(all('.share-option').length === 1 && $('.share-option input').checked, 'old marked-only grant is visible')
+  $('#saveAccessBtn').click()
+  check(shareButton.dataset.ids === previous, 'opening and closing the picker never widens existing access')
+  await openSharePicker(shareButton)
+  $('.share-option input').click()
+  $('#saveAccessBtn').click()
+  check(!shareButton.dataset.ids, 'old group access is revocable from the same checkbox')
+  shareButton.dataset.ids = unmarked
+  await openSharePicker(shareButton)
+  const staleContact = $('.share-option input:checked')
+  check(staleContact.value === unmarked && !$('.share-option:last-child input').checked, 'old contact grant never selects the group')
+  staleContact.click()
+  check(staleContact.disabled, 'an obsolete grant cannot be reissued')
+  $('#saveAccessBtn').click()
+  const sample = {pkg:'org.example.chat',title:mixedTitle,id:grant}
+  const separate = [sample, {...sample,id:'c_'+'b'.repeat(32)}, {...sample,id:unmarked,pkg:'org.other'}]
+  check(shareCards(new Map(separate.map(row => [row.id,row])),new Set()).length === 3,
+    'matching titles cannot combine different apps or thread IDs')
+  resolvesGroups = false
+  await openSharePicker(shareButton)
+  check(all('.share-option input').length === 1 && $('.share-option input').value === previous,
+    'older daemon offers only the marked-only group grant')
+  window.__bridgeHandleBack()
+  resolvesGroups = true
+  callRpc = fetchOptions
+  await openSharePicker(shareButton)
+  check(all('.share-option').length === 3 && all('.share-option input:disabled').length === 1 &&
+    !$('#shareOptions img') && !$('#shareOptions').textContent.includes('private preview'), 'scope, escaped titles and no previews')
+  check($('#sharePicker').scrollWidth === $('#sharePicker').clientWidth && $('#shareOptions').clientHeight > 0,
+    'bounded picker layout')
+  $('#shareSearch').value = 'group'
+  $('#shareSearch').dispatchEvent(new Event('input',{bubbles:true}))
+  check(all('.share-option').length === 1, 'filter conversation titles')
+  $('.share-option input').click()
+  window.__bridgeHandleBack()
+  check(!shareButton.dataset.ids && $('#saveAccessBtn').disabled && $('#accessScrim.open'), 'back cancels only picker')
+  await openSharePicker(shareButton)
+  $('.share-option input').click()
+  $('#saveAccessBtn').click()
+  check(shareButton.dataset.ids === grant && !$('#saveAccessBtn').disabled && !requests.includes('set_agent_policy'),
+    'selected group stays a draft without granting the contact with the same ID')
+  await openSharePicker(shareButton)
+  $('#clearShared').click()
+  check(!$('.share-option input:checked'), 'revoke all conversations')
+  window.__bridgeHandleBack()
+  let reply
+  callRpc = () => new Promise(resolve => { reply = resolve })
+  const pendingPicker = openSharePicker(shareButton)
+  window.__bridgeHandleBack()
+  reply({ok:true, data:{threads:[]}})
+  await pendingPicker
+  check(!$('#sharePicker').children.length && shareButton.dataset.ids === grant, 'ignore late replies after picker closes')
+  callRpc = originalRpc
   $('.agent-policy .approval-mode[value=allowed_apps]').click()
   check($('.agent-policy .limited').checked && $('.agent-policy .limited').disabled, 'limited mode forces an allowlist')
   const apps = $('.agent-policy textarea')
@@ -618,7 +720,7 @@ async function exercise(width) {
     return {ok:true, data:{managed:true, phone_approval:true, operations:queue, agents:[],pending:[]}}
   }
   await runConfirmAction()
-  check(saved?.policy.approval === 'phone' && saved.policy.auto_renew && saved.policy.packages.length === 2 &&
+  check(saved?.policy.shared_threads?.join() === grant && saved.policy.approval === 'phone' && saved.policy.auto_renew && saved.policy.packages.length === 2 &&
     saved.sha384 === 'cd'.repeat(48) && !$('#accessScrim.open') && !scrollLocked(),
     'new mode committed to the displayed identity, other settings preserved')
   let decision
