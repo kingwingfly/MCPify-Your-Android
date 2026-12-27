@@ -3,7 +3,7 @@
 Zero-bloat dual-flavor APK + standalone shell_helper.dex builder for phone-vd-host (io.local.vdhost).
 - Zero Android SDK / Zero Gradle / Zero host JDK / Zero aapt2.
 - Uses ephemeral podman (eclipse-temurin:21-jdk-alpine, tar-over-stdio) + shared ../.cache/r8.jar.
-- Generates minimal 4x supersampled Adaptive Icon (used only for small notification icon & system settings;
+- Builds Prism Display adaptive, monochrome and notification icons (system settings and Bubble,
   package has ZERO Launcher3 icon because DummyMainActivity declares ACTION_MAIN without CATEGORY_LAUNCHER).
 - Outputs (all versionCode=1, versionName="0.1.0"):
     phone-vd-host/dist/phone-vd-host-root.apk   (ONLY POST_NOTIFICATIONS — zero INTERNET, zero SYSTEM_ALERT_WINDOW, zero <queries>)
@@ -27,7 +27,8 @@ from pathlib import Path
 HOST_DIR = Path(__file__).resolve().parent
 REPO_ROOT = HOST_DIR.parent
 sys.path.insert(0, str(REPO_ROOT / "android-common"))
-from apk_resources import app_name_id, build_arsc, encode_string_pool_utf16
+from apk_icons import LAUNCHER_ID, ROUND_ID, build_icons
+from apk_resources import APP_NAME_ID, build_arsc, encode_string_pool_utf16
 
 SHARED_CACHE = REPO_ROOT / ".cache"
 BUILD_DIR = HOST_DIR / "build"
@@ -43,11 +44,6 @@ PKG_NAME = "io.local.vdhost"
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
 
 THEME_MATERIAL_NO_ACTION_BAR = 0x0103022E
-
-RES_MIPMAP_IC_LAUNCHER = 0x7F010000
-RES_MIPMAP_IC_LAUNCHER_ROUND = 0x7F010001
-RES_MIPMAP_IC_LAUNCHER_BG = 0x7F010002
-RES_MIPMAP_IC_LAUNCHER_FG = 0x7F010003
 
 MANIFEST_ATTR_RES_IDS = [
     ("theme", 0x01010000),
@@ -78,107 +74,11 @@ MANIFEST_ATTR_RES_IDS = [
     ("compileSdkVersionCodename", 0x01010573),
 ]
 
-ADAPTIVE_ICON_ATTR_RES_IDS = [
-    ("drawable", 0x01010199),
-]
-
 TYPE_REFERENCE = 0x01
 TYPE_STRING = 0x03
 TYPE_INT_DEC = 0x10
 TYPE_INT_HEX = 0x11
 TYPE_INT_BOOLEAN = 0x12
-
-BG_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="432" height="432" viewBox="0 0 432 432">
-  <defs>
-    <radialGradient id="g" cx="50%" cy="50%" r="58%">
-      <stop offset="0%" stop-color="#172554"/>
-      <stop offset="100%" stop-color="#090D16"/>
-    </radialGradient>
-  </defs>
-  <rect width="432" height="432" fill="url(#g)"/>
-</svg>
-"""
-
-FG_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="432" height="432" viewBox="0 0 432 432">
-  <defs>
-    <linearGradient id="rim" x1="128" y1="128" x2="304" y2="304" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#38BDF8"/>
-      <stop offset="100%" stop-color="#C084FC"/>
-    </linearGradient>
-  </defs>
-  <rect x="148" y="122" width="136" height="188" rx="22" fill="#0F172A" stroke="url(#rim)" stroke-width="10"/>
-  <rect x="172" y="150" width="88" height="118" rx="8" fill="#1E293B"/>
-  <circle cx="216" cy="288" r="7" fill="#38BDF8"/>
-</svg>
-"""
-
-
-def _render_svg_supersampled(svg_text: str, target_px: int, out_png: Path):
-    hi = target_px * 4
-    tmp_hi = out_png.with_suffix(".4x.png")
-    subprocess.run(
-        ["rsvg-convert", "-w", str(hi), "-h", str(hi), "-o", str(tmp_hi)],
-        input=svg_text.encode("utf-8"),
-        check=True,
-    )
-    subprocess.run(
-        ["magick", str(tmp_hi), "-filter", "Lanczos", "-resize", f"{target_px}x{target_px}", "-strip", str(out_png)],
-        check=True,
-    )
-    tmp_hi.unlink(missing_ok=True)
-
-
-def generate_icons(res_dir: Path) -> dict[str, bytes]:
-    xxxhdpi = res_dir / "mipmap-xxxhdpi-v4"
-    xxxhdpi.mkdir(parents=True, exist_ok=True)
-
-    bg_png = xxxhdpi / "ic_launcher_background.png"
-    fg_png = xxxhdpi / "ic_launcher_foreground.png"
-    sq_png = xxxhdpi / "ic_launcher.png"
-    rd_png = xxxhdpi / "ic_launcher_round.png"
-
-    _render_svg_supersampled(BG_SVG, 432, bg_png)
-    _render_svg_supersampled(FG_SVG, 432, fg_png)
-
-    comp_hi = xxxhdpi / "_comp_288.png"
-    subprocess.run(
-        [
-            "magick", str(bg_png), str(fg_png), "-composite",
-            "-gravity", "center", "-crop", "288x288+0+0", "+repage",
-            str(comp_hi),
-        ],
-        check=True,
-    )
-    subprocess.run(
-        [
-            "magick", str(comp_hi), "-filter", "Lanczos", "-resize", "192x192",
-            "(", "+clone", "-alpha", "extract",
-            "-draw", "fill black polygon 0,0 0,42 42,0 fill white circle 42,42 42,0",
-            "(", "+clone", "-flip", ")", "-compose", "Multiply", "-composite",
-            "(", "+clone", "-flop", ")", "-compose", "Multiply", "-composite",
-            ")", "-alpha", "off", "-compose", "CopyOpacity", "-composite",
-            "-strip", str(sq_png),
-        ],
-        check=True,
-    )
-    subprocess.run(
-        [
-            "magick", str(comp_hi), "-filter", "Lanczos", "-resize", "192x192",
-            "(", "+clone", "-alpha", "extract", "-threshold", "100%",
-            "-fill", "white", "-draw", "circle 96,96 96,2",
-            ")", "-alpha", "off", "-compose", "CopyOpacity", "-composite",
-            "-strip", str(rd_png),
-        ],
-        check=True,
-    )
-    comp_hi.unlink(missing_ok=True)
-
-    return {
-        "res/mipmap-xxxhdpi-v4/ic_launcher.png": sq_png.read_bytes(),
-        "res/mipmap-xxxhdpi-v4/ic_launcher_round.png": rd_png.read_bytes(),
-        "res/mipmap-xxxhdpi-v4/ic_launcher_background.png": bg_png.read_bytes(),
-        "res/mipmap-xxxhdpi-v4/ic_launcher_foreground.png": fg_png.read_bytes(),
-    }
 
 
 class AxmlBuilder:
@@ -265,19 +165,6 @@ class AxmlBuilder:
         return struct.pack("<HHI", 0x0003, 8, 8 + len(body)) + body
 
 
-def build_adaptive_icon_xml() -> bytes:
-    ax = AxmlBuilder(ADAPTIVE_ICON_ATTR_RES_IDS)
-    ax.start_ns("android", ANDROID_NS)
-    ax.start_tag("adaptive-icon", [])
-    ax.start_tag("background", [(ANDROID_NS, "drawable", TYPE_REFERENCE, RES_MIPMAP_IC_LAUNCHER_BG)])
-    ax.end_tag("background")
-    ax.start_tag("foreground", [(ANDROID_NS, "drawable", TYPE_REFERENCE, RES_MIPMAP_IC_LAUNCHER_FG)])
-    ax.end_tag("foreground")
-    ax.end_tag("adaptive-icon")
-    ax.end_ns("android", ANDROID_NS)
-    return ax.build()
-
-
 def build_manifest(include_internet: bool) -> bytes:
     ax = AxmlBuilder(MANIFEST_ATTR_RES_IDS)
     ax.start_ns("android", ANDROID_NS)
@@ -308,9 +195,9 @@ def build_manifest(include_internet: bool) -> bytes:
 
     ax.start_tag("application", [
         (ANDROID_NS, "name", TYPE_STRING, ".VdHostApp"),
-        (ANDROID_NS, "label", TYPE_REFERENCE, app_name_id(PKG_NAME)),
-        (ANDROID_NS, "icon", TYPE_REFERENCE, RES_MIPMAP_IC_LAUNCHER),
-        (ANDROID_NS, "roundIcon", TYPE_REFERENCE, RES_MIPMAP_IC_LAUNCHER_ROUND),
+        (ANDROID_NS, "label", TYPE_REFERENCE, APP_NAME_ID),
+        (ANDROID_NS, "icon", TYPE_REFERENCE, LAUNCHER_ID),
+        (ANDROID_NS, "roundIcon", TYPE_REFERENCE, ROUND_ID),
         (ANDROID_NS, "allowBackup", TYPE_INT_BOOLEAN, False),
         (ANDROID_NS, "usesCleartextTraffic", TYPE_INT_BOOLEAN, False),
     ])
@@ -318,7 +205,7 @@ def build_manifest(include_internet: bool) -> bytes:
     # 1. Zero-Launcher-Icon anchor for Android 17 ShortcutManager (ACTION_MAIN ONLY, NO CATEGORY_LAUNCHER!)
     ax.start_tag("activity", [
         (ANDROID_NS, "name", TYPE_STRING, ".DummyMainActivity"),
-        (ANDROID_NS, "label", TYPE_REFERENCE, app_name_id(PKG_NAME)),
+        (ANDROID_NS, "label", TYPE_REFERENCE, APP_NAME_ID),
         (ANDROID_NS, "theme", TYPE_REFERENCE, THEME_MATERIAL_NO_ACTION_BAR),
         (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, True),
         (ANDROID_NS, "excludeFromRecents", TYPE_INT_BOOLEAN, True),
@@ -332,7 +219,7 @@ def build_manifest(include_internet: bool) -> bytes:
     # 2. Pure Fullscreen Interactive Bubble Activity (1 instance per VD via documentLaunchMode=always)
     ax.start_tag("activity", [
         (ANDROID_NS, "name", TYPE_STRING, ".VdBubbleActivity"),
-        (ANDROID_NS, "label", TYPE_REFERENCE, app_name_id(PKG_NAME)),
+        (ANDROID_NS, "label", TYPE_REFERENCE, APP_NAME_ID),
         (ANDROID_NS, "theme", TYPE_REFERENCE, THEME_MATERIAL_NO_ACTION_BAR),
         (ANDROID_NS, "allowEmbedded", TYPE_INT_BOOLEAN, True),
         (ANDROID_NS, "resizeableActivity", TYPE_INT_BOOLEAN, True),
@@ -345,7 +232,7 @@ def build_manifest(include_internet: bool) -> bytes:
     # 3. Seamless In-Place Channel-Switching 9:19 Portrait PiP Activity
     ax.start_tag("activity", [
         (ANDROID_NS, "name", TYPE_STRING, ".VdPipActivity"),
-        (ANDROID_NS, "label", TYPE_REFERENCE, app_name_id(PKG_NAME)),
+        (ANDROID_NS, "label", TYPE_REFERENCE, APP_NAME_ID),
         (ANDROID_NS, "theme", TYPE_REFERENCE, THEME_MATERIAL_NO_ACTION_BAR),
         (ANDROID_NS, "supportsPictureInPicture", TYPE_INT_BOOLEAN, True),
         (ANDROID_NS, "resizeableActivity", TYPE_INT_BOOLEAN, True),
@@ -635,8 +522,8 @@ tar cf - -C /work/build dex_root/classes.dex dex_noroot/classes.dex dex_helper/c
     return time.monotonic() - t0
 
 
-def package_flavor(include_internet: bool, dex_path: Path, icon_pngs: dict[str, bytes],
-                   adaptive_xml: bytes, arsc: bytes, out_apk: Path) -> tuple[float, int, int]:
+def package_flavor(include_internet: bool, dex_path: Path, icons: list[tuple[str, bytes, bool]],
+                   arsc: bytes, out_apk: Path) -> tuple[float, int, int]:
     t0 = time.monotonic()
     manifest = build_manifest(include_internet=include_internet)
     dex = dex_path.read_bytes()
@@ -644,11 +531,8 @@ def package_flavor(include_internet: bool, dex_path: Path, icon_pngs: dict[str, 
         ("AndroidManifest.xml", manifest, True),
         ("resources.arsc", arsc, False),
         ("classes.dex", dex, False),
-        ("res/mipmap-anydpi-v26/ic_launcher.xml", adaptive_xml, True),
-        ("res/mipmap-anydpi-v26/ic_launcher_round.xml", adaptive_xml, True),
+        *icons,
     ]
-    for path_in_apk, png_bytes in icon_pngs.items():
-        entries.append((path_in_apk, png_bytes, False))
 
     entries_sec, cd_sec, eocd = build_aligned_zip(entries)
     signed_apk = sign_apk_v2_v3(entries_sec, cd_sec, eocd)
@@ -662,8 +546,7 @@ def main():
     t_compile = compile_dex_in_podman()
 
     t_icon0 = time.monotonic()
-    icon_pngs = generate_icons(BUILD_DIR / "res")
-    adaptive_xml = build_adaptive_icon_xml()
+    icons = build_icons("display", BUILD_DIR / "res", AxmlBuilder)
     arsc = build_arsc(PKG_NAME)
     t_icons = time.monotonic() - t_icon0
 
@@ -671,8 +554,8 @@ def main():
     noroot_apk = DIST_DIR / "phone-vd-host-noroot.apk"
     helper_dex = DIST_DIR / "shell_helper.dex"
 
-    t_r, dex_r, sz_r = package_flavor(False, BUILD_DIR / "dex_root/classes.dex", icon_pngs, adaptive_xml, arsc, root_apk)
-    t_n, dex_n, sz_n = package_flavor(True, BUILD_DIR / "dex_noroot/classes.dex", icon_pngs, adaptive_xml, arsc, noroot_apk)
+    t_r, dex_r, sz_r = package_flavor(False, BUILD_DIR / "dex_root/classes.dex", icons, arsc, root_apk)
+    t_n, dex_n, sz_n = package_flavor(True, BUILD_DIR / "dex_noroot/classes.dex", icons, arsc, noroot_apk)
     shutil.copy2(BUILD_DIR / "dex_helper/classes.dex", helper_dex)
 
     print(f"PODMAN_JAVAC_D8_TIME : {t_compile:.2f}s (root + noroot + shell_helper.dex)")

@@ -21,7 +21,7 @@ import java.util.concurrent.TimeUnit;
 /** Notifications are disposable views of the daemon queue, never an approval store. */
 final class ApprovalNotifications {
     private static final String CHANNEL = "prism_approvals_v1";
-    private static final int ICON = 0x7f010003; // launcher foreground
+    private static final int ICON = 0x7f010005; // mipmap/ic_notification
     private final Context context;
     private final NotificationManager manager;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();

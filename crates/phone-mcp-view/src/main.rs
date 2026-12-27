@@ -18,8 +18,6 @@ use gpui::{
 };
 use mimalloc::MiMalloc;
 use phone_mcp_core::config::{DEFAULT_SERVER_NAME, ProxyConfig};
-#[cfg(any(target_os = "macos", test))]
-use rayon::prelude::*;
 use tracing::{info, warn};
 
 use crate::assets::ViewerAssets;
@@ -311,176 +309,22 @@ fn detect_system_locale() -> UiLocale {
     UiLocale::En
 }
 
-/// Renders a crisp 256×256 anti-aliased Sunny Sky Crystal **Prism** squircle PNG in parallel
-/// via `rayon` (matching Android Prism's joyful luminous rainbow-refraction identity).
+/// Reuse the viewer artwork with the transparent inset of a macOS Dock tile.
 #[cfg(any(target_os = "macos", test))]
 fn render_prism_dock_icon_png() -> Option<Vec<u8>> {
-    const SIZE: u32 = 256;
-    let half = (SIZE as f32) * 0.5;
-    // Standard macOS HIG icon inset (~10% transparent margin around the squircle)
-    let r = (SIZE as f32) * 0.415;
-    let n: f32 = 4.6;
-
-    // Centered crystal prism vertices in normalized [-1, 1] icon coordinates
-    let p_top = (-0.02_f32, -0.47_f32);
-    let p_bl = (-0.46_f32, 0.36_f32);
-    let p_br = (0.42_f32, 0.36_f32);
-
-    fn edge_fn(a: (f32, f32), b: (f32, f32), p: (f32, f32)) -> f32 {
-        (p.0 - a.0) * (b.1 - a.1) - (p.1 - a.1) * (b.0 - a.0)
-    }
-
-    fn dist_seg(a: (f32, f32), b: (f32, f32), p: (f32, f32)) -> f32 {
-        let abx = b.0 - a.0;
-        let aby = b.1 - a.1;
-        let apx = p.0 - a.0;
-        let apy = p.1 - a.1;
-        let len2 = (abx * abx + aby * aby).max(1e-6);
-        let t = ((apx * abx + apy * aby) / len2).clamp(0.0, 1.0);
-        let cx = a.0 + t * abx;
-        let cy = a.1 + t * aby;
-        ((p.0 - cx).powi(2) + (p.1 - cy).powi(2)).sqrt()
-    }
-
-    fn blend(dst: [f32; 4], src: [f32; 4]) -> [f32; 4] {
-        let sa = src[3].clamp(0.0, 1.0);
-        let da = dst[3].clamp(0.0, 1.0);
-        let out_a = sa + da * (1.0 - sa);
-        if out_a <= 1e-6 {
-            return [0.0; 4];
-        }
-        [
-            (src[0] * sa + dst[0] * da * (1.0 - sa)) / out_a,
-            (src[1] * sa + dst[1] * da * (1.0 - sa)) / out_a,
-            (src[2] * sa + dst[2] * da * (1.0 - sa)) / out_a,
-            out_a,
-        ]
-    }
-
-    // Vibrant 5-band Google-inspired rainbow light fan refracting out the right face
-    type Ray = ((f32, f32), (f32, f32), [f32; 3]);
-    const RAINBOW_RAYS: &[Ray] = &[
-        ((0.08, -0.08), (0.94, -0.42), [234.0, 67.0, 53.0]), // #EA4335 Red
-        ((0.10, -0.02), (0.95, -0.20), [251.0, 188.0, 4.0]), // #FBBC04 Amber
-        ((0.12, 0.04), (0.95, 0.02), [52.0, 168.0, 83.0]),   // #34A853 Green
-        ((0.14, 0.10), (0.94, 0.24), [66.0, 133.0, 244.0]),  // #4285F4 Blue
-        ((0.16, 0.16), (0.90, 0.46), [168.0, 85.0, 247.0]),  // #A855F7 Violet
-    ];
-
-    let row_stride = (SIZE as usize) * 4;
-    let mut pixels = vec![0u8; row_stride * (SIZE as usize)];
-
-    pixels
-        .par_chunks_exact_mut(row_stride)
-        .enumerate()
-        .for_each(|(y, row)| {
-            let fy = (y as f32 + 0.5) - half;
-            let ny = fy / r;
-            for x in 0..(SIZE as usize) {
-                let fx = (x as f32 + 0.5) - half;
-                let nx = fx / r;
-
-                let super_norm = (nx.abs().powf(n) + ny.abs().powf(n)).powf(1.0 / n);
-                let sd_px = (super_norm - 1.0) * r;
-                let mask_alpha = (0.5 - sd_px / 1.8).clamp(0.0, 1.0);
-                if mask_alpha <= 0.0 {
-                    continue;
-                }
-
-                // Bright sunlit sky-blue & morning-glow backdrop
-                let diag = ((nx * 0.45 + ny * 0.55) * 0.5 + 0.5).clamp(0.0, 1.0);
-                let mut col = [
-                    246.0 * (1.0 - diag) + 186.0 * diag,
-                    250.0 * (1.0 - diag) + 230.0 * diag,
-                    255.0 * (1.0 - diag) + 253.0 * diag,
-                    1.0,
-                ];
-
-                // Warm morning sunlight halo in upper-left corner
-                let sun_d = ((nx + 0.62).powi(2) + (ny + 0.62).powi(2)).sqrt();
-                let sun_glow = (1.0 - sun_d * 0.72).clamp(0.0, 1.0).powf(1.8);
-                col = blend(col, [254.0, 240.0, 184.0, sun_glow * 0.78]);
-
-                // Soft sky-blue radiance in lower-right
-                let sky_d = ((nx - 0.58).powi(2) + (ny - 0.58).powi(2)).sqrt();
-                let sky_glow = (1.0 - sky_d * 0.85).clamp(0.0, 1.0).powf(1.6);
-                col = blend(col, [125.0, 211.0, 252.0, sky_glow * 0.42]);
-
-                // Crisp white sunlit incoming beam on the left
-                let p = (nx, ny);
-                let d_in = dist_seg((-0.92, 0.14), (-0.12, 0.02), p);
-                let in_halo = (1.0 - d_in / 0.09).clamp(0.0, 1.0).powf(2.0);
-                let in_core = (1.0 - d_in / 0.036).clamp(0.0, 1.0);
-                col = blend(col, [255.0, 251.0, 235.0, in_halo * 0.55]);
-                col = blend(col, [255.0, 255.0, 255.0, in_core * 0.96]);
-
-                // Vibrant 5-band refracted rainbow fan on the right
-                for &(a, b, rgb_ray) in RAINBOW_RAYS {
-                    let d = dist_seg(a, b, p);
-                    let width = 0.042 + ((nx - a.0).max(0.0)) * 0.048;
-                    let alpha = (1.0 - d / width).clamp(0.0, 1.0).powf(1.25);
-                    col = blend(col, [rgb_ray[0], rgb_ray[1], rgb_ray[2], alpha * 0.88]);
-                }
-
-                // Luminous multi-faceted crystal glass prism triangle
-                let e1 = edge_fn(p_top, p_br, p);
-                let e2 = edge_fn(p_br, p_bl, p);
-                let e3 = edge_fn(p_bl, p_top, p);
-                let inside = e1 >= 0.0 && e2 >= 0.0 && e3 >= 0.0;
-                let d_tri = dist_seg(p_top, p_br, p)
-                    .min(dist_seg(p_br, p_bl, p))
-                    .min(dist_seg(p_bl, p_top, p));
-
-                // Soft grounded shadow right beneath the crystal
-                if !inside {
-                    let sh_d = dist_seg(
-                        (p_bl.0 + 0.04, p_bl.1 + 0.05),
-                        (p_br.0 + 0.04, p_br.1 + 0.05),
-                        p,
-                    );
-                    let sh = (1.0 - sh_d / 0.11).clamp(0.0, 1.0).powf(2.0);
-                    col = blend(col, [56.0, 102.0, 168.0, sh * 0.20]);
-                }
-
-                if inside {
-                    let tri_a = (d_tri / 0.018).clamp(0.0, 1.0);
-                    let right_facet = (((nx + 0.02) / 0.05) * 0.5 + 0.5).clamp(0.0, 1.0);
-                    let vertical = ((ny + 0.47) / 0.83).clamp(0.0, 1.0);
-                    // Left sunlit white-crystal facet vs right cool sky-crystal facet
-                    let fr = 255.0 * (1.0 - right_facet) + 224.0 * right_facet;
-                    let fg = 255.0 * (1.0 - right_facet) + 242.0 * right_facet;
-                    let fb = 255.0 * (1.0 - right_facet) + 254.0 * right_facet;
-                    col = blend(col, [fr, fg, fb, (0.90 - vertical * 0.14) * tri_a]);
-
-                    // Internal prismatic cyan/indigo refraction shimmer
-                    let shimmer = (1.0 - (ny - 0.10).abs() / 0.26).clamp(0.0, 1.0) * right_facet;
-                    col = blend(col, [96.0, 165.0, 250.0, shimmer * 0.26 * tri_a]);
-
-                    // Center crystal ridge specular line
-                    let d_ridge = dist_seg(p_top, (-0.02, 0.36), p);
-                    let ridge_a = (1.0 - d_ridge / 0.022).clamp(0.0, 1.0);
-                    col = blend(col, [255.0, 255.0, 255.0, ridge_a * 0.80]);
-                }
-
-                // Crisp crystal glass bevel edge
-                let edge_a = (1.0 - d_tri / 0.028).clamp(0.0, 1.0);
-                col = blend(col, [255.0, 255.0, 255.0, edge_a * 0.96]);
-                let outer_tint = (1.0 - (d_tri - 0.018).abs() / 0.022).clamp(0.0, 1.0);
-                col = blend(col, [59.0, 130.0, 246.0, outer_tint * 0.24]);
-
-                // Delicate white-sky outer squircle rim highlight
-                let rim = (1.0 - ((sd_px + 2.2).abs() / 2.2)).clamp(0.0, 1.0);
-                col = blend(col, [255.0, 255.0, 255.0, rim * 0.55]);
-
-                let off = x * 4;
-                row[off] = col[0].round().clamp(0.0, 255.0) as u8;
-                row[off + 1] = col[1].round().clamp(0.0, 255.0) as u8;
-                row[off + 2] = col[2].round().clamp(0.0, 255.0) as u8;
-                row[off + 3] = (col[3] * mask_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
-            }
-        });
-
-    let img = image::RgbaImage::from_raw(SIZE, SIZE, pixels)?;
+    use image::{RgbaImage, imageops};
+    let renderer = gpui::SvgRenderer::new(std::sync::Arc::new(ViewerAssets));
+    let icon = renderer
+        .render_single_frame(assets::DISPLAY_SVG, 1.0)
+        .ok()?;
+    let size = icon.size(0);
+    let mut rgba = icon.as_bytes(0)?.to_vec();
+    // GPUI returns BGRA. Swapping red and blue is its own inverse.
+    decoder::rgba_to_bgra_in_place(&mut rgba);
+    let source = RgbaImage::from_raw(size.width.0 as u32, size.height.0 as u32, rgba)?;
+    let tile = imageops::resize(&source, 212, 212, imageops::FilterType::Lanczos3);
+    let mut img = RgbaImage::new(256, 256);
+    imageops::overlay(&mut img, &tile, 22, 22);
     let mut png = Vec::new();
     let mut cursor = std::io::Cursor::new(&mut png);
     img.write_to(&mut cursor, image::ImageFormat::Png).ok()?;
@@ -576,6 +420,8 @@ fn main() -> Result<()> {
             let opening = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    #[cfg(target_os = "linux")]
+                    app_id: Some("io.local.phonemcp.Viewer".into()),
                     titlebar: Some(TitlebarOptions {
                         title: Some(SharedString::from(match locale {
                             UiLocale::Zh => "棱镜 · 虚拟副屏",
@@ -696,11 +542,12 @@ mod tests {
             .expect("dock icon must decode")
             .into_rgba8();
         assert_eq!(img.dimensions(), (256, 256));
-        // Rounded squircle corner must be transparent; sunny backdrop bright; center prism opaque
         assert_eq!(img.get_pixel(0, 0)[3], 0);
-        assert_eq!(img.get_pixel(128, 128)[3], 255);
-        let bg = img.get_pixel(56, 56);
-        assert!(bg[3] == 255 && bg[0] > 180 && bg[1] > 180 && bg[2] > 180);
+        assert_eq!(img.get_pixel(128, 20)[3], 0);
+        let head = img.get_pixel(128, 115);
+        assert!(head[3] == 255 && head[1] > 180 && head[0] < 110);
+        let sky = img.get_pixel(128, 45);
+        assert!(sky[2] > sky[0] && sky[2] > sky[1]);
     }
 
     #[test]

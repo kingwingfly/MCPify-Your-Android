@@ -3,8 +3,7 @@ use std::borrow::Cow;
 use anyhow::Result;
 use gpui::{AssetSource, SharedString};
 
-/// Embedded monochrome vector SVG icons rasterized as crisp HiDPI alpha masks by GPUI (`usvg`)
-/// and tinted dynamically via `.text_color(...)`.
+/// Use GPUI img for full-color artwork and svg for tintable controls.
 pub struct ViewerAssets;
 
 const ICON_BACK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5"/><path d="M12 19l-7-7 7-7"/></svg>"##;
@@ -29,10 +28,15 @@ macro_rules! glyph {
     }};
 }
 
+pub const DISPLAY: &str = "artwork/display.svg";
+pub const GATEWAY: &str = "artwork/gateway.svg";
+pub const DISPLAY_SVG: &[u8] = include_bytes!("../../../artwork/display.svg");
+
 const ALL_ICONS: &[(&str, &[u8])] = &[
+    (DISPLAY, DISPLAY_SVG),
     (
-        "panel/prism.svg",
-        glyph!("M2 19 12 3l10 16H2ZM7 19l5-8 5 8M12 3v8M3 13l4 2m10 0 4-2"),
+        GATEWAY,
+        include_bytes!("../../../packaging/linux/io.local.phonemcp.Gateway.svg"),
     ),
     ("panel/pause.svg", glyph!("M5.5 5h4v14h-4zM14.5 5h4v14h-4z")),
     (
@@ -113,6 +117,22 @@ mod tests {
     use gpui::SvgRenderer;
 
     use super::*;
+
+    #[test]
+    fn gallery_icons_keep_their_color_and_rounded_corners() {
+        let renderer = SvgRenderer::new(Arc::new(ViewerAssets));
+        for name in [DISPLAY, GATEWAY] {
+            let bytes = ViewerAssets.load(name).unwrap().unwrap();
+            let frame = renderer.render_single_frame(&bytes, 1.0).unwrap();
+            let pixels = frame.as_bytes(0).unwrap().as_chunks::<4>().0;
+            assert_eq!(pixels[0][3], 0);
+            let green = pixels
+                .iter()
+                .filter(|[_, g, r, a]| *a == 255 && *g > 180 && *r < 100)
+                .count();
+            assert!(green > pixels.len() / 20, "{name} is missing its mascot");
+        }
+    }
 
     #[test]
     fn embedded_svg_assets_load_list_and_rasterize_non_empty_pixels() {

@@ -15,6 +15,7 @@ use gpui::{
 };
 use phone_mcp_core::types::{VdHandoff, VirtualDisplayInfo};
 
+use crate::assets::DISPLAY;
 use crate::client::{
     ConnState, ControlAction, StreamBlock, ViewerBackendHandle, ViewerCommand, ViewerEvent,
 };
@@ -1495,14 +1496,7 @@ impl Render for PhoneViewerApp {
                     .gap(px(6.0))
                     .min_w_0()
                     .overflow_hidden()
-                    .child(
-                        svg()
-                            .path("icons/phone.svg")
-                            .w(px(15.0))
-                            .h(px(15.0))
-                            .flex_shrink_0()
-                            .text_color(rgb(theme.accent_dot)),
-                    )
+                    .child(img(DISPLAY).size(px(18.0)).flex_shrink_0())
                     .child(
                         div()
                             .text_size(px(12.0))
@@ -1592,18 +1586,7 @@ impl Render for PhoneViewerApp {
                             .object_fit(ObjectFit::Cover),
                     );
                 } else {
-                    tab_el = tab_el.child(
-                        svg()
-                            .path("icons/phone.svg")
-                            .w(px(15.0))
-                            .h(px(15.0))
-                            .flex_shrink_0()
-                            .text_color(if is_sel {
-                                rgb(theme.accent_dot)
-                            } else {
-                                rgb(theme.text_muted)
-                            }),
-                    );
+                    tab_el = tab_el.child(img(DISPLAY).size(px(18.0)).flex_shrink_0());
                 }
 
                 if vd.human_locked {
@@ -1940,12 +1923,7 @@ impl Render for PhoneViewerApp {
                     .bg(rgb(theme.bg_surface))
                     .border_1()
                     .border_color(rgb(theme.border_subtle))
-                    .child(
-                        svg()
-                            .path("icons/phone.svg")
-                            .size(px(32.0))
-                            .text_color(rgb(theme.accent_dot)),
-                    )
+                    .child(img(DISPLAY).size(px(48.0)).flex_shrink_0())
                     .child(
                         div()
                             .text_size(px(16.0))
@@ -2022,25 +2000,7 @@ impl Render for PhoneViewerApp {
                         .object_fit(ObjectFit::Cover),
                 );
             } else {
-                card = card.child(
-                    div()
-                        .w(px(48.0))
-                        .h(px(48.0))
-                        .rounded(px(12.0))
-                        .bg(rgb(theme.bg_tab_active))
-                        .border_1()
-                        .border_color(rgb(theme.border_subtle))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            svg()
-                                .path("icons/phone.svg")
-                                .w(px(24.0))
-                                .h(px(24.0))
-                                .text_color(rgb(theme.accent_dot)),
-                        ),
-                );
+                card = card.child(img(DISPLAY).size(px(48.0)).flex_shrink_0());
             }
 
             card = card
@@ -2119,12 +2079,17 @@ impl Render for PhoneViewerApp {
                 }
             }
         } else {
-            let msg = locale.waiting_msg(self.displays.is_empty());
+            let empty = self.displays.is_empty();
             viewport = viewport.child(
                 div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(14.0))
+                    .when(empty, |view| view.child(img(DISPLAY).size(px(72.0))))
                     .text_size(px(13.0))
                     .text_color(rgb(theme.text_muted))
-                    .child(msg),
+                    .child(locale.waiting_msg(empty)),
             );
         }
 

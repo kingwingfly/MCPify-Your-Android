@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="192" height="192" viewBox="0 0 72 72">
+  <defs>
+    <clipPath id="tile"><rect width="72" height="72" rx="18"/></clipPath>
+    <linearGradient id="sky" x2="0" y1="0" y2="72" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#765aff"/><stop offset=".58" stop-color="#b48aff"/><stop offset="1" stop-color="#ffb5df"/>
+    </linearGradient>
+    <linearGradient id="head" x2="0" y2="1">
+      <stop stop-color="#91f9b1"/><stop offset=".52" stop-color="#51ee9a"/><stop offset="1" stop-color="#1cd685"/>
+    </linearGradient>
+    <linearGradient id="case" x2="0" y2="1"><stop stop-color="#fff"/><stop offset=".68" stop-color="#f4f7ff"/><stop offset="1" stop-color="#ccdfff"/></linearGradient>
+    <linearGradient id="screen" x1=".2" x2=".63" y2="1"><stop stop-color="#2e2378"/><stop offset="1" stop-color="#5952da"/></linearGradient>
+    <linearGradient id="beam" x2="1" y2="0">
+      <stop stop-color="#fff" stop-opacity="0"/><stop offset=".27" stop-color="#fff"/>
+      <stop offset=".74" stop-color="#fff"/><stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <mask id="glow"><rect x="-43" y="-12" width="86" height="30" fill="url(#beam)"/></mask>
+  </defs>
+  <g clip-path="url(#tile)">
+    <g id="background">
+      <path fill="url(#sky)" d="M-18-18H90V90H-18Z"/>
+      <path fill="#ffdefe" opacity=".75" d="M-18 62Q-8 52 0 53Q6 44 17 52L35 66Q45 50 57 52Q68 38 80 50H90V90H-18Z"/>
+      <path fill="#fff" opacity=".62" d="M-18 64Q-3 52 9 61Q23 57 34 68Q52 58 61 61Q75 48 90 56V90H-18Z"/>
+      <g fill="#fff">
+        <path d="M15 7Q16 11 19 11Q16 12 15 15Q14 12 11 11Q14 11 15 7M56 5Q57 10 61 10Q57 11 56 15Q55 11 51 10Q55 10 56 5"/>
+        <circle cx="65" cy="15.8" r="1.25"/><circle cx="7.5" cy="18" r="1"/>
+      </g>
+    </g>
+    <g id="foreground" stroke-linecap="round" stroke-linejoin="round">
+      <ellipse fill="#714dd2" opacity=".3" cx="36" cy="64" rx="20" ry="3.2"/>
+      <path d="M30.4 51H41.6L44 62H28Z" fill="#b3c2fa" stroke="#5949af" stroke-width="1.5"/>
+      <rect x="22" y="60.5" width="28" height="4.9" rx="2.45" fill="url(#case)" stroke="#5949af" stroke-width="1.5"/>
+      <rect x="7.5" y="16" width="57" height="41" rx="7.8" fill="url(#case)" stroke="#5949af" stroke-width="1.7"/>
+      <rect x="11.5" y="20" width="49" height="25" rx="4.5" fill="url(#screen)"/>
+      <path fill="#aeaaff" opacity=".24" d="M12 30 22 20H31L12 39ZM60 39 52 47h-6l14-14Z"/>
+      <g stroke="#047e61" stroke-width="1.45">
+        <path fill="none" stroke-width="2.9" d="M27.9 23 23.6 13.7M44.1 23 48.4 13.7"/>
+        <path d="M19.3 37A16.7 16.7 0 0 1 52.7 37Z" fill="url(#head)"/>
+        <path fill="#21cc83" d="M21 44V39.8H51V44Z"/>
+      </g>
+      <path d="M24.6 28.8Q28 23.7 34 23.7" fill="none" stroke="#c7ffce" stroke-width="2"/>
+      <g fill="white"><ellipse cx="29.5" cy="30.6" rx="2.55" ry="2.9"/><ellipse cx="42.5" cy="30.6" rx="2.55" ry="2.9"/></g>
+      <g fill="#ffad8b"><ellipse cx="24.6" cy="34.2" rx="2.5" ry="1.45"/><ellipse cx="47.4" cy="34.2" rx="2.5" ry="1.45"/></g>
+      <path fill="#fff28a" d="M55.5 24Q56.4 28.6 59.7 29 56.4 29.6 55.5 34Q54.7 29.6 51.2 29 54.7 28.6 55.5 24"/>
+      <path fill="#fff" d="M16.5 31Q17 34 19.5 34.5Q17 35 16.5 38Q16 35 13.5 34.5Q16 34 16.5 31"/>
+      <g stroke="#02855f" stroke-width="1.45" fill="url(#head)">
+        <rect x="16.5" y="38.3" width="10.8" height="10.5" rx="5.2"/>
+        <rect x="44.7" y="38.3" width="10.8" height="10.5" rx="5.2"/>
+      </g>
+      <g id="prism" transform="translate(36 49.6) scale(.84)">
+        <g mask="url(#glow)">
+          <path d="M-43 7-4-.4" stroke="#4b388f" stroke-width="3.6" opacity=".36"/>
+          <path d="M-43 7-4-.4" stroke="#fff" stroke-width="2.2"/>
+          <path fill="#5e41c7" opacity=".5" d="M3-1.7 43-8V12.8L3 1.9Z"/>
+          <path fill="#42cffa" d="M3-1 43-7V12L3 1Z"/>
+          <path fill="#39ec9e" d="M3-1 43-7V7.3L3 .6Z"/>
+          <path fill="#ffdf48" d="M3-1 43-7V2.6L3 .2Z"/>
+          <path fill="#ff516e" d="M3-1 43-7V-2.2L3-.3Z"/>
+        </g>
+        <path d="M0-8.6 9.3 7H-9.3Z" stroke="#2e3495" stroke-width="3.1" fill="#2a64e8"/>
+        <path fill="#41e6ff" d="M0-8.6V1L-9.3 7Z"/>
+        <path fill="#9a7dff" d="M0-8.6V1L9.3 7Z"/>
+        <path d="M0-8.6 9.3 7H-9.3Z" fill="none" stroke="#fff" stroke-width="1.25"/>
+        <path d="M-8.6 6.5 0 .8 8.6 6.5M0-7.8V.8" stroke="#dcfbff" stroke-width=".85" fill="none"/>
+        <path fill="#fff" opacity=".75" d="M-5-1 5-1.5 6 1-5 .4Z"/>
+      </g>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Prism Display
+Name[zh_CN]=棱镜副屏
+TryExec=/usr/bin/phone-mcp-view
+Exec=/usr/bin/phone-mcp-view
+Icon=io.local.phonemcp.Viewer
+StartupWMClass=io.local.phonemcp.Viewer
+NoDisplay=true
+Categories=Utility;
+Terminal=false

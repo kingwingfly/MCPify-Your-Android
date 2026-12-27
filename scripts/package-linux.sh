@@ -27,8 +27,9 @@ root="$work/root/usr"
 install -Dm755 -t "$root/bin" target/release/phone-mcp-{proxy,ctl}
 if ((${#view[@]})); then
     install -Dm755 -t "$root/bin" target/release/phone-mcp-view
-    install -Dm644 -t "$root/share/applications" packaging/linux/io.local.phonemcp.Gateway.desktop
+    install -Dm644 -t "$root/share/applications" packaging/linux/io.local.phonemcp.{Gateway,Viewer}.desktop
     install -Dm644 -t "$root/share/icons/hicolor/scalable/apps" packaging/linux/io.local.phonemcp.Gateway.svg
+    install -Dm644 artwork/display.svg "$root/share/icons/hicolor/scalable/apps/io.local.phonemcp.Viewer.svg"
 fi
 install -Dm644 -t "$root/share/polkit-1/actions" scripts/io.local.phonemcp.policy
 install -Dm644 -t "$root/lib/systemd/user" packaging/linux/phone-mcp-gateway.service

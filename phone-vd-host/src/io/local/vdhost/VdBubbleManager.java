@@ -51,6 +51,7 @@ public final class VdBubbleManager {
     public static final String CHANNEL_ID = "vdhost_app_bubbles";
     public static final int NOTIF_ID_BASE = 3000;
     public static final int RES_MIPMAP_IC_LAUNCHER = 0x7F010000;
+    private static final int RES_MIPMAP_IC_NOTIFICATION = 0x7F010005;
 
     private static boolean isChinese() {
         return "zh".equals(Locale.getDefault().getLanguage());
@@ -513,8 +514,10 @@ public final class VdBubbleManager {
             int notifId = NOTIF_ID_BASE + d.displayId;
             String label = d.displayLabel();
 
-            Uri iconUri = IconProvider.ensureIconUri(mContext, d.iconSha256);
-            Icon bubbleIcon = Icon.createWithAdaptiveBitmapContentUri(iconUri);
+            Uri iconUri = IconProvider.cachedIconUri(mContext, d.iconSha256);
+            Icon bubbleIcon = iconUri == null
+                    ? Icon.createWithResource(mContext.getPackageName(), RES_MIPMAP_IC_LAUNCHER)
+                    : Icon.createWithAdaptiveBitmapContentUri(iconUri);
 
             Intent bubbleIntent = buildBubbleIntent(d.displayId, label);
             PendingIntent bubblePi = PendingIntent.getActivity(
@@ -583,7 +586,7 @@ public final class VdBubbleManager {
                     .addMessage(sub, System.currentTimeMillis(), peerPerson);
 
             Notification notif = new Notification.Builder(mContext, CHANNEL_ID)
-                    .setSmallIcon(RES_MIPMAP_IC_LAUNCHER)
+                    .setSmallIcon(RES_MIPMAP_IC_NOTIFICATION)
                     .setCategory(Notification.CATEGORY_MESSAGE)
                     .setShortcutId(shortcutId)
                     .addPerson(peerPerson)

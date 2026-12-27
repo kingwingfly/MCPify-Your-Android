@@ -387,10 +387,18 @@ def check_package(archive, root):
     }
     if (stage / "usr/bin/phone-mcp-view").exists():
         files["usr/bin/phone-mcp-view"] = BIN / "phone-mcp-view"
-        app = "io.local.phonemcp.Gateway"
         assets = ROOT / "packaging/linux"
-        files[f"usr/share/applications/{app}.desktop"] = assets / f"{app}.desktop"
-        files[f"usr/share/icons/hicolor/scalable/apps/{app}.svg"] = assets / f"{app}.svg"
+        for app, source in (
+            ("io.local.phonemcp.Gateway", assets / "io.local.phonemcp.Gateway.svg"),
+            ("io.local.phonemcp.Viewer", ROOT / "artwork/display.svg"),
+        ):
+            files[f"usr/share/applications/{app}.desktop"] = assets / f"{app}.desktop"
+            files[f"usr/share/icons/hicolor/scalable/apps/{app}.svg"] = source
+            entry = (assets / f"{app}.desktop").read_text().splitlines()
+            require(f"Icon={app}" in entry and f"StartupWMClass={app}" in entry,
+                    "desktop icon and window identity differ")
+            require(("NoDisplay=true" in entry) == app.endswith(".Viewer"),
+                    "only the Gateway panel should appear in the application menu")
     payload = {str(p.relative_to(stage)) for p in stage.rglob("*") if not p.is_dir()}
     require(payload == files.keys(), "unexpected package contents")
     for path, source in files.items():

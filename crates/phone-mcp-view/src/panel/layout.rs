@@ -1,7 +1,8 @@
 use super::Panel;
+use crate::assets::GATEWAY;
 use gpui::{
     Context, Div, FontWeight, MouseButton, Render, SharedString, Window, WindowAppearance, div,
-    prelude::*, px, rgb, svg,
+    img, prelude::*, px, rgb, svg,
 };
 use phone_mcp_core::config::AgentApproval;
 use phone_mcp_core::desktop::{Connection, Event, Outcome, Request, RouteInfo};
@@ -174,14 +175,7 @@ impl Panel {
             .gap(px(11.))
             .h(px(75.))
             .px(px(10.))
-            .child(
-                row()
-                    .size(px(40.))
-                    .rounded(px(13.))
-                    .bg(rgb(0x5b50dc))
-                    .justify_center()
-                    .child(icon("panel/prism.svg", 29., 0xffffff)),
-            )
+            .child(img(GATEWAY).size(px(42.)).flex_shrink_0())
             .child(
                 col()
                     .child(bold("Prism", 20., t.text))
@@ -861,7 +855,7 @@ impl Render for Panel {
                     .justify_center()
                     .flex_1()
                     .px(px(45.))
-                    .child(icon("panel/prism.svg", 55., t.accent))
+                    .child(img(GATEWAY).size(px(72.)).flex_shrink_0())
                     .child(bold(
                         if self.loading {
                             self.tr("正在连接网关", "Connecting to Gateway")

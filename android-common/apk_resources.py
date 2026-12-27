@@ -1,6 +1,8 @@
 """Android resources shared by the SDK-free Prism APK builders."""
 import struct
 
+from apk_icons import ADAPTIVE_PATHS, ICON_KEYS, PNG_PATHS
+
 # The application, launcher, notification listener and share target all use
 # @string/app_name so Android resolves the same label in every settings pane.
 APP_NAMES = {
@@ -9,11 +11,7 @@ APP_NAMES = {
     "io.local.vdhost": ("Prism Display", "棱镜副屏"),
 }
 TYPE_STRING = 0x03
-
-
-def app_name_id(package: str) -> int:
-    # Keep mipmap ID 0x7f010000 stable for notifications. Capture has no mipmaps.
-    return 0x7F010000 if package == "io.local.phonecapture" else 0x7F020000
+APP_NAME_ID = 0x7F020000
 
 
 def encode_string_pool_utf16(strings: list[str]) -> bytes:
@@ -83,22 +81,21 @@ def _type_spec(type_id: int, flags: list[int]) -> bytes:
 
 
 def build_arsc(package: str) -> bytes:
-    """Build the app label and, where present, the original adaptive icons."""
+    """Build one consistent mipmap and localized label layout for all apps."""
     english, chinese = APP_NAMES[package]
-    strings, types, keys = [], [], []
+    strings, types, keys = list(PNG_PATHS), ["mipmap", "string"], list(ICON_KEYS)
     chunks = bytearray()
-    string_type = (app_name_id(package) >> 16) & 0xFF
-    if string_type == 2:
-        types.append("mipmap")
-        keys.extend(["ic_launcher", "ic_launcher_round", "ic_launcher_background", "ic_launcher_foreground"])
-        strings.extend(f"res/mipmap-xxxhdpi-v4/{key}.png" for key in keys)
-        strings.extend(f"res/mipmap-anydpi-v26/{key}.xml" for key in keys[:2])
-        # CONFIG_DENSITY and, for adaptive icons, CONFIG_VERSION.
-        chunks += _type_spec(1, [0x500, 0x500, 0x100, 0x100])
-        chunks += _build_res_table_type(1, [(i, i) for i in range(4)], density=640)
-        chunks += _build_res_table_type(1, [(0, 4), (1, 5), None, None], density=0xFFFE, sdk_version=26)
+    count = len(keys)
+    # CONFIG_DENSITY and, for adaptive icons, CONFIG_VERSION.
+    chunks += _type_spec(1, [0x500, 0x500] + [0x100] * (count - 2))
+    chunks += _build_res_table_type(1, [(i, i) for i in range(count)], density=640)
+    for sdk, paths in ADAPTIVE_PATHS.items():
+        offset = len(strings)
+        strings.extend(paths)
+        entries = [(0, offset), (1, offset + 1)] + [None] * (count - 2)
+        chunks += _build_res_table_type(1, entries, density=0xFFFE, sdk_version=sdk)
 
-    types.append("string")
+    string_type = APP_NAME_ID >> 16 & 0xFF
     key, value = len(keys), len(strings)
     keys.append("app_name")
     strings.extend([english, chinese])

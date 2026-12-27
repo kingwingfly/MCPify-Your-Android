@@ -5,7 +5,6 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
-import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.ParcelFileDescriptor;
 import android.os.Process;
@@ -25,7 +24,6 @@ import java.util.Locale;
 public final class IconProvider extends ContentProvider {
     private static final String TAG = "VdHostIconProvider";
     public static final String AUTHORITY = "io.local.vdhost.icons";
-    private static final String DEFAULT_ICON_NAME = "default_vd.png";
 
     @Override
     public boolean onCreate() {
@@ -93,7 +91,6 @@ public final class IconProvider extends ContentProvider {
     }
 
     private static boolean isSafeFileName(String name) {
-        if (DEFAULT_ICON_NAME.equals(name)) return true;
         if (name == null || name.length() != 73) return false;
         if (!name.startsWith("icon_") || !name.endsWith(".png")) return false;
         return isLowerHex64(name.substring(5, 69));
@@ -152,17 +149,11 @@ public final class IconProvider extends ContentProvider {
         }
     }
 
-    public static Uri ensureIconUri(Context ctx, String sha256) {
+    public static Uri cachedIconUri(Context ctx, String sha256) {
         File dir = iconsDir(ctx);
         String fileName = shaFileName(sha256);
         File f = fileName != null ? new File(dir, fileName) : null;
-        if (f == null || !f.exists() || f.length() == 0) {
-            fileName = DEFAULT_ICON_NAME;
-            f = new File(dir, fileName);
-            if (!f.exists() || f.length() == 0) {
-                writeDefaultAdaptivePng(f);
-            }
-        }
+        if (f == null || !f.isFile() || f.length() == 0) return null;
         Uri uri = Uri.parse("content://" + AUTHORITY + "/" + fileName);
         try {
             ctx.grantUriPermission("com.android.systemui", uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -171,39 +162,5 @@ public final class IconProvider extends ContentProvider {
             Log.w(TAG, "grantUriPermission failed: " + t.getMessage());
         }
         return uri;
-    }
-
-    private static void writeDefaultAdaptivePng(File out) {
-        Bitmap bmp = Bitmap.createBitmap(162, 162, Bitmap.Config.ARGB_8888);
-        bmp.eraseColor(0xFF0E1526);
-        for (int y = 44; y < 118; y++) {
-            int half = (y - 44) * 34 / 74;
-            int color = y < 81 ? 0xFF38BDF8 : 0xFFC084FC;
-            for (int x = 81 - half; x <= 81 + half; x++) {
-                if (x >= 0 && x < 162) {
-                    bmp.setPixel(x, y, color);
-                }
-            }
-        }
-        File tmp = new File(out.getParentFile(), out.getName() + ".tmp." + Process.myPid() + "." + Thread.currentThread().getId());
-        FileOutputStream fos = null;
-        try {
-            fos = new FileOutputStream(tmp);
-            bmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
-            fos.flush();
-            fos.close();
-            fos = null;
-            if (!tmp.renameTo(out)) {
-                tmp.delete();
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "Failed writing default adaptive icon: " + t.getMessage());
-            try { tmp.delete(); } catch (Throwable ignored) {}
-        } finally {
-            if (fos != null) {
-                try { fos.close(); } catch (Throwable ignored) {}
-            }
-            if (!bmp.isRecycled()) bmp.recycle();
-        }
     }
 }
