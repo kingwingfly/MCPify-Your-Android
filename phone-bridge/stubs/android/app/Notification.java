@@ -4,13 +4,15 @@ import android.graphics.drawable.Icon;
 import android.os.Bundle;
 public class Notification {
     public static final int VISIBILITY_SECRET = -1;
+    public static final int VISIBILITY_PRIVATE = 0;
     public static final int FLAG_ONGOING_EVENT = 2;
     public static final int FLAG_GROUP_SUMMARY = 512;
     public static final String CATEGORY_MESSAGE = "msg";
     public Bundle extras;
     public String category;
     public int flags;
-    public int visibility;
+    public int visibility = VISIBILITY_SECRET;
+    public Notification publicVersion;
     public String getShortcutId() { return null; }
 
     public static abstract class Style {}
@@ -40,6 +42,7 @@ public class Notification {
     }
 
     public static class Builder {
+        private final Notification result = new Notification();
         public Builder(Context context, String channelId) {}
         public Builder setSmallIcon(int icon) { return this; }
         public Builder setContentTitle(CharSequence title) { return this; }
@@ -52,9 +55,10 @@ public class Notification {
         public Builder addPerson(Person person) { return this; }
         public Builder setOnlyAlertOnce(boolean onlyAlertOnce) { return this; }
         public Builder addAction(Action action) { return this; }
-        public Builder setVisibility(int visibility) { return this; }
+        public Builder setVisibility(int visibility) { result.visibility = visibility; return this; }
+        public Builder setPublicVersion(Notification value) { result.publicVersion = value; return this; }
         public Builder setTimeoutAfter(long duration) { return this; }
         public Builder setAllowSystemGeneratedContextualActions(boolean allowed) { return this; }
-        public Notification build() { return null; }
+        public Notification build() { return result; }
     }
 }

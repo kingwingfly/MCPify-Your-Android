@@ -15,7 +15,7 @@ public final class ApprovalPromptTest {
     }
 
     static Map<String, Object> row(Map<String, Object> operation) {
-        return Map.of("request", ID, "sha384", PIN, "name", "demo", "seconds", 45, "operation", operation);
+        return Map.of("request", ID, "sha384", PIN, "name", "demo", "seconds", 45, "operation", operation, "allow_once", true);
     }
 
     private static ApprovalPrompt verify(Map<String, Object> operation, String expectedAction) {
@@ -32,7 +32,9 @@ public final class ApprovalPromptTest {
             String reply = ApprovalPrompt.decision(queue, ID, action);
             boolean allow = action.equals(expectedAction);
             if (allow || ApprovalReceiver.DENY.equals(action)) {
-                check(MiniJson.parseObject(reply).equals(Map.of("request", ID, "sha384", PIN, "allow", allow)));
+                Map<String, Object> expected = new java.util.HashMap<>(Map.of("request", ID, "sha384", PIN, "allow", allow));
+                if (ApprovalReceiver.ALLOW_ONCE.equals(action)) expected.put("notification_once", true);
+                check(MiniJson.parseObject(reply).equals(expected));
             } else {
                 check(reply == null);
             }
@@ -67,6 +69,11 @@ public final class ApprovalPromptTest {
             verify(input(pkg, false), once);
             verify(input(pkg, true), once);
         }
+        Map<String, Object> unconfirmed = new java.util.HashMap<>(row(tap(QQ, "send")));
+        unconfirmed.remove("allow_once");
+        check(ApprovalPrompt.parse(List.of(unconfirmed)).get(ID).allowAction() == null);
+        check(verify(Map.of("kind","session","tool","launch_app"), ApprovalReceiver.ALLOW).title(true).contains("打开应用"));
+        check(!verify(Map.of("kind","session","tool","private"), ApprovalReceiver.ALLOW).title(false).contains("private"));
         check(verify(tap(QQ, "send"), once).title(true).equals("QQ · 发送消息"));
         check(verify(tap("com.tencent.mm", "回复"), once).title(false).equals("WeChat · Reply to message"));
         check(verify(input(QQ, false), once).title(false).equals("QQ · Type and submit"));

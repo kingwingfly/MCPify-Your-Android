@@ -33,12 +33,13 @@ final class BridgeIpcServer {
 public final class ApprovalNotificationsTest extends Context {
     boolean permission = true, channel = true;
     int active;
+    Notification lastAlert;
     private final NotificationManager manager = new NotificationManager() {
         @Override public boolean areNotificationsEnabled() { return permission; }
         @Override public NotificationChannel getNotificationChannel(String id) {
             return channel ? null : new NotificationChannel(id, "", 0);
         }
-        @Override public void notify(int id, Notification notification) { active++; }
+        @Override public void notify(int id, Notification notification) { lastAlert = notification; active++; }
         @Override public void cancel(int id) { active--; }
     };
 
@@ -68,6 +69,10 @@ public final class ApprovalNotificationsTest extends Context {
                 int allowed = mode.equals("enabled") ? 1 : 0;
                 alerts.update(rows);
                 drain(worker);
+                if (allowed == 1 && (app.lastAlert == null ||
+                        app.lastAlert.visibility != Notification.VISIBILITY_PRIVATE ||
+                        app.lastAlert.publicVersion == null || app.lastAlert.publicVersion == app.lastAlert))
+                    throw new AssertionError("Missing private notification and redacted lock-screen card");
                 int before = ipc.decisions;
                 alerts.handle(ipc, ApprovalReceiver.ALLOW, id, new BroadcastReceiver.PendingResult());
                 drain(worker);
@@ -84,7 +89,7 @@ public final class ApprovalNotificationsTest extends Context {
             alerts.handle(ipc, ApprovalReceiver.ALLOW_ONCE, id, new BroadcastReceiver.PendingResult());
             drain(worker);
             if (app.active != 1 || ipc.decisions != 4 || !ipc.last.equals(Map.of("request", id,
-                    "sha384", ApprovalPromptTest.PIN, "allow", true))) throw new AssertionError("Chat decision");
+                    "sha384", ApprovalPromptTest.PIN, "allow", true, "notification_once", true))) throw new AssertionError("Chat decision");
             alerts.update(List.of());
             alerts.handle(ipc, ApprovalReceiver.ALLOW_ONCE, id, new BroadcastReceiver.PendingResult());
             drain(worker);

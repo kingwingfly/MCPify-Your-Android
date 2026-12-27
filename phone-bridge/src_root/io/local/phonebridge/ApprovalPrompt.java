@@ -14,14 +14,19 @@ final class ApprovalPrompt {
     final Kind kind;
     final int seconds;
     private final String chatPackage;
+    private final String detail;
 
-    private ApprovalPrompt(String request, String pin, String name, int seconds, Map<String, Object> op) {
+    private ApprovalPrompt(String request, String pin, String name, int seconds, Map<String, Object> op, boolean once) {
         this.request = request;
         this.pin = pin;
         this.name = name;
         this.seconds = seconds;
         this.chatPackage = MiniJson.getString(op, "package");
-        this.kind = classify(op);
+        this.kind = classify(op, once);
+        String type = MiniJson.getString(op, "kind");
+        if ("session".equals(type)) this.detail = MiniJson.getString(op, "tool");
+        else if ("tap".equals(type)) this.detail = op.get("long_press_ms") != null ? "long_press" : "tap";
+        else this.detail = type;
     }
 
     // A strict subset of the daemon's outbound packages. Commerce apps also
@@ -40,10 +45,10 @@ final class ApprovalPrompt {
         }
     }
 
-    private Kind classify(Map<String, Object> op) {
+    private Kind classify(Map<String, Object> op, boolean once) {
         String type = MiniJson.getString(op, "kind");
         if ("session".equals(type)) return Kind.SESSION;
-        if (chatApp(false) == null || MiniJson.getInt(op, "display_id", 0) <= 0) return Kind.REVIEW;
+        if (!once || chatApp(false) == null || MiniJson.getInt(op, "display_id", 0) <= 0) return Kind.REVIEW;
         if ("tap".equals(type) && op.get("long_press_ms") == null) {
             // Only the daemon's matched keyword is available. A blind coordinate
             // tap has no keyword, even when the agent claims it means "send".
@@ -60,15 +65,34 @@ final class ApprovalPrompt {
         return Kind.REVIEW;
     }
 
+    // Render only fixed strings. Never copy a tool name or a parameter to SystemUI.
+    private String summary(boolean zh) {
+        switch (detail == null ? "" : detail) {
+            case "viewer": return zh ? "投屏控制" : "Viewer control";
+            case "manage_virtual_display": return zh ? "管理副屏" : "Manage displays";
+            case "launch_app": return zh ? "打开应用" : "Open app";
+            case "batch": return zh ? "连续操作" : "Multiple actions";
+            case "input":
+            case "input_text": return zh ? "输入文字" : "Enter text";
+            case "tap": return zh ? "点按" : "Tap";
+            case "long_press": return zh ? "长按" : "Long press";
+            case "swipe": return zh ? "滑动" : "Swipe";
+            case "read_scroll_feed": return zh ? "滚动阅读" : "Scroll and read";
+            case "press_key": return zh ? "按键" : "Press key";
+            case "handoff": return zh ? "移交应用" : "Hand off app";
+            default: return zh ? "操作副屏" : "Display control";
+        }
+    }
+
     String title(boolean zh) {
         String action;
         switch (kind) {
-            case SESSION: return zh ? "请求操作副屏" : "Display control requested";
+            case SESSION: return summary(zh) + (zh ? " · 请求控制 10 分钟" : " · 10 min control");
             case SEND: action = zh ? "发送消息" : "Send message"; break;
             case REPLY: action = zh ? "回复消息" : "Reply to message"; break;
             case SUBMIT: action = zh ? "输入并提交" : "Type and submit"; break;
             case REPLACE_AND_SUBMIT: action = zh ? "替换文字并提交" : "Replace text and submit"; break;
-            default: return zh ? "请在棱镜管理中确认" : "Review in Prism Manager";
+            default: return summary(zh) + (zh ? " · 请在棱镜管理中确认" : " · Review in Prism Manager");
         }
         return chatApp(zh) + " · " + action;
     }
@@ -102,7 +126,7 @@ final class ApprovalPrompt {
                     name == null || name.isEmpty() || seconds < 1 || seconds > 56 ||
                     !("session".equals(kind) || "viewer".equals(kind) ||
                       "tap".equals(kind) || "input".equals(kind))) continue;
-            result.put(request, new ApprovalPrompt(request, pin, name, seconds, op));
+            result.put(request, new ApprovalPrompt(request, pin, name, seconds, op, Boolean.TRUE.equals(row.get("allow_once"))));
         }
         return result;
     }
@@ -117,6 +141,7 @@ final class ApprovalPrompt {
         reply.put("request", prompt.request);
         reply.put("sha384", prompt.pin);
         reply.put("allow", allow);
+        if (ApprovalReceiver.ALLOW_ONCE.equals(action)) reply.put("notification_once", true);
         return MiniJson.stringify(reply);
     }
 }

@@ -48,9 +48,8 @@ pub const OUTBOUND_TAP_PACKAGES: &[&str] = &[
     "com.xunmeng.pinduoduo",
 ];
 
-/// Messaging / commerce packages where `input_text(..., submit=true)` requires Elicitation
-/// (because Enter/IME action can directly send a message or submit an order).
-pub const OUTBOUND_SUBMIT_PACKAGES: &[&str] = &[
+/// Only these messaging packages are eligible for one-off notification approval.
+pub(crate) const CHAT_PACKAGES: &[&str] = &[
     "com.tencent.mm",
     "com.tencent.mobileqq",
     "com.alibaba.android.rimet",
@@ -58,6 +57,8 @@ pub const OUTBOUND_SUBMIT_PACKAGES: &[&str] = &[
     "org.telegram.messenger",
     "com.android.mms",
     "com.google.android.apps.messaging",
+];
+const COMMERCE_PACKAGES: &[&str] = &[
     "com.taobao.taobao",
     "com.taobao.idlefish",
     "com.jingdong.app.mall",
@@ -136,10 +137,12 @@ pub fn tap_requires_elicitation(
 }
 
 /// Returns `Some(reason)` if `input_text` requires mandatory L2 MCP Elicitation before execution:
-/// ONLY when `submit == true` inside `OUTBOUND_SUBMIT_PACKAGES` (messaging / commerce apps).
+/// ONLY when `submit == true` inside a messaging or commerce app.
 /// Typing/searching with `submit == false`, or searching in non-outbound apps (Settings, Bilibili, Browser), is L1.
 pub fn input_text_requires_elicitation(submit: bool, foreground_pkg: &str) -> Option<String> {
-    if submit && OUTBOUND_SUBMIT_PACKAGES.contains(&foreground_pkg) {
+    if submit
+        && (CHAT_PACKAGES.contains(&foreground_pkg) || COMMERCE_PACKAGES.contains(&foreground_pkg))
+    {
         Some(format!(
             "input_text with submit=true inside outbound messaging/commerce app '{foreground_pkg}'"
         ))
@@ -783,7 +786,7 @@ mod tests {
         assert!(tap_requires_elicitation(None, "com.android.launcher3").is_none());
         assert!(tap_requires_elicitation(None, "tv.danmaku.bili").is_none());
 
-        // Streamlined input_text L2: ONLY submit=true inside OUTBOUND_SUBMIT_PACKAGES
+        // Streamlined input_text L2: ONLY submit=true inside messaging or commerce apps
         assert!(input_text_requires_elicitation(true, "com.tencent.mm").is_some());
         assert!(input_text_requires_elicitation(true, "com.taobao.taobao").is_some());
         assert!(input_text_requires_elicitation(true, "com.xunmeng.pinduoduo").is_some());

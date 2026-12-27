@@ -200,6 +200,7 @@ def check(package, flavor):
         assert (b"prism_approvals_v1" in dex) == approvals
         if approvals:
             assert b"setAuthenticationRequired" in dex and b"getBroadcast" in dex
+            assert b"setPublicVersion" in dex
         links = [a for tag,a in manifest if tag=="data" and a.get("scheme")=="prism-mcp"]
         if package == "phone-bridge" and flavor == "root":
             assert len(links)==1 and links[0].get("host")=="pair"

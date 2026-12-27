@@ -123,6 +123,16 @@ final class ApprovalNotifications {
         Intent open = new Intent(context, MainActivity.class).setAction("android.intent.action.MAIN")
                 .putExtra("io.local.phonebridge.REVIEW", true);
         PendingIntent review = PendingIntent.getActivity(context, 0, open, PendingIntent.FLAG_IMMUTABLE);
+        // Android chooses the detailed card or the redacted lock-screen
+        // variant according to the owner's settings. The latter only opens
+        // Manager and has no approval PendingIntent or request metadata.
+        Notification redacted = new Notification.Builder(context, CHANNEL)
+                .setSmallIcon(ICON)
+                .setContentTitle(zh ? "有待确认的 Agent 请求" : "Agent approval requested")
+                .setContentText(zh ? "解锁后查看并处理" : "Unlock to review")
+                .setContentIntent(review)
+                .setAllowSystemGeneratedContextualActions(false)
+                .build();
         Notification.Builder notification = new Notification.Builder(context, CHANNEL)
                 .setSmallIcon(ICON)
                 .setContentTitle(prompt.title(zh))
@@ -130,7 +140,8 @@ final class ApprovalNotifications {
                 .setContentIntent(review)
                 .setOnlyAlertOnce(true)
                 .setAllowSystemGeneratedContextualActions(false)
-                .setVisibility(Notification.VISIBILITY_SECRET)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setPublicVersion(redacted)
                 .setTimeoutAfter(prompt.seconds * 1000L)
                 .addAction(action(zh ? "拒绝" : "Deny", button(prompt, ApprovalReceiver.DENY, id)));
         if (prompt.kind != ApprovalPrompt.Kind.SESSION) {

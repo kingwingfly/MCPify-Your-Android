@@ -756,6 +756,7 @@ impl ServerHandler for ReadonlyMcpServer {
                 "shared_conversations": self.check_sharing().is_ok(),
                 "virtual_displays": self.state.sync_vd_list().await,
                 "act_paused": self.state.kill_switch().act_paused,
+                "approval_pending": self.state.approval_pending(),
                 "approval": self.state.agent_policy().ok().map(|policy|policy.approval),
             })
             .to_string(),

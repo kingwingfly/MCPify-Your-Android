@@ -67,6 +67,36 @@ pub(crate) enum Operation {
     },
 }
 
+impl Operation {
+    fn allow_once(&self) -> bool {
+        use crate::actuation::CHAT_PACKAGES;
+        match self {
+            Self::Tap {
+                package,
+                display_id,
+                long_press_ms: None,
+                keyword: Some(keyword),
+                ..
+            } => {
+                *display_id > 0
+                    && CHAT_PACKAGES.contains(&package.as_str())
+                    && matches!(
+                        keyword.to_ascii_lowercase().as_str(),
+                        "send" | "reply" | "发送" | "回复"
+                    )
+            }
+            Self::Input {
+                package,
+                display_id,
+                submit: true,
+                characters: 1..=4096,
+                ..
+            } => *display_id > 0 && CHAT_PACKAGES.contains(&package.as_str()),
+            _ => false,
+        }
+    }
+}
+
 struct Pending {
     client: Arc<AllowedClientEntry>,
     operation: Operation,
@@ -83,6 +113,8 @@ pub(crate) struct Decision {
     request: String,
     sha384: String,
     allow: bool,
+    #[serde(default)]
+    notification_once: bool,
 }
 
 fn current(paths: &ModePaths, client: &AllowedClientEntry) -> Result<()> {
@@ -97,12 +129,14 @@ fn current(paths: &ModePaths, client: &AllowedClientEntry) -> Result<()> {
 }
 
 impl Queue {
-    fn resolve(&self, paths: &ModePaths, answer: Decision) -> Result<()> {
-        let dir = fs::File::open(&paths.pki_dir)?;
-        dir.try_lock().context("PKI_BUSY")?;
+    fn resolve_locked(&self, paths: &ModePaths, answer: Decision) -> Result<()> {
         let mut pending = self.0.lock();
         let request = pending.get(&answer.request).context("APPROVAL_EXPIRED")?;
         ensure!(request.client.sha384 == answer.sha384, "APPROVAL_MISMATCH");
+        ensure!(
+            !answer.notification_once || (answer.allow && request.operation.allow_once()),
+            "APPROVAL_MISMATCH"
+        );
         current(paths, &request.client)?;
         ensure!(Instant::now() < request.expires, "APPROVAL_EXPIRED");
         let request = pending
@@ -141,6 +175,19 @@ impl Drop for Waiting<'_> {
 }
 
 impl DaemonState {
+    /// A route can see only whether its own agent is awaiting the owner.
+    pub(crate) fn approval_pending(&self) -> bool {
+        let Some(scope) = self.agent_id.as_deref() else {
+            return false;
+        };
+        let now = Instant::now();
+        self.approvals
+            .0
+            .lock()
+            .values()
+            .any(|p| p.client.scope() == Some(scope) && p.expires > now && !p.response.is_closed())
+    }
+
     pub(crate) fn approval_list(&self) -> Vec<serde_json::Value> {
         Self::snapshot(&self.approvals.0.lock())
     }
@@ -154,18 +201,45 @@ impl DaemonState {
                 serde_json::json!({
                     "request":request, "name":p.client.label, "sha384":p.client.sha384,
                     "seconds":p.expires.saturating_duration_since(now).as_secs()+1,
-                    "operation":p.operation,
+                    "operation":p.operation, "allow_once":p.operation.allow_once(),
                 })
             })
             .collect()
     }
 
-    pub(crate) fn resolve_approval(&self, answer: Decision) -> Result<()> {
+    #[cfg(test)]
+    async fn resolve_approval(&self, answer: Decision) -> Result<()> {
+        self.resolve_approval_checked(answer, async || false).await
+    }
+
+    pub(crate) async fn resolve_approval_checked(
+        &self,
+        answer: Decision,
+        locked: impl AsyncFn() -> bool,
+    ) -> Result<()> {
         ensure!(
             self.mode == RuntimeMode::Root && !self.is_agent(),
             "IPC_CMD_FORBIDDEN"
         );
-        self.approvals.resolve(&self.paths, answer)
+        let dir = fs::File::open(&self.paths.pki_dir)?;
+        // Only retry acquisition. Never consume or resend a decision twice.
+        // Probe after each delay without holding either lock over an await.
+        for delay in [0, 10, 25, 60, 120] {
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                ensure!(!locked().await, "PHONE_LOCKED");
+            }
+            match dir.try_lock() {
+                Ok(()) => {
+                    let result = self.approvals.resolve_locked(&self.paths, answer);
+                    let _ = dir.unlock();
+                    return result;
+                }
+                Err(fs::TryLockError::WouldBlock) => continue,
+                Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+            }
+        }
+        anyhow::bail!("PKI_BUSY")
     }
 
     pub(crate) fn approvals_changed(&self) {
@@ -457,6 +531,7 @@ mod tests {
                         request: item["request"].as_str().unwrap().into(),
                         sha384: item["sha384"].as_str().unwrap().into(),
                         allow,
+                        notification_once: false,
                     };
                 }
                 tokio::task::yield_now().await
@@ -467,16 +542,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transient_pki_contention_rechecks_lock_and_consumes_only_once() {
+        let (_tmp, owner, agent, connection) = setup(AgentApproval::Phone);
+        let confirm = async {
+            let mut wrong = pending(&owner, true).await;
+            assert!(agent.approval_pending());
+            assert!(!owner.approval_pending());
+            assert!(!owner.for_agent(Some("unrelated".into())).approval_pending());
+            wrong.notification_once = true;
+            assert!(owner.resolve_approval(wrong).await.is_err());
+            let answer = pending(&owner, true).await;
+            let retry = pending(&owner, true).await;
+            let replay = pending(&owner, true).await;
+            let dir = fs::File::open(&owner.paths.pki_dir).unwrap();
+            dir.try_lock().unwrap();
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let locked = async || calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0;
+            assert_eq!(
+                owner
+                    .resolve_approval_checked(answer, locked)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "PHONE_LOCKED"
+            );
+            let (result, ()) = tokio::join!(owner.resolve_approval(retry), async {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                dir.unlock().unwrap();
+            });
+            result.unwrap();
+            assert!(owner.resolve_approval(replay).await.is_err());
+        };
+        let (ok, ()) = tokio::join!(connection.authorize_viewer(&agent), confirm);
+        ok.unwrap();
+    }
+
+    #[test]
+    fn quick_approval_is_only_for_chat_outbound_actions() {
+        let tap = |package: &str, keyword: &str, long_press_ms| {
+            Operation::Tap {
+                package: package.into(),
+                keyword: Some(keyword.into()),
+                display_id: 7,
+                x: 1,
+                y: 1,
+                long_press_ms,
+            }
+            .allow_once()
+        };
+        assert!(tap("com.tencent.mm", "Send", None));
+        assert!(!tap("com.tencent.mm", "支付", None));
+        assert!(!tap("com.tencent.mm", "send", Some(800)));
+        assert!(!tap("com.taobao.taobao", "reply", None));
+    }
+
+    #[tokio::test]
     async fn session_is_bound_to_transport_and_signed_mcp_session() {
         let (_tmp, owner, agent, connection) = setup(AgentApproval::Phone);
         let confirm = async {
             let answer = pending(&owner, true).await;
             let mut wrong = pending(&owner, true).await;
             wrong.sha384 = "00".repeat(48);
-            assert!(owner.resolve_approval(wrong).is_err());
+            assert!(owner.resolve_approval(wrong).await.is_err());
             let replay = pending(&owner, true).await;
-            owner.resolve_approval(answer).unwrap();
-            assert!(owner.resolve_approval(replay).is_err());
+            owner.resolve_approval(answer).await.unwrap();
+            assert!(owner.resolve_approval(replay).await.is_err());
         };
         let (ok, _) = tokio::join!(
             connection.authorize_tool(&agent, Some(b"session1"), "tap"),
@@ -497,6 +627,7 @@ mod tests {
                 async {
                     owner
                         .resolve_approval(pending(&owner, false).await)
+                        .await
                         .unwrap();
                 }
             );
@@ -527,10 +658,10 @@ mod tests {
                 let answer = pending(&owner, true).await;
                 assert_eq!(operations[0]["request"], answer.request);
                 if let Some(stale) = previous.take() {
-                    assert!(owner.resolve_approval(stale).is_err());
+                    assert!(owner.resolve_approval(stale).await.is_err());
                 }
                 previous = Some(pending(&owner, true).await);
-                owner.resolve_approval(answer).unwrap();
+                owner.resolve_approval(answer).await.unwrap();
             };
             let call = connection.authorize_tool(&agent, Some(b"same"), "swipe");
             let (result, _) = tokio::time::timeout(Duration::from_secs(2), async {
@@ -578,7 +709,7 @@ mod tests {
             let (result, _) = tokio::join!(connection.single(&agent, op), async {
                 let answer = pending(&owner, allow).await;
                 assert_eq!(owner.approval_list()[0]["operation"]["kind"], "tap");
-                owner.resolve_approval(answer).unwrap();
+                owner.resolve_approval(answer).await.unwrap();
             });
             assert_eq!(result.is_ok(), allow);
         }
@@ -588,7 +719,7 @@ mod tests {
             late
         });
         assert!(result.is_err());
-        assert!(owner.resolve_approval(late).is_err());
+        assert!(owner.resolve_approval(late).await.is_err());
         assert!(owner.approval_list().is_empty());
         owner.store.shutdown();
     }
@@ -599,6 +730,7 @@ mod tests {
         let decide = async |allow| {
             owner
                 .resolve_approval(pending(&owner, allow).await)
+                .await
                 .unwrap()
         };
         let mcp = || connection.authorize_tool(&agent, Some(b"isolated-session"), "swipe");
@@ -613,7 +745,7 @@ mod tests {
         tokio::join!(connection.authorize_viewer(&agent), async {
             let answer = pending(&owner, true).await;
             mcp().await.unwrap();
-            owner.resolve_approval(answer).unwrap();
+            owner.resolve_approval(answer).await.unwrap();
         })
         .0
         .unwrap();
@@ -637,6 +769,35 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn expired_session_prompts_again_even_if_active_and_rejects_first_button() {
+        let (_tmp, owner, agent, connection) = setup(AgentApproval::Phone);
+        let request = || connection.authorize_tool(&agent, Some(b"same"), "tap");
+        let (first, stale) = tokio::join!(request(), async {
+            let old = pending(&owner, true).await;
+            owner
+                .resolve_approval(pending(&owner, true).await)
+                .await
+                .unwrap();
+            old
+        });
+        first.unwrap();
+        tokio::time::advance(Duration::from_secs(599)).await;
+        request().await.unwrap();
+        assert!(owner.approval_list().is_empty());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let (second, ()) = tokio::join!(request(), async {
+            let current = pending(&owner, true).await;
+            assert_ne!(current.request, stale.request);
+            assert!(owner.resolve_approval(stale).await.is_err());
+            assert!(agent.approval_pending());
+            owner.resolve_approval(current).await.unwrap();
+        });
+        second.unwrap();
+        assert!(!agent.approval_pending());
+        owner.store.shutdown();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn unanswered_request_expires_without_manager_and_can_never_be_replayed() {
         let (_tmp, owner, agent, connection) = setup(AgentApproval::Phone);
         let (result, late) =
@@ -647,7 +808,7 @@ mod tests {
                 .to_string()
                 .contains("PHONE_APPROVAL_TIMEOUT")
         );
-        assert!(owner.resolve_approval(late).is_err());
+        assert!(owner.resolve_approval(late).await.is_err());
         assert!(owner.approval_list().is_empty());
         let rows = owner.store.approval_history(false).await.unwrap();
         assert_eq!(rows.len(), 1);
@@ -682,7 +843,7 @@ mod tests {
                 stale
             });
             assert!(result.is_err());
-            assert!(owner.resolve_approval(stale).is_err());
+            assert!(owner.resolve_approval(stale).await.is_err());
             assert!(owner.approval_list().is_empty());
             owner
                 .update_kill_switch(|mut p| {
@@ -706,7 +867,10 @@ mod tests {
     async fn revocation_invalidates_cached_mcp_and_viewer_grants_immediately() {
         let (_tmp, owner, agent, connection) = setup(AgentApproval::Phone);
         let approve = async || {
-            owner.resolve_approval(pending(&owner, true).await).unwrap();
+            owner
+                .resolve_approval(pending(&owner, true).await)
+                .await
+                .unwrap();
         };
         let mcp = || connection.authorize_tool(&agent, Some(b"session"), "tap");
         let viewer = || connection.authorize_viewer(&agent);
@@ -750,7 +914,7 @@ mod tests {
                 .get_mut(&expired.request)
                 .unwrap()
                 .expires = Instant::now();
-            assert!(owner.resolve_approval(expired).is_err());
+            assert!(owner.resolve_approval(expired).await.is_err());
             connection.stop.cancel();
         });
         assert!(result.is_err());
@@ -767,7 +931,7 @@ mod tests {
                     entry.policy.approval = AgentApproval::ReadOnly
                 }
                 clients.save(&owner.paths.allowed_clients_path).unwrap();
-                assert!(owner.resolve_approval(answer).is_err());
+                assert!(owner.resolve_approval(answer).await.is_err());
                 let reader = ConnectionPermit::new(
                     CancellationToken::new(),
                     Some(clients.clients.remove(0)),
