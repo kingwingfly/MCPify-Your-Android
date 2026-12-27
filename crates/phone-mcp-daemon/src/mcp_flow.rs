@@ -100,7 +100,8 @@ impl BatchParams {
                 Action::Tap(p) => {
                     validate_long_press_ms(p.long_press_ms)?;
                     let targeted = p.eid.is_some() || p.selector.is_some();
-                    if p.eid.is_some() != p.snapshot_id.is_some()
+                    if targeted && p.layout_id.is_some()
+                        || p.eid.is_some() != p.snapshot_id.is_some()
                         || (p.eid.is_some() && p.selector.is_some())
                         || p.x.is_some() != p.y.is_some()
                         || targeted == p.x.is_some()
@@ -233,9 +234,18 @@ impl Action {
             Self::Tap(TapParams {
                 x: Some(x),
                 y: Some(y),
+                layout_id,
                 ..
-            }) => check(*x, *y),
+            }) => {
+                target
+                    .validate_layout(layout_id.as_deref())
+                    .map_err(super::input_error)?;
+                check(*x, *y)
+            }
             Self::Swipe(p) => {
+                target
+                    .validate_layout(p.layout_id.as_deref())
+                    .map_err(super::input_error)?;
                 check(p.x1, p.y1)?;
                 check(p.x2, p.y2)
             }
@@ -288,6 +298,8 @@ fn reason(message: &str) -> &'static str {
         "VD_IDLE_EXPIRED",
         "VD_HUMAN_LOCKED",
         "HUMAN_ACTIVE_YIELD",
+        "LAYOUT_CHANGED",
+        "INPUT_BUSY",
         "DISPLAY_CHANGED",
         "DISPLAY_ID_MISMATCH",
         "INVALID_DISPLAY_ID",
@@ -330,6 +342,17 @@ fn reason(message: &str) -> &'static str {
         .unwrap_or("STEP_FAILED")
 }
 
+pub(super) fn with_recovery(mut error: McpError, editing: bool) -> McpError {
+    let stop = Stop::action_error(error.clone(), editing);
+    if error.data.is_none() && stop.reason != "STEP_FAILED" {
+        let (_, next) = stop.guidance();
+        error.data = Some(
+            json!({"reason":stop.reason,"uncertain":stop.uncertain,"next":next,"auto_retry":false}),
+        );
+    }
+    error
+}
+
 struct Stop {
     reason: &'static str,
     uncertain: bool,
@@ -352,6 +375,12 @@ impl Stop {
                 | "ELEMENT_DISABLED"
                 | "EID_NOT_FOUND"
                 | "TARGET_NOT_EDITABLE"
+                | "NO_FOCUSED_EDITOR"
+                | "EDITOR_FOCUS_FAILED"
+                | "HUMAN_ACTIVE_YIELD"
+                | "VD_HUMAN_LOCKED"
+                | "LAYOUT_CHANGED"
+                | "INPUT_BUSY"
         ) || reason.starts_with("ELICITATION_")
             || reason.starts_with("PHONE_APPROVAL_");
         Self {
@@ -367,13 +396,15 @@ impl Stop {
         }
     }
 
-    fn report(self, display_id: u32, completed: usize) -> CallToolResult {
-        let (can_resume, next) = match self.reason {
+    fn guidance(&self) -> (bool, &'static str) {
+        match self.reason {
             _ if self.uncertain => (false, "inspect_result_do_not_replay"),
             "HUMAN_ACTIVE_YIELD" | "VD_HUMAN_LOCKED" => (true, "wait_for_user_then_refresh"),
             "VD_HANDED_OFF_TO_USER" => (false, "handoff_status"),
             "SCREEN_TREE_INCOMPLETE" | "SCREEN_TREE_UNAVAILABLE" => (true, "get_screen_image"),
-            "DISPLAY_CHANGED"
+            "LAYOUT_CHANGED"
+            | "INPUT_BUSY"
+            | "DISPLAY_CHANGED"
             | "TOCTOU_PACKAGE_MISMATCH"
             | "TOCTOU_SNAPSHOT_STALE"
             | "SNAPSHOT_EXPIRED_OR_NOT_FOUND"
@@ -383,8 +414,15 @@ impl Stop {
             | "ELEMENT_DISABLED"
             | "EID_NOT_FOUND" => (true, "refresh_screen_before_continuing"),
             "RATE_LIMIT_EXCEEDED" => (true, "wait_for_rate_limit"),
+            "NO_FOCUSED_EDITOR" | "TARGET_NOT_EDITABLE" | "EDITOR_FOCUS_FAILED" => {
+                (true, "inspect_and_focus_editable_field")
+            }
             _ => (false, "stop"),
-        };
+        }
+    }
+
+    fn report(self, display_id: u32, completed: usize) -> CallToolResult {
+        let (can_resume, next) = self.guidance();
         CallToolResult::structured_error(json!({
             "display_id": display_id, "completed": completed, "stopped_at": completed + 1,
             "reason": self.reason, "can_resume": can_resume, "uncertain": self.uncertain, "next": next
@@ -581,6 +619,27 @@ pub(super) async fn handoff(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn single_errors_keep_codes_and_never_suggest_replaying_a_write() {
+        for (code, next, uncertain) in [
+            (
+                "NO_FOCUSED_EDITOR",
+                "inspect_and_focus_editable_field",
+                false,
+            ),
+            ("VD_HUMAN_LOCKED", "wait_for_user_then_refresh", false),
+            ("EDITOR_SUBMIT_FAILED", "inspect_result_do_not_replay", true),
+            ("SCREEN_TREE_UNAVAILABLE", "get_screen_image", false),
+        ] {
+            let error = with_recovery(McpError::invalid_request(code, None), true);
+            assert_eq!(error.message, code);
+            let data = error.data.unwrap();
+            assert_eq!(data["next"], next);
+            assert_eq!(data["uncertain"], uncertain);
+            assert_eq!(data["auto_retry"], false);
+        }
+    }
+
     use super::*;
     use crate::{android::ShellHelperEvent, state::ManagedVdEntry};
     use phone_mcp_core::{
@@ -763,6 +822,7 @@ mod tests {
             app_label: None,
             icon_sha256: None,
             icon_png_b64: None,
+            input: Default::default(),
             human_yield_until_ms: 0,
             human_locked: false,
             app_exited: false,

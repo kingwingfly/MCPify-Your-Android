@@ -226,6 +226,8 @@ pub(crate) struct VdTarget {
     created_seq: u64,
     worker_gen: u64,
     app_epoch: u64,
+    input_revision: u64,
+    layout_id: Option<String>,
     pub(crate) app_exited: bool,
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -245,11 +247,102 @@ pub(crate) fn vd_target(state: &DaemonState, id: u32) -> Result<VdTarget> {
         created_seq: vd.created_seq,
         worker_gen: vd.worker_gen,
         app_epoch: vd.app_epoch,
+        input_revision: vd.input.revision,
+        layout_id: vd.input.layout_id,
         app_exited: vd.app_exited,
         width: vd.width,
         height: vd.height,
         dpi: vd.dpi,
     })
+}
+
+impl VdTarget {
+    pub(crate) fn validate_layout(&self, supplied: Option<&str>) -> Result<()> {
+        if self.layout_id.as_deref() != supplied {
+            bail!(
+                "LAYOUT_CHANGED: read get_screen_image again and use its layout_id with fresh coordinates"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Record before waiting for approval. Human input and display changes retire
+/// this intent even if the human releases control again before the reply.
+pub(crate) struct InputIntent {
+    id: u32,
+    before: Option<VdTarget>,
+    writes: u64,
+}
+
+impl InputIntent {
+    pub(crate) fn observe(state: &DaemonState, id: u32) -> Result<Self> {
+        let before = (id > 0).then(|| vd_target(state, id)).transpose()?;
+        let writes = if id == 0 {
+            0
+        } else {
+            *Self::try_turn(state, id)?
+        };
+        Ok(Self { id, before, writes })
+    }
+
+    fn try_turn(state: &DaemonState, id: u32) -> Result<tokio::sync::OwnedMutexGuard<u64>> {
+        state
+            .active_vd(id)
+            .ok_or_else(|| anyhow::anyhow!("DISPLAY_CHANGED"))?
+            .input
+            .turn
+            .try_lock_owned()
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "INPUT_BUSY: another input is in progress. Refresh the screen before continuing"
+                )
+            })
+    }
+
+    pub(crate) fn coordinates(&self, supplied: Option<&str>) -> Result<()> {
+        if let Some(target) = &self.before {
+            target.validate_layout(supplied)?;
+        } else if supplied.is_some() {
+            bail!("LAYOUT_CHANGED");
+        }
+        Ok(())
+    }
+
+    fn checked_turn(
+        &self,
+        state: &DaemonState,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<u64>>> {
+        if state.kill_switch().act_paused {
+            bail!("ACT_PAUSED_BY_USER");
+        }
+        let Some(before) = &self.before else {
+            return Ok(None);
+        };
+        let turn = Self::try_turn(state, self.id)?;
+        if *turn != self.writes || vd_target(state, self.id)? != *before {
+            bail!("DISPLAY_CHANGED: input not sent. Read the current screen before continuing");
+        }
+        Ok(Some(turn))
+    }
+
+    pub(crate) fn verify(&self, state: &DaemonState) -> Result<()> {
+        self.checked_turn(state).map(drop)
+    }
+
+    /// No queued agent writes. Hold only across dispatch, never over an
+    /// approval dialog, a UI settle delay or a feedback capture.
+    pub(crate) fn commit(
+        &mut self,
+        state: &DaemonState,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<u64>>> {
+        let mut turn = self.checked_turn(state)?;
+        if let Some(counter) = &mut turn {
+            self.writes = self.writes.wrapping_add(1);
+            **counter = self.writes;
+        }
+        Ok(turn)
+    }
 }
 
 /// Live pre-flight barrier before any actuation step on `display_id`.
@@ -522,6 +615,7 @@ where
         preflight_act_on_display(state, display_id, false, params.expected_package.as_deref())
             .await?;
     let locked_pkg = initial_win.foreground_pkg.clone();
+    let mut intent = InputIntent::observe(state, display_id)?;
     let (disp_w, disp_h) = resolve_display_dimensions(state, display_id).await;
 
     let mut seen: HashSet<(String, Option<String>)> = HashSet::new();
@@ -634,10 +728,12 @@ where
             ScrollDirection::Up => (disp_h / 4, (disp_h * 3) / 4),
         };
         let (x1, y1, x2, y2, dur) = humanize_swipe(cx, sy1, cx, sy2, 340, disp_w, disp_h);
+        let turn = intent.commit(state)?;
         state
             .android
             .input_swipe(display_id, x1, y1, x2, y2, dur)
             .await?;
+        drop(turn);
         tokio::time::sleep(Duration::from_millis(u64::from(settle_ms))).await;
     }
 
@@ -951,8 +1047,7 @@ mod tests {
         assert!(validate_launch_target(false, "com.android.settings", None).is_ok());
     }
 
-    #[tokio::test]
-    async fn act_rechecks_display_and_human_control_after_window_probe() {
+    fn test_display() -> (tempfile::TempDir, DaemonState, crate::state::ManagedVdEntry) {
         let dir = tempdir().unwrap();
         let paths = ModePaths::for_mode(RuntimeMode::Shell, Some(dir.path()));
         paths.ensure_dirs().unwrap();
@@ -976,6 +1071,7 @@ mod tests {
             app_label: None,
             icon_sha256: None,
             icon_png_b64: None,
+            input: Default::default(),
             human_yield_until_ms: 0,
             human_locked: false,
             app_exited: false,
@@ -984,6 +1080,84 @@ mod tests {
             worker_gen: state.android.worker_generation(),
             created_seq: 1,
         };
+        (dir, state, display)
+    }
+
+    #[tokio::test]
+    async fn input_dispatch_is_exclusive_and_rejects_stale_approvals() {
+        let (_dir, state, display) = test_display();
+        state.insert_vd_entry(display.clone()).unwrap();
+        let observe = || InputIntent::observe(&state, 7).unwrap();
+        let mut old = observe();
+        let mut concurrent = observe();
+        let turn = old.commit(&state).unwrap();
+        assert!(
+            concurrent
+                .commit(&state)
+                .unwrap_err()
+                .to_string()
+                .starts_with("INPUT_BUSY")
+        );
+        drop(turn);
+        assert!(
+            concurrent
+                .commit(&state)
+                .unwrap_err()
+                .to_string()
+                .starts_with("DISPLAY_CHANGED")
+        );
+        assert!(old.commit(&state).is_ok());
+        let human = state.human_turn(&display).await.unwrap();
+        assert!(old.commit(&state).is_err());
+        state.record_human_input(7).unwrap();
+        drop(human);
+        assert!(state.release_human_yield(7).unwrap());
+        assert!(
+            old.commit(&state)
+                .unwrap_err()
+                .to_string()
+                .starts_with("DISPLAY_CHANGED")
+        );
+        let mut old = observe();
+        state.set_vd_human_lock(7, true).unwrap();
+        state.set_vd_human_lock(7, false).unwrap();
+        assert!(old.commit(&state).is_err());
+        assert!(observe().commit(&state).is_ok());
+        state.record_desktop_input(7).unwrap();
+        state.record_human_input(7).unwrap();
+        assert!(!state.release_human_yield(7).unwrap());
+        assert!(
+            state
+                .check_vd_human_control(7)
+                .unwrap_err()
+                .to_string()
+                .starts_with("HUMAN_ACTIVE_YIELD")
+        );
+        state.store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn resize_requires_new_layout_even_after_round_trip() {
+        let (_dir, state, display) = test_display();
+        state.insert_vd_entry(display).unwrap();
+        let mut old = InputIntent::observe(&state, 7).unwrap();
+        old.coordinates(None).unwrap();
+        assert!(state.update_vd_dimensions(7, 960, 600, 280));
+        let wide = state.active_vd(7).unwrap().input.layout_id.unwrap();
+        assert!(state.update_vd_dimensions(7, 600, 960, 280));
+        let fresh = InputIntent::observe(&state, 7).unwrap();
+        assert!(old.commit(&state).is_err());
+        assert!(fresh.coordinates(None).is_err());
+        assert!(fresh.coordinates(Some(&wide)).is_err());
+        fresh
+            .coordinates(state.active_vd(7).unwrap().input.layout_id.as_deref())
+            .unwrap();
+        state.store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn act_rechecks_display_and_human_control_after_window_probe() {
+        let (_dir, state, display) = test_display();
         let window = DeviceWindowState {
             display_id: 7,
             screen_on: true,

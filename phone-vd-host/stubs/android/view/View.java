@@ -17,6 +17,12 @@ public class View {
         WindowInsets onApplyWindowInsets(View v, WindowInsets insets);
     }
     public View(Context context) {}
+    public static class MeasureSpec {
+        public static int getSize(int measureSpec) { return 0; }
+    }
+    protected void onMeasure(int widthSpec, int heightSpec) {}
+    protected final void setMeasuredDimension(int width, int height) {}
+    public void requestLayout() {}
     public void setBackgroundColor(int color) {}
     public void setBackground(Drawable background) {}
     public void setPadding(int left, int top, int right, int bottom) {}

@@ -173,10 +173,11 @@ def run_timer(guest, cfg, encoder, compact):
             if compact:
                 extra = {}
                 if index == 3:
-                    extra["feedback"] = {"selector": minute}
+                    extra["feedback"] = {"selector": minute, "wait_ms": 1200}
                 step = invoke("tap", expected_package=CLOCK, selector=q, **extra)
                 require(step["executed"], "timer control failed")
                 if index == 3:
+                    require(step["feedback"]["timed_out"] is False, "timer feedback did not settle")
                     one(step["feedback"], minute)
                 elif index == 4:
                     running = invoke("wait_for", selector={"desc": "Stop"}, package=CLOCK)

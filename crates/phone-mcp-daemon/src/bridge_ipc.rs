@@ -944,6 +944,8 @@ async fn handle_ui_rpc(
                     _ => {}
                 }
 
+                let expected = state.active_vd(p.display_id).context("INVALID_DISPLAY_ID")?;
+                let turn = state.human_turn(&expected).await?;
                 // Refresh 5s HUMAN_ACTIVE_YIELD window & invalidate this VD's SnapshotCache BEFORE injection
                 let newly_yielding = state.record_human_input(p.display_id)?;
 
@@ -990,6 +992,7 @@ async fn handle_ui_rpc(
                     }
                 }
 
+                drop(turn);
                 // Emit VdStateEvent ONLY on transition into human yield (avoid IPC flood on ACTION_MOVE)
                 if newly_yielding {
                     state.notify_vd_state_changed().await;
@@ -1003,7 +1006,10 @@ async fn handle_ui_rpc(
             UiRpcCmd::SetVdHumanLock => {
                 let p: SetVdHumanLockPayload = serde_json::from_value(payload)
                     .context("invalid set_vd_human_lock payload")?;
+                let expected = state.active_vd(p.display_id).context("INVALID_DISPLAY_ID")?;
+                let turn = state.human_turn(&expected).await?;
                 let changed = state.set_vd_human_lock(p.display_id, p.locked)?;
+                drop(turn);
                 if changed {
                     let _ = state.write_health_file().await;
                     state.notify_vd_state_changed().await;
@@ -1233,6 +1239,7 @@ mod tests {
             app_label: None,
             icon_sha256: None,
             icon_png_b64: None,
+            input: Default::default(),
             human_yield_until_ms: 0,
             human_locked: false,
             app_exited: false,

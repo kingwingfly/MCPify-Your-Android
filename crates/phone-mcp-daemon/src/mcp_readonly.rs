@@ -487,6 +487,7 @@ impl ReadonlyMcpServer {
         let (snapshot, source) =
             ui_query::capture_with_options(&self.state, display_id, opts).await?;
         let dto = ScreenTreeDto {
+            layout_id: snapshot.layout_id.clone(),
             snapshot_id: snapshot.snapshot_id.clone(),
             captured_at_ms: snapshot.captured_at_ms,
             display_id,
@@ -649,6 +650,7 @@ impl ReadonlyMcpServer {
             "display_id": display_id,
             "foreground_pkg": win_state.foreground_pkg,
             "snapshot_id": resolved_snapshot_id,
+            "layout_id": capture.layout_id(),
             "orig_size": [processed.orig_w, processed.orig_h],
             "out_size": [processed.out_w, processed.out_h],
             "scale": processed.scale,

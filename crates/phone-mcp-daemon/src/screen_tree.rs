@@ -67,6 +67,7 @@ impl Default for PruneOptions {
 #[allow(dead_code)]
 pub struct CachedSnapshot {
     pub snapshot_id: String,
+    pub layout_id: Option<String>,
     pub captured_at_ms: i64,
     pub display_id: u32,
     pub foreground_pkg: String,
@@ -142,6 +143,7 @@ pub fn make_snapshot(
 ) -> CachedSnapshot {
     CachedSnapshot {
         snapshot_id,
+        layout_id: None,
         captured_at_ms,
         display_id,
         foreground_pkg,

@@ -396,17 +396,6 @@ public final class VdIpcServer {
         }
     }
 
-    /** App-scoped async vd_human_release (survives Activity teardown/shutdownNow). */
-    public void sendHumanReleaseAsync(final int displayId) {
-        if (displayId <= 0) return;
-        mTeardownExec.execute(new Runnable() {
-            @Override
-            public void run() {
-                sendUiRpcFireAndForget("vd_human_release", "{\"display_id\":" + displayId + "}");
-            }
-        });
-    }
-
     /** App-scoped async open_desktop_preview (fire-and-forget over vdhost.sock). */
     public void openDesktopPreviewAsync(final int displayId) {
         mTeardownExec.execute(new Runnable() {

@@ -20,9 +20,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::actuation::{
-    self, ScrollFeedParamsInternal, input_text_requires_elicitation, preflight_act_on_display,
-    resolve_display_dimensions, resolve_snapshot_for_action, run_read_scroll_feed,
-    tap_requires_elicitation, validate_launch_target,
+    self, InputIntent, ScrollFeedParamsInternal, input_text_requires_elicitation,
+    preflight_act_on_display, resolve_display_dimensions, resolve_snapshot_for_action,
+    run_read_scroll_feed, tap_requires_elicitation, validate_launch_target,
 };
 use crate::gate;
 use crate::state::{ActCommit, DaemonState, VdCloseReason, sanitize_vd_name};
@@ -141,6 +141,9 @@ pub struct ReadScrollFeedParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TapParams {
+    /// For raw coordinates copy layout_id from the latest image or tree if present. Required after a display resize.
+    #[serde(default)]
+    pub layout_id: Option<String>,
     /// Opt into a fresh compact change summary and reusable snapshot after this action.
     #[serde(default)]
     pub feedback: Option<Feedback>,
@@ -173,6 +176,9 @@ pub struct TapParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SwipeParams {
+    /// For raw coordinates copy layout_id from the latest image or tree if present. Required after a display resize.
+    #[serde(default)]
+    pub layout_id: Option<String>,
     /// Opt into a fresh compact change summary and reusable snapshot after this action.
     #[serde(default)]
     pub feedback: Option<Feedback>,
@@ -248,6 +254,38 @@ pub struct LaunchAppParams {
     /// Optional activity component name.
     #[serde(default)]
     pub activity: Option<String>,
+}
+
+/// A launch acknowledgement is not a rendered window. Require the same
+/// gated foreground twice, even when Android already had the package open.
+/// Never turn a late observation into a request to launch the app again.
+async fn launch_status(state: &DaemonState, display_id: u32, package: &str) -> serde_json::Value {
+    let check = async {
+        loop {
+            if display_id > 0 && state.check_vd_human_control(display_id).is_err() {
+                return None;
+            }
+            if let Ok(context) = crate::ui_query::begin_capture(state, display_id).await
+                && context.window.foreground_pkg == package
+            {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                if context.recheck(state).await.is_ok()
+                    && (display_id == 0 || state.check_vd_human_control(display_id).is_ok())
+                {
+                    return Some(
+                        serde_json::json!({"ready":true,"source":"foreground","package":package,"layout_id":context.layout_id()}),
+                    );
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(130)).await;
+        }
+    };
+    tokio::time::timeout(VD_APP_READY_TIMEOUT,check).await.ok().flatten()
+        .unwrap_or_else(||serde_json::json!({"ready":false,"next":"wait_for","condition":"foreground","package":package,"do_not_relaunch":true}))
+}
+
+fn input_error(error: anyhow::Error) -> McpError {
+    McpError::invalid_request(error.to_string(), None)
 }
 
 fn default_mark_read() -> ConsumeInboxAction {
@@ -564,6 +602,7 @@ impl ActMcpServer {
             ));
         }
 
+        let mut launched = None;
         let (virtual_display, virtual_displays, changed) = match p.op {
             VirtualDisplayOp::Create => {
                 let _launch = self.state.launch_lock.lock().await;
@@ -657,12 +696,16 @@ impl ActMcpServer {
                             None,
                         )
                     })?;
-                    if let Err(e) = self
+                    let mut intent =
+                        InputIntent::observe(&self.state, display_id).map_err(input_error)?;
+                    let turn = intent.commit(&self.state).map_err(input_error)?;
+                    let result = self
                         .state
                         .android
                         .launch_app(pkg, clean_activity, display_id)
-                        .await
-                    {
+                        .await;
+                    drop(turn);
+                    if let Err(e) = result {
                         if changed {
                             let _ = self
                                 .state
@@ -693,6 +736,7 @@ impl ActMcpServer {
                         .cloned()
                         .unwrap_or_else(|| self.state.inactive_vd_info());
                     changed = true;
+                    launched = Some((display_id, pkg));
                 }
 
                 (target, all, changed)
@@ -768,9 +812,14 @@ impl ActMcpServer {
             virtual_displays,
             changed,
         };
-        let json = serde_json::to_string_pretty(&resp)
+        let mut value = serde_json::to_value(resp)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+        if let Some((display_id, pkg)) = launched {
+            value["launch"] = launch_status(&self.state, display_id, pkg).await;
+        }
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "{value:#}"
+        ))]))
     }
 
     #[tool(
@@ -870,6 +919,17 @@ impl ActMcpServer {
             (None, p.display_id.unwrap_or(0))
         };
 
+        let mut intent = InputIntent::observe(&self.state, display_id).map_err(input_error)?;
+        if p.x.is_some() {
+            intent
+                .coordinates(p.layout_id.as_deref())
+                .map_err(input_error)?;
+        } else if p.layout_id.is_some() {
+            return Err(McpError::invalid_params(
+                "layout_id is only for x and y",
+                None,
+            ));
+        }
         let win_state = preflight_act_on_display(
             &self.state,
             display_id,
@@ -910,10 +970,6 @@ impl ActMcpServer {
                 "Confirm high-risk TAP on display {display_id} in '{}' at ({rx}, {ry}): {}",
                 win_state.foreground_pkg, risk.reason
             );
-            let instance = self
-                .state
-                .active_vd(display_id)
-                .map(|vd| (vd.created_seq, vd.worker_gen, vd.app_epoch));
             self.confirm_risk(
                 &ctx,
                 Operation::Tap {
@@ -927,16 +983,7 @@ impl ActMcpServer {
                 prompt,
             )
             .await?;
-            if display_id > 0
-                && (instance.is_none()
-                    || self
-                        .state
-                        .active_vd(display_id)
-                        .map(|vd| (vd.created_seq, vd.worker_gen, vd.app_epoch))
-                        != instance)
-            {
-                return Err(McpError::invalid_request("DISPLAY_CHANGED", None));
-            }
+            intent.verify(&self.state).map_err(input_error)?;
             observation
                 .recheck(&self.state, p.selector.as_ref())
                 .await?;
@@ -961,12 +1008,14 @@ impl ActMcpServer {
         }
 
         self.check_access(&ctx)?;
+        let turn = intent.commit(&self.state).map_err(input_error)?;
         self.state
             .android
             .input_tap(display_id, rx, ry, p.long_press_ms)
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
+        drop(turn);
         let resp = McpActExecResponse {
             executed: true,
             display_id,
@@ -1000,6 +1049,10 @@ impl ActMcpServer {
         Parameters(p): Parameters<SwipeParams>,
     ) -> Result<CallToolResult, McpError> {
         let display_id = p.display_id.unwrap_or(0);
+        let mut intent = InputIntent::observe(&self.state, display_id).map_err(input_error)?;
+        intent
+            .coordinates(p.layout_id.as_deref())
+            .map_err(input_error)?;
         let win_state = preflight_act_on_display(
             &self.state,
             display_id,
@@ -1018,14 +1071,18 @@ impl ActMcpServer {
         )
         .await?;
         let (disp_w, disp_h) = resolve_display_dimensions(&self.state, display_id).await;
+        validate_raw_tap_bounds(display_id, p.x1, p.y1, disp_w, disp_h)?;
+        validate_raw_tap_bounds(display_id, p.x2, p.y2, disp_w, disp_h)?;
         let (x1, y1, x2, y2, dur) =
             actuation::humanize_swipe(p.x1, p.y1, p.x2, p.y2, p.duration_ms, disp_w, disp_h);
+        let turn = intent.commit(&self.state).map_err(input_error)?;
         self.state
             .android
             .input_swipe(display_id, x1, y1, x2, y2, dur)
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
+        drop(turn);
         let resp = McpActExecResponse {
             executed: true,
             display_id,
@@ -1080,10 +1137,7 @@ impl ActMcpServer {
             (None, p.display_id.unwrap_or(0))
         };
 
-        let instance = self
-            .state
-            .active_vd(display_id)
-            .map(|vd| (vd.created_seq, vd.worker_gen, vd.app_epoch));
+        let mut intent = InputIntent::observe(&self.state, display_id).map_err(input_error)?;
         let win_state = preflight_act_on_display(
             &self.state,
             display_id,
@@ -1139,20 +1193,6 @@ impl ActMcpServer {
             )
             .await
             .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
-            if display_id > 0 {
-                if instance.is_none()
-                    || self
-                        .state
-                        .active_vd(display_id)
-                        .map(|vd| (vd.created_seq, vd.worker_gen, vd.app_epoch))
-                        != instance
-                {
-                    return Err(McpError::invalid_request("DISPLAY_CHANGED", None));
-                }
-                self.state
-                    .check_vd_human_control(display_id)
-                    .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
-            }
             self.check_access(&ctx)
         };
         recheck().await?;
@@ -1181,12 +1221,14 @@ impl ActMcpServer {
             }
             target["res_id"] = el.res_id.clone().into();
         }
+        let turn = intent.commit(&self.state).map_err(input_error)?;
         let focused = self
             .state
             .android
             .edit_focused_node(target)
             .await
             .map_err(map_input_text_error)?;
+        drop(turn);
         let editor = focused["editor"]
             .as_str()
             .ok_or_else(|| McpError::invalid_request("NO_FOCUSED_EDITOR", None))?;
@@ -1199,12 +1241,14 @@ impl ActMcpServer {
         write["text"] = p.text.into();
         write["clear_first"] = p.clear_first.into();
         write["submit"] = p.submit.into();
+        let turn = intent.commit(&self.state).map_err(input_error)?;
         self.state
             .android
             .edit_focused_node(write)
             .await
             .map_err(map_input_text_error)?;
 
+        drop(turn);
         if p.submit {
             tokio::time::sleep(Duration::from_millis(120)).await;
             // Text was already applied. Never advise replaying the edit if
@@ -1216,6 +1260,7 @@ impl ActMcpServer {
                 )
             };
             recheck().await.map_err(|_| submit_failed())?;
+            let _turn = intent.commit(&self.state).map_err(|_| submit_failed())?;
             let mut submit = edit("submit");
             submit["editor"] = editor.into();
             self.state
@@ -1266,6 +1311,7 @@ impl ActMcpServer {
             return Err(McpError::invalid_request("PHONE_OWNER_REQUIRED", None));
         }
         let allow_screen_off = p.key == AndroidKey::Wake && display_id == 0;
+        let mut intent = InputIntent::observe(&self.state, display_id).map_err(input_error)?;
         let win_state = preflight_act_on_display(
             &self.state,
             display_id,
@@ -1284,6 +1330,7 @@ impl ActMcpServer {
         )
         .await?;
 
+        let turn = intent.commit(&self.state).map_err(input_error)?;
         #[cfg(test)]
         let recorded = self
             .state
@@ -1304,6 +1351,7 @@ impl ActMcpServer {
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         }
 
+        drop(turn);
         let resp = McpActExecResponse {
             executed: true,
             display_id,
@@ -1344,7 +1392,8 @@ impl ActMcpServer {
         )
         .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
-        let win_state = preflight_act_on_display(&self.state, display_id, false, None)
+        let mut intent = InputIntent::observe(&self.state, display_id).map_err(input_error)?;
+        preflight_act_on_display(&self.state, display_id, false, None)
             .await
             .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
@@ -1370,6 +1419,7 @@ impl ActMcpServer {
         } else {
             None
         };
+        let turn = intent.commit(&self.state).map_err(input_error)?;
         let launched = self
             .state
             .android
@@ -1377,6 +1427,7 @@ impl ActMcpServer {
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
+        drop(turn);
         if display_id > 0 {
             let pkg_trimmed = p.package.trim();
             let ready = self
@@ -1393,17 +1444,26 @@ impl ActMcpServer {
             }
         }
 
+        drop(_launch);
+        let status = launch_status(&self.state, display_id, p.package.trim()).await;
         let resp = McpActExecResponse {
             executed: true,
             display_id,
             action: "launch_app".into(),
-            foreground_pkg: win_state.foreground_pkg,
+            foreground_pkg: if status["ready"] == true {
+                p.package.trim().to_owned()
+            } else {
+                String::new()
+            },
             resolved_xy: None,
             detail: Some(format!("launched={launched}")),
         };
-        let json = serde_json::to_string_pretty(&resp)
+        let mut value = serde_json::to_value(resp)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+        value["launch"] = status;
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "{value:#}"
+        ))]))
     }
 
     #[tool(
@@ -1481,6 +1541,11 @@ impl ServerHandler for ActMcpServer {
         // Carry the original policy generation through elicitation and the SQLite queue.
         context.extensions.insert(permit.clone());
         context.extensions.insert(access.clone());
+        let single = matches!(
+            request.name.as_ref(),
+            "tap" | "input_text" | "press_key" | "swipe"
+        );
+        let editing = request.name == "input_text";
         let progress = (request.name == "batch").then(flow::Progress::default);
         if let Some(cursor) = &progress {
             context.extensions.insert(cursor.clone());
@@ -1497,8 +1562,16 @@ impl ServerHandler for ActMcpServer {
             },
             _ = cancelled.cancelled() => Err(McpError::invalid_request("OPERATION_CANCELLED", None)),
             result = async {
+                // Capture the intended instance before the initial session prompt as well.
+                let before = if matches!(request.name.as_ref(), "tap" | "swipe" | "input_text" | "press_key" | "batch" | "launch_app" | "read_scroll_feed") {
+                    request.arguments.as_ref().and_then(|args| args.get("display_id"))
+                        .and_then(|v| v.as_u64()).and_then(|id| u32::try_from(id).ok())
+                        .filter(|id| *id > 0)
+                        .map(|id| InputIntent::observe(&self.state, id)).transpose().map_err(input_error)?
+                } else { None };
                 access.authorize_tool(&self.state, session.as_ref().map(|h|h.as_bytes()), &request.name)
                     .await.map_err(|e|McpError::invalid_request(e.to_string(),None))?;
+                if let Some(intent) = before { intent.verify(&self.state).map_err(input_error)?; }
                 let feedback = request.arguments.as_ref().is_some_and(|args| args.contains_key("feedback"));
                 let call=rmcp::handler::server::tool::ToolCallContext::new(self,request,context);
                 let result = self.tool_router.call(call).await?;
@@ -1509,14 +1582,14 @@ impl ServerHandler for ActMcpServer {
                 }
                 Ok(result)
             } => result,
-        }
+        }.map_err(|error| if single { flow::with_recovery(error,editing) } else { error })
     }
 
     #[allow(deprecated)]
     fn get_info(&self) -> McpServerConfig {
         if self.state.is_agent() {
             return McpServerConfig::new(ServerCapabilities::builder().enable_tools().enable_logging().build())
-                .with_instructions("For chat summaries use the Readonly shared conversation tools. If unavailable, explain that the owner must share conversations in Prism Manager. Do not create displays, open apps or search local files as a fallback. For explicit screen tasks, create your own virtual display and pass its display_id for all screen operations. Phone-wide actions are reserved for the owner.");
+                .with_instructions("For chat summaries use the Readonly shared conversation tools. If unavailable, explain that the owner must share conversations in Prism Manager. Do not create displays, open apps or search local files as a fallback. For explicit screen tasks create your own display. Check launch.ready before acting and use wait_for if false. Pass display_id and the latest layout_id for coordinates when present. Use feedback for compact changes. On user takeover stop and refresh after release. Never repeat uncertain writes. Phone-wide actions are reserved for the owner.");
         }
         McpServerConfig::new(
             ServerCapabilities::builder()

@@ -74,7 +74,7 @@ pub enum VdCloseReason {
 }
 
 /// Tombstone describing why a recently destroyed managed VirtualDisplay is no longer active.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct VdTombstone {
     owner: Option<String>,
     pub display_id: u32,
@@ -122,8 +122,21 @@ pub struct CachedAppIcon {
     pub icon_png_b64: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The turn is shared by all handles to this display, including other TLS sessions.
+/// Keep the original turn alive until Android acknowledges the submitted input.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct InputState {
+    // Number of submitted agent writes. A second MCP connection cannot
+    // resume a preflight across another connection's completed write.
+    pub turn: Arc<AsyncMutex<u64>>,
+    pub revision: u64,
+    pub layout_id: Option<String>,
+    desktop_until_ms: i64,
+}
+
+#[derive(Debug, Clone)]
 pub struct ManagedVdEntry {
+    pub(crate) input: InputState,
     pub owner: Option<String>,
     pub display_id: u32,
     pub name: String,
@@ -142,6 +155,25 @@ pub struct ManagedVdEntry {
     pub last_used_ms: i64,
     pub worker_gen: u64,
     pub created_seq: u64,
+}
+
+impl ManagedVdEntry {
+    /// Refresh dimensions in place. Polling a route must never replace the
+    /// input mutex or reset the takeover timer of an existing display.
+    fn update_layout(&mut self, width: u32, height: u32, dpi: u32) -> bool {
+        if (self.width, self.height, self.dpi) == (width, height, dpi) {
+            return false;
+        }
+        self.input.revision = self.input.revision.wrapping_add(1);
+        self.input.layout_id = Some(format!(
+            "{}-{}-{width}x{height}-{dpi}-{}",
+            self.display_id, self.created_seq, self.input.revision
+        ));
+        self.width = width;
+        self.height = height;
+        self.dpi = dpi;
+        true
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1004,6 +1036,26 @@ impl DaemonState {
         }
     }
 
+    /// Serialize with the Android dispatch itself, never with a remote approval.
+    /// A stale request must not be delivered to a replacement display.
+    pub(crate) async fn human_turn(
+        &self,
+        expected: &ManagedVdEntry,
+    ) -> Result<tokio::sync::OwnedMutexGuard<u64>> {
+        let guard = expected.input.turn.clone().lock_owned().await;
+        let current = self
+            .active_vd(expected.display_id)
+            .context("INVALID_DISPLAY_ID")?;
+        if !Arc::ptr_eq(&expected.input.turn, &current.input.turn)
+            || expected.app_epoch != current.app_epoch
+            || expected.input.layout_id != current.input.layout_id
+            || self.is_agent() && current.human_locked
+        {
+            bail!("DISPLAY_CHANGED");
+        }
+        Ok(guard)
+    }
+
     /// Record human touch/key/paste interaction on `display_id`:
     /// - Extends 5s `HUMAN_ACTIVE_YIELD` window (`now + 5_000ms`),
     /// - Refreshes `last_used_ms` so idle reaper doesn't destroy an actively used VD,
@@ -1012,6 +1064,14 @@ impl DaemonState {
     /// Returns `Ok(true)` ONLY on initial transition into the yield window (caller skips redundant
     /// `VdStateEvent` spam during `ACTION_MOVE` drags).
     pub fn record_human_input(&self, display_id: u32) -> Result<bool> {
+        self.record_input(display_id, false)
+    }
+
+    pub fn record_desktop_input(&self, display_id: u32) -> Result<bool> {
+        self.record_input(display_id, true)
+    }
+
+    fn record_input(&self, display_id: u32, desktop: bool) -> Result<bool> {
         if display_id == 0 {
             bail!("INVALID_DISPLAY_ID: human VD input requires display_id > 0");
         }
@@ -1029,6 +1089,10 @@ impl DaemonState {
             let now = now_epoch_ms();
             let was_yielding = now < vd.human_yield_until_ms;
             vd.human_yield_until_ms = now.saturating_add(HUMAN_YIELD_DURATION_MS);
+            vd.input.revision = vd.input.revision.wrapping_add(1);
+            if desktop {
+                vd.input.desktop_until_ms = vd.human_yield_until_ms;
+            }
             vd.last_used_ms = now;
             !was_yielding
         };
@@ -1052,8 +1116,9 @@ impl DaemonState {
         }
         let now = now_epoch_ms();
         let was_yielding = now < vd.human_yield_until_ms;
-        vd.human_yield_until_ms = 0;
-        Ok(was_yielding)
+        // A phone surface can detach while the desktop is still in use.
+        vd.human_yield_until_ms = vd.input.desktop_until_ms;
+        Ok(was_yielding && now >= vd.human_yield_until_ms)
     }
 
     /// Toggle per-VD manual takeover lock (`human_locked`) on `display_id` ONLY,
@@ -1074,6 +1139,9 @@ impl DaemonState {
                 bail!("INVALID_DISPLAY_ID: display_id {display_id} belongs to a stale worker");
             }
             let changed = vd.human_locked != locked;
+            if changed {
+                vd.input.revision = vd.input.revision.wrapping_add(1);
+            }
             vd.human_locked = locked;
             vd.last_used_ms = now_epoch_ms();
             changed
@@ -1400,6 +1468,10 @@ impl DaemonState {
             gate::probe_and_check_launch_conflicts(&pkg, display_id, &other_vd_ids).await?;
         }
 
+        let turn = self.human_turn(&vd).await?;
+        if self.kill_switch().act_paused {
+            bail!("ACT_PAUSED_BY_USER");
+        }
         // Bump per-VD app_epoch BEFORE launching so any in-flight 350ms post-Back probe is invalidated immediately!
         {
             let mut guard = self.vds.write();
@@ -1427,6 +1499,9 @@ impl DaemonState {
 
         if !handled_by_test {
             self.android.launch_app(&pkg, None, display_id).await?;
+        }
+        drop(turn);
+        if !handled_by_test {
             let _ = self
                 .wait_for_vd_app_ready(display_id, &pkg, Duration::from_millis(1_500))
                 .await;
@@ -1785,6 +1860,9 @@ impl DaemonState {
         let same_name = existing
             .iter()
             .find(|e| e.owner == self.agent_id && e.name == clean_name);
+        let turn = same_name
+            .map(|e| e.input.turn.clone().try_lock_owned().context("INPUT_BUSY"))
+            .transpose()?;
         let (w, h, d) = resolve_vd_create_dims(same_name, width, height, dpi);
         if let Some(existing_vd) = same_name {
             let would_recreate = existing_vd.width != w
@@ -1817,21 +1895,23 @@ impl DaemonState {
         let actual_h = resp.height.unwrap_or(h);
         let actual_d = resp.dpi.unwrap_or(d);
 
-        let prev_entry = existing.iter().find(|e| e.display_id == display_id);
+        let previous = self.active_vd(display_id).filter(|_| !resp.created);
+        let prev_entry = previous.as_ref();
         let existing_seq = prev_entry.map(|e| e.created_seq).unwrap_or(0);
 
-        self.insert_vd_entry(ManagedVdEntry {
+        let mut entry = ManagedVdEntry {
             owner: self.agent_id.clone(),
             display_id,
             name: actual_name,
-            width: actual_w,
-            height: actual_h,
-            dpi: actual_d,
+            width: prev_entry.map_or(actual_w, |v| v.width),
+            height: prev_entry.map_or(actual_h, |v| v.height),
+            dpi: prev_entry.map_or(actual_d, |v| v.dpi),
             allow_lockscreen_vd: resp.allow_lockscreen,
             foreground_pkg: prev_entry.and_then(|e| e.foreground_pkg.clone()),
             app_label: prev_entry.and_then(|e| e.app_label.clone()),
             icon_sha256: prev_entry.and_then(|e| e.icon_sha256.clone()),
             icon_png_b64: prev_entry.and_then(|e| e.icon_png_b64.clone()),
+            input: prev_entry.map(|v| v.input.clone()).unwrap_or_default(),
             human_yield_until_ms: prev_entry.map(|e| e.human_yield_until_ms).unwrap_or(0),
             human_locked: prev_entry.is_some_and(|e| e.human_locked),
             app_exited: prev_entry.is_some_and(|e| e.app_exited),
@@ -1839,7 +1919,12 @@ impl DaemonState {
             last_used_ms: now_epoch_ms(),
             worker_gen: self.android.worker_generation(),
             created_seq: existing_seq,
-        })?;
+        };
+        if entry.update_layout(actual_w, actual_h, actual_d) {
+            self.snapshots.clear_display(display_id);
+        }
+        self.insert_vd_entry(entry)?;
+        drop(turn);
 
         self.prepare_vd_host(resp.created).await;
         let _ = self.write_health_file().await;
@@ -1906,54 +1991,48 @@ impl DaemonState {
                             changed = true;
                         }
                         for (did, name, w, h, dpi, allow_ls) in live_list {
-                            let prev = guard.get(&did).filter(|e| e.worker_gen == cur_gen).cloned();
-                            let (last_used, created_seq) = prev
-                                .as_ref()
-                                .map(|e| (e.last_used_ms, e.created_seq))
-                                .unwrap_or_else(|| {
-                                    (now_epoch_ms(), self.vd_seq.fetch_add(1, Ordering::Relaxed))
-                                });
+                            if let Some(entry) =
+                                guard.get_mut(&did).filter(|e| e.worker_gen == cur_gen)
+                            {
+                                if entry.update_layout(w, h, dpi) {
+                                    self.snapshots.clear_display(did);
+                                    changed = true;
+                                }
+                                if entry.owner.is_none() && !name.is_empty() {
+                                    entry.name = name;
+                                }
+                                // A list can revoke isolation but cannot establish it.
+                                entry.allow_lockscreen_vd &= allow_ls;
+                                continue;
+                            }
+                            self.snapshots.clear_display(did);
+                            changed = true;
                             guard.insert(
                                 did,
                                 ManagedVdEntry {
-                                    owner: prev.as_ref().and_then(|e| e.owner.clone()),
                                     display_id: did,
-                                    name: if let Some(e) =
-                                        prev.as_ref().filter(|e| e.owner.is_some())
-                                    {
-                                        e.name.clone()
-                                    } else if name.is_empty() {
-                                        DEFAULT_VD_NAME.to_string()
+                                    owner: None,
+                                    name: if name.is_empty() {
+                                        DEFAULT_VD_NAME.to_owned()
                                     } else {
                                         name
                                     },
                                     width: w,
                                     height: h,
                                     dpi,
-                                    // A list refresh may revoke access but cannot establish
-                                    // isolation. Only vd-create verifies an independent VDM group.
-                                    allow_lockscreen_vd: allow_ls
-                                        && prev.as_ref().is_some_and(|e| {
-                                            e.allow_lockscreen_vd && e.worker_gen == cur_gen
-                                        }),
-                                    foreground_pkg: prev
-                                        .as_ref()
-                                        .and_then(|e| e.foreground_pkg.clone()),
-                                    app_label: prev.as_ref().and_then(|e| e.app_label.clone()),
-                                    icon_sha256: prev.as_ref().and_then(|e| e.icon_sha256.clone()),
-                                    icon_png_b64: prev
-                                        .as_ref()
-                                        .and_then(|e| e.icon_png_b64.clone()),
-                                    human_yield_until_ms: prev
-                                        .as_ref()
-                                        .map(|e| e.human_yield_until_ms)
-                                        .unwrap_or(0),
-                                    human_locked: prev.as_ref().is_some_and(|e| e.human_locked),
-                                    app_exited: prev.as_ref().is_some_and(|e| e.app_exited),
-                                    app_epoch: prev.as_ref().map(|e| e.app_epoch).unwrap_or(0),
-                                    last_used_ms: last_used,
+                                    allow_lockscreen_vd: false,
+                                    foreground_pkg: None,
+                                    app_label: None,
+                                    icon_sha256: None,
+                                    icon_png_b64: None,
+                                    input: Default::default(),
+                                    human_yield_until_ms: 0,
+                                    human_locked: false,
+                                    app_exited: false,
+                                    app_epoch: 0,
+                                    last_used_ms: now_epoch_ms(),
                                     worker_gen: cur_gen,
-                                    created_seq,
+                                    created_seq: self.vd_seq.fetch_add(1, Ordering::Relaxed),
                                 },
                             );
                         }
@@ -2016,6 +2095,17 @@ impl DaemonState {
         if !self.can_access_display(target_id) {
             bail!("INVALID_DISPLAY_ID");
         }
+        // Lock order is lifecycle then input. Drain an already submitted
+        // operation before removal and reject queued clients after removal.
+        let turn = if let Some(vd) = self.active_vd(target_id) {
+            let guard = vd.input.turn.lock_owned().await;
+            if self.is_agent() && reason == VdCloseReason::ExplicitDestroy {
+                self.check_vd_human_control(target_id)?;
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let stream_reason = if matches!(reason, VdCloseReason::ClosedByPause) {
             StreamStopReason::SensitiveOrPaused
         } else {
@@ -2037,6 +2127,7 @@ impl DaemonState {
         if let Some(ref entry) = removed_entry {
             self.record_vd_tombstone(entry, reason);
         }
+        drop(turn);
         let had_local = removed_entry.is_some();
         self.snapshots.clear_display(target_id);
         self.vd_ready_notify.notify_waiters();
@@ -2106,6 +2197,11 @@ impl DaemonState {
             entries.sort_by_key(|e| e.created_seq);
             entries
         };
+        // Removal makes further dispatch impossible. Drain each outstanding
+        // input before asking Android to destroy or re-create the pool.
+        for entry in &removed_entries {
+            drop(entry.input.turn.lock().await);
+        }
         let local_count = removed_entries.len();
         for entry in &removed_entries {
             self.record_vd_tombstone(entry, reason);
@@ -2252,12 +2348,8 @@ impl DaemonState {
             if vd.worker_gen != cur_gen || !self.can_see(&vd.owner) {
                 return false;
             }
-            let diff = vd.width != width || vd.height != height || vd.dpi != dpi;
-            vd.width = width;
-            vd.height = height;
-            vd.dpi = dpi;
             vd.last_used_ms = now_epoch_ms();
-            diff
+            vd.update_layout(width, height, dpi)
         };
         if changed {
             self.snapshots.clear_display(display_id);
@@ -2626,6 +2718,7 @@ mod tests {
                     app_label: None,
                     icon_sha256: None,
                     icon_png_b64: None,
+                    input: Default::default(),
                     human_yield_until_ms: 0,
                     human_locked: false,
                     app_exited: false,
@@ -2825,6 +2918,7 @@ mod tests {
                     app_label: None,
                     icon_sha256: None,
                     icon_png_b64: None,
+                    input: Default::default(),
                     human_yield_until_ms: 0,
                     human_locked: false,
                     app_exited: false,
@@ -3132,6 +3226,7 @@ mod tests {
             app_label: None,
             icon_sha256: None,
             icon_png_b64: None,
+            input: Default::default(),
             human_yield_until_ms: 0,
             human_locked: false,
             app_exited: false,
@@ -3300,6 +3395,7 @@ mod tests {
                 app_label: None,
                 icon_sha256: None,
                 icon_png_b64: None,
+                input: Default::default(),
                 human_yield_until_ms: 0,
                 human_locked: false,
                 app_exited: false,
@@ -3322,6 +3418,7 @@ mod tests {
                 app_label: Some("Settings".into()),
                 icon_sha256: None,
                 icon_png_b64: None,
+                input: Default::default(),
                 human_yield_until_ms: 0,
                 human_locked: false,
                 app_exited: false,
@@ -3508,6 +3605,7 @@ mod tests {
                 app_label: Some("Settings".into()),
                 icon_sha256: None,
                 icon_png_b64: None,
+                input: Default::default(),
                 human_yield_until_ms: 0,
                 human_locked: false,
                 app_exited: false,

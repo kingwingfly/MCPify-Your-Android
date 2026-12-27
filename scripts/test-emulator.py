@@ -90,13 +90,13 @@ def snapshot(guest, report, name):
     (report / f"{name}.png").write_bytes(image)
 
 
-def screen(guest):
+def screen(guest, width=900):
     # The pinned AOSP image emits a 16-byte header followed by RGBA8888.
     raw = guest.adb("exec-out", "screencap")
     require(len(raw) == 16 + 900 * 1860 * 4, "Unexpected screenshot format")
 
     def pixel(x, y):
-        offset = 16 + 4 * (y * 900 + x)
+        offset = 16 + 4 * (y * width + x)
         return raw[offset:offset + 3]
     return pixel
 
@@ -269,9 +269,10 @@ def bubble(guest, report, did):
     def selected(x, other):
         # The selected-tab underline in DeskClock is independent of the time.
         pixel = screen(guest)
+        rows = range(385, 400)
 
         def underline(column):
-            return any(min(pixel(column, row)) > 230 for row in range(400, 425))
+            return any(min(pixel(column, row)) > 230 for row in rows)
         return underline(x) and not underline(other)
 
     wait(lambda: selected(308, 491), "Clock did not appear in the bubble", 10)
@@ -281,6 +282,49 @@ def bubble(guest, report, did):
     snapshot(guest, report, "timer")
     guest.shell("input tap 308 359")
     wait(lambda: selected(308, 491), "Could not return to Clock", 10)
+
+
+def bubble_control(guest, report, agent, did):
+    def display():
+        item = agent.display("list")["virtual_displays"][0]
+        require(item["display_id"] == did and (item["width"], item["height"]) == (720, 1280),
+                "Surface change resized or replaced the display")
+        return item
+
+    args = dict(display_id=did, expected_package=CLOCK, x=235, y=75)
+    agent.tool("tap", **args, expected_error="HUMAN_ACTIVE_YIELD")
+    guest.shell("wm set-ignore-orientation-request true; wm fixed-to-user-rotation enabled; "
+                "wm user-rotation lock 1; sleep 1.5")
+    try:
+        snapshot(guest, report, "landscape")
+        before = display()["human_yield_remaining_ms"]
+        guest.shell("input tap 489 427; sleep .35")
+        require(display()["human_yield_remaining_ms"] <= before, "Letterbox captured a tap")
+        guest.shell("input tap 970 131; sleep .6")
+        require(display()["human_yield_remaining_ms"] > 0, "Landscape touch missed the display")
+        guest.shell("input tap 883 130; sleep .6")
+        def clock_selected():
+            pixel = screen(guest, 1860)
+            return (any(min(pixel(882, y)) > 230 for y in range(150, 166))
+                    and all(min(pixel(970, y)) <= 230 for y in range(150, 166)))
+        wait(clock_selected, "Landscape touch mapping failed", 6)
+    finally:
+        guest.shell("wm user-rotation lock 0; sleep 1.5")
+    display()
+    guest.shell("input tap 310 295; input tap 310 295; sleep .35; input tap 559 334; sleep .5")
+    require(display()["human_locked"], "Manual lock did not engage")
+    agent.tool("tap", **args, expected_error="VD_HUMAN_LOCKED")
+    # The center of the expanded controls opens the desktop viewer. Only
+    # tap the lock badge after the six-second toolbar timeout.
+    time.sleep(6.4)
+    guest.shell("input tap 450 306; sleep .35; input tap 557 336; sleep .5; input tap 340 334; sleep 1.5")
+    require(not display()["human_locked"], "Manual lock did not release")
+    snapshot(guest, report, "pip")
+    require("mode=pinned" in guest.shell("dumpsys activity activities"), "Missing picture in picture")
+    time.sleep(display()["human_yield_remaining_ms"] / 1000 + .25)
+    agent.tool("tap", **args)
+    guest.shell("input swipe 715 1360 450 1700 600; sleep 1")
+    display()
 
 
 def lock_test(guest, agent):
@@ -368,7 +412,10 @@ def sessions(guest, home, report, passed):
         lock_test(guest, alpha)
         passed("Keyguard blocks creation, unlock restores access")
         args = {"name": "shared", "width": 720, "height": 1280, "dpi": 300}
-        did = alpha.display("create", package=CLOCK, **args)["virtual_display"]["display_id"]
+        created = alpha.display("create", package=CLOCK, **args)
+        did = created["virtual_display"]["display_id"]
+        require(created["launch"]["ready"] and created["launch"]["package"] == CLOCK,
+                "No gated launch confirmation")
         require(did > 0, "Invalid Clock display")
         visible = json.loads(reader.tool("wait_for", condition="foreground", package=CLOCK, display_id=did))
         require(visible["matched"], "Clock not visible")
@@ -387,6 +434,7 @@ def sessions(guest, home, report, passed):
         check_batch(alpha, did)
         passed("Foreground wait, private JPEG, action feedback and batch stop before step three")
         bubble(guest, report, did)
+        bubble_control(guest, report, alpha, did)
         # A tap in the Bubble temporarily gives the human control. Never
         # resend a destroy request. Wait out the advertised yield interval.
         clock = alpha.display("list")["virtual_displays"][0]
@@ -394,7 +442,7 @@ def sessions(guest, home, report, passed):
         remaining = clock["human_yield_remaining_ms"]
         require(0 <= remaining <= 5000, "Unexpected human control window")
         time.sleep(remaining / 1000 + .25)
-        passed("Clock, Timer and interactive Bubble")
+        passed("Clock, Timer, Bubble rotation, touch mapping, manual takeover and PiP")
         did = check_handoff(guest, alpha, beta, reader, did)
         passed("Phone takeover, refusal while active, explicit reopen and stale handoff rejection")
         require(not beta.display("list")["virtual_displays"], "Foreign display visible")

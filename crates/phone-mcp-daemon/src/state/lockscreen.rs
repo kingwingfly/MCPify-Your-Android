@@ -95,6 +95,7 @@ impl DaemonState {
                 allow_lockscreen_vd: response.allow_lockscreen,
                 app_epoch: entry.app_epoch.wrapping_add(1),
                 created_seq: 0,
+                input: Default::default(),
                 last_used_ms: now_epoch_ms(),
                 ..entry.clone()
             })
@@ -163,6 +164,7 @@ mod tests {
             app_label: None,
             icon_sha256: None,
             icon_png_b64: None,
+            input: Default::default(),
             human_yield_until_ms: 0,
             human_locked: false,
             app_exited: false,

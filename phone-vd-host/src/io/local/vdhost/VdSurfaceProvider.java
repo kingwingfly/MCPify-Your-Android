@@ -15,7 +15,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Authenticated cross-process IBinder receiver for Phase 3D zero-copy GPU SurfaceView + 1-hop input.
+ * Authenticated cross-process IBinder receiver for zero-copy GPU SurfaceView and focus probes.
  *
  * Manifest-protected in BOTH root and noroot flavors with:
  *   android:authorities="io.local.vdhost.surface"
@@ -39,9 +39,6 @@ public final class VdSurfaceProvider extends ContentProvider {
 
     public static final int TX_ATTACH_SURFACE = IBinder.FIRST_CALL_TRANSACTION;
     public static final int TX_DETACH_SURFACE = IBinder.FIRST_CALL_TRANSACTION + 1;
-    public static final int TX_INJECT_TOUCH = IBinder.FIRST_CALL_TRANSACTION + 2;
-    public static final int TX_INJECT_KEY = IBinder.FIRST_CALL_TRANSACTION + 3;
-    public static final int TX_COMMIT_TEXT = IBinder.FIRST_CALL_TRANSACTION + 4;
     public static final int TX_IS_FOCUSED_EDITABLE = IBinder.FIRST_CALL_TRANSACTION + 5;
 
     private static final Object LOCK = new Object();
@@ -213,83 +210,6 @@ public final class VdSurfaceProvider extends ContentProvider {
             return reply.readInt() == 1;
         } catch (Throwable t) {
             Log.w(TAG, "detachSurface(#" + displayId + ") failed: " + t.getClass().getSimpleName() + ": " + t.getMessage());
-            return false;
-        } finally {
-            data.recycle();
-            reply.recycle();
-        }
-    }
-
-    /** 1-hop direct Binder touchscreen injection into active VirtualDisplay `displayId`. */
-    public static boolean injectTouch(int displayId, int actionInt, float x, float y) {
-        if (displayId <= 0 || !Float.isFinite(x) || !Float.isFinite(y)) return false;
-        IBinder b = getLiveBinder();
-        if (b == null) return false;
-
-        Parcel data = Parcel.obtain();
-        Parcel reply = Parcel.obtain();
-        try {
-            data.writeInterfaceToken(INTERFACE_DESC);
-            data.writeInt(displayId);
-            data.writeInt(actionInt);
-            data.writeFloat(x);
-            data.writeFloat(y);
-            boolean txOk = b.transact(TX_INJECT_TOUCH, data, reply, 0);
-            if (!txOk) return false;
-            reply.readException();
-            return reply.readInt() == 1;
-        } catch (Throwable t) {
-            Log.w(TAG, "injectTouch(#" + displayId + ") failed: " + t.getMessage());
-            return false;
-        } finally {
-            data.recycle();
-            reply.recycle();
-        }
-    }
-
-    /** 1-hop direct Binder key injection into active VirtualDisplay `displayId`. */
-    public static boolean injectKey(int displayId, int keycode) {
-        if (displayId <= 0 || keycode <= 0 || keycode > 1000) return false;
-        IBinder b = getLiveBinder();
-        if (b == null) return false;
-
-        Parcel data = Parcel.obtain();
-        Parcel reply = Parcel.obtain();
-        try {
-            data.writeInterfaceToken(INTERFACE_DESC);
-            data.writeInt(displayId);
-            data.writeInt(keycode);
-            boolean txOk = b.transact(TX_INJECT_KEY, data, reply, 0);
-            if (!txOk) return false;
-            reply.readException();
-            return reply.readInt() == 1;
-        } catch (Throwable t) {
-            Log.w(TAG, "injectKey(#" + displayId + ") failed: " + t.getMessage());
-            return false;
-        } finally {
-            data.recycle();
-            reply.recycle();
-        }
-    }
-
-    /** 1-hop direct Binder text commit into active VirtualDisplay `displayId` (ASCII KCM / CJK atomic paste). */
-    public static boolean commitText(int displayId, String text) {
-        if (displayId <= 0 || text == null || text.isEmpty() || text.length() > 4096) return false;
-        IBinder b = getLiveBinder();
-        if (b == null) return false;
-
-        Parcel data = Parcel.obtain();
-        Parcel reply = Parcel.obtain();
-        try {
-            data.writeInterfaceToken(INTERFACE_DESC);
-            data.writeInt(displayId);
-            data.writeString(text);
-            boolean txOk = b.transact(TX_COMMIT_TEXT, data, reply, 0);
-            if (!txOk) return false;
-            reply.readException();
-            return reply.readInt() == 1;
-        } catch (Throwable t) {
-            Log.w(TAG, "commitText(#" + displayId + ") failed: " + t.getMessage());
             return false;
         } finally {
             data.recycle();

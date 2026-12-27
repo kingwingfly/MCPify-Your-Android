@@ -120,7 +120,6 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
 
     // Top-edge double-tap & single-tap tracking (zero delay for single taps!)
     private float mDensity = 3.0f;
-    private int mDensityDpi = 440;
     private long mDownTimeMs = 0L;
     private float mDownX = 0f;
     private float mDownY = 0f;
@@ -234,11 +233,9 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
             DisplayMetrics dm = getResources().getDisplayMetrics();
             if (dm != null) {
                 if (dm.density > 0f) mDensity = dm.density;
-                if (dm.densityDpi >= 120 && dm.densityDpi <= 640) mDensityDpi = dm.densityDpi;
             }
         } catch (Throwable ignored) {
             mDensity = 3.0f;
-            mDensityDpi = 440;
         }
 
         parseIntent(getIntent());
@@ -377,7 +374,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
             mSurfaceView.getHolder().removeCallback(this);
         }
         mSurfaceExec.shutdownNow();
-        mInputExec.shutdownNow();
+        mInputExec.shutdown();
         mProbeExec.shutdownNow();
         super.onDestroy();
     }
@@ -451,14 +448,17 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
                         }
                         long tok = VdSurfaceProvider.nextAttachToken();
                         int[] actual = VdSurfaceProvider.attachSurface(
-                                targetId, mSurfaceW, mSurfaceH, mDensityDpi, tok, mLiveSurface);
+                                targetId, 0, 0, 0, tok, mLiveSurface);
                         if (actual != null) {
                             mAttachToken = tok;
                             mLastAttachedSurface = mLiveSurface;
                             mLastAttachedW = mSurfaceW;
                             mLastAttachedH = mSurfaceH;
-                            mVdWidth = actual[0];
-                            mVdHeight = actual[1];
+                            runOnUiThread(() -> {
+                                if (mDisplayId == targetId && !isDestroyed()) {
+                                    setDisplaySize(actual[0], actual[1]);
+                                }
+                            });
                             Log.i(TAG, "Attached SurfaceView vd=#" + targetId + " size=" + actual[0] + "x" + actual[1] + " dpi=" + actual[2]);
                             hidePlaceholder();
                         } else {
@@ -537,7 +537,18 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         // 1. Edge-to-edge native 60 FPS GPU SurfaceView container (pads bottom dynamically above Display 0 IME)
         mSurfaceContainer = new FrameLayout(this);
         mSurfaceContainer.setBackgroundColor(mIsDark ? DARK_BG : LIGHT_BG);
-        mSurfaceView = new SurfaceView(this);
+        // The buffer belongs to the virtual display. Measure only its on-screen
+        // rectangle when the bubble rotates or the phone IME opens.
+        mSurfaceView = new SurfaceView(this) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                int w = MeasureSpec.getSize(widthSpec);
+                int h = MeasureSpec.getSize(heightSpec);
+                double scale = Math.min((double) w / mVdWidth, (double) h / mVdHeight);
+                setMeasuredDimension((int) Math.round(mVdWidth * scale),
+                        (int) Math.round(mVdHeight * scale));
+            }
+        };
+        mSurfaceView.getHolder().setFixedSize(mVdWidth, mVdHeight);
         mSurfaceView.getHolder().addCallback(this);
         mSurfaceView.setOnTouchListener(new View.OnTouchListener() {
             @Override
@@ -546,7 +557,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
             }
         });
         mSurfaceContainer.addView(mSurfaceView, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
         mRootView.addView(mSurfaceContainer, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -797,11 +808,18 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         refreshLockUi();
     }
 
+    private void setDisplaySize(int width, int height) {
+        if (width <= 0 || height <= 0 || (width == mVdWidth && height == mVdHeight)) return;
+        mVdWidth = width;
+        mVdHeight = height;
+        mSurfaceView.getHolder().setFixedSize(width, height);
+        mSurfaceView.requestLayout();
+    }
+
     private void applySummary(VdBubbleManager.VdSummary d) {
         if (d == null) return;
         mLabel = d.displayLabel();
-        if (d.width > 0) mVdWidth = d.width;
-        if (d.height > 0) mVdHeight = d.height;
+        setDisplaySize(d.width, d.height);
         mHumanLocked = d.humanLocked;
         mAppExited = d.appExited;
         refreshLockUi();
@@ -1043,7 +1061,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         return true;
     }
 
-    /** 1:1 edge-to-edge SurfaceView mapping (scales cleanly during brief resize transitions). */
+    /** Only the fitted SurfaceView receives touches. Its margins are outside the input target. */
     private float[] mapViewToVd(View v, float vx, float vy) {
         int vw = v.getWidth();
         int vh = v.getHeight();
@@ -1067,42 +1085,42 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         } catch (RejectedExecutionException ignored) {}
     }
 
-    private void sendTouchAsync(final int actionInt, final float x, final float y) {
+    // Frame attachment remains Binder-only. Input goes through the same daemon
+    // turn as desktop and Agent writes, before Android sees the first DOWN.
+    private void sendInput(String event) {
         final int did = mDisplayId;
         if (did <= 0) return;
-        submitInput(new Runnable() {
-            @Override
-            public void run() {
-                VdSurfaceProvider.injectTouch(did, actionInt, x, y);
-            }
-        });
+        final VdIpcServer peer = VdHostApp.ensureIpc(this);
+        final String payload = "{\"display_id\":" + did + ",\"event\":" + event + "}";
+        submitInput(() -> peer.sendUiRpcFireAndForget("vd_input", payload));
     }
 
-    private void sendKeyAsync(final int keycode) {
-        final int did = mDisplayId;
-        if (did <= 0) return;
-        submitInput(new Runnable() {
-            @Override
-            public void run() {
-                VdSurfaceProvider.injectKey(did, keycode);
-            }
-        });
+    private void sendTouchAsync(int action, float x, float y) {
+        String phase;
+        switch (action) {
+            case MotionEvent.ACTION_DOWN: phase = "down"; break;
+            case MotionEvent.ACTION_MOVE: phase = "move"; break;
+            case MotionEvent.ACTION_UP: phase = "up"; break;
+            case MotionEvent.ACTION_CANCEL: phase = "cancel"; break;
+            default: return;
+        }
+        sendInput("{\"kind\":\"touch\",\"action\":\"" + phase + "\",\"x\":" + x + ",\"y\":" + y + "}");
     }
 
-    private void sendCommitTextAsync(final String text) {
-        final int did = mDisplayId;
-        if (did <= 0 || text == null || text.isEmpty()) return;
-        submitInput(new Runnable() {
-            @Override
-            public void run() {
-                VdSurfaceProvider.commitText(did, text);
-            }
-        });
+    private void sendKeyAsync(int keycode) {
+        if (keycode > 0) sendInput("{\"kind\":\"key\",\"keycode\":" + keycode + "}");
+    }
+
+    private void sendCommitTextAsync(String text) {
+        if (text != null && !text.isEmpty()) {
+            sendInput("{\"kind\":\"text_paste\",\"text\":" + MiniJson.quote(text) + "}");
+        }
     }
 
     private void sendHumanReleaseAsync(final int did) {
         if (did <= 0) return;
-        VdHostApp.ensureIpc(this).sendHumanReleaseAsync(did);
+        final VdIpcServer peer = VdHostApp.ensureIpc(this);
+        submitInput(() -> peer.sendUiRpcFireAndForget("vd_human_release", "{\"display_id\":" + did + "}"));
     }
 
     private void toggleHumanLock() {
@@ -1172,7 +1190,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
             return;
         }
         if (mDisplayId > 0) {
-            Log.i(TAG, "System Back intercepted -> 1-hop KEYCODE_BACK to vd=#" + mDisplayId);
+            Log.i(TAG, "System Back intercepted -> daemon KEYCODE_BACK to vd=#" + mDisplayId);
             sendKeyAsync(KeyEvent.KEYCODE_BACK);
         }
     }
@@ -1213,7 +1231,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     /**
      * Invisible 1x1px focusable View that hosts Display 0's real native IME (Gboard / Chinese
      * Pinyin / Sogou / WeChat IME) and streams committed text & control keys to the VirtualDisplay
-     * via 1-hop IVdSurface Binder without any modal dialog or Display 0 focus-stealing!
+     * via the daemon without moving focus to the physical display.
      */
     private final class ImeProxyView extends View {
         private ProxyInputConnection mConnection;

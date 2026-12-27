@@ -819,7 +819,7 @@ pub fn validate_and_clamp_vd_xy(x: f32, y: f32, width: u32, height: u32) -> Resu
 /// `POST /internal/vd/{display_id}/input` — low-latency human input & per-VD controls for `phone-mcp-view`.
 /// - `set_lock` / `destroy`: always allowed for active managed VD (`destroy` uses `remove_task=true` + `DismissedByUser`).
 /// - `touch` / `scroll` / `key` / `commit_text`: enforces `!act_paused` + Layer 1/2 sensitive-app/FLAG_SECURE gate,
-///   strictly allowlists keycodes, and calls `state.record_human_input(display_id)` (5s `HUMAN_ACTIVE_YIELD` + snapshot invalidation).
+///   strictly allowlists keycodes, and calls `state.record_desktop_input(display_id)` (5s `HUMAN_ACTIVE_YIELD` + snapshot invalidation).
 async fn handle_vd_input(
     req: Request<Incoming>,
     state: DaemonState,
@@ -899,10 +899,14 @@ async fn handle_vd_input(
     }
     match cmd {
         InternalVdInputReq::SetLock { locked } => {
+            let Ok(turn) = state.human_turn(&vd).await else {
+                return json_error(StatusCode::CONFLICT, "DISPLAY_CHANGED");
+            };
             let changed = match state.set_vd_human_lock(display_id, locked) {
                 Ok(c) => c,
                 Err(e) => return json_error(StatusCode::NOT_FOUND, e.to_string()),
             };
+            drop(turn);
             if changed {
                 let _ = state.write_health_file().await;
                 state.notify_vd_state_changed().await;
@@ -929,7 +933,7 @@ async fn handle_vd_input(
         }
         InternalVdInputReq::Relaunch => match state.relaunch_vd_app(display_id).await {
             Ok(pkg) => {
-                let _ = state.record_human_input(display_id);
+                let _ = state.record_desktop_input(display_id);
                 json_ok(serde_json::json!({
                     "ok": true,
                     "display_id": display_id,
@@ -1045,8 +1049,14 @@ async fn handle_vd_input(
                 | InternalVdInputReq::Relaunch => unreachable!(),
             };
 
+            let Ok(turn) = state.human_turn(&vd).await else {
+                return json_error(StatusCode::CONFLICT, "DISPLAY_CHANGED");
+            };
+            if state.kill_switch().act_paused || connection.check(&state).is_err() {
+                return json_error(StatusCode::FORBIDDEN, "ACTUATION_UNAVAILABLE");
+            }
             // Trigger 5s HUMAN_ACTIVE_YIELD & invalidate stale SnapshotCache for this display_id!
-            let newly_yielding = match state.record_human_input(display_id) {
+            let newly_yielding = match state.record_desktop_input(display_id) {
                 Ok(n) => n,
                 Err(e) => return json_error(StatusCode::NOT_FOUND, e.to_string()),
             };
@@ -1142,6 +1152,7 @@ async fn handle_vd_input(
                 }
             }
 
+            drop(turn);
             if newly_yielding {
                 let st = state.clone();
                 tokio::spawn(async move {
@@ -1330,6 +1341,7 @@ mod tests {
                 app_label: Some("Settings".into()),
                 icon_sha256: None,
                 icon_png_b64: None,
+                input: Default::default(),
                 human_yield_until_ms: 0,
                 human_locked: false,
                 app_exited: false,

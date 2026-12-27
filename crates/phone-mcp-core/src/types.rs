@@ -324,6 +324,8 @@ pub struct UiElement {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ScreenTreeDto {
     pub snapshot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_id: Option<String>,
     pub captured_at_ms: i64,
     pub foreground_pkg: String,
     pub display: [u32; 2],

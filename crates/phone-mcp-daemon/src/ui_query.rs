@@ -100,6 +100,7 @@ struct DisplayInstance {
     worker_gen: u64,
     app_epoch: u64,
     dimensions: (u32, u32),
+    layout_id: Option<String>,
 }
 
 fn instance(state: &DaemonState, display_id: u32) -> Result<Option<DisplayInstance>, McpError> {
@@ -124,6 +125,7 @@ fn instance(state: &DaemonState, display_id: u32) -> Result<Option<DisplayInstan
         worker_gen: vd.worker_gen,
         app_epoch: vd.app_epoch,
         dimensions: (vd.width, vd.height),
+        layout_id: vd.input.layout_id,
     }))
 }
 
@@ -134,6 +136,10 @@ pub(crate) struct CaptureContext {
 }
 
 impl CaptureContext {
+    pub(crate) fn layout_id(&self) -> Option<&str> {
+        self.generation.as_ref()?.layout_id.as_deref()
+    }
+
     pub(crate) async fn recheck(&self, state: &DaemonState) -> Result<(), McpError> {
         let latest = begin_capture(state, self.window.display_id).await?;
         self.verify(&latest)
@@ -252,6 +258,7 @@ pub(crate) async fn capture_with_options(
         height,
         dump.elements,
     );
+    snapshot.layout_id = before.layout_id().map(str::to_owned);
     snapshot.options = options;
     snapshot.truncated = dump.truncated;
     Ok((snapshot, dump.source))
@@ -394,6 +401,7 @@ impl WaitForParams {
             display_id: snapshot.display_id,
             foreground_pkg: &snapshot.foreground_pkg,
             snapshot_id: Some(&snapshot.snapshot_id),
+            layout_id: snapshot.layout_id.as_deref(),
             elements,
             count,
             elapsed_ms: elapsed.as_millis(),
@@ -408,6 +416,7 @@ impl WaitForParams {
             display_id: window.display_id,
             foreground_pkg: &window.foreground_pkg,
             snapshot_id: None,
+            layout_id: None,
             elements: Vec::new(),
             count: 0,
             elapsed_ms: elapsed.as_millis(),
@@ -423,6 +432,8 @@ struct Observation<'a> {
     foreground_pkg: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     snapshot_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layout_id: Option<&'a str>,
     elements: Vec<&'a UiElement>,
     count: usize,
     elapsed_ms: u128,
@@ -548,7 +559,22 @@ async fn poll<F: Future<Output = Result<CachedSnapshot, McpError>>>(
         let snapshot = if params.condition == Condition::Foreground {
             None
         } else {
-            Some(observe(display_id, baseline.as_ref().map(|s| s.options)).await?)
+            match observe(display_id, baseline.as_ref().map(|s| s.options)).await {
+                Ok(tree) => Some(tree),
+                // Animated transitions can expose a partial subtree. Only a
+                // complete subsequent read can establish a match or absence.
+                Err(e)
+                    if e.message == "SCREEN_TREE_INCOMPLETE"
+                        && Instant::now() + POLL_INTERVAL < deadline =>
+                {
+                    check()?;
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(McpError::invalid_request("OPERATION_CANCELLED",None)),
+                        _ = tokio::time::sleep(POLL_INTERVAL) => continue,
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         };
         let window;
         let observation = if let Some(tree) = &snapshot {
@@ -740,6 +766,7 @@ mod tests {
                 worker_gen: 1,
                 app_epoch: 2,
                 dimensions: (720, 1280),
+                layout_id: None,
             }),
             window: clock_window(),
         };
@@ -797,6 +824,12 @@ mod tests {
         let mut probes = 0;
         let reply = poll(&state, query, &auth, &CancellationToken::new(), |_, _| {
             probes += 1;
+            if probes == 1 {
+                return ready(Err(McpError::invalid_request(
+                    "SCREEN_TREE_INCOMPLETE",
+                    None,
+                )));
+            }
             ready(Ok(if probes < 10 {
                 sample("temp", &["idle"])
             } else {

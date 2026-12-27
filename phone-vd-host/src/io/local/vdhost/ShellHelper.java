@@ -87,7 +87,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * Phase 3D capabilities on Android 17 (SDK 37):
  * - 3-VD Pool (0x0001EDCB / 0x0001FDCB, always omits VIRTUAL_DISPLAY_FLAG_SECURE)
  * - 1-hop IVdSurface Binder pushed to io.local.vdhost.surface for zero-copy 60 FPS GPU SurfaceView,
- *   dynamic VirtualDisplay.resize(), monotonic attachToken detach handoff, and sub-ms touch/key injection
+ *   dynamic VirtualDisplay.resize(), monotonic attachToken detach handoff, and daemon-mediated input
  * - Per-display screenshots via IWindowManager.captureDisplay with
  *   containsSecureLayers() fail-closed FLAG_SECURE detection even while SurfaceView is attached
  * - Real-time ActivityTaskManager TaskStackListener for Desktop<->Bubble handoff (`vd_task_handoff`)
@@ -154,12 +154,8 @@ public final class ShellHelper {
     private static final String EXTRA_CLIENT_TOKEN = "client_token";
     private static final int TX_ATTACH_SURFACE = IBinder.FIRST_CALL_TRANSACTION;
     private static final int TX_DETACH_SURFACE = IBinder.FIRST_CALL_TRANSACTION + 1;
-    private static final int TX_INJECT_TOUCH = IBinder.FIRST_CALL_TRANSACTION + 2;
-    private static final int TX_INJECT_KEY = IBinder.FIRST_CALL_TRANSACTION + 3;
-    private static final int TX_COMMIT_TEXT = IBinder.FIRST_CALL_TRANSACTION + 4;
     private static final int TX_IS_FOCUSED_EDITABLE = IBinder.FIRST_CALL_TRANSACTION + 5;
     private static final int MAX_COMMIT_TEXT_LEN = 4096;
-    private static final long HUMAN_INPUT_MOVE_THROTTLE_MS = 1000L;
 
     private static final Object OUT_LOCK = new Object();
     private static final Object VD_LOCK = new Object();
@@ -213,7 +209,6 @@ public final class ShellHelper {
         Surface attachedSurface = null;
         long currentAttachToken = 0L;
         StreamSession activeStream = null;
-        long lastHumanInputEventMs = 0L;
         String lastReportedPkg = null;
         volatile boolean destroying = false;
         volatile boolean closed = false;
@@ -689,18 +684,6 @@ public final class ShellHelper {
                     handleDetachSurface(data, reply);
                     return true;
                 }
-                if (code == TX_INJECT_TOUCH) {
-                    handleInjectTouch(data, reply);
-                    return true;
-                }
-                if (code == TX_INJECT_KEY) {
-                    handleInjectKey(data, reply);
-                    return true;
-                }
-                if (code == TX_COMMIT_TEXT) {
-                    handleCommitText(data, reply);
-                    return true;
-                }
                 if (code == TX_IS_FOCUSED_EDITABLE) {
                     handleIsFocusedEditable(data, reply);
                     return true;
@@ -843,113 +826,6 @@ public final class ShellHelper {
             }
         }
 
-        private void handleInjectTouch(Parcel data, Parcel reply) {
-            int displayId = data.readInt();
-            int actionInt = data.readInt();
-            float x = data.readFloat();
-            float y = data.readFloat();
-
-            boolean ok = false;
-            boolean emitHumanInput = false;
-            boolean validAction = (actionInt == MotionEvent.ACTION_DOWN
-                    || actionInt == MotionEvent.ACTION_MOVE
-                    || actionInt == MotionEvent.ACTION_UP
-                    || actionInt == MotionEvent.ACTION_CANCEL);
-
-            if (displayId > 0 && validAction && Float.isFinite(x) && Float.isFinite(y) && x >= 0f && y >= 0f) {
-                VdEntry entry;
-                synchronized (VD_LOCK) {
-                    entry = sVds.get(Integer.valueOf(displayId));
-                    if (entry != null && (entry.closed || entry.destroying)) {
-                        entry = null;
-                    }
-                }
-                if (entry != null) {
-                    ok = injectTouchInternal(displayId, actionInt, x, y);
-                    if (ok) {
-                        long now = SystemClock.uptimeMillis();
-                        synchronized (VD_LOCK) {
-                            if (actionInt == MotionEvent.ACTION_DOWN
-                                    || (now - entry.lastHumanInputEventMs) >= HUMAN_INPUT_MOVE_THROTTLE_MS) {
-                                entry.lastHumanInputEventMs = now;
-                                emitHumanInput = true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (emitHumanInput) {
-                emitEvent("{\"event\":\"vd_human_input\",\"display_id\":" + displayId + "}");
-            }
-            if (reply != null) {
-                reply.writeNoException();
-                reply.writeInt(ok ? 1 : 0);
-            }
-        }
-
-        private void handleInjectKey(Parcel data, Parcel reply) {
-            int displayId = data.readInt();
-            int keycode = data.readInt();
-
-            boolean ok = false;
-            if (displayId > 0 && keycode > 0 && keycode <= 1000) {
-                VdEntry entry;
-                synchronized (VD_LOCK) {
-                    entry = sVds.get(Integer.valueOf(displayId));
-                    if (entry != null && (entry.closed || entry.destroying)) {
-                        entry = null;
-                    }
-                }
-                if (entry != null) {
-                    ok = injectKeyInternal(displayId, keycode);
-                    if (ok) {
-                        long now = SystemClock.uptimeMillis();
-                        synchronized (VD_LOCK) {
-                            entry.lastHumanInputEventMs = now;
-                        }
-                    }
-                }
-            }
-
-            if (ok) {
-                emitEvent("{\"event\":\"vd_human_input\",\"display_id\":" + displayId + "}");
-            }
-            if (reply != null) {
-                reply.writeNoException();
-                reply.writeInt(ok ? 1 : 0);
-            }
-        }
-
-        private void handleCommitText(Parcel data, Parcel reply) {
-            int displayId = data.readInt();
-            String text = data.readString();
-
-            boolean ok = false;
-            boolean validVd = false;
-            if (displayId > 0 && text != null && !text.isEmpty() && text.length() <= MAX_COMMIT_TEXT_LEN) {
-                VdEntry entry;
-                synchronized (VD_LOCK) {
-                    entry = sVds.get(Integer.valueOf(displayId));
-                    if (entry != null && !entry.closed && !entry.destroying) {
-                        entry.lastHumanInputEventMs = SystemClock.uptimeMillis();
-                        validVd = true;
-                    }
-                }
-            }
-
-            if (validVd) {
-                emitEvent("{\"event\":\"vd_human_input\",\"display_id\":" + displayId + "}");
-                CommitResult res = commitTextUnified(displayId, text, false, true);
-                ok = res.ok;
-            }
-
-            if (reply != null) {
-                reply.writeNoException();
-                reply.writeInt(ok ? 1 : 0);
-            }
-        }
-
         private void handleIsFocusedEditable(Parcel data, Parcel reply) {
             int displayId = data.readInt();
             boolean editable = false;
@@ -996,7 +872,7 @@ public final class ShellHelper {
         if (displayId > 0 && !isActiveVd(displayId)) {
             return "{\"ok\":false,\"display_id\":" + displayId + ",\"error\":\"no_active_virtual_display\"}";
         }
-        CommitResult res = commitTextUnified(displayId, text, clearFirst, false);
+        CommitResult res = commitTextUnified(displayId, text, clearFirst);
         if (res.ok) {
             return "{\"ok\":true,\"display_id\":" + displayId
                     + ",\"method\":" + MiniJson.quote(res.method) + "}";
@@ -1006,7 +882,7 @@ public final class ShellHelper {
     }
 
     /**
-     * Unified 3-Tier Zero-Clipboard Text Engine shared by Human Display 0 IME (TX_COMMIT_TEXT)
+     * Unified 3-Tier Zero-Clipboard Text Engine shared by Bubble IME
      * and Agent MCP `input_text` (`{"cmd":"input-text",...}`):
      * - Tier 1 (`key_events`): !clearFirst && pure printable ASCII/\n/\t -> KeyCharacterMap (~1ms/char, zero clipboard, lockscreen-safe).
      * - Tier 2 (`action_set_text`): transient UiAutomation ACTION_SET_TEXT + cursor splice + ACTION_SET_SELECTION
@@ -1014,7 +890,7 @@ public final class ShellHelper {
      * - Tier 3 (`clip_paste_fallback`): ONLY when Tier 2 fails -> CLIP_LOCK fail-closed lockscreen + EXTRA_IS_SENSITIVE=true
      *   temp clip + 1-hop KEYCODE_PASTE (279) + atomic restore.
      */
-    private static CommitResult commitTextUnified(int displayId, String text, boolean clearFirst, boolean isHuman) {
+    private static CommitResult commitTextUnified(int displayId, String text, boolean clearFirst) {
         boolean locked = isDeviceKeyguardLocked();
         if (locked) {
             if (displayId == 0) {

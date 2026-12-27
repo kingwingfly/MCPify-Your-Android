@@ -27,6 +27,9 @@ pub(crate) struct Feedback {
     image: bool,
     /// Delay before the fresh observation, 0..=2000 ms (default 250).
     settle_ms: Option<u32>,
+    /// After settling, wait up to 2000 ms for a changed tree or a selector match.
+    /// Omit for a single observation. Not available for JPEG feedback.
+    wait_ms: Option<u32>,
     /// Maximum number of changed elements to include, 1..=32 (default 8).
     limit: Option<usize>,
     /// Return all visible matches up to limit instead of changed elements.
@@ -39,13 +42,17 @@ fn invalid(code: &'static str) -> McpError {
 
 impl Feedback {
     pub(crate) fn validate(&self) -> Result<(), McpError> {
-        if self.image && (self.selector.is_some() || self.limit.is_some()) {
+        if self.image && (self.selector.is_some() || self.limit.is_some() || self.wait_ms.is_some())
+        {
             return Err(McpError::invalid_params(
-                "image feedback does not accept selector or limit",
+                "image feedback does not accept selector, limit or wait_ms",
                 None,
             ));
         }
-        if self.settle_ms.unwrap_or(250) > 2000 || !(1..=32).contains(&self.limit.unwrap_or(8)) {
+        if self.wait_ms.unwrap_or(0) > 2000
+            || self.settle_ms.unwrap_or(250) > 2000
+            || !(1..=32).contains(&self.limit.unwrap_or(8))
+        {
             return Err(McpError::invalid_params("INVALID_FEEDBACK_LIMIT", None));
         }
         if let Some(s) = &self.selector {
@@ -201,6 +208,7 @@ impl ActionScreen {
         let fresh = find_target(live, None, selector)?;
         if live.display_id != before.display_id
             || live.foreground_pkg != before.foreground_pkg
+            || live.layout_id != before.layout_id
             || (live.display_w, live.display_h) != (before.display_w, before.display_h)
             || fresh.as_ref().is_some_and(|el| !same_element(target, el))
             || live
@@ -230,18 +238,44 @@ impl ActionScreen {
             ))
             .await;
             let id = response.display_id;
-            value["feedback"] = json!({"available":false,"reason":"OBSERVATION_UNAVAILABLE"});
+            value["feedback"] = json!({"available":false,"reason":"OBSERVATION_UNAVAILABLE","next":"inspect_result_do_not_replay"});
             if options.image {
                 if let Some((metadata, content)) = feedback_image(state, id).await {
                     value["feedback"] = metadata;
                     image = Some(content);
                 }
-            } else if let Some(before) = self.before
-                && let Ok(after) = ui_query::capture(state, id).await
-                && (id == 0 || state.check_vd_human_control(id).is_ok())
-            {
-                value["feedback"] = delta(&before, &after, options);
-                state.snapshots.insert(after);
+            } else if let Some(before) = self.before {
+                let deadline = tokio::time::Instant::now()
+                    + Duration::from_millis(options.wait_ms.unwrap_or(0).into());
+                loop {
+                    if id > 0 && state.check_vd_human_control(id).is_err() {
+                        break;
+                    }
+                    // A time budget stops further reads. Let an in-flight
+                    // ShellHelper transaction finish on its shared channel.
+                    let Ok(after) = ui_query::capture(state, id).await else {
+                        break;
+                    };
+                    if id > 0 && state.check_vd_human_control(id).is_err() {
+                        break;
+                    }
+                    let matched = options.selector.as_ref().map_or_else(
+                        || ui_query::changed(&before, &after),
+                        |selector| after.elements.iter().any(|el| selector.matches(el)),
+                    );
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if !matched && remaining > Duration::from_millis(250) {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        continue;
+                    }
+                    let mut feedback = delta(&before, &after, options);
+                    if options.wait_ms.unwrap_or(0) > 0 {
+                        feedback["timed_out"] = (!matched).into();
+                    }
+                    value["feedback"] = feedback;
+                    state.snapshots.insert(after);
+                    break;
+                }
             }
         }
         let mut content = vec![ContentBlock::text(value.to_string())];
@@ -263,7 +297,7 @@ async fn feedback_image(state: &DaemonState, display: u32) -> Option<(Value, Con
     if display > 0 {
         state.check_vd_human_control(display).ok()?;
     }
-    let meta = json!({"available":true,"foreground_pkg":context.window.foreground_pkg,"orig_size":[frame.orig_w,frame.orig_h],
+    let meta = json!({"available":true,"layout_id":context.layout_id(),"foreground_pkg":context.window.foreground_pkg,"orig_size":[frame.orig_w,frame.orig_h],
         "out_size":[frame.out_w,frame.out_h],"scale":frame.scale,"mime_type":frame.mime_type});
     Some((
         meta,
@@ -294,7 +328,7 @@ fn delta(before: &CachedSnapshot, after: &CachedSnapshot, options: &Feedback) ->
         .filter(|el| !same_page || !after.elements.iter().any(|new| same_element(new, el)))
         .count();
     json!({
-        "available": true, "snapshot_id": after.snapshot_id,"foreground_pkg": after.foreground_pkg,
+        "available": true, "snapshot_id": after.snapshot_id, "layout_id":after.layout_id,"foreground_pkg": after.foreground_pkg,
         "changed":ui_query::changed(before,after), "count":total, "removed_count":removed,
         "truncated":total>elements.len(), "elements":elements,
     })
@@ -431,6 +465,8 @@ mod tests {
             json!({"limit":0}),
             json!({"limit":33}),
             json!({"settle_ms":2001}),
+            json!({"wait_ms":2001}),
+            json!({"wait_ms":10,"image":true}),
             json!({"selector":{}}),
         ] {
             assert!(

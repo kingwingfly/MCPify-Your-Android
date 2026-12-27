@@ -11,6 +11,7 @@ public interface SurfaceHolder {
 
     void addCallback(Callback callback);
     void removeCallback(Callback callback);
+    void setFixedSize(int width, int height);
     Surface getSurface();
     Rect getSurfaceFrame();
 }
