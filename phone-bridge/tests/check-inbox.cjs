@@ -441,6 +441,11 @@ async function exercise(width) {
   await loadAgents()
   const queue = [{name:'<img src=x>',sha384:'cd'.repeat(48),request:'ab'.repeat(32),seconds:52,
                     operation:{kind:'session',tool:'manage_virtual_display'}}]
+  for (const [tool, label] of [['batch','Run a batch'], ['handoff','Display handoff']]) {
+    renderOperations([{...queue[0], operation:{kind:'session', tool}}])
+    check($('#requestCount').textContent === '1' && $('#operationList').textContent.includes(label) &&
+      $('#operationList .btn-primary'), 'show a session starting with ' + tool)
+  }
   renderOperations([{...queue[0], operation:{kind:'tap', x:1, y:2, display_id:3, package:'org.example.demo',
     long_press_ms:120, keyword:'Delete <img src=x>'}}])
   check(!$('#operationList img') && $('#operationList').textContent.includes('Delete') &&
@@ -670,7 +675,7 @@ async function exercise(width) {
   remoteHeader('after closing empty requests')
   const entries = ['allowed','denied','timed_out','cancelled'].map((outcome,i) => ({
     name:'<img src=x>', outcome, at_ms:Date.now(),fingerprint:'ed'.repeat(6),
-    action:{kind:['session','viewer','tap','input'][i],tool:'manage_virtual_display'}
+    action:{kind:['session','viewer','tap','input'][i],tool:'handoff'}
   }))
   let cleared = false
   callRpc = async method => {
@@ -680,7 +685,7 @@ async function exercise(width) {
   await showHistory()
   remoteHeader('behind history')
   check($('#historyScrim.open') && all('.history-entry').length === 4 && !$('#historyRows img') &&
-    $('#historyRows').textContent.includes('Manual display control') && $('#historyRows').textContent.includes('MCP'),
+    $('#historyRows').textContent.includes('Manual display control') && $('#historyRows').textContent.includes('MCP · Display handoff'),
     'phone decisions have separate labels and escaped content')
   $('#clearHistory').click()
   remoteHeader('behind the nested confirmation')
