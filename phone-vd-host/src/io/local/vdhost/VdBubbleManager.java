@@ -24,6 +24,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -50,6 +51,15 @@ public final class VdBubbleManager {
     public static final String CHANNEL_ID = "vdhost_app_bubbles";
     public static final int NOTIF_ID_BASE = 3000;
     public static final int RES_MIPMAP_IC_LAUNCHER = 0x7F010000;
+
+    private static boolean isChinese() {
+        return "zh".equals(Locale.getDefault().getLanguage());
+    }
+
+    static String displayName(int id) {
+        String name = isChinese() ? "副屏" : "Display";
+        return id > 0 ? name + " #" + id : name;
+    }
 
     private static final int REQ_BUBBLE_DEL_BASE = 10000;
     private static final int REQ_NOTIF_DEL_BASE = 20000;
@@ -91,7 +101,7 @@ public final class VdBubbleManager {
                         ? foregroundPkg.substring(dot + 1)
                         : foregroundPkg;
             }
-            return "副屏 #" + displayId;
+            return displayName(displayId);
         }
     }
 
@@ -483,9 +493,12 @@ public final class VdBubbleManager {
                 return;
             }
 
-            NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "后台副屏应用气泡", NotificationManager.IMPORTANCE_HIGH);
+            boolean zh = isChinese();
+            NotificationChannel ch = new NotificationChannel(CHANNEL_ID,
+                    zh ? "副屏气泡" : "Display bubbles", NotificationManager.IMPORTANCE_HIGH);
             ch.setAllowBubbles(true);
-            ch.setDescription("独立虚拟副屏实时共操与画中画气泡");
+            ch.setDescription(zh ? "在气泡或画中画中查看和操作副屏"
+                    : "View and control virtual displays in bubbles or picture-in-picture");
             nm.createNotificationChannel(ch);
 
             // Clear any leftover disabled conversation child channel before re-posting this displayId
@@ -534,7 +547,7 @@ public final class VdBubbleManager {
             );
 
             Person mePerson = new Person.Builder()
-                    .setName("我")
+                    .setName(zh ? "我" : "Me")
                     .build();
             Person peerPerson = new Person.Builder()
                     .setName(label)
@@ -564,9 +577,7 @@ public final class VdBubbleManager {
                     .setDeleteIntent(bubbleDelPi)
                     .build();
 
-            String sub = d.foregroundPkg.isEmpty()
-                    ? ("后台副屏 #" + d.displayId + " · " + d.name)
-                    : ("后台副屏 #" + d.displayId + " · " + d.foregroundPkg);
+            String sub = displayName(d.displayId) + " · " + (d.foregroundPkg.isEmpty() ? d.name : d.foregroundPkg);
             Notification.MessagingStyle style = new Notification.MessagingStyle(mePerson)
                     .setConversationTitle(label)
                     .addMessage(sub, System.currentTimeMillis(), peerPerson);

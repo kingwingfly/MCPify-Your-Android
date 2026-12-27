@@ -1,6 +1,8 @@
 mod assets;
 mod client;
 mod decoder;
+#[cfg(target_os = "linux")]
+mod panel;
 mod ui;
 
 use std::borrow::Cow;
@@ -16,6 +18,7 @@ use gpui::{
 };
 use mimalloc::MiMalloc;
 use phone_mcp_core::config::{DEFAULT_SERVER_NAME, ProxyConfig};
+#[cfg(any(target_os = "macos", test))]
 use rayon::prelude::*;
 use tracing::{info, warn};
 
@@ -34,6 +37,10 @@ static GLOBAL: MiMalloc = MiMalloc;
     about = "Cross-platform native CNSA 2.0 PQC mTLS VirtualDisplay viewer (gpui + FFmpeg, zero scrcpy)"
 )]
 struct Cli {
+    /// Open the local Gateway management panel. --config selects gateway.toml.
+    #[cfg(target_os = "linux")]
+    #[arg(long, conflicts_with_all=["endpoint","pki_dir","ca_pin","server_name","auto_exit_when_empty"])]
+    panel: bool,
     /// Optional path to proxy.toml (provides default endpoint, PKI paths, and server pin)
     #[arg(long)]
     config: Option<PathBuf>,
@@ -282,10 +289,10 @@ fn parse_ui_locale(tag: &str) -> Option<UiLocale> {
 
 fn detect_system_locale() -> UiLocale {
     for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(val) = std::env::var(key) {
-            if let Some(loc) = parse_ui_locale(&val) {
-                return loc;
-            }
+        if let Ok(val) = std::env::var(key)
+            && let Some(loc) = parse_ui_locale(&val)
+        {
+            return loc;
         }
     }
     #[cfg(target_os = "macos")]
@@ -303,6 +310,7 @@ fn detect_system_locale() -> UiLocale {
 
 /// Renders a crisp 256×256 anti-aliased Sunny Sky Crystal **Prism** squircle PNG in parallel
 /// via `rayon` (matching Android Prism's joyful luminous rainbow-refraction identity).
+#[cfg(any(target_os = "macos", test))]
 fn render_prism_dock_icon_png() -> Option<Vec<u8>> {
     const SIZE: u32 = 256;
     let half = (SIZE as f32) * 0.5;
@@ -504,6 +512,17 @@ fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    #[cfg(target_os = "linux")]
+    if ["DISPLAY", "WAYLAND_DISPLAY"]
+        .iter()
+        .all(|key| std::env::var_os(key).is_none_or(|s| s.is_empty()))
+    {
+        bail!("Native preview requires a Wayland or X11 desktop session");
+    }
+    #[cfg(target_os="linux")]
+    if cli.panel {
+        return panel::run(cli.config);
+    }
     let cfg = resolve_client_config(&cli)?;
     let auto_exit = cli.auto_exit_when_empty;
 

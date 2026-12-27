@@ -109,6 +109,7 @@ impl InputTextMethod {
         }
     }
 
+    #[cfg(test)]
     pub fn as_str(&self) -> &str {
         match self {
             Self::KeyEvents => "key_events",
@@ -153,9 +154,20 @@ pub struct ShellVdCreateResponse {
     #[serde(default)]
     pub allow_lockscreen: bool,
     #[serde(default)]
+    vdm: bool,
+    #[serde(default)]
+    display_group_id: i32,
+    #[serde(default)]
     pub created: bool,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+impl ShellVdCreateResponse {
+    fn matches_lockscreen_policy(&self, requested: bool) -> bool {
+        self.allow_lockscreen == requested
+            && (!requested || (self.vdm && self.display_group_id > 0))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -801,7 +813,14 @@ impl AndroidBridge {
     ///    without traversing `/data/adb` (`0700 root:root`).
     pub async fn resolve_shell_helper_classpath(&self) -> Result<String> {
         let mirror_dir = Path::new(sys_unix::HEADLESS_ROOT_DEX_MIRROR_DIR);
-        if let Ok(apk_path) = Self::resolve_vdhost_apk_path(&self.vdhost_package).await {
+        let apk_path = if self.is_root {
+            crate::peer_cert::verified(&self.shell_helper_dex_fallback,
+                phone_mcp_core::types::PeerRole::VdHost, &self.vdhost_package)
+                .await.map(|id| id.apk)
+        } else {
+            Self::resolve_vdhost_apk_path(&self.vdhost_package).await
+        };
+        if let Ok(apk_path) = apk_path {
             if self.is_root {
                 sys_unix::cleanup_readonly_dex_mirror(mirror_dir);
             }
@@ -945,10 +964,13 @@ impl AndroidBridge {
         let cmd_name = extract_worker_cmd_name(line);
         let mut guard = self.worker.lock().await;
         for attempt in 0..2 {
-            if guard
-                .as_ref()
-                .is_some_and(|p| p.reader_handle.is_finished())
-                && let Some(mut dead) = guard.take()
+            if guard.as_ref().is_some_and(|p| {
+                p.reader_handle.is_finished()
+                    || p.pending_reply
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|tx| tx.is_closed())
+            }) && let Some(mut dead) = guard.take()
             {
                 dead.kill_quietly().await;
             }
@@ -989,6 +1011,13 @@ impl AndroidBridge {
                     tracing::warn!(attempt, error = %e, "ShellHelper worker call failed; restarting");
                     if let Some(mut old) = guard.take() {
                         old.kill_quietly().await;
+                    }
+                    if !matches!(
+                        cmd_name.as_str(),
+                        "dump" | "vd-list" | "vd-info" | "vd-grab" | "clip-get"
+                    ) {
+                        return Err(e)
+                            .context("ShellHelper outcome unknown; command was not replayed");
                     }
                     if attempt == 1 {
                         return Err(e);
@@ -1054,6 +1083,12 @@ impl AndroidBridge {
                 "ShellHelper vd-create failed: {}",
                 resp.error.unwrap_or_else(|| "unknown".into())
             );
+        }
+        if !resp.matches_lockscreen_policy(allow_lockscreen) {
+            if let Some(id) = resp.display_id.filter(|&id| id > 0) {
+                let _ = self.vd_destroy_one(id, true).await;
+            }
+            bail!("LOCKSCREEN_VD_ISOLATION_UNAVAILABLE");
         }
         Ok(resp)
     }
@@ -1508,6 +1543,18 @@ impl AndroidBridge {
         .to_string();
         let line = self.send_worker_line(&req).await?;
         parse_input_text_response(&line)
+    }
+
+    pub async fn edit_focused_node(&self, request: serde_json::Value) -> Result<serde_json::Value> {
+        let line = self.send_worker_line(&request.to_string()).await?;
+        let result: serde_json::Value = serde_json::from_str(&line)?;
+        if result["ok"] != true {
+            bail!(
+                "{}",
+                result["error"].as_str().unwrap_or("EDITOR_CHECK_FAILED")
+            );
+        }
+        Ok(result)
     }
 
     pub async fn input_tap(
@@ -2146,6 +2193,22 @@ mod tests {
         drop(writer);
         assert!(rx2.await.unwrap().is_err());
         let _ = task.await;
+    }
+
+    #[test]
+    fn lockscreen_requires_verified_independent_group() {
+        let mut reply: ShellVdCreateResponse =
+            serde_json::from_str(r#"{"ok":true,"allow_lockscreen":true}"#).unwrap();
+        assert!(!reply.matches_lockscreen_policy(true));
+        reply.display_group_id = 2;
+        assert!(!reply.matches_lockscreen_policy(true));
+        reply.vdm = true;
+        assert!(reply.matches_lockscreen_policy(true));
+        assert!(!reply.matches_lockscreen_policy(false));
+        reply.display_group_id = 0;
+        assert!(!reply.matches_lockscreen_policy(true));
+        reply.allow_lockscreen = false;
+        assert!(reply.matches_lockscreen_policy(false));
     }
 
     #[test]

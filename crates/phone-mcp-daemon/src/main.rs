@@ -1,11 +1,14 @@
 mod act_auth;
 mod actuation;
 mod android;
+mod authority;
 mod bridge_ipc;
 mod gate;
 mod image_som;
 mod mcp_act;
 mod mcp_readonly;
+mod peer_cert;
+mod pairing;
 mod screen_tree;
 mod state;
 mod storage;
@@ -51,7 +54,8 @@ use crate::act_auth::ActAuthGuard;
 use crate::android::AndroidBridge;
 use crate::mcp_act::ActMcpServer;
 use crate::mcp_readonly::ReadonlyMcpServer;
-use crate::state::{DaemonState, VdCloseReason, now_epoch_ms};
+use crate::state::{DaemonState, VdCloseReason};
+#[cfg(test)] use crate::state::now_epoch_ms;
 
 #[derive(Debug, Parser)]
 #[command(name = "phone-mcpd", about = "Standalone PQC-secured Android Phone MCP Daemon")]
@@ -70,6 +74,22 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Inspect an installed root peer. Pin only the signer of an explicitly approved APK file.
+    PeerCert {
+        #[arg(long)]
+        peer: PeerRole,
+        /// SHA-384 of the trusted APK file itself.
+        #[arg(long)]
+        apk_sha384: Option<String>,
+        /// Authorize rotation by supplying the previously approved signer SHA-384.
+        #[arg(long, requires = "apk_sha384")]
+        replace: Option<String>,
+    },
+    /// Manage the phone-local authority offline. No signing operations are exposed over MCP.
+    Authority {
+        #[command(subcommand)]
+        operation: authority::Operation,
+    },
     /// Generate on-device ML-DSA-87 server private key (0600) and print signed ServerCsr JSON to stdout.
     InitCsr {
         /// Server Common Name / primary SAN.
@@ -81,12 +101,15 @@ enum Commands {
     },
     /// Import 32-byte (64-hex or base64) noroot IPC secret from stdin or device clipboard into <data_dir>/noroot[_vdhost]_ipc.secret (0600).
     ImportNorootKey {
-        /// Target IPC peer: "bridge" (default) or "vdhost".
+        /// Target IPC peer: "bridge" (default), "capture" or "vdhost".
         #[arg(long, default_value = "bridge")]
         peer: PeerRole,
         /// Read the 32-byte pairing secret from Android clipboard via ShellHelper and immediately clear clipboard after saving.
         #[arg(long, default_value_t = false)]
         from_clipboard: bool,
+        /// Import directly from the shell-only Display or Capture provider. Never print its secret.
+        #[arg(long, conflicts_with="from_clipboard")]
+        from_provider: bool,
     },
     /// Wrap master.key using recipient ML-KEM-1024 public key and print backup capsule JSON to stdout.
     ExportMasterKeyBackup {
@@ -104,11 +127,13 @@ async fn main() -> Result<()> {
     let paths = ModePaths::for_mode(cli.mode, cli.data_dir.as_deref());
 
     match cli.command {
+        Commands::PeerCert {peer,apk_sha384,replace} => peer_cert::run(cli.mode,&paths,peer,apk_sha384,replace).await,
+        Commands::Authority { operation } => authority::run(&paths, operation),
         Commands::InitCsr { cn, sans } => cmd_init_csr(&paths, &cn, sans),
         Commands::ImportNorootKey {
             peer,
-            from_clipboard,
-        } => cmd_import_noroot_key(cli.mode, &paths, peer, from_clipboard).await,
+            from_clipboard,from_provider,
+        } => cmd_import_noroot_key(cli.mode, &paths, peer, from_clipboard,from_provider).await,
         Commands::ExportMasterKeyBackup { recipient_pub } => {
             cmd_export_master_key_backup(&paths, &recipient_pub)
         }
@@ -183,16 +208,49 @@ fn decode_noroot_secret_bytes(raw: &str) -> Result<Zeroizing<[u8; 32]>> {
     Ok(out)
 }
 
+fn provider_secret(output: &[u8]) -> Result<Zeroizing<String>> {
+    let text = std::str::from_utf8(output)?;
+    let key = regex::Regex::new(r"(?:^|[\s{,])secret=([a-fA-F0-9]{64})(?:[,}\s]|$)")?
+        .captures(text)
+        .context("no shell pairing secret returned")?;
+    Ok(Zeroizing::new(key[1].to_owned()))
+}
+
 async fn cmd_import_noroot_key(
     mode: RuntimeMode,
     paths: &ModePaths,
     peer: PeerRole,
     from_clipboard: bool,
+    from_provider: bool,
 ) -> Result<()> {
     sys_unix::disable_core_dumps()?;
     paths.ensure_dirs()?;
 
-    let raw_input = if from_clipboard {
+    let raw_input = if from_provider {
+        if mode != RuntimeMode::Shell {
+            bail!("shell mode required");
+        }
+        let uri = match peer {
+            PeerRole::Capture => "content://io.local.phonecapture.pair",
+            PeerRole::VdHost => "content://io.local.vdhost.pair",
+            PeerRole::Bridge => bail!("copy the Manager secret and use --from-clipboard"),
+        };
+        let output = tokio::process::Command::new("/system/bin/content")
+            .args([
+                "call",
+                "--user",
+                "0",
+                "--uri",
+                uri,
+                "--method",
+                "get_secret",
+            ])
+            .output()
+            .await?;
+        let raw = Zeroizing::new(output.stdout);
+        anyhow::ensure!(output.status.success(), "pairing provider failed");
+        provider_secret(&raw)?
+    } else if from_clipboard {
         let cfg = DaemonConfig::load_or_default(&paths.config_path).unwrap_or_default();
         let android = AndroidBridge::with_paths(
             mode == RuntimeMode::Root,
@@ -352,9 +410,10 @@ async fn handle_internal_vd_pause(
         return err_resp;
     }
 
-    let mut ks = state.kill_switch();
-    ks.act_paused = true;
-    state.set_kill_switch(ks);
+    let saved = state.update_kill_switch(|mut ks| {
+        ks.act_paused = true;
+        ks
+    });
     let destroyed_count = state
         .destroy_all_vds(true, VdCloseReason::ClosedByPause)
         .await
@@ -365,6 +424,13 @@ async fn handle_internal_vd_pause(
         state.notify_vd_state_changed().await;
     }
 
+    if let Err(e) = saved {
+        tracing::error!(error = %e, "paused in memory only");
+        return axum::response::Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(Body::from("PAUSE_NOT_PERSISTED"))
+            .unwrap();
+    }
     let body = serde_json::json!({
         "ok": true,
         "act_paused": true,
@@ -395,9 +461,18 @@ async fn handle_internal_vd_resume(
         return err_resp;
     }
 
-    let mut ks = state.kill_switch();
-    ks.act_paused = false;
-    state.set_kill_switch(ks);
+    if state
+        .update_kill_switch(|mut ks| {
+            ks.act_paused = false;
+            ks
+        })
+        .is_err()
+    {
+        return axum::response::Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(Body::from("RESUME_NOT_PERSISTED"))
+            .unwrap();
+    }
     let _ = state.write_health_file().await;
     state.notify_vd_state_changed().await;
 
@@ -420,8 +495,53 @@ async fn dispatch_authed_http(
     state: DaemonState,
     auth: TlsSessionAuth,
     act_guard: ActAuthGuard,
+    connection: ConnectionPermit,
 ) -> Result<axum::response::Response, std::convert::Infallible> {
+    state.record_request();
     let path = req.uri().path();
+    if path == "/internal/agent/renew" && req.method() == http::Method::POST {
+        let verified = match act_guard.authenticate_request(req, &auth).await {
+            Err(e) => return Ok(e),
+            Ok(v) => v,
+        };
+        let renew = async {
+            anyhow::ensure!(
+                state.is_agent() && !state.kill_switch().act_paused,
+                "renewal disabled"
+            );
+            let bytes = axum::body::to_bytes(
+                verified.into_body(),
+                3 * phone_mcp_core::enrollment::MAX_REQUEST_BYTES,
+            )
+            .await?;
+            let pin = phone_mcp_core::pqc::hex_encode(&auth.cert_sha384);
+            let client = AllowedClients::load(&state.paths.allowed_clients_path)?;
+            let c = client
+                .find_by_sha384(&auth.cert_sha384)
+                .context("unknown agent")?;
+            anyhow::ensure!(
+                c.policy.auto_renew
+                    && c.expires_at
+                        .is_some_and(phone_mcp_core::enrollment::renewal_due),
+                "not due"
+            );
+            authority::local_command(
+                &state.paths,
+                state.mode,
+                &["renew-due", "--sha384", &pin],
+                &bytes,
+            )
+            .await
+        }
+        .await;
+        return Ok(match renew {
+            Ok(raw) => axum::response::Response::new(Body::from(raw)),
+            Err(_) => axum::response::Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(Body::empty())
+                .unwrap(),
+        });
+    }
     if path == "/mcp/readonly" || path.starts_with("/mcp/readonly/") {
         if !auth.role.allows_readonly() {
             return Ok(axum::response::Response::builder()
@@ -434,13 +554,93 @@ async fn dispatch_authed_http(
         return router.call(req).await;
     }
 
+    // A capability of this authenticated connection only. Legacy clients and
+    // older daemons continue to require local desktop approval.
+    if path == "/internal/agent/approval" && req.method() == http::Method::HEAD {
+        let mut reply = axum::response::Response::builder().header("cache-control", "no-store");
+        if !auth.role.allows_act() || connection.check(&state).is_err() {
+            return Ok(reply
+                .status(StatusCode::FORBIDDEN)
+                .body(Body::empty())
+                .unwrap());
+        }
+        if connection.approval().uses_phone() {
+            reply = reply.header("x-prism-approval", "phone-v1");
+        }
+        return Ok(reply
+            .status(StatusCode::NO_CONTENT)
+            .body(Body::empty())
+            .unwrap());
+    }
+    if auth.role.allows_act()
+        && state.is_agent()
+        && (path == "/mcp/act"
+            || path.starts_with("/mcp/act/")
+            || path.starts_with("/internal/vd/"))
+        && connection.check(&state).is_err()
+    {
+        return Ok(axum::response::Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .body(Body::from("AGENT_CONTROL_DISABLED"))
+            .unwrap());
+    }
     if path == "/mcp/act" || path.starts_with("/mcp/act/") {
         return match act_guard.authenticate_request(req, &auth).await {
-            Ok(authed_req) => router.call(authed_req).await,
+            Ok(mut authed_req) => {
+                authed_req.extensions_mut().insert(connection);
+                router.call(authed_req).await
+            }
             Err(err_resp) => Ok(err_resp),
         };
     }
 
+    if path == "/internal/vd/reopen" {
+        // This launches an app. Use the regular signed Act path and rate limit.
+        let request = match act_guard.authenticate_request(req, &auth).await {
+            Ok(request) => request,
+            Err(response) => return Ok(response),
+        };
+        let reply = |status, message: &'static str| {
+            axum::response::Response::builder()
+                .status(status)
+                .header(http::header::CACHE_CONTROL, "no-store")
+                .body(Body::from(message))
+                .unwrap()
+        };
+        if request.method() != http::Method::POST {
+            return Ok(reply(StatusCode::METHOD_NOT_ALLOWED, "POST_REQUIRED"));
+        }
+        let key = axum::body::to_bytes(request.into_body(), 1024)
+            .await
+            .ok()
+            .and_then(|body| serde_json::from_slice(&body).ok());
+        let Some(key) = key else {
+            return Ok(reply(StatusCode::BAD_REQUEST, "INVALID_HANDOFF"));
+        };
+        if !state.has_handoff(key) {
+            return Ok(reply(StatusCode::NOT_FOUND, "HANDOFF_EXPIRED"));
+        }
+        if connection.authorize_viewer(&state).await.is_err() {
+            return Ok(reply(StatusCode::FORBIDDEN, "PHONE_APPROVAL_REQUIRED"));
+        }
+        return Ok(match state.reopen_handoff(key).await {
+            Ok(()) => reply(StatusCode::NO_CONTENT, ""),
+            Err(e) if e.to_string().starts_with("HANDOFF_EXPIRED") => {
+                reply(StatusCode::NOT_FOUND, "HANDOFF_EXPIRED")
+            }
+            Err(e) if e.to_string().starts_with("FOREGROUND_CONFLICT") => {
+                reply(StatusCode::CONFLICT, "FOREGROUND_CONFLICT")
+            }
+            Err(_) => reply(StatusCode::FORBIDDEN, "HANDOFF_UNAVAILABLE"),
+        });
+    }
+
+    if state.is_agent() && matches!(path, "/internal/vd/pause" | "/internal/vd/resume") {
+        return Ok(axum::response::Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .body(Body::from("PHONE_OWNER_REQUIRED"))
+            .unwrap());
+    }
     if path == "/internal/vd/pause" {
         return Ok(handle_internal_vd_pause(req, state, auth, act_guard).await);
     }
@@ -450,7 +650,9 @@ async fn dispatch_authed_http(
     }
 
     if let Some(route) = vd_internal::parse_internal_vd_route(path) {
-        return Ok(vd_internal::dispatch_internal_vd_route(route, req, state, auth).await);
+        return Ok(
+            vd_internal::dispatch_internal_vd_route(route, req, state, auth, connection).await,
+        );
     }
 
     // Strictly 404 all other paths (no unauthenticated/authenticated /healthz and no legacy /internal/vd/.../frame over TCP)
@@ -458,6 +660,19 @@ async fn dispatch_authed_http(
         .status(StatusCode::NOT_FOUND)
         .body(Body::empty())
         .unwrap())
+}
+
+use state::approval::ConnectionPermit;
+
+fn still_authorized(
+    clients: &AllowedClients,
+    pin: &[u8; 48],
+    role: phone_mcp_core::types::ClientRole,
+    agent_id: Option<&str>,
+) -> bool {
+    clients
+        .find_by_sha384(pin)
+        .is_some_and(|client| client.role == role && client.scope() == agent_id)
 }
 
 async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
@@ -479,15 +694,13 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
         .with_context(|| format!("read CA cert {}", paths.ca_cert_path.display()))?;
     let srv_cert_pem = std::fs::read(&paths.server_cert_path)
         .with_context(|| format!("read server cert {}", paths.server_cert_path.display()))?;
-    let srv_key_pem = Zeroizing::new(
-        std::fs::read(&paths.server_key_path)
-            .with_context(|| format!("read server key {}", paths.server_key_path.display()))?,
-    );
+    let srv_key_pem=authority::server_key(&paths,&srv_cert_pem)?;
+    let mut current_cert=srv_cert_pem.clone();
     let tls_cfg = build_server_tls_config(&ca_pem, &srv_cert_pem, &srv_key_pem)?;
-    let acceptor = TlsAcceptor::from(tls_cfg);
+    let mut acceptor = TlsAcceptor::from(tls_cfg);
 
     // Ensure allowed_clients.toml exists and parses cleanly at startup
-    let _ = AllowedClients::load(&paths.allowed_clients_path)
+    let initial_clients = AllowedClients::load(&paths.allowed_clients_path)
         .with_context(|| format!("load allowlist {}", paths.allowed_clients_path.display()))?;
 
     let state = DaemonState::new(mode, paths.clone(), config.clone(), master_key, rules_file.rules)?;
@@ -498,7 +711,7 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
     // 0. Async ShellHelper stdout event consumer (vd_task_handoff / vd_human_input / vd_resized / WorkerStarted)
     state.spawn_shell_event_consumer(cancel.clone());
 
-    // 1. Background dual-peer IPC supervisors (PeerRole::Bridge + PeerRole::VdHost)
+    // 1. Background IPC supervisors for Prism, capture, and VD Host
     bridge_ipc::spawn_peer_supervisors(state.clone(), cancel.clone());
 
     // 2. Background TTL reaper (default 7 days) + periodic health.json refresh
@@ -516,10 +729,11 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                         let _ = bg_state.write_health_file().await;
                     }
                     _ = ttl_tick.tick() => {
-                        let retention_ms = i64::from(bg_state.config.retention_days.max(1)) * 86_400_000;
-                        let cutoff = now_epoch_ms().saturating_sub(retention_ms);
-                        match bg_state.store.purge_older_than(cutoff, bg_state.config.max_events).await {
-                            Ok(n) if n > 0 => tracing::info!(purged = n, "TTL event reaper purged expired rows"),
+                        match bg_state.reap_events().await {
+                            Ok(n) if n > 0 => {
+                                tracing::info!(purged = n, "TTL event reaper purged expired rows");
+                                bg_state.capture_changed();
+                            },
                             Ok(_) => {}
                             Err(e) => tracing::warn!(error = %e, "TTL event reaper failed"),
                         }
@@ -536,7 +750,13 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
             allowed_hosts.push(required.to_string());
         }
     }
-    let app = build_dual_mcp_router(state.clone(), allowed_hosts, &cancel);
+    // MCP session IDs and resumable SSE queues are local to one authenticated
+    // leaf. A valid client can never resume another client's session.
+    type Sessions = std::collections::HashMap<
+        ([u8; 48], phone_mcp_core::types::ClientRole, Option<String>),
+        (Router, CancellationToken),
+    >;
+    let sessions = Arc::new(parking_lot::Mutex::new(Sessions::new()));
     let act_guard = ActAuthGuard::default();
 
     let listener = TcpListener::bind(&config.listen_addr)
@@ -549,7 +769,13 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
         "phone-mcpd listening (CNSA 2.0 SECP384R1MLKEM1024 + ML-DSA-87 mTLS, /mcp/readonly + /mcp/act)"
     );
 
+    let mut lan_rx = state.lan.subscribe();
+    let mut lan_listener = lan_rx.borrow_and_update().clone();
+    let mut lan_sessions = CancellationToken::new();
     let allowlist_path = Arc::new(paths.allowed_clients_path.clone());
+    let (clients_tx, clients_rx) = tokio::sync::watch::channel(initial_clients);
+    let mut reload = tokio::time::interval(Duration::from_millis(500));
+    reload.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -557,7 +783,44 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                 tracing::info!("shutdown signal received");
                 break;
             }
-            accept_res = listener.accept() => {
+            _ = reload.tick() => {
+                // A missing or unreadable policy revokes all existing connections.
+                let latest = AllowedClients::load(&allowlist_path).unwrap_or_default();
+                if let Ok(cert) = std::fs::read(&paths.server_cert_path)
+                    && cert != current_cert
+                {
+                    let key = authority::server_key(&paths, &cert)?;
+                    acceptor = TlsAcceptor::from(build_server_tls_config(&ca_pem, &cert, &key)?);
+                    current_cert = cert;
+                }
+                // A handshake can observe a temporary file update between two identical
+                // polls. Revalidate its pin even if this snapshot matches the last poll.
+                sessions.lock().retain(|(pin, role, agent_id), (_, token)| {
+                    let keep = still_authorized(&latest, pin, *role, agent_id.as_deref());
+                    if !keep {
+                        token.cancel();
+                    }
+                    keep
+                });
+                clients_tx.send_replace(latest);
+            }
+            _ = lan_rx.changed() => {
+                lan_sessions.cancel();
+                lan_sessions = CancellationToken::new();
+                lan_listener = lan_rx.borrow_and_update().clone();
+            }
+            (accept_res, remote) = async {
+                tokio::select! {
+                    a = listener.accept() => (a, false),
+                    b = async {
+                        match &lan_listener {
+                            Some(l) => l.accept().await,
+                            None => std::future::pending().await,
+                        }
+                    } => (b, true),
+                }
+            } => {
+                let lan_cancel = lan_sessions.clone();
                 let (tcp, peer_addr) = match accept_res {
                     Ok(v) => v,
                     Err(e) => {
@@ -567,10 +830,14 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                 };
                 let _ = tcp.set_nodelay(true);
                 let acceptor = acceptor.clone();
-                let app = app.clone();
+                let sessions = sessions.clone();
+                let allowed_hosts = allowed_hosts.clone();
+                let parent = cancel.clone();
                 let conn_state = state.clone();
                 let act_guard = act_guard.clone();
                 let allowlist_path = allowlist_path.clone();
+                let mut clients = clients_rx.clone();
+                clients.mark_unchanged();
 
                 tokio::spawn(async move {
                     let tls_stream = match tokio::time::timeout(
@@ -611,6 +878,22 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                         "accepted CNSA 2.0 PQC mTLS connection"
                     );
 
+                    let pin = session_auth.cert_sha384;
+                    let role = session_auth.role;
+                    let agent_id = session_auth.agent_id.clone();
+                    let conn_state = conn_state.for_agent(agent_id.clone());
+                    let _session = conn_state.session_open();
+                    let original_policy = allowlist.find_by_sha384(&pin).map(|c| c.policy.clone());
+                    let app = sessions.lock().entry((pin, role, agent_id.clone())).or_insert_with(|| {
+                        let token = parent.child_token();
+                        let router = build_dual_mcp_router(conn_state.clone(), allowed_hosts, &token);
+                        (router, token)
+                    }).0.clone();
+                    // The initial connection check read the current file, which may be
+                    // newer than the watch channel. Only apply subsequent updates.
+                    let revoked = CancellationToken::new();
+                    let permit = ConnectionPermit::new(revoked.clone(),allowlist.find_by_sha384(&pin)
+                        .filter(|c| c.scope().is_some() && c.role.allows_act()).cloned());
                     let svc = tower::service_fn(move |req: Request<Incoming>| {
                         dispatch_authed_http(
                             req,
@@ -618,17 +901,38 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                             conn_state.clone(),
                             session_auth.clone(),
                             act_guard.clone(),
+                            permit.clone(),
                         )
                     });
 
                     let io = TokioIo::new(tls_stream);
                     let hyper_svc = TowerToHyperService::new(svc);
-                    if let Err(e) = AutoServerBuilder::new(TokioExecutor::new())
-                        .serve_connection(io, hyper_svc)
-                        .await
-                    {
-                        tracing::debug!(%peer_addr, error = %e, "HTTP connection closed");
+                    let builder = AutoServerBuilder::new(TokioExecutor::new());
+                    let connection = builder.serve_connection(io, hyper_svc);
+                    tokio::pin!(connection);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = lan_cancel.cancelled(), if remote => break,
+                            changed = clients.changed() => {
+                                let latest = clients.borrow_and_update();
+                                if changed.is_err()
+                                    || latest.find_by_sha384(&pin).map(|c| &c.policy) != original_policy.as_ref()
+                                    || !still_authorized(&latest, &pin, role, agent_id.as_deref())
+                                {
+                                    tracing::info!("closing connection after client authorization change");
+                                    break;
+                                }
+                            }
+                            result = &mut connection => {
+                                if let Err(e) = result {
+                                    tracing::debug!(%peer_addr, error = %e, "HTTP connection closed");
+                                }
+                                break;
+                            }
+                        }
                     }
+                    revoked.cancel();
                 });
             }
         }
@@ -682,6 +986,26 @@ mod tests {
     use tokio_rustls::TlsConnector;
 
     use crate::storage::NewEvent;
+
+    #[test]
+    fn existing_connection_requires_current_pin_and_role() {
+        let mut clients = AllowedClients::default();
+        let old = [12; 48];
+        let current = [13; 48];
+        clients.add_or_update("one", hex_encode(&old), ClientRole::Act);
+        assert!(still_authorized(&clients, &old, ClientRole::Act, None));
+        clients.add_or_update("one", hex_encode(&old), ClientRole::Readonly);
+        assert!(!still_authorized(&clients, &old, ClientRole::Act, None));
+        clients.clients.clear();
+        clients.add_or_update("two", hex_encode(&current), ClientRole::Act);
+        assert!(!still_authorized(
+            &clients,
+            &old,
+            ClientRole::Readonly,
+            None
+        ));
+        assert!(still_authorized(&clients, &current, ClientRole::Act, None));
+    }
 
     #[tokio::test]
     async fn end_to_end_pqc_mtls_h2_mcp_readonly_and_404_isolation() {
@@ -748,7 +1072,7 @@ mod tests {
             ca.ca_cert_pem.as_bytes(),
             cli_cert_pem.as_bytes(),
             cli_key_pem.as_bytes(),
-            Some(parse_sha384_hex(&srv_fp_hex).unwrap()),
+            parse_sha384_hex(&srv_fp_hex).unwrap(),
         )
         .unwrap();
 
@@ -945,6 +1269,7 @@ mod tests {
         let wgen = state.android.worker_generation();
         state
             .insert_vd_entry(crate::state::ManagedVdEntry {
+                owner: None,
                 display_id: 7,
                 name: "bili".into(),
                 width: 1080,
@@ -1115,7 +1440,7 @@ mod tests {
             srv_key_pem.as_bytes(),
         )
         .unwrap();
-        let srv_pin = Some(parse_sha384_hex(&srv_fp_hex).unwrap());
+        let srv_pin = parse_sha384_hex(&srv_fp_hex).unwrap();
         let ro_cli_cfg = build_client_tls_config(
             ca.ca_cert_pem.as_bytes(),
             ro_cert_pem.as_bytes(),
@@ -1163,6 +1488,7 @@ mod tests {
                         st.clone(),
                         auth.clone(),
                         guard.clone(),
+                        ConnectionPermit::new(CancellationToken::new(), None),
                     )
                 });
                 let _ = AutoServerBuilder::new(TokioExecutor::new())
@@ -1223,6 +1549,18 @@ mod tests {
             );
             let resume_ro_resp = sender.send_request(resume_ro_req).await.unwrap();
             assert_eq!(resume_ro_resp.status(), StatusCode::FORBIDDEN);
+            let reopen = sign_http_req(
+                "POST",
+                "https://cas.phone-mcp.internal/internal/vd/reopen",
+                "",
+                now_epoch_ms() / 1_000,
+                &generate_act_nonce().unwrap(),
+                &ro_exporter,
+                br#"{"display_id":3,"closed_at_ms":123}"#,
+                &ro_key_pem,
+            );
+            assert_eq!(sender.send_request(reopen).await.unwrap().status(), StatusCode::FORBIDDEN);
+
 
             // Legacy GET /internal/vd/.../frame endpoints MUST be removed (404 Not Found)
             for removed_uri in [
@@ -1259,6 +1597,7 @@ mod tests {
                     st.clone(),
                     auth.clone(),
                     guard.clone(),
+                    ConnectionPermit::new(CancellationToken::new(), None),
                 )
             });
             let _ = AutoServerBuilder::new(TokioExecutor::new())
@@ -1926,6 +2265,7 @@ mod tests {
         let wgen = state.android.worker_generation();
         state
             .insert_vd_entry(crate::state::ManagedVdEntry {
+                owner: None,
                 display_id: 3,
                 name: "qq".into(),
                 width: 1080,
@@ -1947,6 +2287,7 @@ mod tests {
             .unwrap();
         state
             .insert_vd_entry(crate::state::ManagedVdEntry {
+                owner: None,
                 display_id: 4,
                 name: "bili".into(),
                 width: 1080,
@@ -2163,6 +2504,7 @@ mod tests {
         // Re-seed VD 4 so pause tears down 2 VDs even when VD 3 is human_locked!
         state
             .insert_vd_entry(crate::state::ManagedVdEntry {
+                owner: None,
                 display_id: 4,
                 name: "bili".into(),
                 width: 1080,
@@ -2183,8 +2525,9 @@ mod tests {
             })
             .unwrap();
 
-        // 12d. POST /internal/vd/pause and /internal/vd/resume without valid ML-DSA-87 signature -> 401
+        // 12d. Unsigned privileged viewer commands must fail.
         for ep in [
+            "https://cas.phone-mcp.internal/internal/vd/reopen",
             "https://cas.phone-mcp.internal/internal/vd/pause",
             "https://cas.phone-mcp.internal/internal/vd/resume",
         ] {
@@ -2202,6 +2545,23 @@ mod tests {
         }
         assert!(!state.kill_switch().act_paused);
         assert_eq!(state.active_vd_ids().len(), 2);
+
+        for (body, status) in [
+            (r#"{"display_id":3,"closed_at_ms":123}"#, StatusCode::NOT_FOUND),
+            (r#"{"display_id":3,"closed_at_ms":123,"package":"pkg"}"#, StatusCode::BAD_REQUEST),
+        ] {
+            let req = sign_http_req(
+                "POST",
+                "https://cas.phone-mcp.internal/internal/vd/reopen",
+                "",
+                now_ts(),
+                &generate_act_nonce().unwrap(),
+                &cli_exporter,
+                body.as_bytes(),
+                &act_key_pem,
+            );
+            assert_eq!(sender.send_request(req).await.unwrap().status(), status);
+        }
 
         // 12e. POST /internal/vd/pause with valid channel-bound ML-DSA-87 signature -> 200 OK, sets act_paused=true & destroys all VDs
         let pause_uri = "https://cas.phone-mcp.internal/internal/vd/pause";
@@ -2227,6 +2587,60 @@ mod tests {
         assert_eq!(pause_json["destroyed_count"], 2);
         assert!(state.kill_switch().act_paused);
         assert!(state.active_vd_ids().is_empty());
+
+        // A signed pause must also freeze remote inbox and rule changes.
+        state
+            .store
+            .insert_event(
+                NewEvent::builder()
+                    .source(EventSource::ManualNote)
+                    .package("manual".into())
+                    .app_label("Local Note".into())
+                    .conv_key("manual:inbox".into())
+                    .title("Fixture".into())
+                    .sender("self".into())
+                    .text("Unconsumed at pause".into())
+                    .posted_at_ms(now_epoch_ms())
+                    .captured_at_ms(now_epoch_ms())
+                    .build(),
+            )
+            .await
+            .unwrap();
+        let before_rules = state.list_rules();
+        let before_unread = state.store.stats().await.unwrap().unread_events;
+        let mut denied = Vec::new();
+        for (id, request) in [(724, &mr_body), (725, &safe_rule_body)] {
+            let mut call: serde_json::Value = serde_json::from_str(request).unwrap();
+            call["id"] = serde_json::json!(id);
+            if id == 724 {
+                call["params"]["arguments"]["up_to_id"] = serde_json::json!(i64::MAX);
+            }
+            let req = sign_http_req(
+                "POST",
+                act_uri,
+                &sid,
+                now_ts(),
+                &generate_act_nonce().unwrap(),
+                &cli_exporter,
+                call.to_string().as_bytes(),
+                &act_key_pem,
+            );
+            let resp = sender.send_request(req).await.unwrap();
+            let forbidden = resp.status() == StatusCode::FORBIDDEN;
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            denied
+                .push(forbidden || String::from_utf8_lossy(&bytes).contains("ACT_PAUSED_BY_USER"));
+        }
+        let after = (
+            state.store.stats().await.unwrap().unread_events,
+            state.list_rules().len(),
+        );
+        assert_eq!(
+            (denied, after),
+            (vec![true, true], (before_unread, before_rules.len())),
+            "denial flags, unread count, rule count while paused"
+        );
+        assert_eq!(state.list_rules(), before_rules);
 
         // 12f. POST /internal/vd/resume MUST succeed while act_paused=true -> 200 OK, sets act_paused=false!
         let resume_uri = "https://cas.phone-mcp.internal/internal/vd/resume";
@@ -2306,6 +2720,16 @@ mod tests {
         srv.abort();
         cancel.cancel();
         state.store.shutdown();
+    }
+
+    #[test]
+    fn shell_provider_accepts_only_a_complete_secret() {
+        let secret = "a0".repeat(32);
+        let raw = format!("Result: Bundle[{{secret={secret}, version=1}}]");
+        assert_eq!(*provider_secret(raw.as_bytes()).unwrap(), secret);
+        assert!(provider_secret(format!("secret={secret}a").as_bytes()).is_err());
+        assert!(provider_secret(format!("other_secret={secret}").as_bytes()).is_err());
+        assert!(provider_secret(b"Result: Bundle[{}]").is_err());
     }
 
     #[test]
@@ -2402,7 +2826,7 @@ mod tests {
             ca.ca_cert_pem.as_bytes(),
             act_cert_pem.as_bytes(),
             act_key_pem.as_bytes(),
-            Some(parse_sha384_hex(&srv_fp_hex).unwrap()),
+            parse_sha384_hex(&srv_fp_hex).unwrap(),
         )
         .unwrap();
 
@@ -2435,6 +2859,7 @@ mod tests {
                     st.clone(),
                     auth.clone(),
                     guard.clone(),
+                    ConnectionPermit::new(CancellationToken::new(), None),
                 )
             });
             let _ = AutoServerBuilder::new(TokioExecutor::new())
@@ -2547,6 +2972,7 @@ mod tests {
         let wgen = state.android.worker_generation();
         state
             .insert_vd_entry(crate::state::ManagedVdEntry {
+                owner: None,
                 display_id: 84,
                 name: "bili".into(),
                 width: 1080,
@@ -2714,6 +3140,7 @@ mod tests {
         // 7. Re-seed VD 85 and destroy via MCP manage_virtual_display(destroy) -> SSE broadcasts empty!
         state
             .insert_vd_entry(crate::state::ManagedVdEntry {
+                owner: None,
                 display_id: 85,
                 name: "settings".into(),
                 width: 1080,
@@ -2773,6 +3200,7 @@ mod tests {
         // 8. Re-seed VD 86, connect a BRAND-NEW session -> on_initialized pushes initial phone_mcp.vd_state!
         state
             .insert_vd_entry(crate::state::ManagedVdEntry {
+                owner: None,
                 display_id: 86,
                 name: "reconn".into(),
                 width: 1080,
@@ -2966,6 +3394,7 @@ mod tests {
 
         state
             .insert_vd_entry(crate::state::ManagedVdEntry {
+                owner: None,
                 display_id: 84,
                 name: "settings".into(),
                 width: 1080,
@@ -2987,6 +3416,7 @@ mod tests {
             .unwrap();
         state
             .insert_vd_entry(crate::state::ManagedVdEntry {
+                owner: None,
                 display_id: 85,
                 name: "bili".into(),
                 width: 1080,
@@ -3019,7 +3449,7 @@ mod tests {
             srv_key_pem.as_bytes(),
         )
         .unwrap();
-        let srv_pin = Some(parse_sha384_hex(&srv_fp_hex).unwrap());
+        let srv_pin = parse_sha384_hex(&srv_fp_hex).unwrap();
         let ro_cli_cfg = build_client_tls_config(
             ca.ca_cert_pem.as_bytes(),
             ro_cert_pem.as_bytes(),
@@ -3062,6 +3492,7 @@ mod tests {
                         st.clone(),
                         auth.clone(),
                         guard.clone(),
+                        ConnectionPermit::new(CancellationToken::new(), None),
                     )
                 });
                 let _ = AutoServerBuilder::new(TokioExecutor::new())
@@ -3125,6 +3556,7 @@ mod tests {
                     st.clone(),
                     auth.clone(),
                     guard.clone(),
+                    ConnectionPermit::new(CancellationToken::new(), None),
                 )
             });
             let _ = AutoServerBuilder::new(TokioExecutor::new())

@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
-import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -13,7 +12,6 @@ import android.content.res.Resources;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.PersistableBundle;
-import android.os.PowerManager;
 import android.os.Process;
 import android.provider.Settings;
 import android.util.Log;
@@ -43,7 +41,7 @@ import java.util.concurrent.Executors;
 
 /**
  * Offline system WebView control UI for Prism (io.local.phonebridge).
- * - root flavor:   ZERO permissions, ZERO Shizuku bytecode, ZERO external network access.
+ * - root flavor:   owner notifications only, no Shizuku or network access.
  * - noroot flavor: Loopback IPC + Shizuku v13 launcher & clipboard pairing helper.
  */
 public final class MainActivity extends Activity {
@@ -51,11 +49,46 @@ public final class MainActivity extends Activity {
     private static final String BASE_ORIGIN = "https://bridge.local/";
     private static final String PREFS_NAME = "prism_ui_prefs";
     private static final String KEY_THEME_MODE = "theme_mode";
+    private static final String KEY_PINNED_THREADS = "pinned_threads";
     private static final String KEY_LANG_MODE = "lang_mode";
     private static final int SUNNY_BG = 0xFFF6F9FF;
     private static final int STARRY_BG = 0xFF0E1422;
 
     private WebView mWebView;
+    private String pendingInvitation;
+    private boolean pendingReview;
+
+    private void receiveInvitation(Intent intent) {
+        if (!BuildFlavor.IS_ROOT || intent == null) return;
+        // The exported Activity handles navigation only.
+        if ("android.intent.action.MAIN".equals(intent.getAction())) {
+            pendingReview = intent.getBooleanExtra("io.local.phonebridge.REVIEW", false);
+            return;
+        }
+        if (!"android.intent.action.VIEW".equals(intent.getAction())) return;
+        String raw = intent.getDataString();
+        if (raw != null && raw.length() <= 320 && raw.startsWith("prism-mcp://pair/")) {
+            pendingInvitation = raw;
+        }
+    }
+
+    private void deliverInvitation(WebView view) {
+        if (view != null && pendingReview) {
+            pendingReview = false;
+            view.evaluateJavascript("if(window.__reviewOperations) window.__reviewOperations()", null);
+        }
+        String raw = pendingInvitation;
+        if (view == null || raw == null) return;
+        pendingInvitation = null;
+        view.evaluateJavascript("window.__bridgeInvite(" + MiniJson.quote(raw) + ")", null);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        receiveInvitation(intent);
+        deliverInvitation(mWebView);
+    }
     private final ExecutorService mRpcExec = Executors.newSingleThreadExecutor();
     private volatile boolean mCanGoBack = false;
     private boolean mBackCallbackRegistered = false;
@@ -64,6 +97,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (savedInstanceState == null) receiveInvitation(getIntent());
         applyInitialSystemBars();
         BridgeApp.ensureIpc(this);
         setupWebView();
@@ -111,13 +145,14 @@ public final class MainActivity extends Activity {
 
     private boolean isSystemDarkMode() {
         try {
-            Resources res = getResources();
-            if (res != null) {
-                Configuration cfg = res.getConfiguration();
-                if (cfg != null) {
-                    return (cfg.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
-                }
+            // The Activity can have a package-specific night override. Read the
+            // resolved system state, including schedules, before the activity fallback.
+            int night = Resources.getSystem().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+            if (night == Configuration.UI_MODE_NIGHT_NO || night == Configuration.UI_MODE_NIGHT_YES) {
+                return night == Configuration.UI_MODE_NIGHT_YES;
             }
+            return (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                    == Configuration.UI_MODE_NIGHT_YES;
         } catch (Throwable ignored) {}
         return false;
     }
@@ -187,6 +222,11 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        BridgeApp.ensureIpc(this).setStatusListener(() -> runOnUiThread(() -> {
+            if (mWebView != null) {
+                mWebView.evaluateJavascript("if(window.__bridgeRefresh){window.__bridgeRefresh();}", null);
+            }
+        }));
         if ("system".equals(getSavedThemeMode())) {
             applyInitialSystemBars();
         }
@@ -234,6 +274,12 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    protected void onPause() {
+        BridgeApp.ensureIpc(this).setStatusListener(null);
+        super.onPause();
+    }
+
+    @Override
     protected void onDestroy() {
         updateBackInterceptorUiThread(false);
         mRpcExec.shutdownNow();
@@ -249,7 +295,11 @@ public final class MainActivity extends Activity {
             String html = readAssetUtf8("ui.html");
             WebView wv = new WebView(this);
             wv.setBackgroundColor(resolveInitialIsLight() ? SUNNY_BG : STARRY_BG);
+            // The local document owns both palettes. Avoid a second darkening pass.
+            wv.setForceDarkAllowed(false);
             WebSettings s = wv.getSettings();
+            try { s.setAlgorithmicDarkeningAllowed(false); }
+            catch (NoSuchMethodError olderWebView) { /* Android 12 */ }
             s.setJavaScriptEnabled(true);
             s.setAllowFileAccess(false);
             s.setAllowContentAccess(false);
@@ -260,7 +310,7 @@ public final class MainActivity extends Activity {
             wv.setWebViewClient(new WebViewClient() {
                 @Override
                 public void onPageFinished(WebView view, String url) {
-                    Log.i(TAG, "WEBVIEW_PAGE_FINISHED url=" + url);
+                    deliverInvitation(view);
                 }
 
                 @Override
@@ -299,18 +349,11 @@ public final class MainActivity extends Activity {
         try {
             String flat = Settings.Secure.getString(getContentResolver(), "enabled_notification_listeners");
             if (flat == null || flat.isEmpty()) return false;
-            String expected = new ComponentName(this, BridgeNotificationService.class).flattenToString();
-            String shortExpected = getPackageName() + "/.BridgeNotificationService";
-            return flat.contains(expected) || flat.contains(shortExpected);
-        } catch (Throwable t) {
+            for (String component : flat.split(":")) {
+                if (component.equals("io.local.phonecapture/io.local.phonecapture.CaptureService")
+                        || component.equals("io.local.phonecapture/.CaptureService")) return true;
+            }
             return false;
-        }
-    }
-
-    private boolean isBatteryOptimizationIgnored() {
-        try {
-            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-            return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
         } catch (Throwable t) {
             return false;
         }
@@ -332,22 +375,25 @@ public final class MainActivity extends Activity {
             Map<String, Object> m = new LinkedHashMap<String, Object>();
             m.put("flavor", BuildFlavor.NAME);
             m.put("local_uds", Boolean.valueOf(BuildFlavor.IS_ROOT));
+            if (BuildFlavor.IS_ROOT) m.put("approval_alerts", ipc.approvals.enabled());
             m.put("app_ver", BridgeIpcServer.APP_VERSION);
             m.put("uid", Integer.valueOf(Process.myUid()));
             m.put("listener_granted", Boolean.valueOf(isListenerGrantedInSettings()));
-            m.put("listener_connected", Boolean.valueOf(BridgeNotificationService.isConnected()));
-            m.put("battery_opt_ignored", Boolean.valueOf(isBatteryOptimizationIgnored()));
             m.put("vdhost_installed", Boolean.valueOf(isVdHostVisibleInstalled()));
             m.put("ipc_connected", Boolean.valueOf(ipc.isConnected()));
             m.put("daemon_ver", ipc.getLastDaemonVer());
             m.put("daemon_mode", ipc.getLastDaemonMode());
-            m.put("queued_shares", Integer.valueOf(ipc.getQueuedShareCount()));
             m.put("system_dark", Boolean.valueOf(isSystemDarkMode()));
             m.put("system_lang", getSystemLang());
             m.put("theme_mode", getSavedThemeMode());
+            SharedPreferences prefs = uiPrefs();
+            if (prefs != null) {
+                m.put("pinned_threads", new java.util.ArrayList<String>(
+                        prefs.getStringSet(KEY_PINNED_THREADS, Collections.<String>emptySet())));
+            }
             m.put("lang_mode", getSavedLangMode());
             String json = MiniJson.stringify(m);
-            Log.i(TAG, "JS_GET_APP_META ipc=" + ipc.isConnected() + " listener=" + BridgeNotificationService.isConnected());
+            Log.i(TAG, "JS_GET_APP_META ipc=" + ipc.isConnected());
             return json;
         }
 
@@ -359,6 +405,19 @@ public final class MainActivity extends Activity {
                     applySystemBarsInternal(isLight, statusColor, navColor);
                 }
             });
+        }
+
+        @JavascriptInterface
+        public boolean setThreadPinned(String threadId, boolean pinned) {
+            if (threadId == null || !threadId.matches("[0-9a-f]{32}")) return false;
+            SharedPreferences prefs = uiPrefs();
+            if (prefs == null) return false;
+            java.util.Set<String> keys = new java.util.HashSet<String>(
+                    prefs.getStringSet(KEY_PINNED_THREADS, Collections.<String>emptySet()));
+            if (pinned) keys.add(threadId);
+            else keys.remove(threadId);
+            prefs.edit().putStringSet(KEY_PINNED_THREADS, keys).apply();
+            return true;
         }
 
         @JavascriptInterface
@@ -404,18 +463,6 @@ public final class MainActivity extends Activity {
         }
 
         @JavascriptInterface
-        public String queueNoteLocal(String title, String text) {
-            BridgeIpcServer ipc = BridgeApp.ensureIpc(MainActivity.this);
-            boolean sentNow = ipc.submitShareOrQueue(
-                    getPackageName(),
-                    title != null ? title : "",
-                    text != null ? text : "",
-                    "",
-                    System.currentTimeMillis());
-            return "{\"ok\":true,\"delivered_immediately\":" + sentNow + ",\"queued_shares\":" + ipc.getQueuedShareCount() + "}";
-        }
-
-        @JavascriptInterface
         public void setCanGoBack(final boolean canGoBack) {
             runOnUiThread(new Runnable() {
                 @Override
@@ -440,6 +487,19 @@ public final class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void openApprovalSettings() {
+            if (!BuildFlavor.IS_ROOT) return;
+            runOnUiThread(() -> {
+                try {
+                    startActivity(new Intent("android.settings.APP_NOTIFICATION_SETTINGS")
+                            .putExtra("android.provider.extra.APP_PACKAGE", getPackageName()));
+                } catch (RuntimeException unavailable) {
+                    Log.w(TAG, "Notification settings unavailable");
+                }
+            });
+        }
+
+        @JavascriptInterface
         public void openListenerSettings() {
             runOnUiThread(new Runnable() {
                 @Override
@@ -461,13 +521,13 @@ public final class MainActivity extends Activity {
                 @Override
                 public void run() {
                     try {
-                        Intent intent = new Intent("android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS");
+                        Intent intent = new Intent("android.settings.APPLICATION_DETAILS_SETTINGS");
+                        intent.setData(Uri.parse("package:io.local.phonecapture"));
                         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                         startActivity(intent);
                     } catch (Throwable t) {
                         try {
-                            Intent fallback = new Intent("android.settings.APPLICATION_DETAILS_SETTINGS");
-                            fallback.setData(Uri.parse("package:" + getPackageName()));
+                            Intent fallback = new Intent("android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS");
                             fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                             startActivity(fallback);
                         } catch (Throwable ignored) {}

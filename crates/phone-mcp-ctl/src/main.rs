@@ -1,3 +1,5 @@
+mod agents;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,16 +12,16 @@ use hyper::body::Bytes;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use phone_mcp_core::{
     config::{
-        AllowedClients, DEFAULT_BRIDGE_PACKAGE, DEFAULT_SERVER_NAME, DEFAULT_VDHOST_PACKAGE,
-        ModePaths, ProxyConfig,
+        AllowedClients, DEFAULT_BRIDGE_PACKAGE, DEFAULT_CAPTURE_PACKAGE, DEFAULT_SERVER_NAME,
+        DEFAULT_VDHOST_PACKAGE, ModePaths, ProxyConfig,
     },
     pqc::{
         ActRequestSigner, CaMetadata, HEADER_ACT_NONCE, HEADER_ACT_SIG, HEADER_ACT_TS,
         MlKem1024BackupCapsule, ServerCsr, build_act_transcript, build_client_tls_config,
         export_client_keying_material, format_sas, generate_act_nonce,
-        generate_mlkem1024_backup_keypair, generate_root_ca, issue_client_cert,
-        parse_sha384_hex, sha384, sha384_hex, unwrap_master_key_mlkem1024,
-        verify_and_sign_server_csr, write_secret_file,
+        generate_mlkem1024_backup_keypair, generate_root_ca, issue_client_cert, parse_sha384_hex,
+        sha384, sha384_hex, unwrap_master_key_mlkem1024, verify_and_sign_server_csr,
+        write_secret_file,
     },
     types::{ClientRole, HealthStatus, RuntimeMode},
 };
@@ -48,7 +50,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Generate offline ML-DSA-87 Root CA and ML-KEM-1024 backup keypair on Mac
+    /// Generate offline ML-DSA-87 Root CA and ML-KEM-1024 backup keypair on the host
     InitCa {
         #[arg(long, default_value = "Phone-MCP Offline ML-DSA-87 Root CA")]
         cn: String,
@@ -57,7 +59,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
-    /// Pair Mac with phone over ADB: run `phone-mcpd init-csr` on device, sign ML-DSA-87 certs, push PKI
+    /// Pair the host with the phone over ADB: run `phone-mcpd init-csr` on device, sign ML-DSA-87 certs, push PKI
     Pair {
         #[arg(long, default_value = "root")]
         mode: RuntimeMode,
@@ -79,6 +81,11 @@ enum Commands {
         /// Optional override for phone-mcpd binary path on device
         #[arg(long)]
         bin_path: Option<String>,
+    },
+    /// Enroll or remove individual users and devices without re-pairing the phone
+    Agent {
+        #[command(subcommand)]
+        operation: agents::Operation,
     },
     /// Revoke a client certificate by SHA-384 fingerprint (or prefix) and sync allowlist
     Revoke {
@@ -124,7 +131,7 @@ enum Commands {
         bin_path: Option<String>,
         #[arg(long)]
         output: Option<PathBuf>,
-        /// Verify an existing capsule locally by decapsulating with Mac's ML-KEM-1024 secret key
+        /// Verify an existing capsule locally by decapsulating with the host's ML-KEM-1024 secret key
         #[arg(long)]
         verify: Option<PathBuf>,
     },
@@ -146,7 +153,10 @@ enum Commands {
         #[arg(long)]
         config: Option<PathBuf>,
         /// Include --auto-adb-forward in generated args
-        #[arg(long, default_value_t = true)]
+        #[arg(
+            long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true,
+            default_value_t = true, default_missing_value = "true"
+        )]
         auto_adb_forward: bool,
     },
     /// Emergency pause: send ML-DSA-87 signed `POST /internal/vd/pause` (destroys all VDs & blocks `/mcp/act`)
@@ -155,7 +165,10 @@ enum Commands {
         #[arg(long)]
         config: Option<PathBuf>,
         /// Automatically run `adb forward tcp:<port> tcp:<port>` before dialing
-        #[arg(long, default_value_t = true)]
+        #[arg(
+            long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true,
+            default_value_t = true, default_missing_value = "true"
+        )]
         auto_adb_forward: bool,
         /// Optional ADB serial override
         #[arg(long)]
@@ -167,13 +180,16 @@ enum Commands {
         #[arg(long)]
         config: Option<PathBuf>,
         /// Automatically run `adb forward tcp:<port> tcp:<port>` before dialing
-        #[arg(long, default_value_t = true)]
+        #[arg(
+            long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true,
+            default_value_t = true, default_missing_value = "true"
+        )]
         auto_adb_forward: bool,
         /// Optional ADB serial override
         #[arg(long)]
         serial: Option<String>,
     },
-    /// Deploy phone-mcpd, shell_helper.dex (0444), phone-vd-host APK, and optional phone-bridge APK
+    /// Deploy phone-mcpd, shell_helper.dex (0444), Prism Display, Prism Capture and Prism Manager
     Deploy {
         #[arg(long, default_value = "root")]
         mode: RuntimeMode,
@@ -196,13 +212,22 @@ enum Commands {
         /// Path to phone-bridge-{root,noroot}.apk
         #[arg(long)]
         bridge_apk: Option<PathBuf>,
+        /// Path to phone-capture-{root,noroot}.apk
+        #[arg(long)]
+        capture_apk: Option<PathBuf>,
+        /// Skip installing Prism Capture, the notification and share adapter
+        #[arg(long)]
+        skip_capture: bool,
+        /// Grant notification access to Prism Capture on this device
+        #[arg(long, conflicts_with = "skip_capture")]
+        enable_notifications: bool,
         /// Path to 90-phone-mcpd.sh boot script (root mode)
         #[arg(long)]
         boot_script: Option<PathBuf>,
-        /// Skip installing phone-bridge (Prism) — deploy core runtime (phone-mcpd + vdhost + dex) only
+        /// Skip installing Prism Manager
         #[arg(long, default_value_t = false)]
         skip_bridge: bool,
-        /// Skip installing phone-vd-host APK (headless shell_helper.dex mode)
+        /// Skip installing Prism Display (headless shell_helper.dex mode)
         #[arg(long, default_value_t = false)]
         skip_vdhost: bool,
         /// Do not restart phone-mcpd automatically after root deploy
@@ -228,9 +253,9 @@ fn sh_single_quote(s: &str) -> String {
 }
 
 fn extract_json_object(raw: &str) -> Result<&str> {
-    let start = raw
-        .find('{')
-        .ok_or_else(|| anyhow::anyhow!("output did not contain a JSON object starting with '{{'"))?;
+    let start = raw.find('{').ok_or_else(|| {
+        anyhow::anyhow!("output did not contain a JSON object starting with '{{'")
+    })?;
     let end = raw
         .rfind('}')
         .ok_or_else(|| anyhow::anyhow!("output did not contain a JSON object ending with '}}'"))?;
@@ -330,6 +355,23 @@ impl<'a> Adb<'a> {
         Ok(())
     }
 
+    fn configure_battery_exemption(&self, package: &str) {
+        // Some Android shells report success even when the setting did not change.
+        let apply =
+            self.shell_capture(&["dumpsys", "deviceidle", "whitelist", &format!("+{package}")]);
+        let check = self.shell_capture(&["cmd", "deviceidle", "whitelist", &format!("={package}")]);
+        if check.as_deref().is_ok_and(|value| value.trim() == "true") {
+            println!("  Verified battery optimization exemption for {package}");
+        } else {
+            eprintln!(
+                "[warn] Could not verify the battery exemption for {package}. Check Unrestricted battery usage in Android app settings."
+            );
+            if let Err(error) = apply {
+                eprintln!("[warn] {error}");
+            }
+        }
+    }
+
     fn forward_tcp(&self, port: u16) -> Result<()> {
         let spec = format!("tcp:{port}");
         let out = self
@@ -388,11 +430,17 @@ impl<'a> Adb<'a> {
     }
 }
 
-fn load_ca(pki_dir: &Path) -> Result<(String, String, CaMetadata)> {
-    let ca_cert = std::fs::read_to_string(pki_dir.join("ca-cert.pem"))
-        .with_context(|| format!("CA not initialized in {} (run `phone-mcp-ctl init-ca`)", pki_dir.display()))?;
-    let ca_key = std::fs::read_to_string(pki_dir.join("ca.key"))
-        .with_context(|| format!("missing ca.key in {}", pki_dir.display()))?;
+fn load_ca(pki_dir: &Path) -> Result<(String, Zeroizing<String>, CaMetadata)> {
+    let ca_cert = std::fs::read_to_string(pki_dir.join("ca-cert.pem")).with_context(|| {
+        format!(
+            "CA not initialized in {} (run `phone-mcp-ctl init-ca`)",
+            pki_dir.display()
+        )
+    })?;
+    let ca_key = Zeroizing::new(
+        std::fs::read_to_string(pki_dir.join("ca.key"))
+            .with_context(|| format!("missing ca.key in {}", pki_dir.display()))?,
+    );
     let meta_raw = std::fs::read_to_string(pki_dir.join("ca-meta.json"))
         .with_context(|| format!("missing ca-meta.json in {}", pki_dir.display()))?;
     let meta: CaMetadata = serde_json::from_str(&meta_raw)?;
@@ -426,7 +474,10 @@ fn cmd_init_ca(pki_dir: &Path, cn: &str, validity_days: u32, force: bool) -> Res
     )?;
 
     let fp = parse_sha384_hex(&bundle.ca_cert_sha384)?;
-    println!("[OK] Offline ML-DSA-87 Root CA initialized in {}", pki_dir.display());
+    println!(
+        "[OK] Offline ML-DSA-87 Root CA initialized in {}",
+        pki_dir.display()
+    );
     println!("     CA SHA-384 : {}", bundle.ca_cert_sha384);
     println!("     CA SAS     : {}", format_sas(&fp));
     println!("     ML-KEM-1024 backup keypair saved (backup-mlkem1024.pub / .key 0600)");
@@ -449,10 +500,25 @@ fn cmd_pair(
     let (_ca_cert_pem, ca_key_pem, ca_meta) = load_ca(pki_dir)?;
     let adb = Adb { serial };
     let paths = ModePaths::for_mode(mode, data_dir);
-    let remote_bin = bin_path
-        .map(str::to_string)
-        .unwrap_or_else(|| paths.bin_dir.join("phone-mcpd").to_string_lossy().into_owned());
+    let remote_bin = bin_path.map(str::to_string).unwrap_or_else(|| {
+        paths
+            .bin_dir
+            .join("phone-mcpd")
+            .to_string_lossy()
+            .into_owned()
+    });
     let remote_data = paths.data_dir.to_string_lossy().into_owned();
+
+    // Prevent an accidental second pairing from replacing the running server's identity.
+    let cert = sh_single_quote(&paths.server_cert_path.to_string_lossy());
+    let check = format!("if test -e {cert}; then echo paired; else echo new; fi");
+    let status = match mode {
+        RuntimeMode::Root => adb.shell_root(&check)?,
+        RuntimeMode::Shell => adb.shell_capture(&[&check])?,
+    };
+    if status.trim() != "new" {
+        bail!("phone already paired, use agent request / approve / install to add a client");
+    }
 
     // 1. Run `phone-mcpd init-csr` on device (server private key NEVER leaves cas!)
     println!("[1/4] Generating ML-DSA-87 server keypair & CSR on device ({mode})...");
@@ -479,8 +545,8 @@ fn cmd_pair(
     };
     let csr_json = extract_json_object(&csr_raw)
         .context("failed to locate ServerCsr JSON object in phone-mcpd init-csr output")?;
-    let csr: ServerCsr =
-        serde_json::from_str(csr_json).context("failed to parse ServerCsr JSON from phone-mcpd init-csr")?;
+    let csr: ServerCsr = serde_json::from_str(csr_json)
+        .context("failed to parse ServerCsr JSON from phone-mcpd init-csr")?;
 
     // 2. Verify ML-DSA-87 PoP & sign server certificate + issue role-scoped client certs
     println!("[2/4] Verifying ML-DSA-87 CSR PoP & signing RFC 9881 certificates...");
@@ -543,11 +609,8 @@ fn cmd_pair(
         "600",
     )?;
 
-    // 4. Write Mac proxy.toml
-    let proxy_cfg_path = pki_dir
-        .parent()
-        .unwrap_or(pki_dir)
-        .join("proxy.toml");
+    // 4. Write Host proxy.toml
+    let proxy_cfg_path = pki_dir.parent().unwrap_or(pki_dir).join("proxy.toml");
     let proxy_cfg = ProxyConfig {
         target_addr: format!("127.0.0.1:{listen_port}"),
         server_name: server_name.to_string(),
@@ -569,11 +632,38 @@ fn cmd_pair(
     println!("     Server SHA-384     : {srv_fp_hex}");
     println!("     Readonly SHA-384   : {ro_fp_hex}");
     println!("     Act SHA-384        : {act_fp_hex}");
-    println!("     Mac proxy.toml     : {}", proxy_cfg_path.display());
+    println!("     Host proxy.toml     : {}", proxy_cfg_path.display());
     println!(
         "     Run MCP stdio      : phone-mcp-proxy stdio --endpoint readonly --config {} --auto-adb-forward",
         proxy_cfg_path.display()
     );
+    Ok(())
+}
+
+// Legacy CA tools must never publish a desktop copy of the allowlist over
+// a phone-managed policy, or discard agents registered from another machine.
+fn require_legacy_policy(
+    pki: &Path,
+    mode: RuntimeMode,
+    serial: Option<&str>,
+    data_dir: Option<&Path>,
+) -> Result<()> {
+    let paths = ModePaths::for_mode(mode, data_dir);
+    let adb = Adb { serial };
+    let cmd = format!(
+        "test ! -e {} && cat {}",
+        sh_single_quote(&paths.pki_dir.join("authority.json").to_string_lossy()),
+        sh_single_quote(&paths.allowed_clients_path.to_string_lossy()),
+    );
+    let result = match mode {
+        RuntimeMode::Root => adb.shell_root(&cmd),
+        RuntimeMode::Shell => adb.shell_capture(&[&cmd]),
+    }
+    .context("expected a legacy phone pairing, use agent revoke for a phone-managed CA")?;
+    let remote: AllowedClients = toml::from_str(result.trim())?;
+    if remote != AllowedClients::load(&pki.join("allowed_clients.toml"))? {
+        bail!("phone authorization list differs from local copy, refusing to overwrite");
+    }
     Ok(())
 }
 
@@ -585,9 +675,25 @@ fn cmd_revoke(
     data_dir: Option<&Path>,
     push: bool,
 ) -> Result<()> {
+    if push {
+        require_legacy_policy(pki_dir, mode, serial, data_dir)?;
+    }
     let allowlist_path = pki_dir.join("allowed_clients.toml");
     let mut allowlist = AllowedClients::load(&allowlist_path)?;
-    let removed = allowlist.revoke(sha384);
+    let prefix = sha384.trim().to_ascii_lowercase();
+    if prefix.len() < 12 || !prefix.bytes().all(|c| c.is_ascii_hexdigit()) {
+        bail!("use at least 12 SHA-384 hex digits");
+    }
+    if allowlist
+        .clients
+        .iter()
+        .filter(|c| c.sha384.starts_with(&prefix))
+        .count()
+        > 1
+    {
+        bail!("ambiguous SHA-384 prefix, specify more digits");
+    }
+    let removed = allowlist.revoke(&prefix);
     if removed == 0 {
         bail!("no client entry matched SHA-384 prefix '{sha384}'");
     }
@@ -620,6 +726,9 @@ fn cmd_rotate(
     push: bool,
 ) -> Result<()> {
     let (_ca_cert_pem, ca_key_pem, ca_meta) = load_ca(pki_dir)?;
+    if push {
+        require_legacy_policy(pki_dir, mode, serial, data_dir)?;
+    }
     let allowlist_path = pki_dir.join("allowed_clients.toml");
     let mut allowlist = if allowlist_path.exists() {
         AllowedClients::load(&allowlist_path)?
@@ -658,10 +767,12 @@ fn cmd_rotate(
     };
 
     for (r, days, cert_file, key_file) in roles {
-        if prune_old {
-            allowlist.clients.retain(|c| c.role != r);
-        }
         let label = format!("client-{r}");
+        if prune_old {
+            allowlist
+                .clients
+                .retain(|c| c.role != r || c.label != label);
+        }
         let (cert_pem, key_pem, fp_hex) =
             issue_client_cert(&label, r, &ca_key_pem, &ca_meta, days)?;
         write_secret_file(&pki_dir.join(cert_file), cert_pem.as_bytes())?;
@@ -695,17 +806,16 @@ fn cmd_backup_master_key(
     verify: Option<&Path>,
 ) -> Result<()> {
     if let Some(capsule_path) = verify {
-        let sk_b64 = std::fs::read_to_string(pki_dir.join("backup-mlkem1024.key"))
-            .context("missing backup-mlkem1024.key in PKI dir")?;
+        let sk_b64 = Zeroizing::new(
+            std::fs::read_to_string(pki_dir.join("backup-mlkem1024.key"))
+                .context("missing backup-mlkem1024.key in PKI dir")?,
+        );
         let raw = std::fs::read_to_string(capsule_path)?;
         let capsule: MlKem1024BackupCapsule = serde_json::from_str(&raw)?;
-        let recovered = unwrap_master_key_mlkem1024(&sk_b64, &capsule)?;
-        let fp = sha384_hex(recovered.as_ref());
+        let _verified = unwrap_master_key_mlkem1024(&sk_b64, &capsule)?;
         println!(
-            "[OK] Verified ML-KEM-1024 backup capsule {}: alg={}, key_sha384_prefix={}",
-            capsule_path.display(),
-            capsule.alg,
-            &fp[..16]
+            "[OK] Verified ML-KEM-1024 backup capsule {}",
+            capsule_path.display()
         );
         return Ok(());
     }
@@ -722,9 +832,13 @@ fn cmd_backup_master_key(
 
     let adb = Adb { serial };
     let paths = ModePaths::for_mode(mode, data_dir);
-    let remote_bin = bin_path
-        .map(str::to_string)
-        .unwrap_or_else(|| paths.bin_dir.join("phone-mcpd").to_string_lossy().into_owned());
+    let remote_bin = bin_path.map(str::to_string).unwrap_or_else(|| {
+        paths
+            .bin_dir
+            .join("phone-mcpd")
+            .to_string_lossy()
+            .into_owned()
+    });
     let remote_data = paths.data_dir.to_string_lossy().into_owned();
     let remote_pub = "/data/local/tmp/.pmcp_mlkem1024.pub";
 
@@ -762,9 +876,8 @@ fn cmd_backup_master_key(
         .unwrap_or_else(|| pki_dir.join("master-key-backup.mlkem1024.json"));
     write_secret_file(&dest, serde_json::to_string_pretty(&capsule)?.as_bytes())?;
     println!(
-        "[OK] Saved ML-KEM-1024 master-key backup capsule to {} (key_sha384_prefix={})",
-        dest.display(),
-        capsule.key_sha384_prefix
+        "[OK] Saved ML-KEM-1024 master-key backup capsule to {}",
+        dest.display()
     );
     Ok(())
 }
@@ -817,10 +930,12 @@ fn format_health_status_line(mode: RuntimeMode, h: &HealthStatus) -> String {
         format!(" vds={} [{}]", active_vds.len(), items.join(", "))
     };
     format!(
-        "Device ({mode}): UP daemon={} uid={} bridge_connected={} vdhost_connected={} events={} rules={} capture_paused={} act_paused={} lockscreen_vd={} vd_bubble={} pqc={}/{}{}",
+        "Device ({mode}): UP daemon={} uid={} bridge_connected={} capture_connected={} listener_connected={} vdhost_connected={} events={} rules={} capture_paused={} act_paused={} lockscreen_vd={} vd_bubble={} pqc={}/{}{}",
         h.daemon_ver,
         h.uid,
         h.bridge_connected,
+        h.capture_connected,
+        h.listener_connected,
         h.vdhost_connected,
         h.event_count,
         h.rule_count,
@@ -842,12 +957,15 @@ fn cmd_status(
 ) -> Result<()> {
     println!("=== phone-mcp-ctl status ===");
     println!("PKI dir: {}", pki_dir.display());
-    if let Ok((ca_cert, _, meta)) = load_ca(pki_dir) {
-        let certs = phone_mcp_core::pqc::load_certs_pem(ca_cert.as_bytes())?;
-        let fp = phone_mcp_core::pqc::sha384(certs[0].as_ref());
-        println!("CA CN  : {} (SAS: {})", meta.cn, format_sas(&fp));
+    // Agent profiles deliberately carry only the public CA certificate.
+    // Showing trust information must never require the CA signing key.
+    let ca_path = pki_dir.join("ca-cert.pem");
+    if ca_path.try_exists()? {
+        let certs = phone_mcp_core::pqc::load_certs_pem(&std::fs::read(ca_path)?)?;
+        let ca = certs.first().context("empty trust certificate file")?;
+        println!("CA SAS : {}", format_sas(&sha384(ca.as_ref())));
     } else {
-        println!("CA     : NOT INITIALIZED (run `phone-mcp-ctl init-ca`)");
+        println!("CA     : No public certificate in this local profile");
     }
 
     let allowlist_path = pki_dir.join("allowed_clients.toml");
@@ -855,7 +973,12 @@ fn cmd_status(
         let al = AllowedClients::load(&allowlist_path)?;
         println!("Clients ({}):", al.clients.len());
         for c in &al.clients {
-            println!("  - {:16} role={:8} sha384={}..", c.label, c.role, &c.sha384[..24.min(c.sha384.len())]);
+            println!(
+                "  - {:16} role={:8} sha384={}..",
+                c.label,
+                c.role,
+                &c.sha384[..24.min(c.sha384.len())]
+            );
         }
     }
 
@@ -867,18 +990,24 @@ fn cmd_status(
         RuntimeMode::Shell => adb.shell_capture(&["cat", &health_path]),
     };
     match health_raw {
-        Ok(raw) => match extract_json_object(&raw).and_then(|j| Ok(serde_json::from_str::<HealthStatus>(j)?)) {
+        Ok(raw) => match extract_json_object(&raw)
+            .and_then(|j| Ok(serde_json::from_str::<HealthStatus>(j)?))
+        {
             Ok(h) => {
                 println!("{}", format_health_status_line(mode, &h));
             }
-            Err(_) => println!("Device ({mode}): raw health.json: {}", raw.trim()),
+            Err(_) => println!("Device ({mode}): unrecognized health.json format"),
         },
         Err(e) => println!("Device ({mode}): health.json unavailable ({e})"),
     }
     Ok(())
 }
 
-fn build_mcp_config_json(proxy_bin: &Path, proxy_config: &Path, auto_adb_forward: bool) -> serde_json::Value {
+fn build_mcp_config_json(
+    proxy_bin: &Path,
+    proxy_config: &Path,
+    auto_adb_forward: bool,
+) -> serde_json::Value {
     let bin = proxy_bin.to_string_lossy().into_owned();
     let cfg = proxy_config.to_string_lossy().into_owned();
     let make_args = |endpoint: &str| {
@@ -922,6 +1051,7 @@ async fn send_signed_post_over_io<IO>(
     signer: &ActRequestSigner,
     path: &str,
     body: Bytes,
+    before_send: impl FnOnce() -> Result<()>,
 ) -> Result<(http::StatusCode, String)>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -958,7 +1088,8 @@ where
         .as_secs() as i64;
     let nonce = generate_act_nonce()?;
     let body_hash = sha384(&body);
-    let transcript = build_act_transcript("POST", path, "", "", ts, &nonce, &exporter_key, &body_hash);
+    let transcript =
+        build_act_transcript("POST", path, "", "", ts, &nonce, &exporter_key, &body_hash);
     let sig_b64 = signer.sign_transcript(&transcript)?;
 
     let mut req_builder = Request::builder()
@@ -992,6 +1123,7 @@ where
             let _ = driver.await;
         });
         sender.ready().await.context("h2 sender not ready")?;
+        before_send()?;
         sender
             .send_request(req)
             .await
@@ -1004,6 +1136,7 @@ where
             let _ = driver.await;
         });
         sender.ready().await.context("h1 sender not ready")?;
+        before_send()?;
         sender
             .send_request(req)
             .await
@@ -1051,14 +1184,14 @@ fn cmd_vd_pause_or_resume(
         .ok_or_else(|| anyhow!("act_key_path missing in {}", cfg_path.display()))?;
     let act_cert_pem = std::fs::read(act_cert_path)
         .with_context(|| format!("failed to read client-act cert {}", act_cert_path.display()))?;
-    let act_key_pem = Zeroizing::new(
-        std::fs::read(act_key_path)
-            .with_context(|| format!("failed to read client-act key {}", act_key_path.display()))?,
-    );
+    let act_key_pem =
+        Zeroizing::new(std::fs::read(act_key_path).with_context(|| {
+            format!("failed to read client-act key {}", act_key_path.display())
+        })?);
     let act_key_str = std::str::from_utf8(&act_key_pem).context("client-act key is not UTF-8")?;
     let signer = ActRequestSigner::from_pem(act_key_str)?;
     let pin = parse_sha384_hex(&cfg.server_cert_sha384)?;
-    let tls_cfg = build_client_tls_config(&ca_pem, &act_cert_pem, &act_key_pem, Some(pin))?;
+    let tls_cfg = build_client_tls_config(&ca_pem, &act_cert_pem, &act_key_pem, pin)?;
 
     let path = if pause {
         "/internal/vd/pause"
@@ -1081,6 +1214,7 @@ fn cmd_vd_pause_or_resume(
             &signer,
             path,
             Bytes::from_static(b"{}"),
+            || Ok(()),
         )
         .await
     })?;
@@ -1094,7 +1228,10 @@ fn cmd_vd_pause_or_resume(
     }
 
     let action_label = if pause { "PAUSED" } else { "RESUMED" };
-    println!("[OK] Remote actuation {action_label} ({path}): {}", body.trim());
+    println!(
+        "[OK] Remote actuation {action_label} ({path}): {}",
+        body.trim()
+    );
     Ok(())
 }
 
@@ -1104,6 +1241,7 @@ struct DeployArtifacts {
     shell_helper_dex: PathBuf,
     vdhost_apk: Option<PathBuf>,
     bridge_apk: Option<PathBuf>,
+    capture_apk: Option<PathBuf>,
     boot_script: Option<PathBuf>,
 }
 
@@ -1137,6 +1275,8 @@ fn resolve_deploy_artifacts(
     shell_helper_dex: Option<&Path>,
     vdhost_apk: Option<&Path>,
     bridge_apk: Option<&Path>,
+    capture_apk: Option<&Path>,
+    skip_capture: bool,
     boot_script: Option<&Path>,
     skip_bridge: bool,
     skip_vdhost: bool,
@@ -1146,29 +1286,30 @@ fn resolve_deploy_artifacts(
         RuntimeMode::Shell => "noroot",
     };
     DeployArtifacts {
-        daemon_bin: daemon_bin
-            .map(PathBuf::from)
-            .unwrap_or_else(|| repo_dir.join("target/aarch64-unknown-linux-musl/release/phone-mcpd")),
+        daemon_bin: daemon_bin.map(PathBuf::from).unwrap_or_else(|| {
+            repo_dir.join("target/aarch64-unknown-linux-musl/release/phone-mcpd")
+        }),
         shell_helper_dex: shell_helper_dex
             .map(PathBuf::from)
             .unwrap_or_else(|| repo_dir.join("phone-vd-host/dist/shell_helper.dex")),
         vdhost_apk: if skip_vdhost {
             None
         } else {
-            Some(
-                vdhost_apk
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| repo_dir.join(format!("phone-vd-host/dist/phone-vd-host-{flavor}.apk"))),
-            )
+            Some(vdhost_apk.map(PathBuf::from).unwrap_or_else(|| {
+                repo_dir.join(format!("phone-vd-host/dist/phone-vd-host-{flavor}.apk"))
+            }))
         },
+        capture_apk: (!skip_capture).then(|| {
+            capture_apk.map(PathBuf::from).unwrap_or_else(|| {
+                repo_dir.join(format!("phone-capture/dist/phone-capture-{flavor}.apk"))
+            })
+        }),
         bridge_apk: if skip_bridge {
             None
         } else {
-            Some(
-                bridge_apk
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| repo_dir.join(format!("phone-bridge/dist/phone-bridge-{flavor}.apk"))),
-            )
+            Some(bridge_apk.map(PathBuf::from).unwrap_or_else(|| {
+                repo_dir.join(format!("phone-bridge/dist/phone-bridge-{flavor}.apk"))
+            }))
         },
         boot_script: if mode == RuntimeMode::Root {
             let candidate = boot_script
@@ -1191,9 +1332,12 @@ fn cmd_deploy(
     shell_helper_dex: Option<&Path>,
     vdhost_apk: Option<&Path>,
     bridge_apk: Option<&Path>,
+    capture_apk: Option<&Path>,
+    skip_capture: bool,
     boot_script: Option<&Path>,
     skip_bridge: bool,
     skip_vdhost: bool,
+    enable_notifications: bool,
     no_restart: bool,
 ) -> Result<()> {
     let repo = discover_repo_dir(repo_dir);
@@ -1204,6 +1348,8 @@ fn cmd_deploy(
         shell_helper_dex,
         vdhost_apk,
         bridge_apk,
+        capture_apk,
+        skip_capture,
         boot_script,
         skip_bridge,
         skip_vdhost,
@@ -1229,6 +1375,14 @@ fn cmd_deploy(
             );
         }
     }
+    if let Some(apk) = &artifacts.capture_apk
+        && !apk.is_file()
+    {
+        bail!(
+            "missing {} (run python3 phone-bridge/build.py or use --skip-capture)",
+            apk.display()
+        );
+    }
     if let Some(ref apk) = artifacts.bridge_apk {
         if !apk.is_file() {
             bail!(
@@ -1244,7 +1398,10 @@ fn cmd_deploy(
     println!("=== phone-mcp-ctl deploy ({mode}) ===");
 
     if let Some(ref apk) = artifacts.vdhost_apk {
-        println!("[1/4] Installing {} ({DEFAULT_VDHOST_PACKAGE})...", apk.display());
+        println!(
+            "[1/4] Installing Prism Display ({DEFAULT_VDHOST_PACKAGE}) from {}...",
+            apk.display()
+        );
         adb.install_apk(apk)?;
         let _ = adb.shell_capture(&[
             "pm",
@@ -1259,47 +1416,40 @@ fn cmd_deploy(
             DEFAULT_VDHOST_PACKAGE,
             "1",
         ]);
-        let _ = adb.shell_capture(&[
-            "dumpsys",
-            "deviceidle",
-            "whitelist",
-            &format!("+{DEFAULT_VDHOST_PACKAGE}"),
-        ]);
+        adb.configure_battery_exemption(DEFAULT_VDHOST_PACKAGE);
     } else {
-        println!("[1/4] Skipping phone-vd-host APK (--skip-vdhost; using shell_helper.dex)");
+        println!("[1/4] Skipping Prism Display (--skip-vdhost; using shell_helper.dex)");
     }
 
     if let Some(ref apk) = artifacts.bridge_apk {
-        println!("[2/4] Installing {} ({DEFAULT_BRIDGE_PACKAGE})...", apk.display());
+        println!(
+            "[2/4] Installing Prism Manager ({DEFAULT_BRIDGE_PACKAGE}) from {}...",
+            apk.display()
+        );
         adb.install_apk(apk)?;
-        let _ = adb.shell_capture(&[
-            "appops",
-            "set",
-            DEFAULT_BRIDGE_PACKAGE,
-            "ACCESS_RESTRICTED_SETTINGS",
-            "allow",
-        ]);
-        let _ = adb.shell_capture(&[
-            "cmd",
-            "notification",
-            "allow_listener",
-            &format!("{DEFAULT_BRIDGE_PACKAGE}/{DEFAULT_BRIDGE_PACKAGE}.BridgeNotificationService"),
-            "0",
-        ]);
-        let _ = adb.shell_capture(&[
-            "dumpsys",
-            "deviceidle",
-            "whitelist",
-            &format!("+{DEFAULT_BRIDGE_PACKAGE}"),
-        ]);
     } else {
-        println!("[2/4] Skipping phone-bridge APK (--skip-bridge; standalone core runtime)");
+        println!("[2/4] Skipping Prism Manager");
     }
 
-    let remote_bin = paths.bin_dir.join("phone-mcpd").to_string_lossy().into_owned();
+    if let Some(apk) = &artifacts.capture_apk {
+        println!(
+            "Installing Prism Capture ({DEFAULT_CAPTURE_PACKAGE}) from {}...",
+            apk.display()
+        );
+        adb.install_apk(apk)?;
+        adb.configure_battery_exemption(DEFAULT_CAPTURE_PACKAGE);
+    }
+
+    let remote_bin = paths
+        .bin_dir
+        .join("phone-mcpd")
+        .to_string_lossy()
+        .into_owned();
     let remote_dex = paths.shell_helper_dex_path.to_string_lossy().into_owned();
 
-    println!("[3/4] Deploying phone-mcpd -> {remote_bin} & shell_helper.dex (0444) -> {remote_dex}...");
+    println!(
+        "[3/4] Deploying phone-mcpd -> {remote_bin} & shell_helper.dex (0444) -> {remote_dex}..."
+    );
     match mode {
         RuntimeMode::Root => {
             if !no_restart {
@@ -1318,9 +1468,31 @@ fn cmd_deploy(
             adb.install_device_file(mode, &artifacts.daemon_bin, &remote_bin, "700")?;
             adb.install_device_file(mode, &artifacts.shell_helper_dex, &remote_dex, "444")?;
 
+            // Only the APKs selected for this deployment may establish initial trust.
+            // An existing pin cannot be changed by deploy, even after an uninstall.
+            for (role, apk) in [
+                ("bridge", &artifacts.bridge_apk),
+                ("capture", &artifacts.capture_apk),
+                ("vdhost", &artifacts.vdhost_apk),
+            ] {
+                if let Some(apk) = apk {
+                    let digest = sha384_hex(&std::fs::read(apk)?);
+                    adb.shell_root(&format!(
+                        "{} --mode root --data-dir {} peer-cert --peer {role} --apk-sha384 {digest}",
+                        sh_single_quote(&remote_bin),
+                        sh_single_quote(&paths.data_dir.to_string_lossy()),
+                    )).with_context(|| format!("verify installed {role} signer with peer-cert"))?;
+                }
+            }
+
             if let Some(ref boot) = artifacts.boot_script {
                 if boot.is_file() {
-                    adb.install_device_file(mode, boot, "/data/adb/service.d/90-phone-mcpd.sh", "755")?;
+                    adb.install_device_file(
+                        mode,
+                        boot,
+                        "/data/adb/service.d/90-phone-mcpd.sh",
+                        "755",
+                    )?;
                 }
             }
 
@@ -1330,7 +1502,9 @@ fn cmd_deploy(
             } else {
                 println!("[4/4] Skipped daemon restart (--no-restart).");
             }
-            println!("[OK] Root deploy complete. Run `phone-mcp-ctl status --mode root` to verify.");
+            println!(
+                "[OK] Root deploy complete. Run `phone-mcp-ctl status --mode root` to verify."
+            );
         }
         RuntimeMode::Shell => {
             for dir in [
@@ -1350,21 +1524,47 @@ fn cmd_deploy(
 
             println!("[4/4] Non-root shell deploy complete!");
             println!("Next steps for --mode shell (UID 2000 / ADB / Shizuku):");
-            println!("  1. Pair PKI (if not yet paired): phone-mcp-ctl pair --mode shell");
             println!(
-                "  2. Import peer IPC secret(s): adb shell {remote_bin} --mode shell import-noroot-key --peer vdhost --from-clipboard"
+                "  1. On a new phone, initialize its local CA once: phone-mcp-ctl agent init --mode shell"
             );
+            println!(
+                "     Enroll a dedicated profile with phone-mcp-ctl --pki-dir PATH/pki agent enroll --mode shell --name NAME"
+            );
+            println!("  2. Import separate pairing secrets");
+            if !skip_vdhost {
+                println!(
+                    "     adb shell {remote_bin} --mode shell import-noroot-key --peer vdhost --from-provider"
+                );
+            }
+            if !skip_capture {
+                println!(
+                    "     adb shell {remote_bin} --mode shell import-noroot-key --peer capture --from-provider"
+                );
+            }
             if !skip_bridge {
                 println!(
-                    "     (and for Prism):           adb shell {remote_bin} --mode shell import-noroot-key --peer bridge --from-clipboard"
+                    "     Copy the pairing secret in Prism Manager first, then run: adb shell {remote_bin} --mode shell import-noroot-key --peer bridge --from-clipboard"
                 );
             }
             println!(
-                "  3. Start daemon via ADB or Shizuku launcher in Prism:\n     adb shell {remote_bin} --mode shell serve"
+                "  3. Start daemon via ADB or Shizuku launcher in Prism Manager:\n     adb shell {remote_bin} --mode shell serve"
             );
         }
     }
 
+    if artifacts.capture_apk.is_some() {
+        if enable_notifications {
+            adb.shell_capture(&[
+                "cmd",
+                "notification",
+                "allow_listener",
+                &format!("{DEFAULT_CAPTURE_PACKAGE}/{DEFAULT_CAPTURE_PACKAGE}.CaptureService"),
+                "0",
+            ])?;
+        } else {
+            println!("Check notification access for Prism Capture (棱镜采集) in Android settings.");
+        }
+    }
     Ok(())
 }
 
@@ -1383,7 +1583,10 @@ fn cmd_print_mcp_config(
             .unwrap_or_else(|| PathBuf::from("phone-mcp-proxy")),
     };
     let resolved_cfg = resolve_proxy_config_path(pki_dir, config);
-    let doc = build_mcp_config_json(&resolved_bin, &resolved_cfg, auto_adb_forward);
+    let local = ProxyConfig::load(&resolved_cfg)
+        .map(|c| c.target_addr.starts_with("127.0.0.1:"))
+        .unwrap_or(true);
+    let doc = build_mcp_config_json(&resolved_bin, &resolved_cfg, auto_adb_forward && local);
     println!("{}", serde_json::to_string_pretty(&doc)?);
     Ok(())
 }
@@ -1420,6 +1623,7 @@ fn main() -> Result<()> {
             data_dir.as_deref(),
             bin_path.as_deref(),
         ),
+        Commands::Agent { operation } => agents::run(&pki_dir, operation),
         Commands::Revoke {
             sha384,
             mode,
@@ -1516,6 +1720,9 @@ fn main() -> Result<()> {
             shell_helper_dex,
             vdhost_apk,
             bridge_apk,
+            capture_apk,
+            skip_capture,
+            enable_notifications,
             boot_script,
             skip_bridge,
             skip_vdhost,
@@ -1529,9 +1736,12 @@ fn main() -> Result<()> {
             shell_helper_dex.as_deref(),
             vdhost_apk.as_deref(),
             bridge_apk.as_deref(),
+            capture_apk.as_deref(),
+            skip_capture,
             boot_script.as_deref(),
             skip_bridge,
             skip_vdhost,
+            enable_notifications,
             no_restart,
         ),
     }
@@ -1540,7 +1750,35 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use phone_mcp_core::pqc::{generate_server_key_and_csr, random_bytes, wrap_master_key_mlkem1024};
+    use phone_mcp_core::pqc::{
+        generate_server_key_and_csr, random_bytes, wrap_master_key_mlkem1024,
+    };
+
+    #[test]
+    fn adb_forwarding_can_be_disabled_for_existing_tunnels() {
+        for command in ["pause", "resume", "print-mcp-config"] {
+            for (flag, expected) in [
+                (None, true),
+                (Some("--auto-adb-forward"), true),
+                (Some("--auto-adb-forward=false"), false),
+            ] {
+                let args = ["phone-mcp-ctl", command].into_iter().chain(flag);
+                let enabled = match Cli::try_parse_from(args).unwrap().command {
+                    Commands::Pause {
+                        auto_adb_forward, ..
+                    }
+                    | Commands::Resume {
+                        auto_adb_forward, ..
+                    }
+                    | Commands::PrintMcpConfig {
+                        auto_adb_forward, ..
+                    } => auto_adb_forward,
+                    _ => unreachable!(),
+                };
+                assert_eq!(enabled, expected, "{command} {flag:?}");
+            }
+        }
+    }
 
     #[test]
     fn offline_ca_csr_rotate_revoke_and_backup_verify() {
@@ -1557,7 +1795,18 @@ mod tests {
         let (_srv_cert, srv_fp) = verify_and_sign_server_csr(&csr, &ca_key, &ca_meta, 180).unwrap();
         assert_eq!(srv_fp.len(), 96);
 
-        cmd_rotate(&dir, "all", RuntimeMode::Root, None, None, 90, 30, false, false).unwrap();
+        cmd_rotate(
+            &dir,
+            "all",
+            RuntimeMode::Root,
+            None,
+            None,
+            90,
+            30,
+            false,
+            false,
+        )
+        .unwrap();
         let al = AllowedClients::load(&dir.join("allowed_clients.toml")).unwrap();
         assert_eq!(al.clients.len(), 2);
 
@@ -1572,8 +1821,16 @@ mod tests {
         let capsule = wrap_master_key_mlkem1024(&pub_b64, &mk).unwrap();
         let cap_path = dir.join("test_capsule.json");
         std::fs::write(&cap_path, serde_json::to_string_pretty(&capsule).unwrap()).unwrap();
-        cmd_backup_master_key(&dir, RuntimeMode::Root, None, None, None, None, Some(&cap_path))
-            .unwrap();
+        cmd_backup_master_key(
+            &dir,
+            RuntimeMode::Root,
+            None,
+            None,
+            None,
+            None,
+            Some(&cap_path),
+        )
+        .unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1616,6 +1873,8 @@ mod tests {
             started_at_ms: 1,
             updated_at_ms: 2,
             bridge_connected: true,
+            capture_connected: false,
+            listener_connected: false,
             vdhost_connected: true,
             bridge_flavor: Some("root".into()),
             bridge_uid: Some(10225),
@@ -1668,7 +1927,9 @@ mod tests {
         assert!(line.contains("vdhost_connected=true"));
         assert!(line.contains("lockscreen_vd=false"));
         assert!(line.contains("vd_bubble=true"));
-        assert!(line.contains("id=6(default,1080x2340@440,pkg=com.android.settings,label=设置,yield=3500ms)"));
+        assert!(line.contains(
+            "id=6(default,1080x2340@440,pkg=com.android.settings,label=设置,yield=3500ms)"
+        ));
         assert!(line.contains("id=7(reader,1080x2340@440,pkg=-,LOCKED)"));
     }
 
@@ -1684,6 +1945,8 @@ mod tests {
             None,
             None,
             false,
+            None,
+            false,
             false,
         );
         assert_eq!(
@@ -1695,6 +1958,12 @@ mod tests {
             PathBuf::from("/opt/phone-mcp/phone-bridge/dist/phone-bridge-root.apk")
         );
         assert!(root_full.boot_script.is_some());
+        assert!(
+            root_full
+                .capture_apk
+                .unwrap()
+                .ends_with("phone-capture-root.apk")
+        );
 
         let shell_core_only = resolve_deploy_artifacts(
             RuntimeMode::Shell,
@@ -1704,6 +1973,8 @@ mod tests {
             None,
             None,
             None,
+            false,
+            None,
             true,
             false,
         );
@@ -1712,6 +1983,12 @@ mod tests {
             PathBuf::from("/opt/phone-mcp/phone-vd-host/dist/phone-vd-host-noroot.apk")
         );
         assert!(shell_core_only.bridge_apk.is_none());
+        assert!(
+            shell_core_only
+                .capture_apk
+                .unwrap()
+                .ends_with("phone-capture-noroot.apk")
+        );
         assert!(shell_core_only.boot_script.is_none());
 
         // Never chmod 700 /data/adb/service.d when deploying 90-phone-mcpd.sh; tighten only under /data/adb/phone_mcpd
@@ -1749,9 +2026,14 @@ mod tests {
         .unwrap();
         let (srv_cert, srv_fp_hex) =
             verify_and_sign_server_csr(&csr, &ca.ca_key_pem, &ca.ca_meta, 180).unwrap();
-        let (act_cert, act_key, act_fp_hex) =
-            issue_client_cert("client-act", ClientRole::Act, &ca.ca_key_pem, &ca.ca_meta, 30)
-                .unwrap();
+        let (act_cert, act_key, act_fp_hex) = issue_client_cert(
+            "client-act",
+            ClientRole::Act,
+            &ca.ca_key_pem,
+            &ca.ca_meta,
+            30,
+        )
+        .unwrap();
 
         let mut allowlist = AllowedClients::default();
         allowlist.add_or_update("client-act", &act_fp_hex, ClientRole::Act);
@@ -1766,7 +2048,7 @@ mod tests {
             ca.ca_cert_pem.as_bytes(),
             act_cert.as_bytes(),
             act_key.as_bytes(),
-            Some(parse_sha384_hex(&srv_fp_hex).unwrap()),
+            parse_sha384_hex(&srv_fp_hex).unwrap(),
         )
         .unwrap();
         let signer = ActRequestSigner::from_pem(&act_key).unwrap();
@@ -1778,9 +2060,8 @@ mod tests {
             let expected = target_path.to_string();
             let _srv = tokio::spawn(async move {
                 let tls = acc.accept(s_io).await.unwrap();
-                let auth = std::sync::Arc::new(
-                    extract_server_session_auth(tls.get_ref().1, &al).unwrap(),
-                );
+                let auth =
+                    std::sync::Arc::new(extract_server_session_auth(tls.get_ref().1, &al).unwrap());
                 let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
                     let auth = auth.clone();
                     let expected = expected.clone();
@@ -1846,6 +2127,7 @@ mod tests {
                 &signer,
                 target_path,
                 Bytes::from_static(b"{}"),
+                || Ok(()),
             )
             .await
             .unwrap();

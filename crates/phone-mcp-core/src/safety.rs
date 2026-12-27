@@ -38,7 +38,7 @@ pub const HARD_DENIED_PACKAGES: &[&str] = &[
 /// Phone MCP's own helper packages. Never allowed in notification capture rules (to prevent
 /// self-capture loops on Bubble/VD notifications), while intentionally NOT in `HARD_DENIED_PACKAGES`
 /// so opening an `io.local.vdhost` Bubble on Display 0 does not block Display 0 `get_screen_tree`.
-pub const SELF_PACKAGES: &[&str] = &["io.local.vdhost", "io.local.phonebridge"];
+pub const SELF_PACKAGES: &[&str] = &["io.local.vdhost", "io.local.phonebridge", "io.local.phonecapture"];
 
 /// Immutable Layer 1 package prefixes.
 pub const HARD_DENIED_PREFIXES: &[&str] = &[
@@ -178,24 +178,39 @@ fn passes_luhn(digits: &str) -> bool {
     sum % 10 == 0
 }
 
+// Keep both boundaries available for the next match. Two adjacent numbers
+// may share a single punctuation character.
+fn redact_numbers(
+    input: &str,
+    pattern: &Regex,
+    replacement: &str,
+    check: impl Fn(&str) -> bool,
+) -> String {
+    let mut out = String::new();
+    let (mut start, mut copied) = (0, 0);
+    while let Some(captures) = pattern.captures_at(input, start) {
+        let number = captures.get(2).expect("number capture");
+        if check(number.as_str()) {
+            out.push_str(&input[copied..number.start()]);
+            out.push_str(replacement);
+            copied = number.end();
+        }
+        start = number.end();
+    }
+    out.push_str(&input[copied..]);
+    out
+}
+
 /// Secondary Layer 3 redactor removing OTPs, Chinese ID cards, bank card numbers (Luhn), and Chinese mobile numbers.
 pub fn redact_sensitive_text(input: &str) -> String {
     let s = otp_context_regex().replace_all(input, "${1}[REDACTED_OTP]${3}");
     let s = otp_reverse_regex().replace_all(&s, "${1}[REDACTED_OTP]${3}");
-    let s = cn_id_card_regex().replace_all(&s, "${1}[REDACTED_ID]${3}");
-    let s = bank_card_regex().replace_all(&s, |caps: &regex::Captures<'_>| {
-        let pre = caps.get(1).map_or("", |m| m.as_str());
-        let matched = caps.get(2).map_or("", |m| m.as_str());
-        let post = caps.get(3).map_or("", |m| m.as_str());
-        let digits: String = matched.chars().filter(|c| c.is_ascii_digit()).collect();
-        if (16..=19).contains(&digits.len()) && passes_luhn(&digits) {
-            format!("{pre}[REDACTED_CARD]{post}")
-        } else {
-            format!("{pre}{matched}{post}")
-        }
+    let s = redact_numbers(&s, cn_id_card_regex(), "[REDACTED_ID]", |_| true);
+    let s = redact_numbers(&s, bank_card_regex(), "[REDACTED_CARD]", |number| {
+        let digits: String = number.chars().filter(|c| c.is_ascii_digit()).collect();
+        (16..=19).contains(&digits.len()) && passes_luhn(&digits)
     });
-    let s = cn_mobile_regex().replace_all(&s, "${1}[REDACTED_PHONE]${3}");
-    s.into_owned()
+    redact_numbers(&s, cn_mobile_regex(), "[REDACTED_PHONE]", |_| true)
 }
 
 /// Stable keyed HMAC-SHA384 pseudonymizer (`User_<8 hex>`), scoped by `(anon_key, conv_key, sender)`.
@@ -234,6 +249,7 @@ mod tests {
 
         assert!(is_capture_denied_package("io.local.vdhost"));
         assert!(is_capture_denied_package("io.local.phonebridge"));
+        assert!(is_capture_denied_package("io.local.phonecapture"));
         assert!(is_capture_denied_package("com.chinamworld.bocmbci"));
         assert!(is_capture_denied_package("com.ccb.something.new"));
         assert!(!is_capture_denied_package("com.tencent.mm"));

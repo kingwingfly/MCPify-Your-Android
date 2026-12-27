@@ -105,7 +105,6 @@ public final class ShellHelper {
     // Phase 4B: VIRTUAL_DISPLAY_FLAG_PUBLIC (0x1) dropped across all VD modes (verified 100% safe on SDK 37);
     // third-party apps can no longer enumerate our private VDs via DisplayManager.getDisplays().
     private static final int VD_FLAGS_LOCKSCREEN_OFF = 0x0001EDCA;
-    private static final int VD_FLAGS_LOCKSCREEN_FALLBACK = 0x0001FDCA;
     // VDM lockscreen VD: DEVICE_DISPLAY_GROUP (0x8000) SET, OWN_DISPLAY_GROUP (0x800) CLEARED,
     // PUBLIC (0x1) & SECURE (0x4) OMITTED; keeps ALWAYS_UNLOCKED (0x1000) + OWN_FOCUS (0x4000) + STEAL_TOP_FOCUS_DISABLED (0x10000)
     // so Android 17 LogicalDisplayMapper routes to an independent DisplayGroup >= 1 / PowerGroup >= 1.
@@ -217,10 +216,6 @@ public final class ShellHelper {
         StreamSession activeStream = null;
         long lastHumanInputEventMs = 0L;
         String lastReportedPkg = null;
-        final Object imgLock = new Object();
-        Image latestImage = null;
-        Bitmap cachedBitmap = null;
-        String cachedFrameHash = null;
         volatile boolean destroying = false;
         volatile boolean closed = false;
 
@@ -240,24 +235,6 @@ public final class ShellHelper {
             this.reader = reader;
         }
 
-        void clearCachedImagesQuietly() {
-            synchronized (imgLock) {
-                if (latestImage != null) {
-                    try { latestImage.close(); } catch (Throwable ignored) {}
-                    latestImage = null;
-                }
-                if (cachedBitmap != null) {
-                    try {
-                        if (!cachedBitmap.isRecycled()) {
-                            cachedBitmap.recycle();
-                        }
-                    } catch (Throwable ignored) {}
-                    cachedBitmap = null;
-                }
-                cachedFrameHash = null;
-            }
-        }
-
         void closeQuietly() {
             destroying = true;
             closed = true;
@@ -266,7 +243,6 @@ public final class ShellHelper {
             if (wl != null) {
                 releaseDisplayWakeLockQuietly(wl);
             }
-            clearCachedImagesQuietly();
             if (vd != null) {
                 try { vd.release(); } catch (Throwable ignored) {}
             }
@@ -408,7 +384,7 @@ public final class ShellHelper {
                     int quality = MiniJson.getInt(req, "quality", -1);
                     int maxWidth = MiniJson.getInt(req, "max_width", -1);
                     String ifNoneMatch = MiniJson.getString(req, "if_none_match_hash");
-                    return runVdGrab(ht, displayId, format, quality, maxWidth, ifNoneMatch);
+                    return runVdGrab(displayId, format, quality, maxWidth, ifNoneMatch);
                 }
                 if ("inject-touch".equals(c)) {
                     int displayId = MiniJson.getInt(req, "display_id", -1);
@@ -469,6 +445,7 @@ public final class ShellHelper {
                     int displayId = MiniJson.getInt(req, "display_id", 0);
                     return runClipPaste(text, displayId);
                 }
+                if ("agent-edit".equals(c)) return agentEdit(req);
                 if ("input-text".equals(c)) {
                     String text = MiniJson.getString(req, "text");
                     int displayId = MiniJson.getInt(req, "display_id", 0);
@@ -496,7 +473,7 @@ public final class ShellHelper {
                 int q = parts.length > 2 ? Integer.parseInt(parts[2]) : -1;
                 int mw = parts.length > 3 ? Integer.parseInt(parts[3]) : -1;
                 String hash = parts.length > 4 ? parts[4] : null;
-                return runVdGrab(ht, did, null, q, mw, hash);
+                return runVdGrab(did, null, q, mw, hash);
             }
             if (line.startsWith("inject-touch ")) {
                 String[] parts = line.split("\\s+");
@@ -664,48 +641,28 @@ public final class ShellHelper {
         }
     }
 
-    private static ImageReader createOffscreenReaderLocked(final VdEntry entry, int width, int height) {
+    private static ImageReader createOffscreenReaderLocked(int width, int height) {
         ensureVdImgThreadLocked();
         ImageReader reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3);
-        reader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
-            @Override
-            public void onImageAvailable(ImageReader r) {
-                Image img;
-                try {
-                    img = r.acquireLatestImage();
-                } catch (Throwable ignored) {
-                    return;
-                }
-                if (img == null) return;
-                if (entry.closed) {
-                    try { img.close(); } catch (Throwable ignored) {}
-                    return;
-                }
-                synchronized (entry.imgLock) {
-                    if (entry.closed) {
-                        try { img.close(); } catch (Throwable ignored) {}
-                        return;
-                    }
-                    if (entry.latestImage != null) {
-                        try { entry.latestImage.close(); } catch (Throwable ignored) {}
-                    }
-                    entry.latestImage = img;
-                }
-            }
+        // Drain the offscreen surface without retaining pixels outside the capture gate.
+        reader.setOnImageAvailableListener(r -> {
+            try {
+                Image img = r.acquireLatestImage();
+                if (img != null) img.close();
+            } catch (Throwable ignored) {}
         }, sVdImgHandler);
         return reader;
     }
 
     /** Must hold VD_LOCK. Returns {oldAttachedSurface, oldImageReader} to close outside lock. */
     private static Object[] reattachOffscreenReaderLocked(VdEntry entry) {
-        ImageReader newReader = createOffscreenReaderLocked(entry, entry.width, entry.height);
+        ImageReader newReader = createOffscreenReaderLocked(entry.width, entry.height);
         entry.vd.setSurface(newReader.getSurface());
         Surface oldAttached = entry.attachedSurface;
         ImageReader oldReader = entry.reader;
         entry.attachedSurface = null;
         entry.currentAttachToken = 0L;
         entry.reader = newReader;
-        entry.clearCachedImagesQuietly();
         return new Object[] { oldAttached, oldReader };
     }
 
@@ -804,7 +761,6 @@ public final class ShellHelper {
                             entry.attachedSurface = surface;
                             entry.currentAttachToken = attachToken;
                             entry.reader = null;
-                            entry.clearCachedImagesQuietly();
                             if (entry.activeStream != null && !entry.activeStream.stopRequested) {
                                 int ew = alignEvenDim(entry.width);
                                 int eh = alignEvenDim(entry.height);
@@ -1201,6 +1157,146 @@ public final class ShellHelper {
         return null;
     }
 
+    // Bind each remote edit to one live node. No coordinate clicks, clipboard, or
+    // focus-independent key events are permitted when an editor cannot be verified.
+    private static AccessibilityNodeInfo editorAt(AccessibilityNodeInfo node, Map<String, Object> req,
+                                                   int depth, int[] budget) {
+        if (node == null || depth > 50 || --budget[0] < 0) return null;
+        if (node.isEditable() && node.isVisibleToUser() && node.isEnabled() && !node.isPassword()) {
+            Rect b = new Rect();
+            node.getBoundsInScreen(b);
+            String id = MiniJson.getString(req, "res_id");
+            String actual = node.getViewIdResourceName();
+            if (b.left == MiniJson.getInt(req, "left", -1) && b.right == MiniJson.getInt(req, "right", -1)
+                    && b.top == MiniJson.getInt(req, "top", -1) && b.bottom == MiniJson.getInt(req, "bottom", -1)
+                    && (id == null || id.equals(actual) || (actual != null && actual.endsWith(":id/" + id)))) {
+                return node;
+            }
+        }
+        for (int i = 0; i < node.getChildCount() && budget[0] > 0; i++) {
+            AccessibilityNodeInfo child = editorAt(node.getChild(i), req, depth + 1, budget);
+            if (child != null) return child;
+        }
+        return null;
+    }
+
+    private static String agentEdit(Map<String, Object> req) {
+        int displayId = MiniJson.getInt(req, "display_id", -1);
+        String pkg = MiniJson.getString(req, "package");
+        String op = MiniJson.getString(req, "op");
+        if (pkg == null || pkg.isEmpty() || displayId < 0 || (displayId > 0 && !isActiveVd(displayId))) {
+            return errJson("INVALID_EDIT_TARGET");
+        }
+        if (isDeviceKeyguardLocked()) {
+            synchronized (VD_LOCK) {
+                VdEntry vd = sVds.get(Integer.valueOf(displayId));
+                if (displayId == 0 || vd == null || !vd.allowLockscreen || vd.closed || vd.destroying) {
+                    return errJson("LOCKSCREEN_VD_DISABLED");
+                }
+            }
+        }
+        synchronized (UIA_LOCK) {
+            UiAutomation ua = new UiAutomation(ensureUiaLooperLocked(), new UiAutomationConnection());
+            try {
+                ua.connect();
+                AccessibilityServiceInfo info = ua.getServiceInfo();
+                info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS | 0x10; // FLAG_REPORT_VIEW_IDS
+                ua.setServiceInfo(info);
+                List<AccessibilityWindowInfo> windows = ua.getWindowsOnAllDisplays().get(displayId);
+                if (windows == null) return errJson("NO_FOCUSED_EDITOR");
+                for (AccessibilityWindowInfo window : windows) {
+                    if (window == null || !window.isFocused()) continue;
+                    AccessibilityNodeInfo root = window.getRoot();
+                    if (root == null) continue;
+                    AccessibilityNodeInfo node = "focus".equals(op) && req.containsKey("left")
+                            ? editorAt(root, req, 0, new int[] { 1500 })
+                            : root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+                    if (node == null || !node.isEditable() || !node.isEnabled() || !node.isVisibleToUser()
+                            || node.isPassword() || !pkg.equals(String.valueOf(node.getPackageName()))) {
+                        return errJson("NO_FOCUSED_EDITOR");
+                    }
+                    Rect b = new Rect();
+                    node.getBoundsInScreen(b);
+                    String identity = node.getWindowId() + "/" + node.getViewIdResourceName() + "/"
+                            + node.getClassName() + "/" + b.left + "," + b.top + "," + b.right + "," + b.bottom;
+                    if ("focus".equals(op)) {
+                        if (!node.isFocused() && !node.performAction(AccessibilityNodeInfo.ACTION_FOCUS, null)) {
+                            return errJson("EDITOR_FOCUS_FAILED");
+                        }
+                        return "{\"ok\":true,\"editor\":" + MiniJson.quote(identity) + "}";
+                    }
+                    if (!node.isFocused() || !identity.equals(MiniJson.getString(req, "editor"))) {
+                        return errJson("EDITOR_CHANGED");
+                    }
+                    if ("write".equals(op)) {
+                        String text = MiniJson.getString(req, "text");
+                        if (text == null || text.length() > MAX_COMMIT_TEXT_LEN
+                                || !setEditorText(node, text, MiniJson.getBool(req, "clear_first", false))) {
+                            return errJson("EDITOR_WRITE_FAILED");
+                        }
+                        return "{\"ok\":true,\"method\":\"action_set_text\"}";
+                    }
+                    if ("submit".equals(op) && injectKeyInternal(displayId, KeyEvent.KEYCODE_ENTER)) {
+                        return "{\"ok\":true}";
+                    }
+                    return errJson("EDITOR_SUBMIT_FAILED");
+                }
+                return errJson("NO_FOCUSED_EDITOR");
+            } catch (Throwable ignored) {
+                return errJson("EDITOR_CHECK_FAILED");
+            } finally {
+                try { ua.disconnect(); } catch (Throwable ignored) {}
+                try { ua.destroy(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static boolean setEditorText(AccessibilityNodeInfo node, String text, boolean clearFirst) {
+        boolean isHint = false;
+        try {
+            isHint = node.isShowingHintText();
+        } catch (Throwable ignored) {}
+
+        String existing = (!isHint && node.getText() != null) ? node.getText().toString() : "";
+        final String newText;
+        final int newCursor;
+        if (clearFirst) {
+            newText = text;
+            newCursor = newText.length();
+        } else {
+            int selStart = -1;
+            int selEnd = -1;
+            try {
+                selStart = node.getTextSelectionStart();
+                selEnd = node.getTextSelectionEnd();
+            } catch (Throwable ignored) {}
+            if (selStart < 0 || selStart > existing.length()
+                    || selEnd < 0 || selEnd > existing.length()) {
+                selStart = existing.length();
+                selEnd = existing.length();
+            }
+            int lo = Math.min(selStart, selEnd);
+            int hi = Math.max(selStart, selEnd);
+            newText = existing.substring(0, lo) + text + existing.substring(hi);
+            newCursor = lo + text.length();
+        }
+
+        Bundle setArgs = new Bundle();
+        setArgs.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, newText);
+        boolean setOk = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs);
+        if (!setOk) {
+            return false;
+        }
+
+        try {
+            Bundle selArgs = new Bundle();
+            selArgs.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, newCursor);
+            selArgs.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, newCursor);
+            node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs);
+        } catch (Throwable ignored) {}
+        return true;
+    }
+
     /** Tier 2: Zero-clipboard CJK/Emoji/clearFirst via transient UiAutomation ACTION_SET_TEXT. */
     private static boolean commitTextViaActionSetText(int displayId, String text, boolean clearFirst) {
         synchronized (UIA_LOCK) {
@@ -1220,49 +1316,7 @@ public final class ShellHelper {
                 // Never read/splice password fields via ACTION_SET_TEXT (would echo masked dots!)
                 if (node.isPassword()) return false;
 
-                boolean isHint = false;
-                try {
-                    isHint = node.isShowingHintText();
-                } catch (Throwable ignored) {}
-
-                String existing = (!isHint && node.getText() != null) ? node.getText().toString() : "";
-                final String newText;
-                final int newCursor;
-                if (clearFirst) {
-                    newText = text;
-                    newCursor = newText.length();
-                } else {
-                    int selStart = -1;
-                    int selEnd = -1;
-                    try {
-                        selStart = node.getTextSelectionStart();
-                        selEnd = node.getTextSelectionEnd();
-                    } catch (Throwable ignored) {}
-                    if (selStart < 0 || selStart > existing.length()
-                            || selEnd < 0 || selEnd > existing.length()) {
-                        selStart = existing.length();
-                        selEnd = existing.length();
-                    }
-                    int lo = Math.min(selStart, selEnd);
-                    int hi = Math.max(selStart, selEnd);
-                    newText = existing.substring(0, lo) + text + existing.substring(hi);
-                    newCursor = lo + text.length();
-                }
-
-                Bundle setArgs = new Bundle();
-                setArgs.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, newText);
-                boolean setOk = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs);
-                if (!setOk) {
-                    return false;
-                }
-
-                try {
-                    Bundle selArgs = new Bundle();
-                    selArgs.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, newCursor);
-                    selArgs.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, newCursor);
-                    node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs);
-                } catch (Throwable ignored) {}
-                return true;
+                return setEditorText(node, text, clearFirst);
             } catch (Throwable ignored) {
                 return false;
             } finally {
@@ -2445,37 +2499,7 @@ public final class ShellHelper {
             IBinder wakeLockToken = null;
             try {
                 Context fakeCtx = getOrCreateFakeShellContextLocked();
-                ensureVdImgThreadLocked();
-
-                reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3);
-                final VdEntry[] entryHolder = new VdEntry[1];
-                reader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
-                    @Override
-                    public void onImageAvailable(ImageReader r) {
-                        Image img;
-                        try {
-                            img = r.acquireLatestImage();
-                        } catch (Throwable ignored) {
-                            return;
-                        }
-                        if (img == null) return;
-                        VdEntry entry = entryHolder[0];
-                        if (entry == null || entry.closed) {
-                            try { img.close(); } catch (Throwable ignored) {}
-                            return;
-                        }
-                        synchronized (entry.imgLock) {
-                            if (entry.closed) {
-                                try { img.close(); } catch (Throwable ignored) {}
-                                return;
-                            }
-                            if (entry.latestImage != null) {
-                                try { entry.latestImage.close(); } catch (Throwable ignored) {}
-                            }
-                            entry.latestImage = img;
-                        }
-                    }
-                }, sVdImgHandler);
+                reader = createOffscreenReaderLocked(width, height);
 
                 String osVdName = "vdhost_vd_" + name;
 
@@ -2505,8 +2529,11 @@ public final class ShellHelper {
                 }
 
                 if (vd == null) {
-                    // Default allow_lockscreen=false path (0x0001EDCB, untouched) OR <Android 14 fallback (0x0001FDCB)
-                    int dmFlags = allowLockscreen ? VD_FLAGS_LOCKSCREEN_FALLBACK : VD_FLAGS_LOCKSCREEN_OFF;
+                    // ALWAYS_UNLOCKED is only safe on a verified independent VDM group.
+                    if (allowLockscreen) {
+                        throw new IllegalStateException("LOCKSCREEN_VD_ISOLATION_UNAVAILABLE");
+                    }
+                    int dmFlags = VD_FLAGS_LOCKSCREEN_OFF;
                     Constructor<DisplayManager> dmCtor = DisplayManager.class.getDeclaredConstructor(Context.class);
                     dmCtor.setAccessible(true);
                     DisplayManager dm = dmCtor.newInstance(fakeCtx);
@@ -2530,16 +2557,16 @@ public final class ShellHelper {
                 if (allowLockscreen && usesVdm) {
                     displayGroupId = queryDisplayGroupIdWithRetry(displayId);
                     // STRICT SAFETY GUARD: NEVER wake or wakelock DisplayGroup 0 (physical Display 0)!
-                    if (displayGroupId > 0) {
-                        wakeIndependentDisplayGroupQuietly(displayId, displayGroupId);
-                        wakeLockToken = acquireIndependentDisplayWakeLockQuietly(displayId, displayGroupId);
+                    if (displayGroupId <= 0) {
+                        throw new IllegalStateException("LOCKSCREEN_VD_ISOLATION_UNAVAILABLE");
                     }
+                    wakeIndependentDisplayGroupQuietly(displayId, displayGroupId);
+                    wakeLockToken = acquireIndependentDisplayWakeLockQuietly(displayId, displayGroupId);
                 }
 
                 VdEntry entry = new VdEntry(
                         displayId, name, width, height, dpi, allowLockscreen,
                         usesVdm, displayGroupId, wakeLockToken, vd, reader);
-                entryHolder[0] = entry;
                 sVds.put(Integer.valueOf(displayId), entry);
 
                 setDisplayImePolicyQuietly(displayId, 0);
@@ -3134,7 +3161,6 @@ public final class ShellHelper {
                     entry.vd.setSurface(surf);
                     oldReaderToClose = entry.reader;
                     entry.reader = null;
-                    entry.clearCachedImagesQuietly();
                     usingMirror = false;
                     attachedDirectlyToVd = true;
                 } else {
@@ -3379,11 +3405,10 @@ public final class ShellHelper {
                     if (attachedDirectlyToVd && entry.activeStream == null
                             && !entry.closed && !entry.destroying && entry.attachedSurface == null) {
                         try {
-                            ImageReader newReader = createOffscreenReaderLocked(entry, entry.width, entry.height);
+                            ImageReader newReader = createOffscreenReaderLocked(entry.width, entry.height);
                             entry.vd.setSurface(newReader.getSurface());
                             oldReaderToClose = entry.reader;
                             entry.reader = newReader;
-                            entry.clearCachedImagesQuietly();
                             attachedDirectlyToVd = false;
                         } catch (Throwable ignored) {}
                     }
@@ -3401,15 +3426,6 @@ public final class ShellHelper {
     // ------------------------------------------------------------------
     // VirtualDisplay Screenshot Capture (SDK 37 ScreenCaptureInternal Primary)
     // ------------------------------------------------------------------
-
-    private static final class FrameCapture {
-        final Bitmap bitmap;
-        final String sha256;
-        FrameCapture(Bitmap bitmap, String sha256) {
-            this.bitmap = bitmap;
-            this.sha256 = sha256;
-        }
-    }
 
     private static final class ScreenCaptureOutcome {
         final Bitmap bitmap;
@@ -3447,28 +3463,17 @@ public final class ShellHelper {
             Object shb = syncListener.getClass().getMethod("getBuffer").invoke(syncListener);
             if (shb == null) return null;
 
-            boolean secure = false;
+            Bitmap hwBmp = null;
             try {
-                Object secObj = shb.getClass().getMethod("containsSecureLayers").invoke(shb);
-                if (secObj instanceof Boolean) {
-                    secure = ((Boolean) secObj).booleanValue();
-                }
-            } catch (Throwable ignored) {}
-            if (secure) {
-                closeHardwareBufferQuietly(shb);
-                return new ScreenCaptureOutcome(null, true);
-            }
-
-            Bitmap hwBmp = (Bitmap) shb.getClass().getMethod("asBitmap").invoke(shb);
-            if (hwBmp == null) {
-                closeHardwareBufferQuietly(shb);
-                return null;
-            }
-            try {
+                if (!CaptureGuard.safe(shb)) return new ScreenCaptureOutcome(null, true);
+                hwBmp = (Bitmap) shb.getClass().getMethod("asBitmap").invoke(shb);
+                if (hwBmp == null) return null;
                 Bitmap swBmp = hwBmp.copy(Bitmap.Config.ARGB_8888, false);
                 return swBmp != null ? new ScreenCaptureOutcome(swBmp, false) : null;
             } finally {
-                try { hwBmp.recycle(); } catch (Throwable ignored) {}
+                if (hwBmp != null) {
+                    try { hwBmp.recycle(); } catch (Throwable ignored) {}
+                }
                 closeHardwareBufferQuietly(shb);
             }
         } catch (Throwable ignored) {
@@ -3485,47 +3490,6 @@ public final class ShellHelper {
         } catch (Throwable ignored) {}
     }
 
-    private static FrameCapture imageToBitmapAndHash(Image img) throws Exception {
-        int w = img.getWidth();
-        int h = img.getHeight();
-        Image.Plane plane = img.getPlanes()[0];
-        ByteBuffer buf = plane.getBuffer();
-        int pixelStride = plane.getPixelStride();
-        int rowStride = plane.getRowStride();
-        int rowBytes = w * 4;
-        byte[] packed = new byte[h * rowBytes];
-        buf.rewind();
-        if (pixelStride == 4 && rowStride == rowBytes) {
-            int n = Math.min(packed.length, buf.remaining());
-            buf.get(packed, 0, n);
-        } else {
-            byte[] rowBuf = new byte[Math.max(rowStride, rowBytes)];
-            for (int y = 0; y < h; y++) {
-                int toRead = Math.min(rowStride, buf.remaining());
-                if (toRead <= 0) break;
-                buf.get(rowBuf, 0, toRead);
-                int dstRow = y * rowBytes;
-                if (pixelStride == 4) {
-                    System.arraycopy(rowBuf, 0, packed, dstRow, Math.min(rowBytes, toRead));
-                } else {
-                    int maxPx = Math.min(w, toRead / Math.max(1, pixelStride));
-                    for (int x = 0; x < maxPx; x++) {
-                        int src = x * pixelStride;
-                        int dst = dstRow + x * 4;
-                        packed[dst] = rowBuf[src];
-                        packed[dst + 1] = rowBuf[src + 1];
-                        packed[dst + 2] = rowBuf[src + 2];
-                        packed[dst + 3] = rowBuf[src + 3];
-                    }
-                }
-            }
-        }
-        String hash = sha256Hex(packed);
-        Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-        bmp.copyPixelsFromBuffer(ByteBuffer.wrap(packed));
-        return new FrameCapture(bmp, hash);
-    }
-
     private static String hashBitmap(Bitmap bmp) throws Exception {
         int bytes = bmp.getWidth() * bmp.getHeight() * 4;
         ByteBuffer bb = ByteBuffer.allocate(bytes);
@@ -3533,24 +3497,7 @@ public final class ShellHelper {
         return sha256Hex(bb.array());
     }
 
-    private static Bitmap takeUiAutomationScreenshot(HandlerThread uiHt, int displayId) {
-        synchronized (UIA_LOCK) {
-            UiAutomation ua = new UiAutomation(uiHt.getLooper(), new UiAutomationConnection());
-            try {
-                ua.connect();
-                Method m = UiAutomation.class.getMethod("takeScreenshot", int.class);
-                Object res = m.invoke(ua, displayId);
-                return (res instanceof Bitmap) ? (Bitmap) res : null;
-            } catch (Throwable ignored) {
-                return null;
-            } finally {
-                try { ua.disconnect(); } catch (Throwable ignored) {}
-                try { ua.destroy(); } catch (Throwable ignored) {}
-            }
-        }
-    }
-
-    private static String runVdGrab(HandlerThread uiHt, int requestedDisplayId, String format,
+    private static String runVdGrab(int requestedDisplayId, String format,
                                     int quality, int maxWidth, String ifNoneMatchHash) {
         long t0 = System.nanoTime();
         VdEntry entry;
@@ -3569,8 +3516,6 @@ public final class ShellHelper {
                 || (format == null && (quality > 0 || maxWidth > 0));
 
         Bitmap targetBmp = null;
-        boolean targetOwned = false;
-        String frameHash = null;
         try {
             // 1. Primary SDK 37 path: IWindowManager.captureDisplay (works with SurfaceView attached + FLAG_SECURE check)
             ScreenCaptureOutcome cap = captureDisplayViaWindowManager(displayId);
@@ -3581,67 +3526,14 @@ public final class ShellHelper {
                 }
                 if (cap.bitmap != null) {
                     targetBmp = cap.bitmap;
-                    targetOwned = true;
-                    frameHash = hashBitmap(targetBmp);
                 }
             }
 
-            // 2. Fallback to offscreen ImageReader (only when captureDisplay returned null and reader exists)
+            // An unavailable or unverified capture must never return an older frame.
             if (targetBmp == null) {
-                synchronized (entry.imgLock) {
-                    if (entry.closed) {
-                        return errJson("no_active_virtual_display");
-                    }
-                    ImageReader r = entry.reader;
-                    if (r != null) {
-                        try {
-                            Image fresh = r.acquireLatestImage();
-                            if (fresh != null) {
-                                if (entry.latestImage != null) {
-                                    try { entry.latestImage.close(); } catch (Throwable ignored) {}
-                                }
-                                entry.latestImage = fresh;
-                            }
-                        } catch (Throwable ignored) {}
-                    }
-
-                    if (entry.latestImage != null) {
-                        try {
-                            FrameCapture fc = imageToBitmapAndHash(entry.latestImage);
-                            if (entry.cachedBitmap != null && !entry.cachedBitmap.isRecycled()) {
-                                entry.cachedBitmap.recycle();
-                            }
-                            entry.cachedBitmap = fc.bitmap;
-                            entry.cachedFrameHash = fc.sha256;
-                        } finally {
-                            try { entry.latestImage.close(); } catch (Throwable ignored) {}
-                            entry.latestImage = null;
-                        }
-                    }
-
-                    if (entry.cachedBitmap != null && !entry.cachedBitmap.isRecycled()) {
-                        targetBmp = entry.cachedBitmap;
-                        frameHash = entry.cachedFrameHash;
-                    }
-                }
+                return errJson("secure_layer_check_unavailable");
             }
-
-            // 3. Final fallback via UiAutomation.takeScreenshot(displayId)
-            if (targetBmp == null) {
-                Bitmap shot = takeUiAutomationScreenshot(uiHt, displayId);
-                if (shot != null) {
-                    targetBmp = shot;
-                    targetOwned = true;
-                    frameHash = hashBitmap(shot);
-                }
-            }
-
-            if (targetBmp == null) {
-                return errJson("no_frame_yet");
-            }
-            if (frameHash == null) {
-                frameHash = hashBitmap(targetBmp);
-            }
+            String frameHash = hashBitmap(targetBmp);
 
             int srcW = targetBmp.getWidth();
             int srcH = targetBmp.getHeight();
@@ -3698,7 +3590,7 @@ public final class ShellHelper {
         } catch (Throwable t) {
             return errJson("vd_grab_failed: " + t.getClass().getSimpleName() + ": " + t.getMessage());
         } finally {
-            if (targetOwned && targetBmp != null && !targetBmp.isRecycled()) {
+            if (targetBmp != null && !targetBmp.isRecycled()) {
                 targetBmp.recycle();
             }
         }

@@ -6,7 +6,7 @@ VIEW_DIR="$ROOT_DIR/crates/phone-mcp-view"
 
 TOOLCHAIN="${PHONE_MCP_VIEW_TOOLCHAIN:-+nightly}"
 echo "[build-view] Building cross-platform native phone-mcp-view (gpui + FFmpeg, toolchain=${TOOLCHAIN})..."
-cargo ${TOOLCHAIN} build --release \
+cargo ${TOOLCHAIN} build --locked --release \
   --manifest-path "$VIEW_DIR/Cargo.toml" \
   --target-dir "$VIEW_DIR/target"
 

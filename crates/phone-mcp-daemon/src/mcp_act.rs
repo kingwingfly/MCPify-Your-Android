@@ -1,3 +1,4 @@
+use crate::state::approval::{ConnectionPermit, Operation};
 use std::time::Duration;
 
 use phone_mcp_core::types::{
@@ -24,7 +25,7 @@ use crate::actuation::{
     run_read_scroll_feed, tap_requires_elicitation, validate_launch_target,
 };
 use crate::gate;
-use crate::state::{DaemonState, VdCloseReason, sanitize_vd_name};
+use crate::state::{ActCommit, DaemonState, VdCloseReason, sanitize_vd_name};
 use crate::storage::ConsumeInboxRequest;
 
 const ELICITATION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -247,16 +248,55 @@ fn default_300() -> u32 {
 #[derive(Clone)]
 pub struct ActMcpServer {
     state: DaemonState,
-    #[allow(dead_code)]
     tool_router: ToolRouter<Self>,
 }
 
 impl ActMcpServer {
     pub fn new(state: DaemonState) -> Self {
-        Self {
-            state,
-            tool_router: Self::tool_router(),
+        let mut tool_router = Self::tool_router();
+        if state.is_agent() {
+            for tool in tool_router.list_all() {
+                if !matches!(
+                    tool.name.as_ref(),
+                    "manage_virtual_display"
+                        | "read_scroll_feed"
+                        | "tap"
+                        | "swipe"
+                        | "press_key"
+                        | "input_text"
+                        | "launch_app"
+                ) {
+                    tool_router.remove_route(&tool.name);
+                }
+            }
         }
+        Self { state, tool_router }
+    }
+
+    fn commit_permit(ctx: &RequestContext<RoleServer>) -> Result<ActCommit, McpError> {
+        ctx.extensions
+            .get::<ActCommit>()
+            .cloned()
+            .ok_or_else(|| McpError::invalid_request("missing Act permit", None))
+    }
+
+    async fn confirm_risk(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        action: Operation,
+        prompt: String,
+    ) -> Result<(), McpError> {
+        let permit = ctx
+            .extensions
+            .get::<ConnectionPermit>()
+            .ok_or_else(|| McpError::invalid_request("missing connection authorization", None))?;
+        if permit.approval().uses_phone() {
+            return permit
+                .single(&self.state, action)
+                .await
+                .map_err(|e| McpError::invalid_request(e.to_string(), None));
+        }
+        Self::require_elicitation(ctx, prompt).await
     }
 
     /// Mandatory fail-closed MCP Elicitation gate.
@@ -353,6 +393,7 @@ impl ActMcpServer {
         Parameters(p): Parameters<ConsumeInboxParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
+        let permit = Self::commit_permit(&ctx)?;
         if p.action == ConsumeInboxAction::Delete {
             let prompt = format!(
                 "Confirm PERMANENT DELETE of inbox events (up_to_id={:?}, ids={:?}, package={:?}, conv_key={:?})?",
@@ -364,13 +405,16 @@ impl ActMcpServer {
         let resp = self
             .state
             .store
-            .consume_inbox(ConsumeInboxRequest {
-                up_to_id: p.up_to_id,
-                ids: p.ids,
-                package: p.package,
-                conv_key: p.conv_key,
-                action: p.action,
-            })
+            .consume_with_permit(
+                ConsumeInboxRequest {
+                    up_to_id: p.up_to_id,
+                    ids: p.ids,
+                    package: p.package,
+                    conv_key: p.conv_key,
+                    action: p.action,
+                },
+                permit,
+            )
             .await
             .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
         let _ = self.state.write_health_file().await;
@@ -396,6 +440,7 @@ impl ActMcpServer {
         Parameters(p): Parameters<ManageCaptureRulesParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
+        let permit = Self::commit_permit(&ctx)?;
         let changed = match p.op {
             ManageRuleOp::List => false,
             ManageRuleOp::Upsert => {
@@ -419,15 +464,17 @@ impl ActMcpServer {
                     );
                     Self::require_elicitation(&ctx, prompt).await?;
                 }
-                self.state
-                    .upsert_rule(CaptureRule {
-                        id: r.id,
-                        package: r.package,
-                        title_regex: r.title_regex.filter(|s| !s.trim().is_empty()),
-                        body_regex: r.body_regex.filter(|s| !s.trim().is_empty()),
-                        action: r.action,
-                        pseudonymize: r.pseudonymize,
-                        enabled: r.enabled,
+                permit
+                    .run(|| {
+                        self.state.upsert_rule(CaptureRule {
+                            id: r.id,
+                            package: r.package,
+                            title_regex: r.title_regex.filter(|s| !s.trim().is_empty()),
+                            body_regex: r.body_regex.filter(|s| !s.trim().is_empty()),
+                            action: r.action,
+                            pseudonymize: r.pseudonymize,
+                            enabled: r.enabled,
+                        })
                     })
                     .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
                 let _ = self.state.write_health_file().await;
@@ -442,9 +489,8 @@ impl ActMcpServer {
                     .ok_or_else(|| {
                         McpError::invalid_params("missing 'rule_id' for op=delete", None)
                     })?;
-                let deleted = self
-                    .state
-                    .delete_rule(id)
+                let deleted = permit
+                    .run(|| self.state.delete_rule(id))
                     .map_err(|e| McpError::internal_error(e.to_string(), None))?;
                 let _ = self.state.write_health_file().await;
                 deleted
@@ -462,7 +508,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "manage_virtual_display",
-        description = "Create (optionally launching `package` + waiting for app-ready in 1 call with fail-closed pre-create conflict checks), list/query, or destroy off-screen managed VirtualDisplays (up to 3 concurrent named VDs; per-VD 600s idle auto-reaper; immediate all-VD teardown on act_paused or allow_lockscreen_vd change; lockscreen disabled by default until enabled in 棱镜 -> 总览). Blocked when act_paused=true.",
+        description = "Create (optionally launching `package` + waiting for app-ready in 1 call with fail-closed pre-create conflict checks), list/query, or destroy off-screen managed VirtualDisplays (up to 3 concurrent named VDs; per-VD 600s idle auto-reaper; pause closes all VDs; a lockscreen policy change retires old IDs and can reopen live apps, so list displays again; lockscreen disabled by default until enabled in 棱镜 -> 总览). Blocked when act_paused=true.",
         annotations(
             title = "Manage Off-Screen VirtualDisplays (Pool up to 3)",
             read_only_hint = false,
@@ -485,6 +531,7 @@ impl ActMcpServer {
 
         let (virtual_display, virtual_displays, changed) = match p.op {
             VirtualDisplayOp::Create => {
+                let _launch = self.state.launch_lock.lock().await;
                 let clean_pkg = p
                     .package
                     .as_deref()
@@ -504,6 +551,7 @@ impl ActMcpServer {
 
                 // Fail-closed pre-create validation when `package` is requested (zero orphan VDs!)
                 if let Some(pkg) = clean_pkg {
+                    self.state.check_app(pkg).map_err(|e| McpError::invalid_request(e.to_string(), None))?;
                     validate_launch_target(ks.act_paused, pkg, clean_activity)
                         .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
@@ -524,7 +572,7 @@ impl ActMcpServer {
                         .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
                     let other_vd_ids: Vec<u32> = self
                         .state
-                        .active_vd_ids()
+                        .all_vd_ids_for_conflict_check()
                         .into_iter()
                         .filter(|&id| Some(id) != existing_same_name_id)
                         .collect();
@@ -799,13 +847,40 @@ impl ActMcpServer {
             ));
         };
 
-        if let Some(reason) = tap_requires_elicitation(resolved_el.as_ref(), &win_state.foreground_pkg)
+        if let Some(risk) =
+            tap_requires_elicitation(resolved_el.as_ref(), &win_state.foreground_pkg)
         {
             let prompt = format!(
-                "Confirm high-risk TAP on display {display_id} in '{}' at ({rx}, {ry}): {reason}",
-                win_state.foreground_pkg
+                "Confirm high-risk TAP on display {display_id} in '{}' at ({rx}, {ry}): {}",
+                win_state.foreground_pkg, risk.reason
             );
-            Self::require_elicitation(&ctx, prompt).await?;
+            let instance = self
+                .state
+                .active_vd(display_id)
+                .map(|vd| (vd.created_seq, vd.worker_gen, vd.app_epoch));
+            self.confirm_risk(
+                &ctx,
+                Operation::Tap {
+                    package: win_state.foreground_pkg.clone(),
+                    display_id,
+                    x: rx,
+                    y: ry,
+                    keyword: risk.keyword,
+                    long_press_ms: p.long_press_ms,
+                },
+                prompt,
+            )
+            .await?;
+            if display_id > 0
+                && (instance.is_none()
+                    || self
+                        .state
+                        .active_vd(display_id)
+                        .map(|vd| (vd.created_seq, vd.worker_gen, vd.app_epoch))
+                        != instance)
+            {
+                return Err(McpError::invalid_request("DISPLAY_CHANGED", None));
+            }
             // Re-verify per-display gate after waiting for user confirmation (prevents TOCTOU window switch!)
             preflight_act_on_display(
                 &self.state,
@@ -884,7 +959,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "input_text",
-        description = "Input UTF-8/CJK/Emoji text via unified 3-tier zero-clipboard ShellHelper engine (ASCII key_events -> zero-clipboard ACTION_SET_TEXT -> sensitive-flagged clip_paste_fallback; optional eid tap-to-focus, clear_first, and submit) on primary display 0 or the active managed VirtualDisplay. Requires mandatory MCP Elicitation ONLY when submit=true inside outbound messaging/commerce apps (typing/searching with submit=false or in non-outbound apps is L1).",
+        description = "Edit a verified, enabled, non-password field via ACTION_SET_TEXT. Optional eid uses ACTION_FOCUS. The active display, app and editor are checked again before writing and before optional submission. High-risk targets and outbound submissions require confirmation.",
         annotations(
             title = "Input Text",
             read_only_hint = false,
@@ -917,6 +992,10 @@ impl ActMcpServer {
             (None, p.display_id.unwrap_or(0))
         };
 
+        let instance = self
+            .state
+            .active_vd(display_id)
+            .map(|vd| (vd.created_seq, vd.worker_gen, vd.app_epoch));
         let win_state =
             preflight_act_on_display(&self.state, display_id, false, p.expected_package.as_deref())
                 .await
@@ -932,17 +1011,28 @@ impl ActMcpServer {
             None
         };
 
-        if let Some(reason) = input_text_requires_elicitation(p.submit, &win_state.foreground_pkg) {
+        let risk = editor_risk(focus_el.as_ref(), p.submit, &win_state.foreground_pkg)?;
+        if let Some(reason) = risk {
             let preview: String = p.text.chars().take(80).collect();
             let prompt = format!(
                 "Confirm high-risk INPUT_TEXT on display {display_id} into '{}' (clear_first={}, submit={}): \"{}\" ({reason})",
                 win_state.foreground_pkg, p.clear_first, p.submit, preview
             );
-            Self::require_elicitation(&ctx, prompt).await?;
+            self.confirm_risk(
+                &ctx,
+                Operation::Input {
+                    package: win_state.foreground_pkg.clone(),
+                    display_id,
+                    submit: p.submit,
+                    clear_first: p.clear_first,
+                    characters: p.text.chars().count(),
+                },
+                prompt,
+            )
+            .await?;
+        }
 
-            // Re-check per-display Layer 2 gate & foreground package after user confirmation
-            // (allows locked VD when allow_lockscreen_vd=true so Tier 1/2 zero-clipboard input works;
-            // Tier 3 clip_paste_fallback still fails closed inside ShellHelper with DEVICE_LOCKED_CLIPBOARD_PROTECTED)
+        let recheck = async || -> Result<(), McpError> {
             preflight_act_on_display(
                 &self.state,
                 display_id,
@@ -951,35 +1041,81 @@ impl ActMcpServer {
             )
             .await
             .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+            if display_id > 0 {
+                if instance.is_none()
+                    || self
+                        .state
+                        .active_vd(display_id)
+                        .map(|vd| (vd.created_seq, vd.worker_gen, vd.app_epoch))
+                        != instance
+                {
+                    return Err(McpError::invalid_request("DISPLAY_CHANGED", None));
+                }
+                self.state
+                    .check_vd_human_control(display_id)
+                    .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+            }
+            Ok(())
+        };
+        recheck().await?;
+        if resolved_snap
+            .as_ref()
+            .is_some_and(|s| self.state.snapshots.get(&s.snapshot_id).is_none())
+        {
+            return Err(McpError::invalid_request(
+                "SNAPSHOT_EXPIRED_OR_NOT_FOUND",
+                None,
+            ));
         }
-
-        let mut resolved_xy = None;
+        let edit = |op: &str| {
+            serde_json::json!({
+                "cmd": "agent-edit", "op": op, "display_id": display_id, "package": win_state.foreground_pkg,
+            })
+        };
+        let mut target = edit("focus");
+        let resolved_xy = focus_el.as_ref().map(|el| el.center);
         if let Some(el) = focus_el {
-            let x = el.center[0].max(0) as u32;
-            let y = el.center[1].max(0) as u32;
-            resolved_xy = Some([x as i32, y as i32]);
-            self.state
-                .android
-                .input_tap(display_id, x, y, None)
-                .await
-                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            for (key, value) in ["left", "top", "right", "bottom"]
+                .into_iter()
+                .zip(el.bounds)
+            {
+                target[key] = value.into();
+            }
+            target["res_id"] = el.res_id.into();
         }
-
-        let method = self
+        let focused = self
             .state
             .android
-            .input_text_unified(display_id, &p.text, p.clear_first)
+            .edit_focused_node(target)
+            .await
+            .map_err(map_input_text_error)?;
+        let editor = focused["editor"]
+            .as_str()
+            .ok_or_else(|| McpError::invalid_request("NO_FOCUSED_EDITOR", None))?;
+        if p.eid.is_some() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        recheck().await?;
+        let mut write = edit("write");
+        write["editor"] = editor.into();
+        write["text"] = p.text.into();
+        write["clear_first"] = p.clear_first.into();
+        self.state
+            .android
+            .edit_focused_node(write)
             .await
             .map_err(map_input_text_error)?;
 
         if p.submit {
             tokio::time::sleep(Duration::from_millis(120)).await;
+            recheck().await?;
+            let mut submit = edit("submit");
+            submit["editor"] = editor.into();
             self.state
                 .android
-                .input_keyevent(display_id, AndroidKey::Enter.keycode())
+                .edit_focused_node(submit)
                 .await
-                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                .map_err(map_input_text_error)?;
         }
 
         let resp = McpActExecResponse {
@@ -989,8 +1125,7 @@ impl ActMcpServer {
             foreground_pkg: win_state.foreground_pkg,
             resolved_xy,
             detail: Some(format!(
-                "method={} clear_first={} submit={}",
-                method.as_str(),
+                "method=action_set_text clear_first={} submit={}",
                 p.clear_first,
                 p.submit
             )),
@@ -1016,6 +1151,14 @@ impl ActMcpServer {
         Parameters(p): Parameters<PressKeyParams>,
     ) -> Result<CallToolResult, McpError> {
         let display_id = p.display_id.unwrap_or(0);
+        if self.state.is_agent()
+            && !matches!(
+                p.key,
+                AndroidKey::Back | AndroidKey::Enter | AndroidKey::Delete
+            )
+        {
+            return Err(McpError::invalid_request("PHONE_OWNER_REQUIRED", None));
+        }
         let allow_screen_off = p.key == AndroidKey::Wake && display_id == 0;
         let win_state = preflight_act_on_display(&self.state, display_id, allow_screen_off, None)
             .await
@@ -1055,7 +1198,9 @@ impl ActMcpServer {
         &self,
         Parameters(p): Parameters<LaunchAppParams>,
     ) -> Result<CallToolResult, McpError> {
+        let _launch = self.state.launch_lock.lock().await;
         let display_id = p.display_id.unwrap_or(0);
+        self.state.check_app(p.package.trim()).map_err(|e| McpError::invalid_request(e.to_string(), None))?;
         validate_launch_target(
             self.state.kill_switch().act_paused,
             &p.package,
@@ -1073,7 +1218,7 @@ impl ActMcpServer {
                 .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
             let other_vd_ids: Vec<u32> = self
                 .state
-                .active_vd_ids()
+                .all_vd_ids_for_conflict_check()
                 .into_iter()
                 .filter(|&id| id != display_id)
                 .collect();
@@ -1126,10 +1271,62 @@ impl ActMcpServer {
     }
 }
 
-#[tool_handler]
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for ActMcpServer {
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        mut context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, McpError> {
+        let parts = context
+            .extensions
+            .get::<http::request::Parts>()
+            .ok_or_else(|| McpError::invalid_request("missing connection", None))?;
+        let access = parts
+            .extensions
+            .get::<ConnectionPermit>()
+            .cloned()
+            .ok_or_else(|| McpError::invalid_request("missing connection authorization", None))?;
+        let connection = access.stop.clone();
+        let session = parts.headers.get("mcp-session-id").cloned();
+        if !self
+            .tool_router
+            .list_all()
+            .iter()
+            .any(|tool| tool.name == request.name)
+        {
+            return Err(McpError::invalid_request("unknown tool", None));
+        }
+        let permit = self
+            .state
+            .act_commit(connection.clone())
+            .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        // Carry the original policy generation through elicitation and the SQLite queue.
+        context.extensions.insert(permit.clone());
+        context.extensions.insert(access.clone());
+        let cancelled = context.ct.clone();
+        tokio::select! {
+            biased;
+            _ = connection.cancelled() => Err(McpError::invalid_request("CLIENT_DISCONNECTED", None)),
+            _ = permit.policy_changed() => Err(McpError::invalid_request(
+                "ACT_PAUSED_BY_USER: policy changed during operation", None,
+            )),
+            _ = cancelled.cancelled() => Err(McpError::invalid_request("OPERATION_CANCELLED", None)),
+            result = async {
+                access.authorize_tool(&self.state, session.as_ref().map(|h|h.as_bytes()), &request.name)
+                    .await.map_err(|e|McpError::invalid_request(e.to_string(),None))?;
+                let call=rmcp::handler::server::tool::ToolCallContext::new(self,request,context);
+                self.tool_router.call(call).await
+            } => result,
+        }
+    }
+
     #[allow(deprecated)]
     fn get_info(&self) -> McpServerConfig {
+        if self.state.is_agent() {
+            return McpServerConfig::new(ServerCapabilities::builder().enable_tools().enable_logging().build())
+                .with_instructions("Use only your own virtual displays. Create one on the Act endpoint and pass its display_id for all screen operations. Phone-wide actions are reserved for the owner.");
+        }
         McpServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
@@ -1195,6 +1392,22 @@ fn validate_raw_tap_bounds(
     Ok(())
 }
 
+fn editor_risk(
+    target: Option<&phone_mcp_core::types::UiElement>,
+    submit: bool,
+    package: &str,
+) -> Result<Option<String>, McpError> {
+    if target.is_some_and(|el| !el.editable || !el.enabled) {
+        return Err(McpError::invalid_params("TARGET_NOT_EDITABLE", None));
+    }
+    Ok(
+        input_text_requires_elicitation(submit, package).or_else(|| {
+            target
+                .and_then(|el| tap_requires_elicitation(Some(el), package).map(|risk| risk.reason))
+        }),
+    )
+}
+
 fn validate_input_text_args(text: &str, clear_first: bool) -> Result<(), McpError> {
     if text.is_empty() && !clear_first {
         return Err(McpError::invalid_params(
@@ -1216,6 +1429,7 @@ fn map_input_text_error(e: anyhow::Error) -> McpError {
     if msg.contains("DEVICE_LOCKED")
         || msg.contains("LOCKSCREEN_VD_DISABLED")
         || msg.contains("ORIGINAL_CLIPBOARD_")
+        || msg.contains("EDITOR")
         || msg.contains("BLOCKED_SENSITIVE_CONTEXT")
     {
         McpError::invalid_request(msg, None)
@@ -1227,6 +1441,24 @@ fn map_input_text_error(e: anyhow::Error) -> McpError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_rejects_buttons_disabled_editors_and_checks_risk() {
+        let mut el: phone_mcp_core::types::UiElement = serde_json::from_value(serde_json::json!({
+            "eid": 1, "class_short": "View", "bounds": [1, 1, 5, 5], "center": [3, 3],
+            "clickable": true, "scrollable": false, "editable": false,
+            "enabled": true, "text": "支付"
+        }))
+        .unwrap();
+        assert!(editor_risk(Some(&el), false, "test.app").is_err());
+        el.editable = true;
+        el.enabled = false;
+        assert!(editor_risk(Some(&el), false, "test.app").is_err());
+        el.enabled = true;
+        assert!(editor_risk(Some(&el), false, "test.app").unwrap().is_some());
+        el.text = None;
+        assert!(editor_risk(Some(&el), false, "test.app").unwrap().is_none());
+    }
 
     #[test]
     fn input_text_params_and_error_mapping_preserve_lockscreen_contracts() {

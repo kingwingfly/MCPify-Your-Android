@@ -1,0 +1,118 @@
+//! Local Linux desktop control messages. No credentials, MCP bodies, or device
+//! addresses are part of this protocol. The server verifies SO_PEERCRED first.
+use serde::{Deserialize, Serialize};
+use std::{io, os::linux::net::SocketAddrExt, os::unix::net::SocketAddr, path::Path};
+
+pub const MAX_REPLY: usize = 1024 * 1024;
+pub const MAX_COMMAND: u64 = 1024;
+
+pub fn address(owner: u32, file: &Path) -> io::Result<SocketAddr> {
+    let hash = crate::pqc::sha384_hex(file.canonicalize()?.as_os_str().as_encoded_bytes());
+    SocketAddr::from_abstract_name(
+        format!("io.local.phonemcp.panel.v1.{owner}.{}", &hash[..32]).as_bytes(),
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    Snapshot,
+    Refresh { route: String },
+    Disconnect { route: String },
+    Pause { route: String },
+    Resume { route: String },
+    PauseAll,
+    OpenViewer { route: String },
+    CloseViewer { route: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Snapshot {
+    pub routes: Vec<RouteInfo>,
+    pub outcome: Outcome,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Outcome {
+    Ok,
+    UnknownRoute,
+    ReadOnly,
+    ViewerUnavailable,
+    StorageFailure,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RouteInfo {
+    pub name: String,
+    pub client_uid: u32,
+    pub act: bool,
+    pub adb: bool,
+    pub auto_renew: bool,
+    pub expires_at: Option<i64>,
+    pub renewal_pending: bool,
+    pub paused: bool,
+    pub readers: u8,
+    pub controllers: u8,
+    pub authorized: u8,
+    pub viewer: bool,
+    pub checking: bool,
+    pub connection: Connection,
+    pub events: Vec<Activity>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum Connection {
+    #[default]
+    Pending,
+    Offline,
+    Online(Phone),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Phone {
+    #[serde(default)]
+    pub approval: Option<crate::config::AgentApproval>,
+    pub battery_pct: Option<u8>,
+    pub charging: Option<bool>,
+    pub act_paused: bool,
+    pub displays: Vec<Display>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Display {
+    pub id: u32,
+    pub name: String,
+    pub app: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub human_locked: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Activity {
+    pub at: u64,
+    pub event: Event,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Event {
+    ReaderOpened,
+    ReaderClosed,
+    ActOpened,
+    ActClosed,
+    Granted,
+    Denied,
+    Confirmed,
+    Disconnected,
+    Paused,
+    Resumed,
+    ViewerOpened,
+    ViewerClosed,
+    Online,
+    Offline,
+    InputRequested,
+    DisplayRequested,
+    LaunchRequested,
+    ReadRequested,
+}

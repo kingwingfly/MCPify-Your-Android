@@ -2,6 +2,7 @@
 # Universal root boot script (/data/adb/service.d/90-phone-mcpd.sh)
 # Compatible with Magisk, KernelSU, and APatch — zero Magisk module coupling.
 
+umask 077
 DATA_DIR="/data/adb/phone_mcpd"
 BIN="$DATA_DIR/bin/phone-mcpd"
 TMP_DIR="$DATA_DIR/tmp"

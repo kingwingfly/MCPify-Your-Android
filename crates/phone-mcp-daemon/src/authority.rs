@@ -1,0 +1,979 @@
+//! Phone-local administrative commands. Manager decisions run in a short-lived child. The serving process never loads the signing key.
+use std::{fs, io::Read};
+
+use anyhow::{Context, Result, ensure};
+use clap::Subcommand;
+use phone_mcp_core::{
+    config::{
+        AgentApproval, AgentPolicy, AllowedClientEntry, AllowedClients, DEFAULT_SERVER_NAME,
+        DaemonConfig, ModePaths,
+    },
+    enrollment::{
+        AgentGrant, AgentRequest, MAX_REQUEST_BYTES, RenewalRequest, certificate_expiry,
+        validate_name,
+    },
+    pqc::{
+        CaMetadata, approve_client_csr, generate_root_ca, generate_server_key_and_csr,
+        load_certs_pem, parse_sha384_hex, sha384, sha384_hex, verify_and_sign_server_csr,
+        write_secret_file,
+    },
+    types::ClientRole,
+};
+use zeroize::Zeroizing;
+
+#[derive(Debug, Subcommand)]
+pub enum Operation {
+    /// Provision a NEW, empty PKI. Existing keys and pairings are never overwritten.
+    Init,
+    /// Approve the exact public request supplied on stdin for a virtual-display-only agent.
+    Approve {
+        #[arg(long, default_value = "desktop", value_parser = parse_approval)]
+        approval: AgentApproval,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        sha384: String,
+    },
+    /// Queue a public request for review on the phone.
+    Submit {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        sha384: String,
+    },
+    /// Decide the exact request or current certificate selected by the owner.
+    Decide {
+        #[arg(long, default_value = "desktop", value_parser = parse_approval)]
+        approval: AgentApproval,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        sha384: String,
+        #[arg(long)]
+        action: Decision,
+    },
+    /// Export the public grant for a previously reviewed request.
+    Collect {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        sha384: String,
+    },
+    /// Renew the same key pair without changing the agent's display scope.
+    Renew,
+    /// Replace the server identity after comparing the current fingerprint.
+    RotateServer {
+        #[arg(long)]
+        sha384: String,
+    },
+    /// Set both leaves of an exact agent to the policy supplied on stdin.
+    Policy {
+        #[arg(long)]
+        set_approval: bool,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        sha384: String,
+    },
+    /// Sign only a preauthorized, due renewal of an authenticated Act leaf.
+    RenewDue {
+        #[arg(long)]
+        sha384: String,
+    },
+    /// List registered agent names and roles.
+    List,
+    /// Remove both certificate pins of a single agent.
+    Revoke {
+        #[arg(long)]
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Decision {
+    Approve,
+    Reject,
+    Revoke,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalDecision {
+    name: String,
+    sha384: String,
+    action: Decision,
+    #[serde(default)]
+    approval: AgentApproval,
+}
+
+fn parse_approval(value: &str) -> std::result::Result<AgentApproval, String> {
+    serde_json::from_value(value.into()).map_err(|_| "invalid approval mode".into())
+}
+
+pub(crate) fn approval_arg(mode: AgentApproval) -> &'static str {
+    match mode {
+        AgentApproval::Phone => "phone",
+        AgentApproval::AllowedApps => "allowed_apps",
+        AgentApproval::ReadOnly => "read_only",
+        AgentApproval::Desktop => "desktop",
+    }
+}
+
+/// Keep signing in the short-lived local administration process. Never accept
+/// shell arguments, paths, or a CSR from the WebView.
+pub async fn apply_local_decision(paths: &ModePaths, choice: LocalDecision) -> Result<()> {
+    validate_name(&choice.name)?;
+    parse_sha384_hex(&choice.sha384)?;
+    let action = match choice.action {
+        Decision::Approve => "approve",
+        Decision::Reject => "reject",
+        Decision::Revoke => "revoke",
+    };
+    local_command(
+        paths,
+        phone_mcp_core::types::RuntimeMode::Root,
+        &[
+            "decide",
+            "--approval",
+            approval_arg(choice.approval),
+            "--action",
+            action,
+            "--name",
+            &choice.name,
+            "--sha384",
+            &choice.sha384,
+        ],
+        &[],
+    )
+    .await?;
+    Ok(())
+}
+
+pub fn run(paths: &ModePaths, operation: Operation) -> Result<()> {
+    crate::sys_unix::disable_core_dumps()?;
+    paths.ensure_dirs()?;
+    let lock = fs::File::open(&paths.pki_dir)?;
+    lock.try_lock()
+        .context("another local PKI update is running")?;
+    if !matches!(operation, Operation::Init) {
+        ensure!(
+            paths.pki_dir.join("authority.json").is_file(),
+            "phone-managed PKI required"
+        );
+    }
+    match operation {
+        Operation::Init => init(paths),
+        Operation::Approve {
+            name,
+            sha384,
+            approval,
+        } => {
+            let grant = approve(paths, &name, &sha384, &input(MAX_REQUEST_BYTES)?, approval)?;
+            println!("{}", serde_json::to_string(&grant)?);
+            Ok(())
+        }
+        Operation::Submit { name, sha384 } => {
+            submit(paths, &name, &sha384, &input(MAX_REQUEST_BYTES)?)
+        }
+        Operation::Decide {
+            name,
+            sha384,
+            action,
+            approval,
+        } => decide(paths, &name, &sha384, action, approval),
+        Operation::Collect { name, sha384 } => {
+            println!(
+                "{}",
+                serde_json::to_string(&collect(paths, &name, &sha384)?)?
+            );
+            Ok(())
+        }
+        Operation::Renew => {
+            let renewal = serde_json::from_slice(&input(3 * MAX_REQUEST_BYTES)?)?;
+            let grant = renew(paths, renewal)?;
+            println!("{}", serde_json::to_string(&grant)?);
+            Ok(())
+        }
+        Operation::RotateServer { sha384 } => {
+            rotate_server(paths, &sha384)?;
+            println!("{}", server_pin(paths)?);
+            Ok(())
+        }
+        Operation::Policy {
+            name,
+            sha384,
+            set_approval,
+        } => {
+            let mut policy: AgentPolicy = serde_json::from_slice(&input(32768)?)?;
+            if !set_approval {
+                let clients = AllowedClients::load(&paths.allowed_clients_path)?;
+                policy.approval = active(&clients, &name, ClientRole::Act)?.policy.approval;
+            }
+            update_policy(paths, &name, &sha384, policy)
+        }
+        Operation::RenewDue { sha384 } => {
+            let req: RenewalRequest = serde_json::from_slice(&input(3 * MAX_REQUEST_BYTES)?)?;
+            let grant = renew_due(paths, &sha384, req)?;
+            println!("{}", serde_json::to_string(&grant)?);
+            Ok(())
+        }
+        Operation::List => {
+            let clients = AllowedClients::load(&paths.allowed_clients_path)?;
+            for entry in clients.clients.iter().filter(|c| c.agent_id.is_some()) {
+                println!("{} {}", entry.label, entry.role);
+            }
+            Ok(())
+        }
+        Operation::Revoke { name } => revoke(paths, &name),
+    }
+}
+
+pub fn server_pin(paths: &ModePaths) -> Result<String> {
+    leaf_pin(&fs::read_to_string(&paths.server_cert_path)?)
+}
+
+fn update_policy(paths: &ModePaths, name: &str, pin: &str, policy: AgentPolicy) -> Result<()> {
+    policy.validate()?;
+    let mut clients = AllowedClients::load(&paths.allowed_clients_path)?;
+    ensure!(
+        active(&clients, name, ClientRole::Act)?.sha384 == pin,
+        "agent changed"
+    );
+    for c in clients.clients.iter_mut().filter(|c| c.label == name) {
+        c.policy = policy.clone();
+    }
+    clients.save(&paths.allowed_clients_path)
+}
+
+fn renew_due(paths: &ModePaths, pin: &str, req: RenewalRequest) -> Result<AgentGrant> {
+    let clients = AllowedClients::load(&paths.allowed_clients_path)?;
+    let client = clients
+        .find_by_sha384(&parse_sha384_hex(pin)?)
+        .context("agent inactive")?;
+    let expiry = client.expires_at.context("missing expiry")?;
+    ensure!(
+        client.role == ClientRole::Act
+            && client.policy.auto_renew
+            && crate::state::now_epoch_ms() / 1000 < expiry
+            && phone_mcp_core::enrollment::renewal_due(expiry)
+            && leaf_pin(&req.act_cert_pem)? == pin,
+        "renewal not authorized or not due"
+    );
+    renew(paths, req)
+}
+
+// A pending key named after the new leaf makes the atomic certificate rename the
+// commit point. A power loss during promotion still leaves a matching key.
+pub fn server_key(paths: &ModePaths, cert: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let pin = sha384_hex(load_certs_pem(cert)?[0].as_ref());
+    let pending = paths.pki_dir.join(format!("server-{pin}.key"));
+    Ok(Zeroizing::new(fs::read(if pending.try_exists()? {
+        &pending
+    } else {
+        &paths.server_key_path
+    })?))
+}
+
+fn rotate_server(paths: &ModePaths, current: &str) -> Result<()> {
+    ensure!(current == server_pin(paths)?, "server identity changed");
+    let config = DaemonConfig::load_or_default(&paths.config_path)?;
+    let ca = Zeroizing::new(fs::read_to_string(paths.pki_dir.join("authority.key"))?);
+    let meta = serde_json::from_slice(&fs::read(paths.pki_dir.join("authority.json"))?)?;
+    let name = config.server_name;
+    let (key, csr) = generate_server_key_and_csr(
+        &name,
+        &[name.clone(), "localhost".into(), "127.0.0.1".into()],
+    )?;
+    let (cert, pin) = verify_and_sign_server_csr(&csr, &ca, &meta, 365)?;
+    phone_mcp_core::pqc::build_server_tls_config(
+        &fs::read(&paths.ca_cert_path)?,
+        cert.as_bytes(),
+        key.as_bytes(),
+    )?;
+    let pending = paths.pki_dir.join(format!("server-{pin}.key"));
+    write_secret_file(&pending, key.as_bytes())?;
+    write_secret_file(&paths.server_cert_path, cert.as_bytes())?;
+    fs::rename(pending, &paths.server_key_path)?;
+    Ok(())
+}
+
+pub async fn local_command(
+    paths: &ModePaths,
+    mode: phone_mcp_core::types::RuntimeMode,
+    args: &[&str],
+    data: &[u8],
+) -> Result<Vec<u8>> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new(std::env::current_exe()?)
+        .args(["--mode", &mode.to_string(), "--data-dir"])
+        .arg(&paths.data_dir)
+        .arg("authority")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let out = tokio::time::timeout(std::time::Duration::from_secs(4), async move {
+        let mut stdin = child.stdin.take().context("missing stdin")?;
+        stdin.write_all(data).await?;
+        drop(stdin);
+        child
+            .wait_with_output()
+            .await
+            .context("local administration failed")
+    })
+    .await??;
+    ensure!(out.status.success(), "AGENT_DECISION_FAILED");
+    Ok(out.stdout)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyChange {
+    name: String,
+    sha384: String,
+    policy: AgentPolicy,
+}
+
+pub async fn change_policy(paths: &ModePaths, value: serde_json::Value) -> Result<()> {
+    let change_approval = value["policy"].get("approval").is_some();
+    let p: PolicyChange = serde_json::from_value(value)?;
+    validate_name(&p.name)?;
+    parse_sha384_hex(&p.sha384)?;
+    p.policy.validate()?;
+    let mut args = vec!["policy", "--name", &p.name, "--sha384", &p.sha384];
+    if change_approval {
+        args.push("--set-approval");
+    }
+    local_command(
+        paths,
+        phone_mcp_core::types::RuntimeMode::Root,
+        &args,
+        &serde_json::to_vec(&p.policy)?,
+    )
+    .await?;
+    Ok(())
+}
+
+fn init(paths: &ModePaths) -> Result<()> {
+    ensure!(
+        fs::read_dir(&paths.pki_dir)?.next().is_none(),
+        "PKI already initialized"
+    );
+    let ca = generate_root_ca("Phone-MCP local ML-DSA-87 CA", 1825)?;
+    let (server_key, csr) = generate_server_key_and_csr(
+        DEFAULT_SERVER_NAME,
+        &[
+            DEFAULT_SERVER_NAME.into(),
+            "localhost".into(),
+            "127.0.0.1".into(),
+        ],
+    )?;
+    let (server_cert, _) = verify_and_sign_server_csr(&csr, &ca.ca_key_pem, &ca.ca_meta, 365)?;
+    write_secret_file(
+        &paths.pki_dir.join("authority.key"),
+        ca.ca_key_pem.as_bytes(),
+    )?;
+    write_secret_file(
+        &paths.pki_dir.join("authority.json"),
+        &serde_json::to_vec(&ca.ca_meta)?,
+    )?;
+    write_secret_file(&paths.ca_cert_path, ca.ca_cert_pem.as_bytes())?;
+    write_secret_file(&paths.server_key_path, server_key.as_bytes())?;
+    write_secret_file(&paths.server_cert_path, server_cert.as_bytes())?;
+    AllowedClients::default().save(&paths.allowed_clients_path)?;
+    Ok(())
+}
+
+fn input(limit: usize) -> Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    std::io::stdin()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut raw)?;
+    ensure!(raw.len() <= limit, "input too large");
+    Ok(raw)
+}
+
+fn checked_request(name: &str, digest: &str, raw: &[u8]) -> Result<AgentRequest> {
+    validate_name(name)?;
+    ensure!(
+        raw.len() <= MAX_REQUEST_BYTES && parse_sha384_hex(digest)? == sha384(raw),
+        "unexpected request digest or size"
+    );
+    let request: AgentRequest = serde_json::from_slice(raw)?;
+    ensure!(request.name == name, "agent name mismatch");
+    Ok(request)
+}
+
+fn pending_path(paths: &ModePaths, name: &str) -> Result<std::path::PathBuf> {
+    validate_name(name)?;
+    Ok(paths.pki_dir.join("pending").join(format!("{name}.json")))
+}
+
+fn grant_path(paths: &ModePaths, pin: &str) -> Result<std::path::PathBuf> {
+    parse_sha384_hex(pin)?;
+    Ok(paths.pki_dir.join("grants").join(format!("{pin}.json")))
+}
+
+fn submit(paths: &ModePaths, name: &str, digest: &str, raw: &[u8]) -> Result<()> {
+    checked_request(name, digest, raw)?;
+    let clients = AllowedClients::load(&paths.allowed_clients_path)?;
+    ensure!(
+        !clients.clients.iter().any(|c| c.label == name),
+        "agent name already in use"
+    );
+    let file = pending_path(paths, name)?;
+    if file.try_exists()? {
+        ensure!(
+            fs::read(file)? == raw,
+            "a different request is pending for this name"
+        );
+        return Ok(());
+    }
+    write_secret_file(&file, raw)
+}
+
+fn active<'a>(
+    clients: &'a AllowedClients,
+    name: &str,
+    role: ClientRole,
+) -> Result<&'a AllowedClientEntry> {
+    clients
+        .clients
+        .iter()
+        .find(|c| c.label == name && c.agent_id.is_some() && c.role == role)
+        .context("unknown agent")
+}
+
+fn leaf_pin(pem: &str) -> Result<String> {
+    Ok(sha384_hex(load_certs_pem(pem.as_bytes())?[0].as_ref()))
+}
+
+fn collect(paths: &ModePaths, name: &str, digest: &str) -> Result<AgentGrant> {
+    let clients = AllowedClients::load(&paths.allowed_clients_path)?;
+    let act = active(&clients, name, ClientRole::Act)?;
+    let ro = active(&clients, name, ClientRole::Readonly)?;
+    let mut grant: AgentGrant =
+        serde_json::from_slice(&fs::read(grant_path(paths, &act.sha384)?)?)?;
+    ensure!(
+        act.is_current()
+            && grant.name == name
+            && grant.request_sha384 == digest
+            && leaf_pin(&grant.act_cert_pem)? == act.sha384
+            && leaf_pin(&grant.readonly_cert_pem)? == ro.sha384,
+        "grant is no longer current"
+    );
+    grant.server_cert_sha384 = server_pin(paths)?;
+    Ok(grant)
+}
+
+fn decide(
+    paths: &ModePaths,
+    name: &str,
+    digest: &str,
+    action: Decision,
+    approval: AgentApproval,
+) -> Result<()> {
+    let file = pending_path(paths, name)?;
+    match action {
+        Decision::Revoke => {
+            let clients = AllowedClients::load(&paths.allowed_clients_path)?;
+            ensure!(
+                active(&clients, name, ClientRole::Act)?.sha384 == digest,
+                "agent has changed"
+            );
+            revoke(paths, name)
+        }
+        Decision::Approve => approve(paths, name, digest, &fs::read(file)?, approval).map(|_| ()),
+        Decision::Reject => {
+            ensure!(
+                sha384_hex(&fs::read(&file)?) == digest,
+                "request has changed"
+            );
+            fs::remove_file(file)?;
+            Ok(())
+        }
+    }
+}
+
+/// Metadata only. No certificate, key, or arbitrary request text reaches the WebView.
+pub fn inventory(paths: &ModePaths) -> Result<serde_json::Value> {
+    if !paths.pki_dir.join("authority.json").try_exists()? {
+        return Ok(serde_json::json!({"managed": false}));
+    }
+    let clients = AllowedClients::load(&paths.allowed_clients_path)?;
+    let mut agents = vec![];
+    let mut pending = vec![];
+    for entry in clients.clients.iter().filter(|c| c.role == ClientRole::Act) {
+        agents.push(serde_json::json!({"name":entry.label, "sha384":entry.sha384, "expires_at":entry.expires_at,"policy":entry.policy}));
+    }
+    let dir = paths.pki_dir.join("pending");
+    if dir.try_exists()? {
+        for file in fs::read_dir(dir)? {
+            let path = file?.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if validate_name(name).is_err() || clients.clients.iter().any(|c| c.label == name) {
+                continue;
+            }
+            let Ok(raw) = fs::read(path.as_path()) else {
+                continue;
+            };
+            pending.push(serde_json::json!({"name":name,"sha384":sha384_hex(&raw)}));
+        }
+    }
+    pending.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let server_expiry = certificate_expiry(&fs::read(&paths.server_cert_path)?)?;
+    Ok(
+        serde_json::json!({"managed": true, "pending":pending, "agents":agents,"server_expires_at":server_expiry,"server_sha384":server_pin(paths)?}),
+    )
+}
+
+fn approve(
+    paths: &ModePaths,
+    name: &str,
+    digest: &str,
+    raw: &[u8],
+    approval: AgentApproval,
+) -> Result<AgentGrant> {
+    let request = checked_request(name, digest, raw)?;
+    let clients = AllowedClients::load(&paths.allowed_clients_path)?;
+    ensure!(
+        !clients.clients.iter().any(|c| c.label == name),
+        "agent name already in use"
+    );
+    let file = pending_path(paths, name)?;
+    if file.try_exists()? {
+        ensure!(fs::read(&file)? == raw, "different pending request");
+    }
+    let policy = AgentPolicy {
+        approval,
+        ..Default::default()
+    };
+    policy.validate()?;
+    let grant = issue(paths, request, raw, clients, None, policy)?;
+    let _ = fs::remove_file(file);
+    Ok(grant)
+}
+
+fn renew(paths: &ModePaths, renewal: RenewalRequest) -> Result<AgentGrant> {
+    let raw = renewal.request.as_bytes();
+    ensure!(raw.len() <= MAX_REQUEST_BYTES, "request too large");
+    let request: AgentRequest = serde_json::from_slice(raw)?;
+    validate_name(&request.name)?;
+    let mut clients = AllowedClients::load(&paths.allowed_clients_path)?;
+    let act = active(&clients, &request.name, ClientRole::Act)?;
+    let ro = active(&clients, &request.name, ClientRole::Readonly)?;
+    ensure!(
+        act.is_current()
+            && ro.is_current()
+            && leaf_pin(&renewal.act_cert_pem)? == act.sha384
+            && leaf_pin(&renewal.readonly_cert_pem)? == ro.sha384,
+        "renewal requires the current pair of certificates"
+    );
+    for (csr, pem) in [
+        (&request.act, &renewal.act_cert_pem),
+        (&request.readonly, &renewal.readonly_cert_pem),
+    ] {
+        ensure!(
+            certificate_expiry(pem.as_bytes())? > crate::state::now_epoch_ms() / 1000,
+            "expired agent must be enrolled again"
+        );
+        ensure!(
+            csr.matches_leaf_key(pem.as_bytes())?,
+            "renewal cannot change keys"
+        );
+    }
+    let scope = act.scope().context("missing agent scope")?.to_owned();
+    let policy = act.policy.clone();
+    let old = grant_path(paths, &act.sha384)?;
+    clients.clients.retain(|c| c.label != request.name);
+    let grant = issue(paths, request, raw, clients, Some(scope), policy)?;
+    let _ = fs::remove_file(old);
+    Ok(grant)
+}
+
+fn issue(
+    paths: &ModePaths,
+    request: AgentRequest,
+    raw: &[u8],
+    mut clients: AllowedClients,
+    enrollment_id: Option<String>,
+    policy: AgentPolicy,
+) -> Result<AgentGrant> {
+    let name = &request.name;
+    let key = Zeroizing::new(fs::read_to_string(paths.pki_dir.join("authority.key"))?);
+    let meta: CaMetadata =
+        serde_json::from_slice(&fs::read(paths.pki_dir.join("authority.json"))?)?;
+    let (readonly_cert_pem, ro_pin) = approve_client_csr(
+        &request.readonly,
+        name,
+        ClientRole::Readonly,
+        &key,
+        &meta,
+        30,
+    )?;
+    let (act_cert_pem, act_pin) =
+        approve_client_csr(&request.act, name, ClientRole::Act, &key, &meta, 30)?;
+    let server_cert = load_certs_pem(&fs::read(&paths.server_cert_path)?)?;
+    let config = DaemonConfig::load_or_default(&paths.config_path)?;
+    let addr: std::net::SocketAddr = config.listen_addr.parse()?;
+    let grant = AgentGrant {
+        name: name.to_owned(),
+        request_sha384: sha384_hex(raw),
+        ca_cert_pem: fs::read_to_string(&paths.ca_cert_path)?,
+        server_name: config.server_name,
+        server_cert_sha384: sha384_hex(server_cert[0].as_ref()),
+        port: addr.port(),
+        readonly_cert_pem,
+        act_cert_pem,
+    };
+    let expires_at = Some(
+        certificate_expiry(grant.act_cert_pem.as_bytes())?
+            .min(certificate_expiry(grant.readonly_cert_pem.as_bytes())?),
+    );
+    // Save the public result first. Collect only serves the pin in the atomic allowlist.
+    write_secret_file(&grant_path(paths, &act_pin)?, &serde_json::to_vec(&grant)?)?;
+    // Re-enrolling a name must never inherit the old agent's live VDs.
+    for (role, pin) in [
+        (ClientRole::Readonly, ro_pin),
+        (ClientRole::Act, act_pin.clone()),
+    ] {
+        clients.clients.push(AllowedClientEntry {
+            policy: policy.clone(),
+            label: name.to_owned(),
+            enrollment_id: enrollment_id.clone(),
+            expires_at,
+            agent_id: Some(act_pin.clone()),
+            role,
+            sha384: pin,
+        });
+    }
+    clients.save(&paths.allowed_clients_path)?;
+    Ok(grant)
+}
+
+fn revoke(paths: &ModePaths, name: &str) -> Result<()> {
+    validate_name(name)?;
+    let mut clients = AllowedClients::load(&paths.allowed_clients_path)?;
+    let old = grant_path(paths, &active(&clients, name, ClientRole::Act)?.sha384)?;
+    let before = clients.clients.len();
+    clients
+        .clients
+        .retain(|c| c.agent_id.is_none() || c.label != name);
+    ensure!(clients.clients.len() < before, "unknown agent");
+    clients.save(&paths.allowed_clients_path)?;
+    let _ = fs::remove_file(old);
+    let _ = fs::remove_file(pending_path(paths, name)?);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use phone_mcp_core::{pqc::generate_client_csr, types::RuntimeMode};
+
+    #[test]
+    fn phone_issues_distinct_scoped_pairs_and_revokes_by_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = ModePaths::for_mode(RuntimeMode::Root, Some(tmp.path()));
+        paths.ensure_dirs().unwrap();
+        init(&paths).unwrap();
+        assert!(init(&paths).is_err());
+        let server = fs::read(&paths.server_cert_path).unwrap();
+        for name in ["alpha", "beta"] {
+            let mut req = AgentRequest {
+                name: name.into(),
+                readonly: generate_client_csr(name, ClientRole::Readonly).unwrap().1,
+                act: generate_client_csr(name, ClientRole::Act).unwrap().1,
+            };
+            let bytes = serde_json::to_vec(&req).unwrap();
+            let pin = sha384_hex(&bytes);
+            assert!(approve(&paths, "other", &pin, &bytes, AgentApproval::Desktop).is_err());
+            assert!(
+                approve(
+                    &paths,
+                    name,
+                    &"0".repeat(96),
+                    &bytes,
+                    AgentApproval::Desktop
+                )
+                .is_err()
+            );
+            req.act.role = ClientRole::Readonly;
+            let wrong = serde_json::to_vec(&req).unwrap();
+            assert!(
+                approve(
+                    &paths,
+                    name,
+                    &sha384_hex(&wrong),
+                    &wrong,
+                    AgentApproval::Desktop
+                )
+                .is_err()
+            );
+            let grant = approve(&paths, name, &pin, &bytes, AgentApproval::Desktop).unwrap();
+            assert!(
+                !serde_json::to_string(&grant)
+                    .unwrap()
+                    .contains("PRIVATE KEY")
+            );
+            assert!(approve(&paths, name, &pin, &bytes, AgentApproval::Desktop).is_err());
+        }
+        let list = AllowedClients::load(&paths.allowed_clients_path)
+            .unwrap()
+            .clients;
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[0].agent_id, list[1].agent_id);
+        assert_ne!(list[0].agent_id, list[2].agent_id);
+        revoke(&paths, "alpha").unwrap();
+        assert_eq!(
+            AllowedClients::load(&paths.allowed_clients_path)
+                .unwrap()
+                .clients,
+            &list[2..]
+        );
+        assert_eq!(server, fs::read(&paths.server_cert_path).unwrap());
+    }
+
+    fn public_request(name: &str) -> String {
+        serde_json::to_string(&AgentRequest {
+            name: name.to_owned(),
+            readonly: generate_client_csr(name, ClientRole::Readonly).unwrap().1,
+            act: generate_client_csr(name, ClientRole::Act).unwrap().1,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn server_rotation_keeps_ca_and_policy_changes_bind_both_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ModePaths::for_mode(RuntimeMode::Root, Some(dir.path()));
+        paths.ensure_dirs().unwrap();
+        init(&paths).unwrap();
+        let name = "laptop";
+        let req = public_request(name);
+        let digest = sha384_hex(req.as_bytes());
+        let grant = approve(
+            &paths,
+            name,
+            &digest,
+            req.as_bytes(),
+            AgentApproval::Desktop,
+        )
+        .unwrap();
+        let act = leaf_pin(&grant.act_cert_pem).unwrap();
+        let policy = AgentPolicy {
+            approval: AgentApproval::AllowedApps,
+            packages: Some(vec!["org.example.chat".into()]),
+            auto_renew: true,
+        };
+        assert!(update_policy(&paths, name, &"00".repeat(48), policy.clone()).is_err());
+        assert!(
+            update_policy(
+                &paths,
+                name,
+                &act,
+                AgentPolicy {
+                    approval: AgentApproval::Desktop,
+                    packages: Some(vec!["*".into()]),
+                    auto_renew: true
+                }
+            )
+            .is_err()
+        );
+        update_policy(&paths, name, &act, policy.clone()).unwrap();
+        let prior = AllowedClients::load(&paths.allowed_clients_path).unwrap();
+        for c in &prior.clients {
+            assert_eq!(c.policy, policy);
+            assert!(c.policy.allows("org.example.chat"));
+            assert!(!c.policy.allows("org.example.chat.other"));
+        }
+        let pin = server_pin(&paths).unwrap();
+        rotate_server(&paths, &pin).unwrap();
+        assert!(rotate_server(&paths, &pin).is_err());
+        let new = collect(&paths, name, &digest).unwrap();
+        assert_ne!(pin, new.server_cert_sha384);
+        assert_eq!(grant.ca_cert_pem, new.ca_cert_pem);
+        assert_eq!(
+            AllowedClients::load(&paths.allowed_clients_path).unwrap(),
+            prior
+        );
+        let renewal = || RenewalRequest {
+            request: req.clone(),
+            readonly_cert_pem: grant.readonly_cert_pem.clone(),
+            act_cert_pem: grant.act_cert_pem.clone(),
+        };
+        assert!(renew_due(&paths, &act, renewal()).is_err());
+        let mut due = prior;
+        for c in &mut due.clients {
+            c.expires_at = Some(crate::state::now_epoch_ms() / 1000 + 120);
+        }
+        due.save(&paths.allowed_clients_path).unwrap();
+        update_policy(&paths, name, &act, AgentPolicy::default()).unwrap();
+        assert!(renew_due(&paths, &act, renewal()).is_err());
+        update_policy(&paths, name, &act, policy.clone()).unwrap();
+        renew_due(&paths, &act, renewal()).unwrap();
+        assert!(renew_due(&paths, &act, renewal()).is_err());
+        assert!(
+            AllowedClients::load(&paths.allowed_clients_path)
+                .unwrap()
+                .clients
+                .iter()
+                .all(|c| c.policy == policy && c.scope() == Some(act.as_str()))
+        );
+    }
+
+    #[test]
+    fn owner_review_is_bound_to_the_current_public_request_and_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ModePaths::for_mode(RuntimeMode::Root, Some(dir.path()));
+        paths.ensure_dirs().unwrap();
+        assert_eq!(inventory(&paths).unwrap()["managed"], false);
+        init(&paths).unwrap();
+        let name = "desktop";
+        let first = public_request(name);
+        let second = public_request(name);
+        let old = sha384_hex(first.as_bytes());
+        let digest = sha384_hex(second.as_bytes());
+        submit(&paths, name, &old, first.as_bytes()).unwrap();
+        assert!(submit(&paths, name, &digest, second.as_bytes()).is_err());
+        assert!(collect(&paths, name, &old).is_err());
+        decide(&paths, name, &old, Decision::Reject, AgentApproval::Desktop).unwrap();
+        submit(&paths, name, &digest, second.as_bytes()).unwrap();
+        assert!(
+            decide(
+                &paths,
+                name,
+                &old,
+                Decision::Approve,
+                AgentApproval::Desktop
+            )
+            .is_err()
+        );
+        assert!(decide(&paths, name, &old, Decision::Reject, AgentApproval::Desktop).is_err());
+        let view = inventory(&paths).unwrap();
+        assert_eq!(view["pending"][0]["sha384"], digest);
+        assert!(!view.to_string().contains("public_key"));
+        decide(
+            &paths,
+            name,
+            &digest,
+            Decision::Approve,
+            AgentApproval::Desktop,
+        )
+        .unwrap();
+        assert!(
+            decide(
+                &paths,
+                name,
+                &digest,
+                Decision::Approve,
+                AgentApproval::Desktop
+            )
+            .is_err()
+        );
+        assert!(collect(&paths, name, &old).is_err());
+        let grant = collect(&paths, name, &digest).unwrap();
+        let pin = leaf_pin(&grant.act_cert_pem).unwrap();
+        let view = inventory(&paths).unwrap();
+        assert_eq!(view["pending"], serde_json::json!([]));
+        assert_eq!(view["agents"][0]["sha384"], pin);
+        assert!(view["agents"][0]["expires_at"].is_number());
+        assert!(!view.to_string().contains("CERTIFICATE"));
+        decide(&paths, name, &pin, Decision::Revoke, AgentApproval::Desktop).unwrap();
+        assert!(collect(&paths, name, &digest).is_err());
+        approve(&paths, name, &old, first.as_bytes(), AgentApproval::Desktop).unwrap();
+        assert!(decide(&paths, name, &pin, Decision::Revoke, AgentApproval::Desktop).is_err());
+        assert!(pending_path(&paths, "../bad").is_err());
+    }
+
+    #[test]
+    fn renewal_keeps_display_scope_but_retires_both_old_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ModePaths::for_mode(RuntimeMode::Root, Some(dir.path()));
+        paths.ensure_dirs().unwrap();
+        init(&paths).unwrap();
+        let name = "desktop";
+        let original = public_request(name);
+        let digest = sha384_hex(original.as_bytes());
+        let grant = approve(
+            &paths,
+            name,
+            &digest,
+            original.as_bytes(),
+            AgentApproval::Desktop,
+        )
+        .unwrap();
+        let old_act = leaf_pin(&grant.act_cert_pem).unwrap();
+        let old_ro = leaf_pin(&grant.readonly_cert_pem).unwrap();
+        let make = |request: String, pair: &AgentGrant| RenewalRequest {
+            request,
+            act_cert_pem: pair.act_cert_pem.clone(),
+            readonly_cert_pem: pair.readonly_cert_pem.clone(),
+        };
+        assert!(renew(&paths, make(public_request(name), &grant)).is_err());
+        // Profiles issued before expiry metadata existed must remain upgradable.
+        let mut before = AllowedClients::load(&paths.allowed_clients_path).unwrap();
+        for c in &mut before.clients {
+            c.expires_at = None;
+        }
+        before.save(&paths.allowed_clients_path).unwrap();
+        let fresh = renew(&paths, make(original.clone(), &grant)).unwrap();
+        assert!(renew(&paths, make(original.clone(), &grant)).is_err());
+        assert!(
+            decide(
+                &paths,
+                name,
+                &old_act,
+                Decision::Revoke,
+                AgentApproval::Desktop
+            )
+            .is_err()
+        );
+        let clients = AllowedClients::load(&paths.allowed_clients_path).unwrap();
+        for old in [&old_act, &old_ro] {
+            assert!(
+                clients
+                    .find_by_sha384(&parse_sha384_hex(old).unwrap())
+                    .is_none()
+            );
+        }
+        assert_eq!(fresh.server_cert_sha384, grant.server_cert_sha384);
+        let again = renew(&paths, make(original.clone(), &fresh)).unwrap();
+        let mut clients = AllowedClients::load(&paths.allowed_clients_path).unwrap();
+        for c in &clients.clients {
+            assert_eq!(c.scope(), Some(old_act.as_str()));
+            assert!(c.is_current());
+            assert!(!phone_mcp_core::enrollment::renewal_due(
+                c.expires_at.unwrap()
+            ));
+        }
+        assert!(phone_mcp_core::enrollment::renewal_due(
+            crate::state::now_epoch_ms() / 1000 + 86_400
+        ));
+        clients.clients[0].enrollment_id = None;
+        clients.save(&paths.allowed_clients_path).unwrap();
+        assert!(AllowedClients::load(&paths.allowed_clients_path).is_err());
+        for c in &mut clients.clients {
+            c.enrollment_id = Some(old_act.clone());
+            c.expires_at = Some(1);
+        }
+        clients.save(&paths.allowed_clients_path).unwrap();
+        assert!(renew(&paths, make(original.clone(), &again)).is_err());
+        assert!(
+            clients
+                .find_by_sha384(&parse_sha384_hex(&clients.clients[0].sha384).unwrap())
+                .is_none()
+        );
+        revoke(&paths, name).unwrap();
+        assert!(renew(&paths, make(original, &again)).is_err());
+    }
+}

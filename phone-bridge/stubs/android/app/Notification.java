@@ -14,6 +14,13 @@ public class Notification {
     public String getShortcutId() { return null; }
 
     public static abstract class Style {}
+    public static class Action {
+        public static final class Builder {
+            public Builder(Icon icon, CharSequence title, PendingIntent intent) {}
+            public Builder setAuthenticationRequired(boolean required) { return this; }
+            public Action build() { return null; }
+        }
+    }
 
     public static class MessagingStyle extends Style {
         public MessagingStyle(Person user) {}
@@ -44,6 +51,10 @@ public class Notification {
         public Builder setContentIntent(PendingIntent intent) { return this; }
         public Builder addPerson(Person person) { return this; }
         public Builder setOnlyAlertOnce(boolean onlyAlertOnce) { return this; }
+        public Builder addAction(Action action) { return this; }
+        public Builder setVisibility(int visibility) { return this; }
+        public Builder setTimeoutAfter(long duration) { return this; }
+        public Builder setAllowSystemGeneratedContextualActions(boolean allowed) { return this; }
         public Notification build() { return null; }
     }
 }

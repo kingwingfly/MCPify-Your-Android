@@ -1,0 +1,430 @@
+//! Linux desktop Gateway. Each listener fixes the profile, client UID and
+//! role before accepting input. Only transport and viewer state are shared.
+mod config;
+pub(crate) mod control;
+mod observe;
+mod renewal;
+
+use crate::{
+    BiometricGate, ClientRole, ElicitationMode, NativePreviewManager, PqcMtlsClient, PreviewMode,
+    build_preview_manager, linux_auth, run_session, run_with_signals,
+};
+use anyhow::{Context, Result, ensure};
+use config::Profile;
+use phone_mcp_core::desktop::{self, Event};
+use std::{
+    io::{self, BufRead, Read, Write},
+    net::Shutdown,
+    os::linux::net::SocketAddrExt,
+    os::unix::net::{SocketAddr, UnixListener as StdListener, UnixStream as StdStream},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    net::{UnixListener, UnixStream},
+    sync::{OnceCell, Semaphore},
+    task::JoinSet,
+};
+use tracing::{info, warn};
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct Serve {
+    /// Owner's private gateway.toml. Profile paths are relative to this file.
+    #[arg(long)]
+    config: PathBuf,
+    /// No automatic preview (default). The desktop owner may still open a viewer.
+    #[arg(long, conflicts_with = "preview")]
+    headless: bool,
+    /// Show one shared GPUI preview per active Act route, on demand.
+    #[arg(long)]
+    preview: bool,
+    /// Check profiles and permissions without binding listeners or connecting.
+    #[arg(long, conflicts_with = "print_for")]
+    check: bool,
+    /// Print MCP client configuration only for this Linux UID and exit.
+    #[arg(long, value_name = "UID")]
+    print_for: Option<u32>,
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct Connect {
+    /// Desktop Gateway owner's Linux UID. Defaults to this account.
+    #[arg(long, default_value_t = owner_uid())]
+    owner_uid: u32,
+    /// Public route name, never a file path or device address.
+    #[arg(long)]
+    route: String,
+    #[arg(long, default_value = "readonly")]
+    endpoint: ClientRole,
+}
+
+fn owner_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+fn address(owner: u32, uid: u32, name: &str, role: ClientRole) -> Result<SocketAddr> {
+    ensure!(
+        owner != 0 && uid != 0 && config::valid_name(name),
+        "invalid route or UID"
+    );
+    let label = format!("io.local.phonemcp.v2.{owner}.{uid}.{name}.{role}");
+    Ok(SocketAddr::from_abstract_name(label.as_bytes())?)
+}
+
+fn client_config(routes: &[Profile], uid: u32) -> Result<serde_json::Value> {
+    let exe = std::env::current_exe()?;
+    let mut servers = serde_json::Map::new();
+    for route in routes.iter().filter(|r| r.uid == uid) {
+        for role in route.endpoints() {
+            servers.insert(
+                format!("phone-{}-{role}", route.name),
+                serde_json::json!({
+                    "command":exe,
+                    "args":["connect","--owner-uid",owner_uid().to_string(),
+                            "--route",route.name,"--endpoint",role.to_string()]
+                }),
+            );
+        }
+    }
+    ensure!(!servers.is_empty(), "no routes for this UID");
+    Ok(serde_json::json!({"mcpServers":servers}))
+}
+
+// Flush each chunk, including the final newline of a multi-buffer MCP reply.
+// Generic pipe-to-socket copies can hold a partial line until the next call.
+fn relay(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
+    let mut buf = [0; 16384];
+    loop {
+        match from.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                to.write_all(&buf[..n])?;
+                to.flush()?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+// Negotiate at the client-facing stdio boundary, including for a desktop
+// Gateway that predates the discovery probe. Later bytes remain transparent.
+fn forward_input(
+    mut input: impl BufRead,
+    mut socket: impl Write,
+    mut output: impl Write,
+) -> io::Result<()> {
+    let mut first = Vec::new();
+    input
+        .by_ref()
+        .take((crate::MAX_LINE + 1) as u64)
+        .read_until(b'\n', &mut first)?;
+    if first.len() > crate::MAX_LINE {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    if let Some(reply) = serde_json::from_slice(&first)
+        .ok()
+        .as_ref()
+        .and_then(crate::discovery_reply)
+    {
+        writeln!(output, "{reply}")?;
+        output.flush()?;
+    } else {
+        socket.write_all(&first)?;
+        socket.flush()?;
+    }
+    relay(input, socket)
+}
+
+// A blocking stdin read must not keep the connector alive after the Gateway
+// exits. The input thread owns only this socket and no credentials.
+pub(crate) fn connect(args: Connect) -> Result<()> {
+    let addr = address(args.owner_uid, owner_uid(), &args.route, args.endpoint)?;
+    let socket = StdStream::connect_addr(&addr)
+        .context("route unavailable, check desktop Gateway and UID")?;
+    socket.set_nonblocking(true)?;
+    let socket = UnixStream::from_std(socket)?;
+    ensure!(
+        socket.peer_cred()?.uid() == args.owner_uid,
+        "unexpected desktop account"
+    );
+    let socket = socket.into_std()?;
+    socket.set_nonblocking(false)?;
+    let writer = socket.try_clone()?;
+    std::thread::spawn(move || {
+        let _ = forward_input(io::stdin().lock(), &writer, io::stdout());
+        let _ = writer.shutdown(Shutdown::Write);
+    });
+    relay(socket, io::stdout())?;
+    Ok(())
+}
+
+struct Route {
+    profile: Profile,
+    native: bool,
+    preview: OnceCell<Option<Arc<NativePreviewManager>>>,
+    slots: Arc<Semaphore>,
+    renewal: renewal::Schedule,
+    control: Arc<control::Control>,
+}
+
+impl Route {
+    async fn session(&self, socket: UnixStream, role: ClientRole) -> Result<()> {
+        let profile = &self.profile;
+        // Keep a read lease until this session ends. A renewal replaces both
+        // leaves and would otherwise retire a live connection on the phone.
+        let _lease = self.renewal.open(self).await;
+        let label = format!("{} · UID {}", profile.name, profile.uid);
+        let confirm = label.clone();
+        let unlock_events = self.control.clone();
+        let confirmation_events = self.control.clone();
+        // Approval state and the TLS connection belong to one MCP client.
+        let gate = Arc::new(BiometricGate::with_verifiers(
+            role == ClientRole::Act,
+            Duration::from_secs(600),
+            Arc::new(move |_| {
+                let result = linux_auth::gateway_unlock(&label);
+                unlock_events.record(if result.is_ok() {
+                    Event::Granted
+                } else {
+                    Event::Denied
+                });
+                result
+            }),
+            Arc::new(move |prompt| {
+                let result = linux_auth::confirm(&format!("{confirm}\n\n{prompt}"));
+                confirmation_events.record(
+                    if matches!(result, Ok(crate::ElicitationDecision::Accept)) {
+                        Event::Confirmed
+                    } else {
+                        Event::Denied
+                    },
+                );
+                result
+            }),
+        ));
+        let _session = self.control.register(role, &gate);
+        let mut cfg = profile.config.clone();
+        let want_viewer = self.native && role == ClientRole::Act;
+        if want_viewer && let Some(forward) = &profile.forward {
+            cfg.target_addr = forward.ensure().await?.to_string();
+        }
+        let mut client = PqcMtlsClient::new(cfg, role, false, gate)?;
+        client.gateway = true;
+        client.forward = profile.forward.clone();
+        let client = Arc::new(client);
+        let preview = if want_viewer {
+            self.preview
+                .get_or_init(|| async {
+                    build_preview_manager(
+                        &client,
+                        role,
+                        &profile.path,
+                        PreviewMode::Native,
+                        false,
+                        false,
+                    )
+                })
+                .await
+                .clone()
+        } else {
+            None
+        };
+        let mode = if role == ClientRole::Act {
+            ElicitationMode::LocalBiometric
+        } else {
+            ElicitationMode::Passthrough
+        };
+        let (reader, writer) = socket.into_split();
+        run_session(reader, writer, client, preview, mode, Some(&self.control)).await
+    }
+
+    async fn listen(self: Arc<Self>, listener: UnixListener, role: ClientRole) -> Result<()> {
+        let mut clients = JoinSet::new();
+        loop {
+            tokio::select! {
+                Some(_) = clients.join_next() => {}
+                accepted = listener.accept() => {
+                    let (stream, _) = accepted?;
+                    if !stream.peer_cred().is_ok_and(|p| p.uid() == self.profile.uid) {
+                        continue;
+                    }
+                    let Ok(slot) = self.slots.clone().try_acquire_owned() else { continue };
+                    let Some(stop) = self.control.token() else {continue};
+                    let route = self.clone();
+                    clients.spawn(async move {
+                        let _slot = slot;
+                        tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => {}
+                            result = route.session(stream,role) => if result.is_err() {
+                                warn!(route = %route.profile.name, %role, "MCP connection ended with an error");
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    async fn shutdown(&self) {
+        if let Some(Some(viewer)) = self.preview.get() {
+            viewer.shutdown_all().await;
+        }
+        if let Some(forward) = &self.profile.forward
+            && forward.close().await.is_err()
+        {
+            warn!(route = %self.profile.name, "could not remove ADB forward");
+        }
+    }
+}
+
+pub(crate) async fn serve(args: Serve) -> Result<()> {
+    let profiles = config::load(&args.config)?;
+    if let Some(uid) = args.print_for {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&client_config(&profiles, uid)?)?
+        );
+        return Ok(());
+    }
+    if args.check {
+        println!("{} routes validated offline", profiles.len());
+        return Ok(());
+    }
+
+    // Fail startup as a unit. No partial set of routes is served on collision.
+    let mut sockets = Vec::new();
+    let mut routes = Vec::new();
+    let panel_address = desktop::address(owner_uid(), &args.config)?;
+    let panel_listener =
+        StdListener::bind_addr(&panel_address).context("desktop control socket already in use")?;
+    panel_listener.set_nonblocking(true)?;
+    let panel_listener = UnixListener::from_std(panel_listener)?;
+    for profile in profiles {
+        let paused = profile.path.with_file_name("desktop-paused").try_exists()?;
+        let route = Arc::new(Route {
+            profile,
+            native: args.preview && !args.headless,
+            preview: OnceCell::new(),
+            slots: Arc::new(Semaphore::new(8)),
+            renewal: renewal::Schedule::default(),
+            control: Arc::new(control::Control::new(paused)),
+        });
+        for role in route.profile.endpoints() {
+            let addr = address(owner_uid(), route.profile.uid, &route.profile.name, role)?;
+            let listener = StdListener::bind_addr(&addr).context("route already in use")?;
+            listener.set_nonblocking(true)?;
+            sockets.push((route.clone(), UnixListener::from_std(listener)?, role));
+        }
+        routes.push(route);
+    }
+    for route in &routes {
+        route.profile.bind_uid(true)?;
+    }
+    let mut tasks = JoinSet::new();
+    tasks.spawn(control::serve(panel_listener, routes.clone()));
+    for route in &routes {
+        if route.profile.auto_renew {
+            let route = route.clone();
+            tasks.spawn(async move { route.renewal.run(&route).await });
+        }
+    }
+    for (route, socket, role) in sockets {
+        tasks.spawn(route.listen(socket, role));
+    }
+    info!(routes = routes.len(), "desktop MCP Gateway ready");
+    let result =
+        run_with_signals(async { tasks.join_next().await.context("no listeners")?? }).await;
+    tasks.shutdown().await;
+    for route in routes {
+        route.shutdown().await;
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stdio_discovery_negotiates_sessions_without_swallowing_initialize() {
+        let probe = r#"{"jsonrpc":"2.0","id":"probe","method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#;
+        let init = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\"}\n";
+        for (input, fallback) in [
+            (format!("{probe}\n{init}"), true),
+            (init.to_string(), false),
+        ] {
+            let mut socket = Vec::new();
+            let mut output = Vec::new();
+            forward_input(input.as_bytes(), &mut socket, &mut output).unwrap();
+            assert_eq!(socket, init.as_bytes());
+            if fallback {
+                let v: serde_json::Value = serde_json::from_slice(&output).unwrap();
+                assert_eq!(v["id"], "probe");
+                assert_eq!(v["error"]["code"], -32601);
+            } else {
+                assert!(output.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn route_names_cannot_alias_another_endpoint() {
+        for name in [
+            "",
+            "a.b",
+            "a/b",
+            "hello world",
+            "abc-",
+            "-test",
+            "x\n",
+            &"a".repeat(33),
+        ] {
+            assert!(!config::valid_name(name));
+        }
+        assert!(config::valid_name("desk-2"));
+        let base = address(1, 2, "work", ClientRole::Readonly).unwrap();
+        for other in [
+            address(1, 2, "work", ClientRole::Act),
+            address(2, 1, "work", ClientRole::Readonly),
+            address(1, 3, "work", ClientRole::Readonly),
+            address(1, 2, "home", ClientRole::Readonly),
+        ] {
+            assert_ne!(base.as_abstract_name(), other.unwrap().as_abstract_name());
+        }
+    }
+
+    #[tokio::test]
+    async fn connector_rejects_impostor_before_forwarding_bytes() {
+        // Simulate an unrelated user claiming the expected socket name first.
+        let uid = owner_uid();
+        if uid == 0 {
+            return;
+        }
+        let fake_owner = uid + 1;
+        let route = format!("test-{}", std::process::id());
+        let endpoint = ClientRole::Readonly;
+        let path = address(fake_owner, uid, &route, endpoint).unwrap();
+        let listener = StdListener::bind_addr(&path).unwrap();
+        let error = connect(Connect {
+            owner_uid: fake_owner,
+            route,
+            endpoint,
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("unexpected desktop account"));
+        let mut peer = listener.accept().unwrap().0;
+        assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0);
+    }
+
+    #[test]
+    fn relay_flushes_large_lines_and_fragmented_newlines() {
+        let mut source = vec![b'x'; 16 * 1024 * 2];
+        source.push(b'\n');
+        let mut dest = Vec::new();
+        relay(source.as_slice(), &mut dest).unwrap();
+        assert_eq!(source, dest);
+    }
+}

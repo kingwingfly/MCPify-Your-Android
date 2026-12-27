@@ -9,13 +9,13 @@ use phone_mcp_core::ipc::{
     UiRpcCmd, VdHumanReleasePayload, VdInputPayload,
 };
 use phone_mcp_core::pqc::{hex_decode, hex_encode, random_bytes};
-use phone_mcp_core::safety::{is_hard_denied_package, redact_sensitive_text};
+use phone_mcp_core::safety::redact_sensitive_text;
 use phone_mcp_core::types::{
     CaptureRule, EventSource, KillSwitch, PeerRole, RuleAction, RuntimeMode, VdInputEvent,
 };
 use regex::Regex;
 use serde::Deserialize;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -25,10 +25,10 @@ use crate::state::{
     BridgeConnInfo, DAEMON_VERSION, DaemonState, HUMAN_YIELD_DURATION_MS, VdCloseReason,
     now_epoch_ms,
 };
-use crate::storage::{InboxDeleteRequest, InboxListRequest, InsertOutcome, NewEvent};
+use crate::storage::{InsertOutcome, NewEvent};
 use crate::sys_unix;
 
-const PACKAGES_LIST_PATH: &str = "/data/system/packages.list";
+
 
 fn notif_title_unread_suffix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -83,10 +83,45 @@ pub fn normalize_notif_conv_key(
     raw_conv_key.to_string()
 }
 
-/// Spawn BOTH independent dual-mode IPC supervisors (`PeerRole::Bridge` and `PeerRole::VdHost`).
+/// Independent IPC supervisors for each peer.
 pub fn spawn_peer_supervisors(state: DaemonState, cancel: CancellationToken) {
     spawn_peer_supervisor(state.clone(), PeerRole::Bridge, cancel.clone());
+    spawn_peer_supervisor(state.clone(), PeerRole::Capture, cancel.clone());
     spawn_peer_supervisor(state, PeerRole::VdHost, cancel);
+}
+
+// The Manager binds a new reverse socket on every cold start. A creation
+// event only shortens the retry delay. It is never evidence of peer identity.
+#[cfg(target_os = "linux")]
+mod manager_wake {
+    use futures_util::StreamExt;
+    use inotify::{EventStream, Inotify, WatchMask};
+    use std::{ffi::OsStr, io, path::Path};
+
+    type Events = EventStream<[u8; 1024]>;
+
+    pub(super) fn arm(files: &Path) -> io::Result<Events> {
+        let watcher = Inotify::init()?;
+        watcher.watches().add(
+            files,
+            WatchMask::CREATE | WatchMask::MOVED_TO | WatchMask::ONLYDIR | WatchMask::DONT_FOLLOW,
+        )?;
+        watcher.into_event_stream([0; 1024])
+    }
+
+    pub(super) async fn wait(mut events: Events) {
+        while let Some(Ok(event)) = events.next().await {
+            if event.name.as_deref() == Some(OsStr::new("bridge.sock")) {
+                return;
+            }
+        }
+        // A lost watch must not cause a busy retry loop.
+        std::future::pending().await
+    }
+}
+
+fn peer_files(state: &DaemonState, role: PeerRole) -> PathBuf {
+    PathBuf::from(format!("/data/user/0/{}/files", state.config.peer_package(role)))
 }
 
 fn spawn_peer_supervisor(state: DaemonState, role: PeerRole, cancel: CancellationToken) {
@@ -96,13 +131,27 @@ fn spawn_peer_supervisor(state: DaemonState, role: PeerRole, cancel: Cancellatio
             if cancel.is_cancelled() {
                 break;
             }
+            // Arm before checking the path so even a bind during a failed
+            // connection attempt is observed. Keep the timer for older ROMs.
+            #[cfg(target_os = "linux")]
+            let watch = if state.mode == RuntimeMode::Root && role == PeerRole::Bridge {
+                manager_wake::arm(&peer_files(&state, role)).ok()
+            } else {
+                None
+            };
             let res = match state.mode {
                 RuntimeMode::Root => connect_root_uds(&state, role, &cancel).await,
                 RuntimeMode::Shell => connect_shell_loopback(&state, role, &cancel).await,
             };
 
-            state.set_peer_connected(role, BridgeConnInfo::default());
-            let _ = state.write_health_file().await;
+            // An absent Manager has no state change to write to disk.
+            if role != PeerRole::Bridge || state.bridge_info().connected {
+                state.set_peer_connected(role, BridgeConnInfo::default());
+                let _ = state.write_health_file().await;
+                if role == PeerRole::Bridge {
+                    backoff_ms = 1_000;
+                }
+            }
 
             match res {
                 Ok(()) => {
@@ -115,6 +164,10 @@ fn spawn_peer_supervisor(state: DaemonState, role: PeerRole, cancel: Cancellatio
             }
 
             let wake_fut = async {
+                #[cfg(target_os = "linux")]
+                if let Some(events) = watch {
+                    return manager_wake::wait(events).await;
+                }
                 if role == PeerRole::VdHost {
                     state.vdhost_wake_notify.notified().await;
                 } else {
@@ -126,10 +179,17 @@ fn spawn_peer_supervisor(state: DaemonState, role: PeerRole, cancel: Cancellatio
                 _ = cancel.cancelled() => break,
                 _ = wake_fut => {
                     backoff_ms = 1_000;
-                    tracing::debug!("vdhost IPC supervisor woken immediately on VD creation");
+                    tracing::debug!(peer = %role, "IPC supervisor woken");
                 }
                 _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
-                    backoff_ms = (backoff_ms * 2).min(10_000);
+                    // Shell mode has no access to the Manager's files. Only
+                    // its local loopback client needs the shorter retry cap.
+                    let cap = if role == PeerRole::Bridge && state.mode == RuntimeMode::Shell {
+                        1_000
+                    } else {
+                        10_000
+                    };
+                    backoff_ms = (backoff_ms * 2).min(cap);
                 }
             }
         }
@@ -141,16 +201,24 @@ async fn connect_root_uds(
     role: PeerRole,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let (pkg, sock_name) = match role {
-        PeerRole::Bridge => (&state.config.bridge_package, "bridge.sock"),
-        PeerRole::VdHost => (&state.config.vdhost_package, "vdhost.sock"),
-    };
-    let peer_uid =
-        sys_unix::resolve_package_uid_from_file(PathBuf::from(PACKAGES_LIST_PATH).as_path(), pkg)?;
-
-    let app_files = PathBuf::from(format!("/data/user/0/{pkg}/files"));
+    let pkg = state.config.peer_package(role);
+    let app_files = peer_files(state, role);
     let secret_path = app_files.join("ipc.secret");
-    let sock_path = app_files.join(sock_name);
+    let sock_path = app_files.join(format!("{role}.sock"));
+    if role != PeerRole::VdHost && !sock_path.exists() {
+        bail!("{role} is not listening");
+    }
+    let peer_uid = crate::peer_cert::verified(&state.paths.shell_helper_dex_path, role, pkg)
+        .await?
+        .uid;
+    // Android can freeze a cached VD Host while its listening socket still
+    // accepts connections. Wake it before provisioning a fresh session so
+    // old, queued handshakes can drain before the next Hello.
+    if role == PeerRole::VdHost
+        && let Err(e) = state.android.wake_vdhost_service().await
+    {
+        tracing::debug!(error = %e, "VD Host wake failed, trying authenticated socket");
+    }
 
     let secret = random_bytes::<32>()?;
     let secret_hex = Zeroizing::new(hex_encode(secret.as_ref()));
@@ -161,9 +229,8 @@ async fn connect_root_uds(
         .await
     {
         Ok(Ok(s)) => s,
-        first_err if role == PeerRole::VdHost => {
-            // Best-effort auto-wake headless io.local.vdhost/.VdHostService and retry once
-            let _ = state.android.wake_vdhost_service().await;
+        _ if role == PeerRole::VdHost => {
+            // A freshly started service may still be binding its socket.
             tokio::time::sleep(Duration::from_millis(500)).await;
             match tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(&sock_path))
                 .await
@@ -174,7 +241,6 @@ async fn connect_root_uds(
                         .with_context(|| format!("connect to {role} UDS {}", sock_path.display()));
                 }
                 Err(_) => {
-                    let _ = first_err;
                     bail!("{role} UDS connect timeout after wake");
                 }
             }
@@ -205,9 +271,11 @@ async fn connect_shell_loopback(
     let secret = load_hex_secret(state.paths.noroot_secret_for(role))?;
     let addr = match role {
         PeerRole::Bridge => &state.config.noroot_bridge_addr,
+        PeerRole::Capture => phone_mcp_core::config::DEFAULT_NOROOT_CAPTURE_ADDR,
         PeerRole::VdHost => &state.config.noroot_vdhost_addr,
     };
-    let stream = match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await
+    let mut stream = match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
+        .await
     {
         Ok(Ok(s)) => s,
         first_err if role == PeerRole::VdHost => {
@@ -231,7 +299,55 @@ async fn connect_shell_loopback(
         Err(_) => bail!("loopback {role} TCP connect timeout"),
     };
     let _ = stream.set_nodelay(true);
-    run_peer_ipc_session(stream, *secret, role, state, cancel).await
+    let session_key = tokio::time::timeout(
+        Duration::from_secs(5),
+        shell_session_key(&mut stream, &secret, role),
+    )
+    .await
+    .context("shell IPC preface timeout")??;
+    run_peer_ipc_session(stream, *session_key, role, state, cancel).await
+}
+
+// A fresh contribution from each endpoint prevents either side from accepting a
+// replayed session. Wire v1 still separates directions in the authenticated IV.
+async fn shell_session_key(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    secret: &[u8; 32],
+    role: PeerRole,
+) -> Result<Zeroizing<[u8; 32]>> {
+    let client = random_bytes::<32>()?;
+    stream.write_all(b"PMS1").await?;
+    stream.write_all(client.as_ref()).await?;
+    stream.flush().await?;
+    let mut reply = [0u8; 36];
+    stream.read_exact(&mut reply).await?;
+    if &reply[..4] != b"PMS1" {
+        bail!("unsupported shell IPC preface");
+    }
+    Ok(derive_shell_key(
+        secret,
+        role,
+        &client,
+        reply[4..].try_into().unwrap(),
+    ))
+}
+
+fn derive_shell_key(
+    secret: &[u8; 32],
+    role: PeerRole,
+    client: &[u8; 32],
+    server: &[u8; 32],
+) -> Zeroizing<[u8; 32]> {
+    let peer: &[u8] = match role {
+        PeerRole::Bridge => b"bridge",
+        PeerRole::Capture => b"capture",
+        PeerRole::VdHost => b"vdhost",
+    };
+    let material = Zeroizing::new(phone_mcp_core::pqc::hmac_sha384(
+        secret,
+        &[b"phone-mcp/shell/PMS1/", peer, client, server],
+    ));
+    Zeroizing::new(material[..32].try_into().unwrap())
 }
 
 pub fn load_hex_secret(path: &std::path::Path) -> Result<Zeroizing<[u8; 32]>> {
@@ -263,7 +379,7 @@ impl Drop for PeerPushGuard<'_> {
     }
 }
 
-/// Core encrypted Wire Protocol v1 session driver for BOTH `PeerRole::Bridge` and `PeerRole::VdHost`
+/// Shared encrypted Wire Protocol v1 session driver.
 /// (generic for unit testing via `tokio::io::duplex`).
 /// Splits `stream` into dedicated reader and writer halves with independent `IpcCodec` instances
 /// so `read_message()` (`read_exact`) is NEVER cancelled by concurrent outbound `VdStateEvent` pushes.
@@ -333,7 +449,12 @@ where
     }
 
     // Immediately push initial VdStateEvent tailored to this peer (with full icons for VdHost, none for Bridge)
-    state.send_vd_state_to_peer(role).await;
+    if role != PeerRole::Capture {
+        state.send_vd_state_to_peer(role).await;
+        if role == PeerRole::Bridge && state.mode == RuntimeMode::Root {
+            state.approvals_changed();
+        }
+    }
 
     let reader_tx = out_tx.clone();
     let reader_fut = async move {
@@ -369,6 +490,16 @@ pub async fn handle_peer_message(
     msg: IpcMessage,
 ) -> Option<IpcMessage> {
     match msg {
+        IpcMessage::CaptureStatus { listener_connected, battery_opt_ignored, queued_shares }
+            if role == PeerRole::Capture => {
+                state.capture_status(listener_connected, battery_opt_ignored, queued_shares);
+                let _ = state.write_health_file().await;
+                None
+            }
+        IpcMessage::ShareQueueCleared { req_id, ok } if role == PeerRole::Capture => {
+            state.queue_clear_result(&req_id, ok);
+            None
+        }
         IpcMessage::NotifPosted {
             req_id,
             key,
@@ -383,8 +514,8 @@ pub async fn handle_peer_message(
             posted_at_ms,
             messages,
         } => {
-            if role != PeerRole::Bridge {
-                tracing::warn!(%role, "rejected NotifPosted from non-Bridge peer");
+            if role != PeerRole::Capture {
+                tracing::warn!(%role, "rejected NotifPosted from non-capture peer");
                 return Some(IpcMessage::NotifDecision {
                     req_id,
                     key,
@@ -418,6 +549,11 @@ pub async fn handle_peer_message(
             let captured_at_ms = now_epoch_ms();
             let clean_title = redact_sensitive_text(&norm_title);
 
+            let rolling = messages.len() > 1
+                && messages
+                    .iter()
+                    .all(|s| s.timestamp_ms <= 0 || s.timestamp_ms == posted_at_ms);
+            let mut batch = Vec::new();
             if !messages.is_empty() {
                 for sub in messages {
                     let raw_sender = sub.sender.unwrap_or_else(|| sender.clone());
@@ -442,9 +578,7 @@ pub async fn handle_peer_message(
                         .silently_dismissed(silently_dismissed)
                         .pseudonymize(matched.pseudonymize)
                         .build();
-                    if let Err(e) = state.store.insert_event(ev).await {
-                        tracing::error!(error = %e, "failed to store MessagingStyle sub-event");
-                    }
+                    batch.push(ev);
                 }
             } else {
                 let stored_sender = redact_sensitive_text(&sender);
@@ -463,16 +597,30 @@ pub async fn handle_peer_message(
                     .silently_dismissed(silently_dismissed)
                     .pseudonymize(matched.pseudonymize)
                     .build();
-                if let Err(e) = state.store.insert_event(ev).await {
-                    tracing::error!(error = %e, "failed to store notification event");
-                }
+                batch.push(ev);
             }
+            let saved = match state.store.insert_notification(batch, rolling).await {
+                Ok(n) => {
+                    if n > 0 {
+                        state.capture_changed();
+                    }
+                    true
+                }
+                Err(e) => {
+                    tracing::error!(error=%e,"notification batch failed");
+                    false
+                }
+            };
 
             let _ = state.write_health_file().await;
             Some(IpcMessage::NotifDecision {
                 req_id,
                 key,
-                action: matched.action,
+                action: if saved {
+                    matched.action
+                } else {
+                    RuleAction::Ignore
+                },
             })
         }
 
@@ -484,15 +632,15 @@ pub async fn handle_peer_message(
             url,
             shared_at_ms,
         } => {
-            if role != PeerRole::Bridge {
-                tracing::warn!(%role, "rejected ShareIngested from non-Bridge peer");
+            if role != PeerRole::Capture {
+                tracing::warn!(%role, "rejected ShareIngested from non-capture peer");
                 return Some(IpcMessage::ShareAck {
                     req_id,
                     ok: false,
                     event_id: None,
                 });
             }
-            if is_hard_denied_package(&source_pkg) {
+            if phone_mcp_core::safety::is_capture_denied_package(&source_pkg) {
                 return Some(IpcMessage::ShareAck {
                     req_id,
                     ok: false,
@@ -531,6 +679,7 @@ pub async fn handle_peer_message(
             match state.store.insert_event(ev).await {
                 Ok(InsertOutcome::Inserted(id) | InsertOutcome::Duplicate(id)) => {
                     let _ = state.write_health_file().await;
+                    state.capture_changed();
                     Some(IpcMessage::ShareAck {
                         req_id,
                         ok: true,
@@ -567,8 +716,8 @@ pub async fn handle_peer_message(
             Some(handle_ui_rpc(state, role, req_id, cmd, payload).await)
         }
 
-        other => {
-            tracing::warn!(peer = %role, ?other, "unexpected IPC message from peer");
+        _ => {
+            tracing::warn!(peer = %role, "unexpected IPC message from peer");
             None
         }
     }
@@ -632,29 +781,89 @@ async fn handle_ui_rpc(
     let result: Result<serde_json::Value> = async {
         match cmd {
             UiRpcCmd::GetStatus => {
-                let health = state.health_status().await;
-                Ok(serde_json::to_value(health)?)
+                let (health, unread) = state.health_with_unread().await;
+                let mut status = serde_json::to_value(health)?;
+                if role == PeerRole::Bridge {
+                    let (exempt, queued) = state.capture_meta();
+                    status["unread_events"] = unread.into();
+                    status["capture_battery_exempt"] = queued.map(|_| exempt).into();
+                    status["queued_shares"] = queued.into();
+                    status["retention"]=state.retention_status();
+                    if state.mode == RuntimeMode::Root {
+                        status["pending_operations"]=serde_json::Value::Array(state.approval_list());
+                    }
+                }
+                Ok(status)
+            }
+            UiRpcCmd::SetRetention => state.set_retention(payload).await,
+            UiRpcCmd::ListAgents | UiRpcCmd::DecideOperation | UiRpcCmd::DecideAgent | UiRpcCmd::SetAgentPolicy |
+            UiRpcCmd::PairAgent | UiRpcCmd::StartLan | UiRpcCmd::StopLan | UiRpcCmd::RotateServer => {
+                if role != PeerRole::Bridge || state.mode != RuntimeMode::Root {
+                    bail!("IPC_CMD_FORBIDDEN: signed root Manager required");
+                }
+                if cmd != UiRpcCmd::ListAgents && crate::gate::probe_keyguard_locked().await {
+                    bail!("PHONE_LOCKED");
+                }
+                match cmd {
+                    UiRpcCmd::DecideOperation => {
+                        state.resolve_approval(serde_json::from_value(payload)?)?;
+                        return Ok(serde_json::json!({"operations":state.approval_list()}));
+                    }
+                    UiRpcCmd::SetAgentPolicy => crate::authority::change_policy(&state.paths,payload).await?,
+                    UiRpcCmd::DecideAgent=>crate::authority::apply_local_decision(&state.paths,serde_json::from_value(payload)?).await?,
+                    UiRpcCmd::RotateServer=>{
+                        let pin=payload["sha384"].as_str().context("missing fingerprint")?;
+                        phone_mcp_core::pqc::parse_sha384_hex(pin)?;
+                        crate::authority::local_command(&state.paths,state.mode,&["rotate-server","--sha384",pin],&[]).await?;
+                    }
+                    UiRpcCmd::PairAgent=>crate::pairing::start(state,payload).await?,
+                    UiRpcCmd::StartLan=>{
+                        let addr=std::fs::read_to_string(state.paths.data_dir.join("last-lan.txt"))?;
+                        if payload["address"]!=addr {bail!("LAN_ADDRESS_CHANGED")}
+                        crate::pairing::enable_lan(state,addr.parse()?).await?;
+                    }
+                    UiRpcCmd::StopLan => { state.lan.send_replace(None); },
+                    _=>{}
+                }
+                let admin = state.clone();
+                let ids: Vec<_> = admin.active_vds().iter().map(|vd| vd.display_id).collect();
+                let foreground = crate::gate::probe_foreground_pkgs_for_displays(&ids).await;
+                tokio::task::spawn_blocking(move || admin.agent_inventory(&foreground)).await?
+            }
+            UiRpcCmd::ClearQueuedShares => {
+                state.clear_queued_shares().await?;
+                Ok(serde_json::json!({"cleared": true}))
             }
             UiRpcCmd::SetKillSwitch => {
                 let p: SetKillSwitchPayload = serde_json::from_value(payload)
                     .context("invalid set_kill_switch payload")?;
-                let prev = state.kill_switch();
-                let ks = KillSwitch {
+                let updated = state.update_kill_switch(|prev| KillSwitch {
                     capture_paused: p.capture_paused.unwrap_or(prev.capture_paused),
                     act_paused: p.act_paused.unwrap_or(prev.act_paused),
                     allow_lockscreen_vd: p.allow_lockscreen_vd.unwrap_or(prev.allow_lockscreen_vd),
                     vd_bubble_enabled: p.vd_bubble_enabled.unwrap_or(prev.vd_bubble_enabled),
+                });
+                let (prev, ks) = match updated {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        if state.kill_switch().act_paused {
+                            let _ = state.destroy_all_vds(true, VdCloseReason::ClosedByPause).await;
+                            state.notify_vd_state_changed().await;
+                        }
+                        return Err(error);
+                    }
                 };
-                state.set_kill_switch(ks);
-                // VirtualDisplay OS flags (0x0001EDCB vs 0x0001FDCB) are immutable after creation:
-                // tear down all active VDs whenever act_paused is engaged OR allow_lockscreen_vd changes in either direction.
+                // Android cannot change a live display's isolation flags.
+                // A pause always wins over restoring an app on a replacement VD.
                 let lockscreen_changed = prev.allow_lockscreen_vd != ks.allow_lockscreen_vd;
                 let mut destroyed = 0usize;
                 if ks.act_paused || lockscreen_changed {
-                    match state
-                        .destroy_all_vds(true, VdCloseReason::ClosedByPause)
-                        .await
-                    {
+                    let reason = if ks.act_paused || prev.act_paused {
+                        VdCloseReason::ClosedByPause
+                    } else {
+                        VdCloseReason::LockscreenPolicyChanged
+                    };
+                    match state.destroy_all_vds(true, reason).await {
                         Ok(n) => destroyed = n,
                         Err(e) => tracing::warn!(
                             error = %e,
@@ -663,6 +872,9 @@ async fn handle_ui_rpc(
                             "failed to destroy VirtualDisplays on kill-switch / lockscreen policy change"
                         ),
                     }
+                }
+                if destroyed == 0 && prev.vd_bubble_enabled != ks.vd_bubble_enabled {
+                    state.wake_bubble_host();
                 }
                 if destroyed == 0
                     && (prev.act_paused != ks.act_paused
@@ -818,6 +1030,7 @@ async fn handle_ui_rpc(
                 let close_reason = match role {
                     PeerRole::VdHost => VdCloseReason::DismissedByUser,
                     PeerRole::Bridge => VdCloseReason::ExplicitDestroy,
+                    PeerRole::Capture => bail!("IPC_CMD_FORBIDDEN"),
                 };
                 if p.all {
                     let count = state.destroy_all_vds(p.remove_task, close_reason).await?;
@@ -906,32 +1119,13 @@ async fn handle_ui_rpc(
                 } else {
                     serde_json::from_value(payload).context("invalid list_inbox payload")?
                 };
-                let res = state
-                    .store
-                    .list_inbox(InboxListRequest {
-                        package: p.package,
-                        source: p.source,
-                        query: p.query,
-                        include_consumed: p.include_consumed,
-                        before_id: p.before_id,
-                        limit: p.limit,
-                    })
-                    .await?;
+                let res = state.store.list_inbox(p).await?;
                 Ok(serde_json::to_value(res)?)
             }
             UiRpcCmd::DeleteEvent => {
                 let p: DeleteEventPayload =
                     serde_json::from_value(payload).context("invalid delete_event payload")?;
-                let res = state
-                    .store
-                    .delete_events(InboxDeleteRequest {
-                        id: p.id,
-                        ids: p.ids,
-                        package: p.package,
-                        conv_key: p.conv_key,
-                        conv_keys: p.conv_keys,
-                    })
-                    .await?;
+                let res = state.store.delete_events(p).await?;
                 let _ = state.write_health_file().await;
                 Ok(serde_json::to_value(res)?)
             }
@@ -972,6 +1166,23 @@ mod tests {
     use phone_mcp_core::types::VdTouchAction;
     use tempfile::tempdir;
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn manager_bind_wakes_backoff_even_if_the_socket_was_stale() {
+        use std::os::unix::net::UnixListener;
+        use tokio::time::timeout;
+
+        let dir = tempdir().unwrap();
+        let socket = dir.path().join("bridge.sock");
+        drop(UnixListener::bind(&socket).unwrap());
+        let mut wait = std::pin::pin!(manager_wake::wait(manager_wake::arm(dir.path()).unwrap()));
+        std::fs::write(dir.path().join("ipc.secret.tmp"), []).unwrap();
+        assert!(timeout(Duration::from_millis(30), &mut wait).await.is_err());
+        std::fs::remove_file(&socket).unwrap();
+        let _manager = UnixListener::bind(&socket).unwrap();
+        timeout(Duration::from_secs(1), wait).await.unwrap();
+    }
+
     fn sample_vd(
         display_id: u32,
         name: &str,
@@ -979,6 +1190,7 @@ mod tests {
         allow_lockscreen_vd: bool,
     ) -> crate::state::ManagedVdEntry {
         crate::state::ManagedVdEntry {
+            owner: None,
             display_id,
             name: name.into(),
             width: 1080,
@@ -1149,11 +1361,8 @@ mod tests {
             }
         }
 
-        // 3. Post notification matching rule -> CaptureAndDismiss + pseudonymized + OTP redacted
-        bridge
-            .write_message(
-                &mut bridge_io,
-                &IpcMessage::NotifPosted {
+        // A management UI cannot inject a notification, even for a matching rule.
+        let notification = IpcMessage::NotifPosted {
                     req_id: "n1".into(),
                     key: "0|com.tencent.mm|1".into(),
                     package: "com.tencent.mm".into(),
@@ -1166,18 +1375,12 @@ mod tests {
                     is_group: true,
                     posted_at_ms: 1_700_000_000_000,
                     messages: vec![],
-                },
-            )
-            .await
-            .unwrap();
-        let dec = bridge.read_message(&mut bridge_io).await.unwrap();
-        assert!(matches!(
-            dec,
-            IpcMessage::NotifDecision {
-                action: RuleAction::CaptureAndDismiss,
-                ..
-            }
-        ));
+                };
+        bridge.write_message(&mut bridge_io, &notification).await.unwrap();
+        assert!(matches!(bridge.read_message(&mut bridge_io).await.unwrap(),
+            IpcMessage::NotifDecision {action: RuleAction::Ignore, ..}));
+        assert!(matches!(handle_peer_message(&state, PeerRole::Capture, notification).await,
+            Some(IpcMessage::NotifDecision {action: RuleAction::CaptureAndDismiss, ..})));
 
         let q = state
             .store
@@ -1191,6 +1394,7 @@ mod tests {
         assert_eq!(q.items.len(), 1);
         assert!(q.items[0].sender.starts_with("User_"));
 
+        assert!(matches!(bridge.read_message(&mut bridge_io).await.unwrap(), IpcMessage::CaptureChanged{}));
         // 4. Bridge receives VdStateEvent WITHOUT icons even when VD carries icon_png_b64
         let wgen = state.android.worker_generation();
         let mut vd3 = sample_vd(3, "bili", wgen, false);
@@ -2346,7 +2550,7 @@ mod tests {
         {
             let resp = handle_peer_message(
                 &state,
-                PeerRole::Bridge,
+                PeerRole::Capture,
                 IpcMessage::NotifPosted {
                     req_id: format!("qq_{idx}"),
                     key: format!("0|com.tencent.mobileqq|{idx}"),
@@ -2393,7 +2597,13 @@ mod tests {
 
         let listed = state
             .store
-            .list_inbox(InboxListRequest {
+            .list_inbox(ListInboxPayload {
+                after_id: None,
+                since_ms: None,
+                until_ms: None,
+                is_group: None,
+                group_by_thread: false,
+                thread_id: None,
                 package: Some("com.tencent.mobileqq".into()),
                 source: None,
                 query: None,
@@ -2479,5 +2689,470 @@ mod tests {
         }
 
         state.store.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod regressions {
+    use super::*;
+    use crate::storage::EventQuery;
+    use phone_mcp_core::config::{DaemonConfig, ModePaths};
+
+    #[tokio::test]
+    async fn shell_connections_have_independent_traffic_keys() {
+        let secret = [0x55u8; 32];
+        let mut last = None;
+        for role in [PeerRole::Bridge, PeerRole::Bridge, PeerRole::VdHost, PeerRole::Capture] {
+            let (mut daemon, mut app) = tokio::io::duplex(128);
+            let peer = async {
+                let mut hello = [0; 36];
+                app.read_exact(&mut hello).await.unwrap();
+                assert_eq!(&hello[..4], b"PMS1");
+                app.write_all(b"PMS1").await.unwrap();
+                app.write_all(&[7; 32]).await.unwrap();
+                derive_shell_key(&secret, role, hello[4..].try_into().unwrap(), &[7; 32])
+            };
+            let (actual, expected) =
+                tokio::join!(shell_session_key(&mut daemon, &secret, role), peer);
+            assert_eq!(actual.unwrap(), expected);
+            assert_ne!(last.as_ref(), Some(&expected));
+            last = Some(expected);
+        }
+        assert_eq!(
+            hex_encode(derive_shell_key(&secret, PeerRole::Bridge, &[0; 32], &[1; 32]).as_ref()),
+            "76a881a604564c1b418d4f686b35441f6578d5f4587c33206bc03ecc2f7df918"
+        );
+        assert_eq!(
+            hex_encode(derive_shell_key(&secret, PeerRole::VdHost, &[0; 32], &[1; 32]).as_ref()),
+            "fe894b2b71f2fbe7e1233e67190cb62b3e98b71c6e77f4e50dfcd01d5c8b3709"
+        );
+    }
+
+    #[tokio::test]
+    async fn pauses_survive_restart_and_invalidate_inflight_work() {
+        let (_dir, state) = fixture();
+        let old = state.act_permit().unwrap();
+        let waiting = state.act_commit(CancellationToken::new()).unwrap();
+        state.set_kill_switch(KillSwitch {
+            act_paused: true,
+            capture_paused: true,
+            allow_lockscreen_vd: true,
+            ..KillSwitch::default()
+        });
+        assert!(old.is_cancelled() && state.act_permit().is_err());
+        let paths = state.paths.clone();
+        state.store.shutdown();
+        drop(state);
+        let reopened = DaemonState::new(
+            RuntimeMode::Shell,
+            paths,
+            DaemonConfig::default(),
+            Zeroizing::new([0x55; 32]),
+            vec![],
+        )
+        .unwrap();
+        let ks = reopened.kill_switch();
+        assert!(ks.act_paused && ks.capture_paused && !ks.allow_lockscreen_vd);
+        reopened.set_kill_switch(KillSwitch::default());
+        assert!(reopened.act_permit().is_ok() && old.is_cancelled());
+        assert!(
+            waiting
+                .run::<()>(|| panic!("cancelled write was executed"))
+                .is_err()
+        );
+    }
+
+    fn fixture() -> (tempfile::TempDir, DaemonState) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ModePaths::for_mode(RuntimeMode::Shell, Some(dir.path()));
+        paths.ensure_dirs().unwrap();
+        let rule = CaptureRule {
+            id: "fixture".into(),
+            package: "test.example".into(),
+            title_regex: None,
+            body_regex: None,
+            action: RuleAction::CaptureAndDismiss,
+            pseudonymize: true,
+            enabled: true,
+        };
+        let state = DaemonState::new(
+            RuntimeMode::Shell,
+            paths,
+            DaemonConfig::default(),
+            Zeroizing::new([0x55; 32]),
+            vec![rule],
+        )
+        .unwrap();
+        (dir, state)
+    }
+
+    #[tokio::test]
+    async fn manager_status_only_reports_known_battery_state_and_keeps_unread_private() {
+        let (_dir, state) = fixture();
+        let status = |role| handle_ui_rpc(
+            &state, role, "check".into(), UiRpcCmd::GetStatus, serde_json::json!({}),
+        );
+        let IpcMessage::UiRpcResp { data: Some(manager), .. } = status(PeerRole::Bridge).await else {
+            panic!("missing Manager status");
+        };
+        assert_eq!(manager["unread_events"], 0);
+        assert!(manager["capture_battery_exempt"].is_null());
+        state.set_peer_connected(PeerRole::Capture, BridgeConnInfo {
+            connected: true,
+            ..Default::default()
+        });
+        state.capture_status(true, false, 0);
+        let IpcMessage::UiRpcResp { data: Some(manager), .. } = status(PeerRole::Bridge).await else {
+            panic!("missing Capture report");
+        };
+        assert_eq!(manager["capture_battery_exempt"], false);
+        let IpcMessage::UiRpcResp { data: Some(display), .. } = status(PeerRole::VdHost).await else {
+            panic!("missing Display status");
+        };
+        assert!(display.get("unread_events").is_none());
+        assert!(display.get("capture_battery_exempt").is_none());
+        assert!(serde_json::to_value(state.health_status().await).unwrap().get("unread_events").is_none());
+    }
+
+    #[tokio::test]
+    async fn capture_can_only_ingest_and_report_status() {
+        let (_dir, state) = fixture();
+        state.set_peer_connected(
+            PeerRole::Capture,
+            BridgeConnInfo {
+                connected: true,
+                ..Default::default()
+            },
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        state.set_peer_push_tx(PeerRole::Capture, Some(tx));
+        for cmd in [
+            UiRpcCmd::GetStatus,
+            UiRpcCmd::ClearQueuedShares,
+            UiRpcCmd::ListInbox,
+            UiRpcCmd::ClearInbox,
+            UiRpcCmd::DeleteEvent,
+            UiRpcCmd::SetKillSwitch,
+            UiRpcCmd::UpsertRule,
+            UiRpcCmd::VdInput,
+            UiRpcCmd::DestroyVd,
+        ] {
+            let response = handle_peer_message(
+                &state,
+                PeerRole::Capture,
+                IpcMessage::UiRpc {
+                    req_id: "forbidden".into(),
+                    cmd,
+                    payload: serde_json::json!({}),
+                },
+            )
+            .await;
+            assert!(
+                matches!(response, Some(IpcMessage::UiRpcResp {ok:false,error:Some(e),..})
+                if e.starts_with("IPC_CMD_FORBIDDEN"))
+            );
+        }
+        let status = IpcMessage::CaptureStatus {
+            listener_connected: true,
+            battery_opt_ignored: true,
+            queued_shares: 2,
+        };
+        for role in [PeerRole::Bridge, PeerRole::VdHost] {
+            handle_peer_message(&state, role, status.clone()).await;
+            assert!(!state.health_status().await.listener_connected);
+        }
+        handle_peer_message(&state, PeerRole::Capture, status).await;
+        assert!(state.health_status().await.listener_connected);
+        assert_eq!(state.capture_meta(), (true, Some(2)));
+        state.notify_vd_state_changed().await;
+        assert!(rx.try_recv().is_err());
+        let clear = state.clear_queued_shares();
+        let acknowledge = async {
+            let IpcMessage::ClearShareQueue { req_id } = rx.recv().await.unwrap() else {
+                panic!()
+            };
+            let ack = IpcMessage::ShareQueueCleared { req_id, ok: true };
+            handle_peer_message(&state, PeerRole::Bridge, ack.clone()).await;
+            assert!(state.clear_queued_shares().await.is_err());
+            handle_peer_message(&state, PeerRole::Capture, ack).await;
+        };
+        let (result, _) = tokio::join!(clear, acknowledge);
+        result.unwrap();
+        state.set_peer_connected(PeerRole::Capture, BridgeConnInfo::default());
+        assert!(state.clear_queued_shares().await.is_err());
+        assert!(!state.health_status().await.listener_connected);
+        assert_eq!(state.capture_meta(), (false, None));
+    }
+
+    #[tokio::test]
+    async fn only_capture_can_submit_android_shares() {
+        let (_dir, state) = fixture();
+        let share = IpcMessage::ShareIngested {
+            req_id: "test".into(),
+            source_pkg: "test.example".into(),
+            title: None,
+            text: "synthetic share".into(),
+            url: None,
+            shared_at_ms: now_epoch_ms(),
+        };
+        for role in [PeerRole::Bridge, PeerRole::VdHost, PeerRole::Capture] {
+            let response = handle_peer_message(&state, role, share.clone()).await;
+            assert!(
+                matches!(response,Some(IpcMessage::ShareAck{ok,..}) if ok==(role==PeerRole::Capture))
+            );
+        }
+        assert_eq!(state.health_status().await.event_count, 1);
+    }
+
+    async fn post(state: &DaemonState, title: &str, sender: &str) -> RuleAction {
+        let msg = IpcMessage::NotifPosted {
+            req_id: "1".into(),
+            key: "fixture".into(),
+            package: "test.example".into(),
+            app_label: "test".into(),
+            conv_key: format!("test.example:{title}"),
+            title: title.into(),
+            sender: sender.into(),
+            text: "fixture".into(),
+            category: None,
+            is_group: false,
+            posted_at_ms: now_epoch_ms(),
+            messages: vec![],
+        };
+        let Some(IpcMessage::NotifDecision { action, .. }) =
+            handle_peer_message(state, PeerRole::Capture, msg).await
+        else {
+            panic!()
+        };
+        action
+    }
+
+    #[tokio::test]
+    async fn disconnected_client_cannot_commit_pending_inbox_write() {
+        let (_dir, state) = fixture();
+        post(&state, "title", "sender").await;
+        let token = CancellationToken::new();
+        let permit = state.act_commit(token.clone()).unwrap();
+        let req = crate::storage::ConsumeInboxRequest {
+            up_to_id: Some(i64::MAX),
+            ids: None,
+            package: None,
+            conv_key: None,
+            action: phone_mcp_core::types::ConsumeInboxAction::MarkRead,
+        };
+        token.cancel();
+        let error = state
+            .store
+            .consume_with_permit(req.clone(), permit)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("CLIENT_DISCONNECTED"));
+        let other = state.act_commit(CancellationToken::new()).unwrap();
+        let response = state.store.consume_with_permit(req, other).await.unwrap();
+        assert_eq!(response.affected_count, 1);
+    }
+
+    #[tokio::test]
+    async fn capture_snapshots_merge_without_losing_repeated_messages() {
+        use phone_mcp_core::ipc::{ListInboxPayload, NotifSubMsg};
+        let (_dir, state) = fixture();
+        let post_batch = |title: &str, posted_at_ms, lines: &[(&str, &str, i64)]| {
+            let messages = lines
+                .iter()
+                .map(|(sender, text, timestamp_ms)| NotifSubMsg {
+                    sender: Some((*sender).into()),
+                    text: (*text).into(),
+                    timestamp_ms: *timestamp_ms,
+                })
+                .collect();
+            let msg = IpcMessage::NotifPosted {
+                req_id: "batch".into(),
+                key: title.into(),
+                package: "test.example".into(),
+                app_label: "Synthetic".into(),
+                conv_key: format!("test.example:{title}"),
+                title: title.into(),
+                sender: "test".into(),
+                text: "summary only".into(),
+                category: None,
+                is_group: true,
+                posted_at_ms,
+                messages,
+            };
+            handle_peer_message(&state, PeerRole::Capture, msg)
+        };
+        // InboxStyle repeats the earlier tail with a new shared posting time.
+        let first = [("甲", "一", 100), ("乙", "二", 100)];
+        let next = [("乙", "二", 200), ("乙", "二", 200), ("甲", "三", 200)];
+        post_batch("测试群 (2条消息)", 100, &first).await;
+        post_batch("测试群 (4条消息)", 200, &next).await;
+        post_batch("测试群", 200, &next).await;
+        // MessagingStyle repeats a snapshot with stable per-message timestamps.
+        let chat = [
+            ("Test A", "ok", 301),
+            ("Test A", "ok", 302),
+            ("Test B", "yes", 303),
+        ];
+        post_batch("Project", 400, &chat[..2]).await;
+        post_batch("Project", 500, &chat).await;
+        post_batch("Project", 600, &chat).await;
+        let query = ListInboxPayload {
+            is_group: Some(true),
+            limit: 20,
+            ..Default::default()
+        };
+        let inbox = state.store.list_inbox(query.clone()).await.unwrap();
+        let actual: Vec<_> = inbox.items.iter().rev().map(|m| m.text.as_str()).collect();
+        assert_eq!(actual, ["一", "二", "二", "三", "ok", "ok", "yes"]);
+        let threads = state
+            .store
+            .list_inbox(ListInboxPayload {
+                group_by_thread: true,
+                ..query
+            })
+            .await
+            .unwrap()
+            .threads
+            .unwrap();
+        assert_eq!(threads.iter().map(|t| t.count).collect::<Vec<_>>(), [3, 4]);
+    }
+
+    #[tokio::test]
+    async fn review_private_notification() {
+        let (_dir, state) = fixture();
+        let name = "测试昵称";
+        post(&state, name, name).await;
+        let q = state
+            .store
+            .query_notifications(EventQuery::builder().build())
+            .await
+            .unwrap();
+        assert_eq!(q.items.len(), 1);
+        let e = &q.items[0];
+        let mut hits = vec![];
+        for word in ["测试昵称", "昵称"] {
+            let q = state
+                .store
+                .query_notifications(EventQuery::builder().fts_query(word.into()).build())
+                .await
+                .unwrap();
+            hits.push(q.items.len());
+        }
+        assert_eq!(
+            (e.title.contains(name), e.conv_key.contains(name), hits),
+            (false, false, vec![0, 0]),
+            "sender={}",
+            e.sender
+        );
+        let key = e.conv_key.clone();
+        let paths = state.paths.clone();
+        state.store.shutdown();
+        drop(state);
+        let state = DaemonState::new(
+            RuntimeMode::Shell,
+            paths,
+            DaemonConfig::default(),
+            Zeroizing::new([0x55; 32]),
+            vec![],
+        )
+        .unwrap();
+        let convs = state
+            .store
+            .list_conversations(None, true, None, 20)
+            .await
+            .unwrap();
+        assert_eq!(convs[0].conv_key, key);
+        assert!(!convs[0].title.contains(name));
+        let thread = state.store.get_conversation(key.clone(), 20).await.unwrap();
+        assert_eq!(thread.len(), 1);
+        assert_eq!(thread[0].sender, e.sender);
+        assert!(
+            state
+                .store
+                .get_conversation(format!("test.example:{name}"), 20)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let resp = state
+            .store
+            .consume_with_permit(
+                crate::storage::ConsumeInboxRequest {
+                    up_to_id: Some(e.id),
+                    ids: None,
+                    package: None,
+                    conv_key: Some(key),
+                    action: phone_mcp_core::types::ConsumeInboxAction::MarkRead,
+                },
+                state.act_commit(CancellationToken::new()).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.affected_count, 1);
+    }
+
+    #[tokio::test]
+    async fn review_prefixed_name() {
+        let (_dir, state) = fixture();
+        let name = "User_TestName";
+        post(&state, "fixture", name).await;
+        let q = state
+            .store
+            .query_notifications(EventQuery::builder().build())
+            .await
+            .unwrap();
+        assert_ne!(q.items[0].sender, name);
+    }
+
+    #[tokio::test]
+    async fn review_failed_store_keeps_notification() {
+        let (_dir, state) = fixture();
+        state.store.shutdown();
+        assert!(state.store.stats().await.is_err());
+        assert_ne!(
+            post(&state, "test", "test").await,
+            RuleAction::CaptureAndDismiss
+        );
+    }
+
+    #[tokio::test]
+    async fn review_rule_save_failure() {
+        let (_dir, state) = fixture();
+        std::fs::create_dir_all(&state.paths.rules_path).unwrap();
+        let mut r = state.list_rules().pop().unwrap();
+        r.enabled = false;
+        assert!(state.upsert_rule(r).is_err());
+        assert!(state.list_rules()[0].enabled);
+    }
+
+    #[test]
+    fn review_adjacent_redaction() {
+        let out = redact_sensitive_text("13800000001，13900000002");
+        assert_eq!(out, "[REDACTED_PHONE]，[REDACTED_PHONE]");
+    }
+
+    #[test]
+    fn review_missing_window_data() {
+        use crate::gate::*;
+        let (foreground_pkg, foreground_activity) = parse_foreground_for_display("", 0);
+        let visible_windows = parse_windows("").unwrap();
+        let state = DeviceWindowState {
+            display_id: 0,
+            screen_on: true,
+            locked: false,
+            ce_unlocked: true,
+            foreground_pkg,
+            foreground_activity,
+            visible_windows,
+            flag_secure: false,
+        };
+        assert_ne!(
+            evaluate_gate(
+                &state,
+                phone_mcp_core::safety::is_hard_denied_package,
+                phone_mcp_core::safety::is_sensitive_activity
+            ),
+            GateDecision::Allow
+        );
     }
 }

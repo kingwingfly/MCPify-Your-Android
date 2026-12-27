@@ -37,7 +37,7 @@ impl FromStr for RuntimeMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ClientRole {
     Readonly,
@@ -79,6 +79,7 @@ impl ClientRole {
 #[serde(rename_all = "snake_case")]
 pub enum PeerRole {
     Bridge,
+    Capture,
     #[serde(rename = "vdhost", alias = "vd_host")]
     VdHost,
 }
@@ -87,6 +88,7 @@ impl fmt::Display for PeerRole {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Bridge => f.write_str("bridge"),
+            Self::Capture => f.write_str("capture"),
             Self::VdHost => f.write_str("vdhost"),
         }
     }
@@ -98,6 +100,7 @@ impl FromStr for PeerRole {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "bridge" | "prism" => Ok(Self::Bridge),
+            "capture" => Ok(Self::Capture),
             "vdhost" | "vd_host" | "vd-host" => Ok(Self::VdHost),
             other => anyhow::bail!("invalid peer role '{other}' (expected 'bridge' or 'vdhost')"),
         }
@@ -173,6 +176,14 @@ impl Default for KillSwitch {
     }
 }
 
+/// Identifies one completed handoff. The app, geometry, and owner stay on the phone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VdHandoff {
+    pub display_id: u32,
+    pub closed_at_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VirtualDisplayInfo {
     pub active: bool,
@@ -211,6 +222,10 @@ pub struct HealthStatus {
     pub started_at_ms: i64,
     pub updated_at_ms: i64,
     pub bridge_connected: bool,
+    #[serde(default)]
+    pub capture_connected: bool,
+    #[serde(default)]
+    pub listener_connected: bool,
     #[serde(default)]
     pub vdhost_connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -348,8 +363,9 @@ pub struct McpListRulesResponse {
     pub rules: Vec<CaptureRule>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TlsSessionAuth {
+    pub agent_id: Option<String>,
     pub cert_sha384: [u8; 48],
     pub cert_sha384_hex: String,
     pub client_cert_der: Vec<u8>,

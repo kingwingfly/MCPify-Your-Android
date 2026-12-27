@@ -1,0 +1,608 @@
+//! Root Manager decisions. Every request lives only as long as its waiting
+//! operation. A decision cannot be carried to another connection or operation.
+use super::DaemonState;
+use anyhow::{Context, Result, ensure};
+use parking_lot::Mutex;
+use phone_mcp_core::{
+    config::{AgentApproval, AllowedClientEntry, AllowedClients, ModePaths},
+    ipc::IpcMessage,
+    pqc::{hex_encode, parse_sha384_hex, random_bytes, sha384},
+    types::{ClientRole, RuntimeMode},
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fs, sync::Arc, time::Duration};
+use tokio::{
+    sync::{Mutex as AsyncMutex, oneshot},
+    time::Instant,
+};
+use tokio_util::sync::CancellationToken;
+
+const DECISION_TIMEOUT: Duration = Duration::from_secs(55);
+const GRANT_LIFETIME: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Session {
+    Mcp([u8; 48]),
+    Viewer,
+}
+
+struct Grant {
+    session: Session,
+    until: Instant,
+    policy: CancellationToken,
+}
+
+/// Created once per authenticated TCP connection. The MCP router survives
+/// reconnects, so grants must never live in the router or be keyed by name.
+#[derive(Clone)]
+pub(crate) struct ConnectionPermit {
+    pub stop: CancellationToken,
+    client: Option<Arc<AllowedClientEntry>>,
+    grant: Arc<AsyncMutex<Option<Grant>>>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Operation {
+    Session {
+        tool: String,
+    },
+    Viewer,
+    Tap {
+        package: String,
+        display_id: u32,
+        x: u32,
+        y: u32,
+        keyword: Option<String>,
+        long_press_ms: Option<u32>,
+    },
+    Input {
+        package: String,
+        display_id: u32,
+        submit: bool,
+        clear_first: bool,
+        characters: usize,
+    },
+}
+
+struct Pending {
+    client: Arc<AllowedClientEntry>,
+    operation: Operation,
+    expires: Instant,
+    response: oneshot::Sender<bool>,
+}
+
+#[derive(Default)]
+pub(super) struct Queue(Mutex<BTreeMap<String, Pending>>);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Decision {
+    request: String,
+    sha384: String,
+    allow: bool,
+}
+
+fn current(paths: &ModePaths, client: &AllowedClientEntry) -> Result<()> {
+    let clients = AllowedClients::load(&paths.allowed_clients_path)?;
+    ensure!(
+        client.role == ClientRole::Act
+            && client.scope().is_some()
+            && clients.find_by_sha384(&parse_sha384_hex(&client.sha384)?) == Some(client),
+        "AGENT_AUTHORIZATION_CHANGED"
+    );
+    Ok(())
+}
+
+impl Queue {
+    fn resolve(&self, paths: &ModePaths, answer: Decision) -> Result<()> {
+        let dir = fs::File::open(&paths.pki_dir)?;
+        dir.try_lock().context("PKI_BUSY")?;
+        let mut pending = self.0.lock();
+        let request = pending.get(&answer.request).context("APPROVAL_EXPIRED")?;
+        ensure!(request.client.sha384 == answer.sha384, "APPROVAL_MISMATCH");
+        current(paths, &request.client)?;
+        ensure!(Instant::now() < request.expires, "APPROVAL_EXPIRED");
+        let request = pending
+            .remove(&answer.request)
+            .context("APPROVAL_EXPIRED")?;
+        request
+            .response
+            .send(answer.allow)
+            .map_err(|_| anyhow::anyhow!("APPROVAL_EXPIRED"))
+    }
+}
+
+struct Waiting<'a> {
+    state: &'a DaemonState,
+    request: String,
+}
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.state.approvals.0.lock().remove(&self.request);
+        self.state.approvals_changed();
+    }
+}
+
+impl DaemonState {
+    pub(crate) fn approval_list(&self) -> Vec<serde_json::Value> {
+        Self::snapshot(&self.approvals.0.lock())
+    }
+
+    fn snapshot(queue: &BTreeMap<String, Pending>) -> Vec<serde_json::Value> {
+        let now = Instant::now();
+        queue
+            .iter()
+            .filter(|(_, p)| p.expires > now && !p.response.is_closed())
+            .map(|(request, p)| {
+                serde_json::json!({
+                    "request":request, "name":p.client.label, "sha384":p.client.sha384,
+                    "seconds":p.expires.saturating_duration_since(now).as_secs()+1,
+                    "operation":p.operation,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn resolve_approval(&self, answer: Decision) -> Result<()> {
+        ensure!(
+            self.mode == RuntimeMode::Root && !self.is_agent(),
+            "IPC_CMD_FORBIDDEN"
+        );
+        self.approvals.resolve(&self.paths, answer)
+    }
+
+    pub(crate) fn approvals_changed(&self) {
+        // Serialize snapshots with queue mutations, including the initial
+        // empty snapshot on reconnect. Only the signed Manager sees them.
+        let queue = self.approvals.0.lock();
+        if let Some(tx) = self.bridge_push_tx.read().as_ref() {
+            let _ = tx.send(IpcMessage::ApprovalChanged {
+                operations: Self::snapshot(&queue),
+            });
+        }
+    }
+
+    fn wake_approval_ui(&self) {
+        // Manager may be frozen even when its IPC connection is open.
+        // The intent carries no data or decision capability.
+        if self.config.bridge_package != "io.local.phonebridge"
+            || !std::path::Path::new("/system/bin/am").is_file()
+        {
+            return;
+        }
+        tokio::spawn(async {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(8),
+                tokio::process::Command::new("/system/bin/am")
+                    .args([
+                        "broadcast",
+                        "--user",
+                        "0",
+                        "--include-stopped-packages",
+                        "-a",
+                        "io.local.phonebridge.REVIEW_PENDING",
+                        "-n",
+                        "io.local.phonebridge/.ApprovalReceiver",
+                    ])
+                    .kill_on_drop(true)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status(),
+            )
+            .await;
+        });
+    }
+
+    async fn ask_owner(
+        &self,
+        client: &Arc<AllowedClientEntry>,
+        operation: Operation,
+    ) -> Result<()> {
+        ensure!(
+            self.mode == RuntimeMode::Root
+                && client.scope() == self.agent_id.as_deref()
+                && client.policy.approval.uses_phone(),
+            "PHONE_APPROVAL_UNAVAILABLE"
+        );
+        current(&self.paths, client)?;
+        let request = hex_encode(random_bytes::<32>()?.as_ref());
+        let expires = Instant::now() + DECISION_TIMEOUT;
+        let (response, result) = oneshot::channel();
+        {
+            let mut queue = self.approvals.0.lock();
+            ensure!(
+                queue.len() < 16 && !queue.values().any(|p| p.client.sha384 == client.sha384),
+                "PHONE_APPROVAL_PENDING: check Prism Manager"
+            );
+            queue.insert(
+                request.clone(),
+                Pending {
+                    client: client.clone(),
+                    operation,
+                    expires,
+                    response,
+                },
+            );
+        }
+        let _waiting = Waiting {
+            state: self,
+            request,
+        };
+        self.approvals_changed();
+        self.wake_approval_ui();
+        let accepted = tokio::time::timeout_at(expires, result)
+            .await
+            .context("PHONE_APPROVAL_TIMEOUT: open Prism Manager > Agents before trying again")?
+            .context("PHONE_APPROVAL_CANCELLED")?;
+        ensure!(
+            accepted,
+            "PHONE_APPROVAL_DECLINED: do not retry without owner permission"
+        );
+        ensure!(Instant::now() < expires, "PHONE_APPROVAL_TIMEOUT");
+        current(&self.paths, client)
+    }
+}
+
+impl ConnectionPermit {
+    pub fn new(stop: CancellationToken, client: Option<AllowedClientEntry>) -> Self {
+        Self {
+            stop,
+            client: client.map(Arc::new),
+            grant: Default::default(),
+        }
+    }
+
+    pub fn approval(&self) -> AgentApproval {
+        self.client
+            .as_ref()
+            .map(|c| c.policy.approval)
+            .unwrap_or_default()
+    }
+
+    pub fn check(&self, state: &DaemonState) -> Result<()> {
+        ensure!(!self.stop.is_cancelled(), "CLIENT_DISCONNECTED");
+        if let Some(client) = &self.client {
+            ensure!(
+                state.agent_id.as_deref() == client.scope(),
+                "AGENT_AUTHORIZATION_CHANGED"
+            );
+            current(&state.paths, client)?;
+            ensure!(
+                self.approval() != AgentApproval::ReadOnly,
+                "AGENT_READ_ONLY"
+            );
+            ensure!(
+                !self.approval().uses_phone() || state.mode == RuntimeMode::Root,
+                "PHONE_APPROVAL_UNAVAILABLE"
+            );
+        } else {
+            ensure!(!state.is_agent(), "AGENT_AUTHORIZATION_CHANGED");
+        }
+        Ok(())
+    }
+
+    pub async fn authorize_tool(
+        &self,
+        state: &DaemonState,
+        session: Option<&[u8]>,
+        tool: &str,
+    ) -> Result<()> {
+        self.check(state)?;
+        if self.approval() != AgentApproval::Phone {
+            return Ok(());
+        }
+        let id = session
+            .filter(|s| !s.is_empty())
+            .context("MISSING_MCP_SESSION")?;
+        self.session(
+            state,
+            Session::Mcp(sha384(id)),
+            Operation::Session {
+                tool: tool.to_owned(),
+            },
+        )
+        .await
+    }
+
+    /// Raw viewer input cannot claim to be a tool that passed the MCP risk checks.
+    pub async fn authorize_viewer(&self, state: &DaemonState) -> Result<()> {
+        self.check(state)?;
+        if !self.approval().uses_phone() {
+            return Ok(());
+        }
+        self.session(state, Session::Viewer, Operation::Viewer)
+            .await
+    }
+
+    async fn session(
+        &self,
+        state: &DaemonState,
+        session: Session,
+        operation: Operation,
+    ) -> Result<()> {
+        let policy = state.act_permit()?;
+        let mut grant = self.grant.try_lock().context("PHONE_APPROVAL_PENDING")?;
+        if grant.as_ref().is_some_and(|g| {
+            g.session == session && !g.policy.is_cancelled() && g.until > Instant::now()
+        }) {
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            _=self.stop.cancelled()=>anyhow::bail!("CLIENT_DISCONNECTED"),
+            _=policy.cancelled()=>anyhow::bail!("ACT_PAUSED_BY_USER"),
+            result=state.ask_owner(self.client.as_ref().context("AGENT_REQUIRED")?,operation)=>result?,
+        }
+        self.check(state)?;
+        *grant = Some(Grant {
+            session,
+            until: Instant::now() + GRANT_LIFETIME,
+            policy,
+        });
+        Ok(())
+    }
+
+    pub async fn single(&self, state: &DaemonState, operation: Operation) -> Result<()> {
+        self.check(state)?;
+        state
+            .ask_owner(self.client.as_ref().context("AGENT_REQUIRED")?, operation)
+            .await?;
+        self.check(state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use phone_mcp_core::config::{AgentPolicy, DaemonConfig};
+    use tempfile::TempDir;
+    use zeroize::Zeroizing;
+
+    fn setup(approval: AgentApproval) -> (TempDir, DaemonState, DaemonState, ConnectionPermit) {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = ModePaths::for_mode(RuntimeMode::Root, Some(tmp.path()));
+        paths.ensure_dirs().unwrap();
+        let owner = DaemonState::new(
+            RuntimeMode::Root,
+            paths,
+            DaemonConfig::default(),
+            Zeroizing::new([0x44; 32]),
+            vec![],
+        )
+        .unwrap();
+        let pin = "23".repeat(48);
+        let client = AllowedClientEntry {
+            label: "test-agent".into(),
+            role: ClientRole::Act,
+            sha384: pin.clone(),
+            agent_id: Some(pin.clone()),
+            enrollment_id: None,
+            expires_at: None,
+            policy: AgentPolicy {
+                approval,
+                packages: Some(vec!["org.example.calculator".into()]),
+                auto_renew: false,
+            },
+        };
+        let mut reader = client.clone();
+        reader.sha384 = "45".repeat(48);
+        reader.role = ClientRole::Readonly;
+        fs::write(owner.paths.pki_dir.join("authority.json"), b"{}").unwrap();
+        AllowedClients {
+            clients: vec![client.clone(), reader],
+        }
+        .save(&owner.paths.allowed_clients_path)
+        .unwrap();
+        let scoped = owner.for_agent(Some(pin));
+        (
+            tmp,
+            owner,
+            scoped,
+            ConnectionPermit::new(CancellationToken::new(), Some(client)),
+        )
+    }
+    async fn pending(owner: &DaemonState, allow: bool) -> Decision {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(item) = owner.approval_list().first() {
+                    return Decision {
+                        request: item["request"].as_str().unwrap().into(),
+                        sha384: item["sha384"].as_str().unwrap().into(),
+                        allow,
+                    };
+                }
+                tokio::task::yield_now().await
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn session_is_bound_to_transport_and_signed_mcp_session() {
+        let (_tmp, owner, agent, connection) = setup(AgentApproval::Phone);
+        let confirm = async {
+            let answer = pending(&owner, true).await;
+            let mut wrong = pending(&owner, true).await;
+            wrong.sha384 = "00".repeat(48);
+            assert!(owner.resolve_approval(wrong).is_err());
+            let replay = pending(&owner, true).await;
+            owner.resolve_approval(answer).unwrap();
+            assert!(owner.resolve_approval(replay).is_err());
+        };
+        let (ok, _) = tokio::join!(
+            connection.authorize_tool(&agent, Some(b"session1"), "tap"),
+            confirm
+        );
+        ok.unwrap();
+        connection
+            .authorize_tool(&agent, Some(b"session1"), "swipe")
+            .await
+            .unwrap();
+        let other = ConnectionPermit::new(
+            CancellationToken::new(),
+            connection.client.as_deref().cloned(),
+        );
+        for (c, id) in [(&connection, "session2"), (&other, "session1")] {
+            let (result, _) = tokio::join!(
+                c.authorize_tool(&agent, Some(id.as_bytes()), "tap"),
+                async {
+                    owner
+                        .resolve_approval(pending(&owner, false).await)
+                        .unwrap();
+                }
+            );
+            assert!(result.unwrap_err().to_string().contains("DECLINED"));
+        }
+        assert!(owner.approval_list().is_empty());
+        owner.store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn only_manager_receives_prompts_and_expiry_or_pause_requires_a_new_decision() {
+        use phone_mcp_core::types::PeerRole;
+        use tokio::sync::mpsc::unbounded_channel;
+        let (_tmp, owner, agent, connection) = setup(AgentApproval::Phone);
+        let (tx, mut manager) = unbounded_channel();
+        owner.set_peer_push_tx(PeerRole::Bridge, Some(tx));
+        let (tx, mut display) = unbounded_channel();
+        owner.set_peer_push_tx(PeerRole::VdHost, Some(tx));
+
+        let mut previous = None;
+        for i in 0..3 {
+            let approve = async {
+                let IpcMessage::ApprovalChanged { operations } = manager.recv().await.unwrap()
+                else {
+                    panic!("missing approval event")
+                };
+                assert_eq!(operations.len(), 1);
+                let answer = pending(&owner, true).await;
+                assert_eq!(operations[0]["request"], answer.request);
+                if let Some(stale) = previous.take() {
+                    assert!(owner.resolve_approval(stale).is_err());
+                }
+                previous = Some(pending(&owner, true).await);
+                owner.resolve_approval(answer).unwrap();
+            };
+            let call = connection.authorize_tool(&agent, Some(b"same"), "swipe");
+            let (result, _) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(call, approve)
+            })
+            .await
+            .unwrap();
+            result.unwrap();
+            assert!(
+                matches!(manager.try_recv(), Ok(IpcMessage::ApprovalChanged { operations }) if operations.is_empty())
+            );
+            assert!(display.try_recv().is_err());
+            if i == 0 {
+                connection.grant.lock().await.as_mut().unwrap().until = Instant::now();
+            } else if i == 1 {
+                for paused in [true, false] {
+                    owner
+                        .update_kill_switch(|mut policy| {
+                            policy.act_paused = paused;
+                            policy
+                        })
+                        .unwrap();
+                }
+            }
+        }
+        owner.store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn risk_has_no_cache_and_disconnect_expires_the_original_prompt() {
+        let (_tmp, owner, agent, connection) = setup(AgentApproval::AllowedApps);
+        connection
+            .authorize_tool(&agent, Some(b"one"), "tap")
+            .await
+            .unwrap();
+        for allow in [true, false] {
+            let op = Operation::Tap {
+                package: "org.example.calculator".into(),
+                display_id: 12,
+                x: 3,
+                y: 5,
+                keyword: None,
+                long_press_ms: None,
+            };
+            let (result, _) = tokio::join!(connection.single(&agent, op), async {
+                let answer = pending(&owner, allow).await;
+                assert_eq!(owner.approval_list()[0]["operation"]["kind"], "tap");
+                owner.resolve_approval(answer).unwrap();
+            });
+            assert_eq!(result.is_ok(), allow);
+        }
+        let (result, late) = tokio::join!(connection.authorize_viewer(&agent), async {
+            let late = pending(&owner, true).await;
+            connection.stop.cancel();
+            late
+        });
+        assert!(result.is_err());
+        assert!(owner.resolve_approval(late).is_err());
+        assert!(owner.approval_list().is_empty());
+        owner.store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn denied_modes_revocation_and_expired_decisions_fail_closed() {
+        let (_tmp, owner, agent, connection) = setup(AgentApproval::Phone);
+        let mut no_apps = AgentPolicy {
+            approval: AgentApproval::AllowedApps,
+            ..Default::default()
+        };
+        assert!(no_apps.validate().is_err());
+        no_apps.packages = Some(vec![]);
+        assert!(no_apps.validate().is_err());
+        assert_eq!(
+            serde_json::from_str::<AgentPolicy>("{}").unwrap().approval,
+            AgentApproval::Desktop
+        );
+        let (result, _) = tokio::join!(connection.authorize_viewer(&agent), async {
+            let expired = pending(&owner, true).await;
+            owner
+                .approvals
+                .0
+                .lock()
+                .get_mut(&expired.request)
+                .unwrap()
+                .expires = Instant::now();
+            assert!(owner.resolve_approval(expired).is_err());
+            connection.stop.cancel();
+        });
+        assert!(result.is_err());
+        let original = ConnectionPermit::new(
+            CancellationToken::new(),
+            connection.client.as_deref().cloned(),
+        );
+        let (result, _) = tokio::join!(
+            original.authorize_tool(&agent, Some(b"one"), "tap"),
+            async {
+                let answer = pending(&owner, true).await;
+                let mut clients = AllowedClients::load(&owner.paths.allowed_clients_path).unwrap();
+                for entry in &mut clients.clients {
+                    entry.policy.approval = AgentApproval::ReadOnly
+                }
+                clients.save(&owner.paths.allowed_clients_path).unwrap();
+                assert!(owner.resolve_approval(answer).is_err());
+                let reader = ConnectionPermit::new(
+                    CancellationToken::new(),
+                    Some(clients.clients.remove(0)),
+                );
+                assert!(reader.authorize_viewer(&agent).await.is_err());
+                assert!(
+                    reader
+                        .authorize_tool(&agent, Some(b"two"), "tap")
+                        .await
+                        .is_err()
+                );
+                original.stop.cancel();
+            }
+        );
+        assert!(result.is_err());
+        assert!(owner.approval_list().is_empty());
+        owner.store.shutdown();
+    }
+}

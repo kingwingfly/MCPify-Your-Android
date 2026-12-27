@@ -100,7 +100,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
 
     private volatile boolean mVisible = false;
     private volatile int mDisplayId = -1;
-    private volatile String mLabel = "后台副屏";
+    private volatile String mLabel = VdBubbleManager.displayName(-1);
     private volatile int mVdWidth = 720;
     private volatile int mVdHeight = 1560;
     private volatile boolean mHumanLocked = false;

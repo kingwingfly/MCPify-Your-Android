@@ -1,307 +1,390 @@
 # MCPify-Your-Phone
 
-A standalone, post-quantum secured **Model Context Protocol (MCP)** server for Android devices, built in Rust with a decoupled three-layer Android architecture (`v0.1.0`):
+让 MCP 客户端在 Android 的独立副屏上使用应用。比如，你可以让 Agent 打开计算器，在电脑上看到它按了哪些键，也可以从手机的气泡接手。你在主屏打开同一个应用时，Agent 会停下来。
 
-1. **Core Runtime** (`phone-mcpd` + launcher-invisible `phone-vd-host` / `io.local.vdhost` + read-only `shell_helper.dex` fallback) — runs completely standalone without needing the user-facing companion app.
-2. **Host Tooling** (`phone-mcp-proxy` + `phone-mcp-ctl` + standalone native `phone-mcp-view`) — headless pure-Rust PQC mTLS proxy (zero `scrcpy`, zero desktop ADB preview, zero AppKit/FFmpeg bloat; 50-LOC Touch ID gate on macOS) + cross-platform `gpui 0.3.0` + `ffmpeg-next 9.1.0` hardware-accelerated PQC video viewer (`--preview=native|silent`) streaming directly over CNSA 2.0 mTLS.
-3. **Optional User App** (**棱镜 / Prism**, `io.local.phonebridge`) — zero-permission root flavor (no `POST_NOTIFICATIONS`, no `INTERNET`, no `SYSTEM_ALERT_WINDOW`) for configuration, environment self-check, silent notification capture rules, and scratchpad inbox (`noroot` flavor also ships a pure-Java Shizuku v13 launcher).
+一台手机可以接入多个用户和设备。手机主人授予或撤销访问权限，每个 Agent 只能查看和操作自己的副屏。**副屏隔离只管显示和操作，应用登录的账号、文件和数据仍然共用。** 请只授权你信任的用户。
 
-Designed for **zero Xposed / LSPosed**, **zero persistent Accessibility Service**, **zero `SYSTEM_ALERT_WINDOW`**, **zero Android SDK / NDK / Gradle bloat** on the host, **CNSA 2.0 post-quantum cryptography**, and a **3-slot managed off-screen VirtualDisplay pool** with **1 App = 1 real-icon native Bubble ⇄ PiP** and **human-priority co-control**.
+当前版本为开发版 `0.1.0`。下面的流程在 Linux x86_64、GNOME Wayland 和有 root 权限的 ARM64 Android 17 手机上验证过。
 
----
+[首次安装](#首次安装) · [Linux 安装包](#linux-安装包) · [连接客户端](#连接客户端) · [常驻 Gateway](#常驻-gateway) · [查看投屏](#查看投屏) · [更新已有设备](#更新已有设备) · [开发与测试](AGENTS.md) · [已验证内容和待办](HANDOFF.md)
 
-## Architecture
+## 手机上装了什么
 
-```text
-+----------------------------------+          CNSA 2.0 PQC mTLS over HTTP/2 (h2)          +----------------------------------------+
-| Host (macOS / Linux / Windows)   |   SECP384R1MLKEM1024 + TLS13_AES_256_GCM_SHA384      | Android Core Runtime (Standalone)      |
-|                                  |          RFC 9881 ML-DSA-87 Client/Server Certs      |                                        |
-|  MCP Host (Claude / agy / etc.)  |  + Channel-Bound Detached ML-DSA-87 Sig (/mcp/act)   |  phone-mcpd (static aarch64 musl)      |
-|          |  stdio / local HTTP   |                                                      |    ├── /mcp/readonly (5 tools, 4 res)  |
-|          v                       |        ADB forward / LAN / Tailscale (untrusted)     |    ├── /mcp/act      (9 tools + gate)  |
-|  phone-mcp-proxy (100% headless) | ===================================================> |    ├── /internal/vd/{events,stream,in} |
-|    ├── Touch ID 10m + Elicit     |                                                      |    ├── POST /internal/vd/{pause,resume}|
-|    ├── Silent vd_state SSE sync  |    PMV1 60 FPS H.264/HEVC + Touch/Scroll/IME over    |    ├── SQLite AES-256-GCM + RAM FTS5   |
-|    └── Server SHA-384 pin        |  <================================================>  |    ├── 3-VD Pool + 5s Human Yield      |
-|                                  |         Pure CNSA 2.0 PQC mTLS (ZERO scrcpy!)        |    └── Warm ShellHelper (UID 2000)     |
-|  phone-mcp-view (gpui + FFmpeg)  |                                                      |          (vdhost APK or 0444 .dex)     |
-|    ├── macOS VideoToolbox Metal  |                                                      |        ^                       ^       |
-|    ├── Linux/Win BGRA RenderImg  |        Offline ML-DSA-87 CA / deploy / pause|resume  |  UDS/18766 (VdHost)     UDS/18765 (UI) |
-|    └── Native OS CJK IME + 熔断  | ---------------------------------------------------> |        v                       v       |
-|  phone-mcp-ctl (ML-KEM backup)   |                                                      | phone-vd-host        棱镜 / Prism    |
-+----------------------------------+                                                      | (io.local.vdhost)    (optional app)  |
-                                                                                          | • No launcher icon   • 0 perms(root) |
-                                                                                          | • 1 App = 1 Bubble   • Notif capture |
-                                                                                          | • MediaCodec H264/HEVC • Self-check  |
-                                                                                          | • 0.33ms 1-hop touch • Shizuku(shell)|
-                                                                                          | • Seamless PiP swap                  |
-                                                                                          +----------------------------------------+
-```
+| 系统设置里的名称 | 类型和包名 | 用途 |
+| --- | --- | --- |
+| 棱镜管理 · Prism Manager | 管理界面 `io.local.phonebridge` | 查看状态，批准或撤销 Agent，管理全部副屏、锁屏策略、采集规则和收件箱 |
+| 棱镜采集 · Prism Capture | 无桌面图标的系统适配器 `io.local.phonecapture` | 接收 Android 通知和系统文本分享，交给守护进程 |
+| 棱镜副屏 · Prism Display | 无桌面图标的副屏宿主 `io.local.vdhost` | 显示气泡和画中画，把人的触摸传给副屏 |
 
-### Workspace Crates & Components
+真正处理请求的是手机上的 Rust 守护进程 `phone-mcpd`。它管理证书、副屏归属、操作授权、通知过滤和加密存储。Manager 的收件箱展示其中的记录。停用 Manager 后，已配置的采集和副屏可以继续工作。
 
-| Component | Path | Purpose |
-| :--- | :--- | :--- |
-| **`phone-mcp-core`** | `crates/phone-mcp-core/` | CNSA 2.0 `rustls` provider, RFC 9881 `ML-DSA-87` PKI/CSR & detached request signing, `ML-KEM-1024` master-key backup, Wire Protocol v1 AES-256-GCM framing, `PeerRole::{Bridge, VdHost}` fail-closed `UiRpcCmd` allowlists, Layer 1 immutable deny-list, CJK-safe PII/OTP redactor, keyed HMAC-SHA384 pseudonymizer, and shared VD/input DTOs. |
-| **`phone-mcp-daemon`** (`phone-mcpd`) | `crates/phone-mcp-daemon/` | Static `aarch64-unknown-linux-musl` daemon (`--mode=root\|shell`, **`mimalloc`** global allocator + `parking_lot` + `bon` + `crossbeam-channel` on tuned `tokio` `epoll`), dual isolated `rmcp 3.17` Streamable HTTP servers (`/mcp/readonly` & `/mcp/act`), `PeerRole::Act`-gated CNSA 2.0 internal VD routes (`GET /internal/vd/events` SSE with `preview_open_seq`/`preview_focus_display_id`, `GET /internal/vd/{id}/icon`, cancel-safe `GET /internal/vd/{id}/stream` `PMV1` binary video relay with 600ms linked `FLAG_SECURE`/Layer-1 gate watcher & live `FLAG_PAUSED_SENSITIVE`, `POST /internal/vd/{id}/input` with 1500ms gate cache, 13-keycode allowlist, `relaunch` with FBE/lockscreen/Layer-1/conflict + `app_epoch` guard, & automatic 5s `HUMAN_ACTIVE_YIELD`), channel-bound `ML-DSA-87` `POST /internal/vd/{pause,resume}`, dual full-duplex `PeerIpcTransport` (`Bridge` + `VdHost`, with `list_inbox`/`delete_event`/`clear_inbox` restricted strictly to `PeerRole::Bridge`), async event-driven `ShellHelper` loader (`io.local.vdhost` / `0444` `shell_helper.dex`, `vd_app_ready`, `vd_app_exited`, `vd_task_handoff`, `vd_human_input`, `vd_resized`, `register-surface-host`), encrypted SQLite + `:memory:` FTS5 `trigram`, per-display Layer 2 `FLAG_SECURE`/Keyguard gate, foreground & cross-VD anti-steal guards, 3-VD pool + 10-entry VD tombstones + 10-min idle reaper, NEON resize & SoM overlays. |
-| **`phone-mcp-proxy`** | `crates/phone-mcp-proxy/` | Pure-Rust 100% headless host MCP `stdio` and local loopback HTTP reverse proxy (`mimalloc` + `parking_lot` + `bon`) over direct `tokio-rustls` + multiplexed `hyper` `h2` (zero `scrcpy`, zero desktop ADB preview, zero `AppKit`/`gpui`/`ffmpeg`), channel-bound `/mcp/act` detached signing, transparent HTTP `404 Session not found` auto-recovery, non-blocking bidirectional SSE + local native macOS Touch ID MCP Elicitation handler (`--elicitation=local-biometric\|passthrough`, fresh uncached `LAContext`, forged-stdin response protection), 10-minute `LocalAuthentication` `/mcp/act` session unlock, and on-demand sibling `phone-mcp-view` lifecycle launcher (`--preview=native\|silent`, `--pause-on-preview-close`, phone-triggered `preview_open_seq` auto-reopen). |
-| **`phone-mcp-view`** *(standalone)* | `crates/phone-mcp-view/` | Cross-platform native adaptive Day/Night Google Material 3 + Apple PQC mTLS VirtualDisplay viewer (`gpui 0.3.0` with `font-kit` + `ffmpeg-next 9.1.0` + `mimalloc` + `parking_lot` + `bon` + `crossbeam-channel` + `rayon`, kept in `workspace.exclude` so headless crates build on stable Rust with zero GUI/FFmpeg deps): connects directly to `phone-mcpd` over CNSA 2.0 mTLS (works even while phone screen is OFF & locked!), decodes `PMV1` hardware H.264/HEVC via **macOS VideoToolbox zero-copy `CVPixelBuffer` (`420f`) Metal `gpui::surface`** or cross-platform **BGRA `gpui::RenderImage`** (with mandatory `window.drop_image(old)`), sunny rainbow Prism macOS Dock icon, adaptive Light/Dark + bilingual `zh`/`en` UI, **pure-icon circular toolbar** (real Android app-icon tabs + Back / Lock / Close / `ML-DSA-87` Stop-Resume with native tooltips), 1-click **App-Exited Recovery Card** & Privacy Shield, ordered FIFO touch/scroll/keyboard input (120 Hz move coalescing), and full native OS Chinese/CJK IME (`gpui::EntityInputHandler`). |
-| **`phone-mcp-ctl`** | `crates/phone-mcp-ctl/` | Offline `ML-DSA-87` Root CA management (`mimalloc`), on-device CSR signing & ADB pairing, one-command `deploy --mode root\|shell`, 15ms signed `pause` / `resume`, certificate rotation/revocation, `ML-KEM-1024` backup verification, status inspection (all active VDs, yield/lock states, `bridge_connected` & `vdhost_connected`), and `print-mcp-config`. |
-| **`phone-vd-host`** (`io.local.vdhost`) | `phone-vd-host/` | Launcher-invisible VD runtime companion (`v0.1.0`, `ACTION_MAIN`-only `.DummyMainActivity`, root APK requests **only `POST_NOTIFICATIONS`** — zero `INTERNET`, zero `SYSTEM_ALERT_WINDOW`, zero `<queries>`): bundles `io.local.vdhost.ShellHelper` (also emitted standalone as `dist/shell_helper.dex`) with private non-enumerable VDs (`VIRTUAL_DISPLAY_FLAG_PUBLIC` dropped: `0x0001F5CA` / `0x0001EDCA`), hardware `MediaCodec` H.264/HEVC `PMV1` streaming (`COLOR_RANGE_FULL`, `@pmcp_stream_*` abstract UDS + `SO_PEERCRED` + 32B token, simultaneous Bubble/PiP VDM mirror `0x8010`), `inject-scroll` + `0.33 ms` 1-hop Binder touch, cross-process zero-copy GPU `Surface` Binder (`VdSurfaceProvider` + `VirtualDisplay.resize`), unified 3-tier zero-clipboard text engine + `TX_IS_FOCUSED_EDITABLE` main-screen IME proxy, `IWindowManager.captureDisplay` (`ScreenCaptureInternal`) flicker-free capture, real-time `TaskStackListener` (`vd_app_ready`, `vd_app_exited`, `vd_task_handoff`), **1 App = 1 real-icon 60 FPS `SurfaceView` Bubble** (`VdBubbleActivity` with adaptive Day/Night Google Material 3 **pure-icon** double-tap floating pill & App-Exited recovery card), and full-screen GPU-scaled `TextureView` in-place `VdPipActivity`. |
-| **`phone-bridge`** (**棱镜 / Prism**, `io.local.phonebridge`) | `phone-bridge/` | Optional standalone user app (`v0.1.0`, sunny rainbow Crystal Prism Adaptive Icon; **`root` APK has 0 permissions**): `NotificationListenerService` (Silent Capture Rules), translucent `ShareReceiverActivity` (`存入棱镜`), sunny Material 3 Expressive + **HTML-in-Canvas** (WebView 157+ progressive enhancement) Day/Night & bilingual `zh`/`en` UI with collapsible left navigation drawer (**总览 + 环境自检 / 捕获消息管理 / 随手记 / 捕获规则** — full search, filter, single/batch delete & clear via `PeerRole::Bridge`-only IPC), and in `noroot` flavor only, a pure-Java **Shizuku v13 Binder launcher** + clipboard pairing helper. |
-| **Scripts** | `scripts/` | `build-android.sh` (static musl cross-build), `build-mac.sh` (headless macOS `proxy`/`ctl` build on stable Rust), `build-view.sh` (native `gpui` + FFmpeg `phone-mcp-view` build), `90-phone-mcpd.sh` (universal `/data/adb/service.d/` boot script). |
+电脑上的 `phone-mcp-ctl` 负责部署和配对。`phone-mcp-proxy` 是 Gateway，对 Agent 提供 MCP Server，对手机则是持证的 mTLS 客户端。需要图形界面时，`phone-mcp-view` 提供投屏和 [Linux 管理面板](#gpui-管理面板)。视频和操作都通过加密连接传输。默认用 ADB 转发端口，机主也可以单独开启局域网。
 
----
+## 首次安装
 
-## CNSA 2.0 Post-Quantum Security
+**已经配对过的手机**可以直接[连接客户端](#连接客户端)。要换版本请看[更新已有设备](#更新已有设备)。下面所有命令都在仓库根目录执行。
 
-All transport, authentication, backup, and storage layers eliminate RSA-2048, Ed25519, X25519, and P-256 on the wire (aligned with NSA CNSA 2.0 and Dec 2026 advisory `PP-26-4956`):
+### 1. 构建 Linux 工具和手机组件
 
-- **Transport (TLS 1.3 Only, ALPN `h2` / `http/1.1`)**:
-  - Key exchange: **`SECP384R1MLKEM1024`** (RFC 10024 hybrid P-384 + FIPS 203 ML-KEM-1024).
-  - Cipher suite: **`TLS13_AES_256_GCM_SHA384`**.
-  - Mutual auth: **RFC 9881 `ML-DSA-87` (FIPS 204)** private Root CA (kept offline on host), on-device server keygen + signed PoP CSR (`server.key` never leaves the phone), exact **SHA-384 leaf certificate pinning** on both client and server (`allowed_clients.toml`).
-  - Zero unauthenticated HTTP endpoints: TCP `127.0.0.1:8765` enforces PQC mTLS at handshake; all non-MCP paths (including `/healthz`) return `404` behind mTLS; local health lives in `0600` `run/health.json`.
-- **Privilege Separation & Channel Binding (`/mcp/readonly` vs `/mcp/act`)**:
-  - Physically separated `rmcp` `StreamableHttpService` instances and role-scoped `ML-DSA-87` client certificates (`client-readonly` 90d vs `client-act` 30d; `client-readonly` receives `403 Forbidden` on `/mcp/act`).
-  - Every `/mcp/act` request carries a detached **`ML-DSA-87`** signature (`X-Phone-Mcp-Ts`, `X-Phone-Mcp-Nonce`, `X-Phone-Mcp-Sig`) over the canonical `SHA-384` transcript bound to the active TLS 1.3 socket's **`export_keying_material("EXPORTER-phone-mcp-act-v1")`** (`±30s` clock skew, `60s` per-cert nonce LRU, `256 KiB` body cap, `30 req/min` burst `10` rate limit).
-  - On macOS, `phone-mcp-proxy --endpoint act` defers interactive Touch ID / password (`LAContext`, 10-minute sliding RAM session; reports structured `BIOMETRIC_SESSION_TIMEOUT` if the 60s prompt expires) until the first actual `tools/call` so MCP host discovery (`initialize`/`tools/list`) stays instantaneous, and defaults to `--elicitation=local-biometric` (configurable via CLI or `proxy.toml` `elicitation = "local-biometric" | "passthrough"`): automatically advertises `capabilities.elicitation = {}`, intercepts inbound `elicitation/create` requests locally, blocks forged `stdin` responses/batches, requires a **fresh uncached** `LAContext` (`touchIDAuthenticationAllowableReuseDuration = 0.0`, 55s timeout) Touch ID / Apple Watch / password confirmation per high-risk prompt (zero `AppKit` / `osascript`, fail-closed), and posts a channel-bound `ML-DSA-87`-signed JSON-RPC reply distinguishing `accept`, `cancel`, `decline`, `-32001` `ELICITATION_TIMED_OUT`, and `-32002` `ELICITATION_UNAVAILABLE`.
-- **At-Rest Encryption & Backup**:
-  - SQLite (`rusqlite 0.44` / SQLite `3.55.0`, `WAL`, `temp_store=MEMORY`, `secure_delete=ON`) encrypts every row with **`HKDF-SHA384`** + **`AES-256-GCM`** (`AAD = events:{id}:v1`) and keyed **`HMAC-SHA384`** dedup keys — zero plaintext notification text/title/sender ever hits flash.
-  - Full-text CJK search runs exclusively in a RAM-only `:memory:` SQLite **FTS5 `trigram`** index hydrated on startup with 7-day automatic TTL purge.
-  - Device `master.key` (`0600`, FBE-protected at rest) supports offline backup wrapped with **FIPS 203 `ML-KEM-1024`** + `HKDF-SHA384` + `AES-256-GCM` (`phone-mcp-ctl backup-master-key`).
-  - Daemon hardens process memory with `prctl(PR_SET_DUMPABLE, 0)` and `zeroize` (`Zeroizing<T>`).
+准备 Rust stable、Zig、C/C++ 编译器、Python 3.11+、ADB、Podman、OpenSSL、`rsvg-convert` 和 ImageMagick。APK 构建在临时容器里运行 JDK 21，首次构建会下载镜像和 D8。
 
----
-
-## Managed Off-Screen VirtualDisplay Pool, Phase 5 Expressive UI & Rust Systems Stack (Phase 3A–5)
-
-`phone-mcpd` and `io.local.vdhost.ShellHelper` manage a **3-slot isolated off-screen Android VirtualDisplay pool** (`MAX_VIRTUAL_DISPLAYS = 3`, `1080×2340 @ 440dpi` default) so the agent and user can view and co-control multiple background apps concurrently without disturbing the physical screen:
-
-- **Private Non-Enumerable VirtualDisplays (`VIRTUAL_DISPLAY_FLAG_PUBLIC` Dropped)**: Because external `scrcpy` mirroring is completely removed, all VirtualDisplays omit `VIRTUAL_DISPLAY_FLAG_PUBLIC (0x1)` (`0x0001EDCA` default-OFF / `0x0001F5CA` VDM lockscreen-ON / `0x0001FDCA` legacy fallback) — third-party apps cannot enumerate our VDs via `DisplayManager.getDisplays()`, further shrinking the detection surface.
-- **Lockscreen Policy — Disabled by Default (`allow_lockscreen_vd = false`) & True Lockscreen-OFF Independent `PowerGroup >= 1` (`VirtualDeviceManager`, Root & Non-Root UID 2000)**:
-  - By default, `allow_lockscreen_vd` is **`false`** and VirtualDisplays stay on the `DisplayManager` `0x0001EDCA` path (explicitly **omitting** `VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED = 0x1000`, zero `VirtualDevice`, zero wakelock).
-  - If the phone is locked while `allow_lockscreen_vd = false`, `phone-mcpd` hard-blocks VirtualDisplay operations with **`LOCKSCREEN_VD_DISABLED`** and self-explanatory instructions guiding the agent to ask the user to unlock the phone or explicitly enable **「允许锁屏后台副屏」** in **棱镜 → 总览**.
-  - Only when the user manually enables **「允许锁屏后台副屏」** on the phone (still requiring post-first-unlock FBE `sys.user.0.ce_available=true`) does `ShellHelper` (running as UID 2000 in both `--mode=root` and `--mode=shell`) bypass the Android 17 `separate_timeouts` `LogicalDisplayMapper` `DisplayGroup 0` bug by reusing a single idempotent self-managed `COMPANION_DEVICE_APP_STREAMING` association (`02:00:00:56:44:01`) + shared `VirtualDevice(LOCK_STATE_ALWAYS_UNLOCKED)` + VDM `VirtualDisplay` (`0x0001F5CA`: `VIRTUAL_DISPLAY_FLAG_DEVICE_DISPLAY_GROUP` set, `VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP` cleared, `PUBLIC` and `SECURE` omitted, `STEAL_TOP_FOCUS_DISABLED` preserved; graceful fallback to `0x0001FDCA` on Android <14). Strictly guarded on `displayGroupId > 0`, `ShellHelper` wakes only that independent `PowerGroup >= 1` via `IPowerManager.wakeUpWithDisplayId` and holds a dedicated per-VD `Binder`-tokenized `SCREEN_BRIGHT_WAKE_LOCK` (auto-released on destroy or `kill -9`) so **physical Display 0 (`PowerGroup 0`) stays 100% `STATE_OFF` & locked** while VDs render at 60 FPS with Tier 1/2 zero-clipboard input (Tier 3 clipboard fallback remains fail-closed with `DEVICE_LOCKED_CLIPBOARD_PROTECTED`). Switching `allow_lockscreen_vd` in either direction immediately destroys active VirtualDisplays to prevent OS flag desync.
-- **`FLAG_SECURE` Preserved**: Intentionally **omits** `VIRTUAL_DISPLAY_FLAG_SECURE (0x4)` so Android blacks out any `FLAG_SECURE` content on every VD, reinforced by per-display Layer 2 window inspection, out-of-band 1 Hz `FLAG_SECURE` / Layer 1 video stream cancellation (`FLAG_PAUSED_SENSITIVE`), and `ScreenshotHardwareBuffer.containsSecureLayers()` fail-closed rejection on `get_screen_image`.
-- **Foreground & Cross-VD Anti-Steal Guards**: Before `launch_app(..., display_id > 0)`, `phone-mcpd` checks both (a) `display 0` awake+unlocked foreground (`FOREGROUND_CONFLICT`) and (b) every other active VD (`VD_APP_CONFLICT`), and serializes `clip-paste` behind a global clipboard mutex.
-- **60 FPS Zero-Copy GPU `SurfaceView` Bubble ⇄ PiP & `0.33 ms` 1-Hop Binder Touch (`phone-vd-host`)**:
-  - `io.local.vdhost` is 100% invisible in the app drawer (`ACTION_MAIN`-only `.DummyMainActivity`) and requests **only `POST_NOTIFICATIONS`** in root mode (zero `INTERNET`, zero `SYSTEM_ALERT_WINDOW`, zero `<queries>`).
-  - `ShellHelper` (UID 2000) pushes a live `IVdSurface` `IBinder` (strictly validating `Binder.getCallingUid() == expectedVdHostUid` on every transaction) to `VdSurfaceProvider` (`INTERACT_ACROSS_USERS_FULL` + UID `2000`/`0` gate).
-  - Expanding any real-icon App Bubble (`vd_<id>`) attaches its fullscreen `SurfaceView` directly to the VirtualDisplay (`VirtualDisplay.resize(w, h, dpi)` + `setSurface` in `<1 ms` — **native 60 FPS GPU zero-copy, zero black bars, zero JPEG polling**), while Agent `get_screen_image` uses `IWindowManager.captureDisplay` (`ScreenCaptureInternal`) with zero Bubble flicker; collapsing cleanly re-attaches an off-screen `ImageReader` so background Agent automation continues uninterrupted.
-  - Touches forward in **`0.33 ms`** (1-hop Binder → `InputManagerGlobal.injectInputEvent`), refreshing a **5-second human-priority yield window** (`HUMAN_ACTIVE_YIELD` + immediate per-VD `SnapshotCache` invalidation; cleared on collapse/PiP) alongside per-VD manual takeover (`VD_HUMAN_LOCKED`). System side-swipe Back gestures are intercepted via **`OnBackInvokedCallback`** and forwarded over 1-hop Binder (`KEYCODE_BACK`) without collapsing the Bubble, while **double-tapping the top `44dp` edge** reveals an adaptive Day/Night Google Material 3 **pure-icon floating pill** (**PiP** | **Desktop Cast** | **Lock/Unlock**, 42dp ripple targets with zero text clutter). When pressing Back exits the root Activity on an empty VD, `TaskStackListener` emits `vd_app_exited` and displays an adaptive **App-Exited Recovery Card** (`relaunch_vd_app` 1-click relaunch or close).
-  - **Main-Screen Display 0 Live IME Proxy & Unified 3-Tier Zero-Clipboard Text Engine**: `VdBubbleActivity` embeds an invisible `1×1px` `ImeProxyView` + `ProxyInputConnection` hosting Display 0's native Chinese/English keyboard while preserving `0x0001EDCB` (`STEAL_TOP_FOCUS_DISABLED`) so background AI never steals Display 0 focus. Short-tapping any VD input field runs a debounced 2-stage transient `TX_IS_FOCUSED_EDITABLE` check (~44 ms, immediately disconnecting `UiAutomation` in `finally`), auto-popping Display 0's real IME and shrinking the Bubble `SurfaceView` above the keyboard via `WindowInsets.Type.ime()` → `VirtualDisplay.resize(w, h - imeBottom, dpi)`. Both Human Display 0 IME (`TX_COMMIT_TEXT`) and Agent `input_text` (supporting `clear_first: bool`) share one 3-tier zero-clipboard engine in `ShellHelper`:
-    1. **Tier 1 (`key_events`)**: printable ASCII / `\n` / `\t` via `KeyCharacterMap` (`~1 ms/char`, zero clipboard, zero `UiAutomation`, lockscreen-safe);
-    2. **Tier 2 (`action_set_text`)**: CJK/Unicode/Emoji and `clear_first` via transient `UiAutomation` `ACTION_SET_TEXT` + `ACTION_SET_SELECTION` (respecting `isShowingHintText()`, skipping `isPassword()`, splicing at live cursor selection `[lo..hi]`, zero clipboard, lockscreen-safe);
-    3. **Tier 3 (`clip_paste_fallback`)**: only if Tier 2 returns `false` (custom Canvas/WebView) — marks temporary `ClipData` `EXTRA_IS_SENSITIVE = true`, fails closed on lockscreen (`DEVICE_LOCKED_CLIPBOARD_PROTECTED`), pastes via 1-hop `KEYCODE_PASTE (279)`, and atomically restores the original clipboard under `CLIP_LOCK`.
-  - **Full-Screen GPU-Scaled `TextureView` PiP**: `VdPipActivity` renders via `TextureView` with `SurfaceTexture.setDefaultBufferSize(vdW, vdH)` (zero top-left cropping, full VD bilinear-scaled into aspect-ratio-clamped PiP without resizing VD logical dims), uses native Android PiP controls only (no custom colored-dot `RemoteAction`s), swaps displays **in-place** with zero flicker when switching apps, and exits immediately if its watched VD closes (never hijacking to another VD).
-- **Seamless Desktop↔Bubble Handoff & `Disable_Bubble` Lifecycle Cleanup**:
-  - `ShellHelper` registers an Android `TaskStackListener`: opening a VD app on physical Display 0 fires `vd_task_handoff` in `<5 ms`, immediately tearing down the VD (`remove_task=false`) and dismissing its Bubble so zero black-screen ghost Bubbles linger while keeping the user's Display 0 app untouched.
-  - Swiping a Bubble to `×`, tapping `Manage → Don't bubble` (`Disable_Bubble`), or disabling app bubbles fires `BubbleMetadata.deleteIntent` / `Notification.deleteIntent` + a 1.5s active-VD watchdog → instant `destroy_vd(remove_task=true)` + `nm.cancel()` + orphaned conversation child channel cleanup.
-- **End-to-End CNSA 2.0 PQC Native Video Viewer (`phone-mcp-view` + `PMV1` Stream, Zero `scrcpy` / Zero Desktop ADB)**:
-  - **Phone (`ShellHelper`)**: Encodes active VDs via hardware `MediaCodec` H.264/HEVC (`c2.qti.avc.encoder` / `c2.qti.hevc.encoder`, `COLOR_RANGE_FULL`, `priority=0`, `latency=1`, `prepend-sps-pps-to-idr-frames=1`) into the compact **`PMV1`** binary framing (16B stream header + 20B per-packet header, `4 MiB` frame cap) over a single-accept Linux abstract-namespace Unix socket (`@pmcp_stream_<pid>_<seq>`, kernel auto-cleaned on exit) gated by `SO_PEERCRED` (`uid 0/2000`) + constant-time 32B token handshake. Attaches directly to the VD when Phone Bubble/PiP is closed (zero extra GPU pass, works seamlessly while Display 0 is `STATE_OFF` & locked!) and spawns an on-demand VDM mirror VD (`0x8010` sharing the exact `PowerGroup >= 1`) whenever Bubble/PiP opens simultaneously so both phone and desktop run at 60 FPS concurrently.
-  - **Daemon (`phone-mcpd`)**: Relays `PMV1` video, live state SSE, app icons, and low-latency human input directly over the existing CNSA 2.0 PQC mTLS `h2` listener (`ClientRole::Act` required, `403` for `readonly`):
-    - `GET /internal/vd/events` (`text/event-stream` live VD pool snapshots including `preview_open_seq` / `preview_focus_display_id` + 15s keepalive);
-    - `GET /internal/vd/{display_id}/icon` (real Android app icon PNG, `<= 256 KiB`, `Cache-Control: no-store`, Layer-1 guarded);
-    - `GET /internal/vd/{display_id}/stream?codec=h264|hevc&bitrate=...&fps=...` (cancel-safe reader with out-of-band linked 600 ms `FLAG_SECURE`/Layer-1 gate watcher emitting `FLAG_PAUSED_SENSITIVE (0x08)` and refreshing the 1.5s input gate cache, per-VD single-stream replacement, and leak-free `VdStreamDropGuard` calling `vd-stream-stop`);
-    - `POST /internal/vd/{display_id}/input` (`<= 64 KiB`; `touch`, `scroll`, 13-keycode allowlist `key`, unified 3-tier zero-clipboard `commit_text`, `set_lock`, `destroy`), enforcing Layer 1/2 gates via the watcher-refreshed fast-path cache (instantly invalidated on pause/app-change/destroy) and **automatically triggering 5s `HUMAN_ACTIVE_YIELD` + `SnapshotCache` invalidation** on every desktop human interaction.
-  - **Desktop (`phone-mcp-proxy` + `phone-mcp-view`)**: `phone-mcp-proxy --endpoint act` stays 100% headless (`--preview=native|silent`, default `native`, `PHONE_MCP_SILENT_PREVIEW=1` disables; zero `scrcpy`, zero `adb`, zero `AppKit`/`gpui`/`ffmpeg`), silently consuming `/mcp/act` `phone_mcp.vd_state` SSE pushes (0 LLM tokens, bounded-backoff `GET` SSE auto-reconnect + transparent `404 Session not found` recovery), spawning ONE sibling multi-VD `phone-mcp-view` window once `>= 1` VD has a ready `foreground_pkg` (exiting with dedicated code `42` on `--auto-exit-when-empty` so `--pause-on-preview-close` never races with phone-side VD close), and **auto-reopening from phone** whenever Prism (`桌面投屏`) or Bubble (`桌面`) fires `open_desktop_preview` (`preview_open_seq` advances, clearing any manual-close silence). `phone-mcp-view` (`gpui 0.3.0` with `font-kit` + `ffmpeg-next 9.1.0`) auto-fits **exact 1:1 aspect-ratio** window dimensions (portrait `372×850` for `1080×2340`, landscape, and Bubble resizes with zero black bars without fighting manual resizing), renders **zero-copy Metal `gpui::surface(CFRetained<CVPixelBuffer>)`** (`420f`) via macOS VideoToolbox or cross-platform **BGRA `gpui::RenderImage`** (with mandatory `window.drop_image(old)`), adapts live to system Light/Dark mode (`window.appearance()`) and `zh`/`en` locale, displays a **pure-icon circular toolbar** (real Android app-icon tabs + Back / Lock / Close / `ML-DSA-87` Stop-Resume with native tooltips), sunny rainbow Prism macOS Dock icon, 1-click **App-Exited Recovery Card** (`{"action":"relaunch"}`), and adaptive Privacy Shield, routes interactive inputs over a single persistent HTTP/2 mTLS connection through an ordered FIFO worker (120 Hz move coalescing), and supports full native OS Chinese/CJK IME via `EntityInputHandler`.
-- **Sunny Material 3 Expressive Prism UI & Captured Inbox Manager (Phase 5)**:
-  - **Prism (`phone-bridge`)** adopts a sunlit Material 3 Expressive + progressive **HTML-in-Canvas** (`<canvas content="drawable">` on Android WebView 157+ with automatic fallback) Day/Night design, system-default `zh`/`en` localization, a collapsible left navigation drawer, and a full **Captured Inbox Manager** (`list_inbox`, `delete_event`, `clear_inbox` — strictly allowed **only** on `PeerRole::Bridge` over root-authenticated local UDS, rejected on `PeerRole::VdHost`) with search, source/package filters, single/batch delete, and atomic FTS5 cleanup while keeping `phone-bridge-root.apk` at **0 permissions**.
-- **Modern Rust Systems Stack (Phase 5)**:
-  - All 4 Rust binaries (`phone-mcpd`, `phone-mcp-proxy`, `phone-mcp-ctl`, `phone-mcp-view`) run **`mimalloc`** as their global allocator (`#[global_allocator]`), replacing musl's contended `mallocng` on Android and speeding up frame/buffer allocations on desktop; non-async locks use **`parking_lot`** (zero poison boilerplate), multi-parameter configs/handshakes use compile-time **`bon`** builders, cross-thread queues use **`crossbeam-channel`**, and `phone-mcp-view` parallelizes BGRA pixel swizzling & 256×256 Prism Dock icon synthesis with **`rayon`**.
-  - On-device async I/O intentionally uses tuned **`tokio` (`epoll`) + `mimalloc`** rather than `io_uring` because legacy non-GKI Android kernels (e.g., Linux 4.19) lack `io_uring` and newer Android SELinux policies restrict `io_uring_setup` syscalls.
-- **Automatic Lifecycle Hygiene & VD Tombstones**: Per-VD idle auto-reaper destroys unused VDs after **600s (10 min)**; toggling `act_paused=true` (via Prism or `phone-mcp-ctl pause`), changing `allow_lockscreen_vd`, or stopping `phone-mcpd` tears down all VDs immediately. The daemon retains tombstones for the last **10** destroyed VDs so subsequent calls referencing an inactive `display_id` receive an actionable close-reason code (`VD_IDLE_EXPIRED`, `VD_HANDED_OFF_TO_USER`, `VD_DISMISSED_BY_USER`, `VD_CLOSED_BY_PAUSE`, or `INVALID_DISPLAY_ID`), while stalled `ShellHelper` commands return structured `SHELL_HELPER_TIMEOUT` errors.
-
----
-
-## Root-Optional Dual-Mode Operation
-
-| Feature | `--mode=root` (Default) | `--mode=shell` (Non-Root ADB / Shizuku) |
-| :--- | :--- | :--- |
-| **Daemon Data Dir** | `/data/adb/phone_mcpd/` (`0700 root:root`) | `/data/local/tmp/phone_mcpd/` |
-| **VD Host APK** | `phone-vd-host-root.apk` (**`POST_NOTIFICATIONS` only** — zero `INTERNET`, zero overlay, zero `<queries>`, invisible in launcher) | `phone-vd-host-noroot.apk` (`POST_NOTIFICATIONS` + `INTERNET` for `127.0.0.1:18766` only, invisible in launcher) |
-| **Prism Companion APK** | `phone-bridge-root.apk` (**0 permissions** — optional!) | `phone-bridge-noroot.apk` (`INTERNET` for `127.0.0.1:18765` + Shizuku `API_V23` launcher — optional!) |
-| **Dual Peer IPC** | Reverse UDS (`io.local.phonebridge/files/bridge.sock` & `io.local.vdhost/files/vdhost.sock` `0600`, zero `sepolicy.rule`), `SO_PEERCRED` + `/proc` + SELinux MLS xattr `ipc.secret`, AES-256-GCM Wire v1 | Loopback TCP `127.0.0.1:18765` (Bridge) & `127.0.0.1:18766` (VdHost) with per-peer 32B secret (`phone-mcpd --mode=shell import-noroot-key --peer bridge\|vdhost [--from-clipboard]`), AES-256-GCM Wire v1 |
-| **`ShellHelper` Loader** | `io.local.vdhost` `base.apk` or read-only `0444` `<bin_dir>/shell_helper.dex` via `su -Z u:r:shell:s0 -d 2000` (zero dependency on Prism) | `io.local.vdhost` `base.apk` or `0444` `shell_helper.dex` via `app_process64` as UID 2000 |
-| **Boot Persistence** | Universal `/data/adb/service.d/90-phone-mcpd.sh` (Magisk / KernelSU / APatch) | ADB shell or pure-Java Shizuku v13 launcher inside `phone-bridge-noroot.apk` |
-
----
-
-## Zero-Bloat Build Instructions
-
-No Android Studio, no Android SDK, no Android NDK, no Gradle, and no host JDK are required.
-
-### Prerequisites
-- **Headless Core & Daemon (macOS / Linux / Windows)**:
-  - Stable Rust toolchain (`rustup target add aarch64-unknown-linux-musl`) — `crates/phone-mcp-view` lives in `workspace.exclude`, so `phone-mcp-{core,daemon,proxy,ctl}` compile on stable Rust with **zero GUI or FFmpeg dependencies**.
-  - `zig` + `cargo-zigbuild` (for cross-compiling `phone-mcpd` with bundled `aws-lc-sys` and `libsqlite3-sys`, zero Android NDK)
-  - `podman` (ephemeral `eclipse-temurin:21-jdk-alpine` container via tar-over-stdio) + `python3` + `openssl` + `rsvg-convert`/`magick` (only for building Android APKs)
-  - `adb` (Android Platform-Tools — only for initial USB/wireless deploy & pairing, NOT required for desktop preview!)
-- **Optional Cross-Platform Native Viewer (`phone-mcp-view` — `gpui 0.3.0` + `ffmpeg-next 9.1.0`, zero `scrcpy`)**:
-  - Rust `>= 1.100` (or `rustup toolchain install nightly` for `gpui-macros 0.3.0`)
-  - **macOS (Apple Silicon / Intel — zero Xcode required, uses `gpui_platform` `runtime_shaders`)**:
-    ```bash
-    brew install ffmpeg pkg-config
-    ./scripts/build-view.sh
-    ```
-  - **Linux (Wayland & X11 enabled automatically via target deps in `crates/phone-mcp-view/Cargo.toml`)**:
-    ```bash
-    # Debian / Ubuntu:
-    sudo apt install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev pkg-config clang \
-                     libxkbcommon-dev libwayland-dev libxcb1-dev libvulkan-dev
-    ./scripts/build-view.sh
-    ```
-  - **Windows (x64 / arm64)**:
-    - Install LLVM (`clang` for `ffmpeg-sys-next` bindgen) and `libav*` development libraries via **vcpkg** (`vcpkg install ffmpeg:x64-windows` + `VCPKG_ROOT`) **or** download a prebuilt FFmpeg **shared-dev** archive (Gyan.dev / BtbN `ffmpeg-master-latest-win64-gpl-shared.zip`), set `FFMPEG_DIR=<path-to-ffmpeg-dev>` (and add `%FFMPEG_DIR%\bin` to `PATH`), then build:
-      ```powershell
-      cargo +nightly build --release --manifest-path crates\phone-mcp-view\Cargo.toml --target-dir crates\phone-mcp-view\target
-      copy crates\phone-mcp-view\target\release\phone-mcp-view.exe target\release\phone-mcp-view.exe
-      ```
-
-### Build Commands
+投屏还需要 FFmpeg 开发库、pkg-config、libclang、Wayland/X11、xkbcommon、Vulkan 驱动和可用的中文字体。只编译命令行工具可省略 `--with-view` 和 nightly。
 
 ```bash
-# 1. Run full headless Rust workspace unit & integration tests (stable Rust, zero GUI/FFmpeg)
-cargo test --workspace
-
-# 2. Cross-compile static aarch64-unknown-linux-musl phone-mcpd (~11 MB, zero NDK)
+rustup target add aarch64-unknown-linux-musl
+rustup toolchain install nightly
+cargo install --locked cargo-zigbuild
+./scripts/build-linux.sh --with-view
 ./scripts/build-android.sh
-# Output: target/aarch64-unknown-linux-musl/release/phone-mcpd
-
-# 3. Build headless host Mac binaries (phone-mcp-proxy & phone-mcp-ctl, stable Rust, zero AppKit)
-./scripts/build-mac.sh
-# Output: target/release/phone-mcp-proxy, target/release/phone-mcp-ctl
-
-# 4. Build optional native PQC desktop viewer (phone-mcp-view, gpui + FFmpeg, zero scrcpy)
-./scripts/build-view.sh
-# Output: target/release/phone-mcp-view (placed beside phone-mcp-proxy for automatic discovery)
-
-# 5. Build phone-vd-host APKs + standalone shell_helper.dex (v0.1.0, zero host JDK/SDK)
 python3 phone-vd-host/build.py
-# Output:
-#   phone-vd-host/dist/phone-vd-host-root.apk   (POST_NOTIFICATIONS only; zero INTERNET/overlay/launcher icon)
-#   phone-vd-host/dist/phone-vd-host-noroot.apk (POST_NOTIFICATIONS + loopback 127.0.0.1:18766)
-#   phone-vd-host/dist/shell_helper.dex         (standalone read-only fallback DEX)
-
-# 6. Build optional 棱镜 / Prism APKs (v0.1.0, zero host JDK/SDK)
 python3 phone-bridge/build.py
-# Output:
-#   phone-bridge/dist/phone-bridge-root.apk     (0 permissions; zero INTERNET/overlay/POST_NOTIFICATIONS)
-#   phone-bridge/dist/phone-bridge-noroot.apk   (loopback 127.0.0.1:18765 + Shizuku v13 launcher)
+python3 scripts/check-apks.py
 ```
 
----
-
-## Quickstart (`--mode=root`)
-
-### 1. One-Command Deploy (`--mode root` or `--mode shell`)
+Linux 的「电脑确认」模式需要 polkit、桌面认证代理和 Zenity。通过 Gateway 使用「手机确认」时，电脑可以没有图形桌面。使用[安装包](#linux-安装包)会一起安装授权定义。直接运行源码构建的程序时，管理员只需手动安装一次。Gateway、客户端和窗口都用普通账号运行。
 
 ```bash
-# Deploy core runtime (phone-mcpd + 0444 shell_helper.dex + phone-vd-host) + optional 棱镜 (Prism)
-./target/release/phone-mcp-ctl deploy --mode root
-
-# Or deploy standalone core runtime WITHOUT 棱镜 (Prism):
-./target/release/phone-mcp-ctl deploy --mode root --skip-bridge
-
-# Or non-root UID 2000 ADB / Shizuku deploy:
-./target/release/phone-mcp-ctl deploy --mode shell
+sudo install -m 0644 scripts/io.local.phonemcp.policy /usr/share/polkit-1/actions/io.local.phonemcp.policy
 ```
 
-*(In `--mode=shell` non-root mode, pair `phone-vd-host-noroot` over UID 2000 without any launcher UI by fetching the loopback secret via `adb shell content call --uri content://io.local.vdhost.pair --method get_secret` — gated by `INTERACT_ACROSS_USERS_FULL` + UID `2000`/`0` check — and piping the 64-hex secret into `adb shell /data/local/tmp/phone_mcpd/bin/phone-mcpd --mode=shell import-noroot-key --peer vdhost`. For optional `phone-bridge-noroot`, copy the secret from Prism or pass `--peer bridge --from-clipboard`.)*
+### 2. 在新手机上启动服务
 
-### 2. Initialize Offline `ML-DSA-87` CA & Pair Device
+连接一台已授权 ADB 的手机，确认手机主人允许该电脑使用 `su`。此流程使用 Magisk、KernelSU 或 APatch 的 `service.d` 启动脚本。
 
 ```bash
-# Generate offline ML-DSA-87 Root CA + ML-KEM-1024 backup keypair in ~/.config/phone-mcp/pki/ (0700)
-./target/release/phone-mcp-ctl init-ca
-
-# Pair device (generates server.key on-device, signs RFC 9881 certs, writes ~/.config/phone-mcp/proxy.toml)
-./target/release/phone-mcp-ctl pair --mode root
-
-# Start daemon via universal boot script and verify status
+adb devices
+./target/release/phone-mcp-ctl deploy --mode root --no-restart
+./target/release/phone-mcp-ctl agent init
 adb shell "su -c '/data/adb/service.d/90-phone-mcpd.sh'"
 ./target/release/phone-mcp-ctl status --mode root
-
-# Export & locally verify ML-KEM-1024 encrypted backup of SQLite master.key
-./target/release/phone-mcp-ctl backup-master-key --mode root
-./target/release/phone-mcp-ctl backup-master-key --verify ~/.config/phone-mcp/pki/master-key-backup.mlkem1024.json
 ```
 
-### 3. Export MCP Client Configuration
+`agent init` 只用于空的手机证书目录。手机本地生成签发私钥和服务端私钥。桌面以后只持有自己的客户端私钥和公开证书。服务默认监听手机的 `127.0.0.1:8765`。
+
+### 3. 按需开启功能
+
+- **只用电脑投屏**时，无需授予任何应用通知读取权限。
+- **手机授权提醒**由 Prism Manager 发送。允许它发送通知后，普通会话可以在通知上批准或拒绝。即使关闭通知，也可以打开 Manager 的「Agent 授权」处理待办。
+- **手机气泡**需要为 Prism Display 允许发送通知和显示气泡，并在 Manager 开启气泡。
+- **锁屏时继续使用副屏**需要在 Manager 打开「允许锁屏后台副屏」。重启守护进程后默认关闭。敏感窗口仍会暂停视频和输入。
+- **采集通知**时，只给 Prism Capture 开启通知使用权，并将它的电池策略设为无限制。Manager 的环境检查读取 Capture 自己上报的状态。分享文本也由 Capture 接收。
+
+刚打开 Manager 时，总览会先显示连接或检查进度，收到结果后再显示通过项和需要处理的问题。如果暂时取不到状态，点检查栏可以重试。
+
+总览里的天空跟随手机本地时间，四季按北半球月份变化，无需定位或联网。轻点插画右侧可以换个故事。系统开启减少动画后，场景仍会随昼夜变化，故事可以手动切换。
+
+在 Manager 的「捕获消息」里可以按联系人或群组、发送人、关键词和本地收录日期筛选。点开会话后先显示最近的消息，再自动补齐历史。右滑会话可置顶或取消置顶，左滑可删除。确认删除会清除该会话在本机保存的全部记录，包括筛选条件隐藏的消息。原聊天应用里的消息不受影响。
+
+「外观与系统」显示数据库及其辅助文件的占用。默认保留 7 天、最多 50,000 条。修改后确认会立即清理超出范围的记录。收件箱只保存 Capture 收到且符合规则的内容。应用没发出通知、只发摘要或隐藏了正文时，无法从通知还原完整聊天。
+
+## Linux 安装包
+
+已配对的电脑只需安装桌面工具。Gateway 的日常运行无需 Python。安装包包含 `phone-mcp-proxy`、`phone-mcp-ctl`、polkit 授权定义、配置示例和 systemd 用户服务。需要管理面板和投屏时给打包命令加 `--with-view`。已有用户升级后重启用户服务和 MCP 客户端即可。
+
+**Arch Linux x86_64** 下运行 `./scripts/package-linux.sh --arch`。按脚本最后打印的 `sudo pacman -U` 命令安装。若之前手动安装过相同的 polkit 定义，脚本会先比对文件，确认没有软件包管理它，再给出仅覆盖该文件的参数。构建不会安装或启动服务。
+
+**其他使用 systemd 的 Linux 发行版** 可运行 `./scripts/package-linux.sh`，在 `target/packages` 得到本机架构的压缩包。检查包内的 `usr/` 目录后按发行版习惯安装到 `/usr`。依赖由系统提供，使用 USB 时需要 ADB。
+
+安装后执行下文命令时，去掉程序名前的 `./target/release/`。已有手机签发的 Agent 配置和用户绑定可直接沿用。曾用 Python 共享的用户可停止旧进程，保留 `agents/` 目录，按[常驻 Gateway](#常驻-gateway)导出新的客户端命令。
+
+## 连接客户端
+
+选择符合你使用方式的一种。给每台设备的每个用户取不同的名字，例如 `workstation-a`。首次登记后保留原配置，重连无需重复签发。
+
+### 只要 MCP
+
+同一 Linux 账号可直接运行下列命令作为 stdio 服务。先用后文任一方式登记 `workstation-a`。只读服务把 `act` 换成 `readonly`。使用已连通的隧道或扫码取得的局域网地址时，去掉 `--auto-adb-forward`。
 
 ```bash
-./target/release/phone-mcp-ctl print-mcp-config
+./target/release/phone-mcp-proxy stdio --endpoint act --preview silent --auto-adb-forward \
+  --config "$HOME/.config/phone-mcp/agents/workstation-a/proxy.toml"
 ```
 
-Paste the generated `mcpServers` block (`phone-readonly` and `phone-act`) into your MCP client (Claude Desktop, Cursor, Antigravity `mcp_config.json`, etc.).
+接多台手机、跨 Linux 账号共享，或者想在登录后自动运行，请使用下面的常驻 Gateway。
 
-### Emergency Pause / Resume & Certificate Lifecycle
+### 常驻 Gateway
+
+在持有配对凭据的 Linux 账号下启动一个 `phone-mcp-proxy`。每条路由对应**一台手机上的一个 Agent**，在 MCP 客户端里有固定名称。一个客户端可以同时连接多台手机。某台离线时，其他路由仍能使用。使用 USB 连接可保持手机局域网监听关闭。
+
+1. 为各路由分别完成一次[手机登记](#用-adb-登记-agent)。保留每个 Agent 的 `proxy.toml` 和 `pki` 目录。跨账号共享使用手机签发的独立 Agent 凭据。
+2. 在桌面账号下创建 `~/.config/phone-mcp/gateway.toml`，权限设为 `600`。安装包提供 `/usr/share/doc/phone-mcp-gateway/gateway.example.toml`。下面两条示例可以单独使用。把名称、路径和 UID 换成实际值。运行 `id -u CLIENT_USER` 可查指定用户的 UID。
+
+```toml
+[[route]]
+name = "desk"
+profile = "agents/workstation-a/proxy.toml"
+client_uid = 1001
+access = "act"
+transport = "adb"
+
+[[route]]
+name = "tablet"
+profile = "agents/office-tablet/proxy.toml"
+transport = "direct"
+```
+
+路径相对于这份配置。省略 `client_uid` 时只接受桌面账号。省略 `access` 只提供只读端点，`act` 同时提供只读和操作端点。例中的平板只允许桌面账号读取。**同一 UID 的进程都能接入该 UID 获准使用的路由。** 要隔离互不信任的客户端，需使用不同系统账号和独立手机授权。
+
+- `adb` 使用登记时选定的设备，每条路由单独分配本机端口。若登记文件没有设备信息且 ADB 有多个目标，在对应段落添加 `serial = "设备序列号"`。只在本机保存。
+- `direct` 使用凭据中已有的隧道地址或手机私有 IPv4 地址。局域网直连需要机主先在 Manager 开启监听。Gateway 不会替你开通。
+
+3. 在桌面账号下检查配置，导出指定用户的 MCP 启动命令。这两步不连接手机或修改用户绑定。最后一条用于前台运行，选择[登录自启动](#登录自启动)时跳过它。
 
 ```bash
-# Instant 15ms channel-bound ML-DSA-87 emergency stop / resume (destroys all VDs & blocks /mcp/act)
-./target/release/phone-mcp-ctl pause
-./target/release/phone-mcp-ctl resume
-
-# Certificate rotation & revocation
-./target/release/phone-mcp-ctl rotate --role readonly --mode root
-./target/release/phone-mcp-ctl revoke <sha384-prefix> --mode root
+./target/release/phone-mcp-proxy gateway --config ~/.config/phone-mcp/gateway.toml --check
+./target/release/phone-mcp-proxy gateway --config ~/.config/phone-mcp/gateway.toml --print-for 1001
+./target/release/phone-mcp-proxy gateway --config ~/.config/phone-mcp/gateway.toml --headless
 ```
 
----
+4. 将第二条输出的 `mcpServers` 合并进客户端配置。客户端只运行同一个程序的 `connect` 命令，使用标准输入输出，不需要 ADB、私钥或读取桌面账号的配置。程序路径须对客户端可执行。首次启动服务会把每个配置目录绑定到指定 UID。改给其他用户使用时请单独登记。
 
-## MCP Endpoints, Tools & Resources
+默认无窗口。需要自动投屏时将 `--headless` 换成 `--preview`。关闭投屏不会断开 MCP。操作授权方式由机主在 Manager 里选择。按 Ctrl+C 停止 Gateway 并清理它创建的转发。
 
-### `/mcp/readonly` (Strictly Read-Only)
-- **Resources**:
-  - `phone://status` — Daemon health, battery, display, bridge state, active PQC profile, and VirtualDisplay state
-  - `phone://clipboard` — Live clipboard (reports `locked: true` on Keyguard; redacts `EXTRA_IS_SENSITIVE` & Layer 2 sensitive contexts)
-  - `phone://rules` — Active Silent Capture Rules whitelist
-  - `phone://conversations/{conv_key}` — Recent encrypted-at-rest events for a conversation
-- **Tools**:
-  - `list_conversations`
-  - `query_notifications` (monotonic `after_id` cursor + RAM-only `:memory:` FTS5 `trigram` CJK search)
-  - `list_capture_rules`
-  - `get_screen_tree` (optional `display_id`, warm transient `ShellHelper` ~90–140 ms + 30s `snapshot_id` cache + `uiautomator` fallback on display `0`)
-  - `get_screen_image` (optional `display_id`, `screencap` on display `0` or `ImageReader` `vd-grab` on VD, NEON downscale + JPEG/PNG + optional Set-of-Mark `eid` badges)
+已连接的会话会在断线后尝试恢复。**如果操作请求发出后连接中断，请先检查手机上的结果。** Gateway 不会自动重发结果未知的写入。手动更换路由、服务端指纹或证书后重启 Gateway 和对应的 MCP 客户端。
 
-### `/mcp/act` (Channel-Bound `ML-DSA-87` + Touch ID + Fail-Closed Elicitation)
-- **Tools**:
-  - `manage_virtual_display` (`op: create | status | list | destroy | destroy_all`, optional `name`/`display_id`/`width`/`height`/`dpi` and 1-call `package`/`activity` launch with `vd_app_ready` wait & pre-create conflict check, max 3 concurrent VDs)
-  - `consume_inbox` (`mark_read`, `archive`, `delete`)
-  - `manage_capture_rules` (`list`, `upsert`, `delete`; hard-rejects Layer 1 packages and self-packages `io.local.vdhost` / `io.local.phonebridge`)
-  - `read_scroll_feed` (optional `display_id`, bounded pages & 25s budget, SSE `notifications/progress`, per-swipe Layer 2 gate)
-  - `tap` (optional `display_id`, by `eid`+`snapshot_id` or validated in-bounds raw `(x, y)` coordinates, `long_press_ms` bounded to `50..=10000`, with TOCTOU foreground & display verification)
-  - `swipe` (optional `display_id`)
-  - `input_text` (optional `display_id` & `clear_first`, unified 3-tier zero-clipboard `ShellHelper` engine: `KeyCharacterMap` ASCII → `ACTION_SET_TEXT` CJK/clear → `EXTRA_IS_SENSITIVE` atomic `clip-paste` fallback)
-  - `press_key` (optional `display_id`, `back | home | recents | enter | delete | volume_up | volume_down | wake`)
-  - `launch_app` (optional `display_id`, strictly blocks Layer 1, `io.local.vdhost`, cross-package activities, `display 0` foreground conflicts, and cross-VD app collisions)
+### 从 SSH 使用 Agent
 
-### Internal mTLS VD Streaming, Human Input & Emergency Control Routes (Same `127.0.0.1:8765` CNSA 2.0 Listener)
-All routes strictly require `client-act` CNSA 2.0 mTLS (`403 Forbidden` for `client-readonly`; legacy `/internal/vd/.../frame` remains `404`):
-- `GET /internal/vd/events` — `text/event-stream` pushing immediate and real-time VD pool snapshots (`active_displays`, `act_paused`, `allow_lockscreen_vd`, `screen_on`, `locked`) with 15s keepalives.
-- `GET /internal/vd/{display_id}/stream` (`codec=h264|hevc`, `bitrate`, `fps`) — Streams hardware `MediaCodec` `PMV1` binary video directly from `ShellHelper` over HTTP/2 with an out-of-band 1 Hz `FLAG_SECURE`/Layer-1 gate watcher emitting `FLAG_PAUSED_SENSITIVE (0x08)` and leak-free `vd-stream-stop` on disconnect.
-- `POST /internal/vd/{display_id}/input` (`<= 64 KiB`) — Delivers desktop human `touch`, `scroll`, 13-keycode allowlist `key`, 3-tier zero-clipboard `commit_text`, `set_lock`, and `destroy` (`DismissedByUser`), enforcing Layer 1/2 gates and automatically triggering 5s `HUMAN_ACTIVE_YIELD` + `SnapshotCache` invalidation.
-- `POST /internal/vd/pause` — Requires `client-act` mTLS cert + channel-bound detached `ML-DSA-87` signature (exempt from rate limits); atomically sets `act_paused=true`, destroys all active VDs, and notifies both `phone-vd-host` and **棱镜** via `VdStateEvent`.
-- `POST /internal/vd/resume` — Requires `client-act` mTLS cert + channel-bound detached `ML-DSA-87` signature (exempt from `act_paused` block); atomically clears `act_paused=false` and broadcasts updated `VdStateEvent`.
+在上面的例子中，Agent 进程的实际 UID 必须是 1001 才能接入 `desk`。可在启动 Agent 的环境里用 `id -u` 核对。SSH 登录名、项目目录和 MCP 客户端名称都不参与认证。
 
----
+```text
+Agent 进程 ──标准输入输出── phone-mcp-proxy connect
+                                   │ 本机 Unix socket
+                            桌面账号的 Gateway
+                                   │ 双向认证 TLS，经 USB 转发或直连
+                            手机上的 phone-mcpd
+```
 
-## 4-Layer Safety & Privacy Guardrails
+Gateway 创建监听 socket，连接双方都核对内核提供的 UID。手机按该路由的证书检查应用权限和副屏归属。只需由 Gateway 持有路由凭据和 USB 调试权限。若客户端账号也能直接使用已授权的 ADB，它还拥有一条独立的调试通道。需要账号隔离时，请同时隔离 ADB 服务和设备权限。
 
-1. **Layer 1 — Immutable Sensitive Deny-List**: Hard-coded in both Rust (`phone-mcp-core::safety`) and Java (`HardDenyList.java`) covering banking, payment, securities, password managers, 2FA authenticators, Magisk, and payment/auth/biometric/keyguard sub-activities. Cannot be overridden by rules or cross-package `launch_app`.
-2. **Layer 2 — Per-Display Pre-Flight Window & `FLAG_SECURE` Gate**: Every screen perception, clipboard, and UI actuation call inspects live `dumpsys` display/window state scoped to the target `display_id` and hard-aborts (`BLOCKED_SENSITIVE_CONTEXT`) if the target display shows any Layer 1 app/activity or `FLAG_SECURE` window (plus screen-OFF/Keyguard on `display 0`, and `LOCKSCREEN_VD_DISABLED` when locked with default `allow_lockscreen_vd=false`, post-FBE check, and foreground anti-steal guard on VirtualDisplay) — re-checked after Elicitation approval to defeat TOCTOU races.
-3. **Layer 3 — Silent Capture & PII Protection**: Default-Deny Silent Capture Rules whitelist (managed in **棱镜 / Prism** with one-tap QQ/WeChat/Xiaohongshu/WeRead presets); preserves Android OS OTP redaction; applies secondary CJK-safe regex redaction (OTP, CN mobile, CN ID, Luhn bank cards) and default-on keyed `HMAC-SHA384` sender pseudonymization (`User_<8 hex>`).
-4. **Layer 4 — Streamlined 4-Trigger Fail-Closed MCP Elicitation & Kill-Switches**: High-risk `/mcp/act` calls require interactive MCP Elicitation strictly for **4 irreversible / outbound triggers** (keeping reversible searches, typing, `submit=false`, and rule deletion at L1 without duplicate Touch ID prompts):
-   1. **Money / destructive / privilege `tap`** in any app (`支付|付款|确认支付|转账|下单|购买|删除|清空|卸载|授权|允许|Pay|Transfer|Delete|Uninstall|Buy|Allow|Grant`);
-   2. **Outbound messaging / posting / commerce**: `tap` on send/publish/reply buttons in messaging/social/commerce apps, blind raw `(x, y)` `tap` without `eid` in sensitive messaging/commerce apps, or `input_text(submit=true)` in outbound messaging/commerce apps;
-   3. **Permanent data deletion**: `consume_inbox(action="delete")`;
-   4. **Notification-swallowing rules**: `manage_capture_rules(upsert, action="capture_and_dismiss")` (reversible `delete` is L1).
+**只用 SSH 时**，请使用新版 Linux Gateway、root daemon 和 Manager。在手机上打开「Agent 授权」，点选对应的 Agent，依次点「手机确认」和「保存更改」，核对指纹后确认。列表显示「手机确认 · 10 分钟」时已生效，重新连接 MCP 即可。原有配对保留原来的电脑确认方式。单独的 `stdio`、HTTP 服务和旧 Gateway 仍进行桌面验证。
 
-   All 4 triggers fail closed with structured agent-actionable error codes (`ELICITATION_TIMED_OUT`, `ELICITATION_CANCELLED`, `ELICITATION_DECLINED`, `ELICITATION_UNAVAILABLE`, plus `BIOMETRIC_SESSION_TIMEOUT` for 60s session-unlock timeouts). On macOS, `phone-mcp-proxy stdio --endpoint act` handles `elicitation/create` locally by default (`--elicitation=local-biometric`, pass `--elicitation=passthrough` to forward to the MCP host) via a fresh uncached Touch ID / Apple Watch / login password prompt (`LocalAuthentication` + `Foundation` only, zero `AppKit`, 55s timeout, forged `stdin` response/batch protection), enabling fail-closed hardware confirmation even in terminal/CLI MCP hosts that auto-cancel elicitations. One-tap **暂停静默捕获** (`capture_paused`) and **暂停远程操控** (`act_paused`, which also tears down any active VirtualDisplay immediately) live in the offline **棱镜** UI.
+| 授权方式 | 何时需要机主同意 |
+| --- | --- |
+| 手机确认 | 首次使用操作工具时，在手机允许当前连接和 MCP 会话操作 10 分钟。到期或重连后重新确认 |
+| 指定应用自动操作 | 在已登记的身份下设置非空应用列表。普通操作只在限定范围内执行，适合无人值守的任务 |
+| 电脑确认 | 在 Gateway 所在的桌面核对路由和 UID，再通过 Zenity 和 polkit。闲置 10 分钟后重新确认。没有桌面时无法授权 |
+| 仅限读取 | 允许该身份的只读端点，关闭操作端点和投屏控制 |
 
----
+手机确认和指定应用两种模式下，命中敏感规则的操作需在 Manager 内单次批准。电脑手动控制投屏需要单独批准 10 分钟，授权期间可直接点按和输入。普通会话通知上可点「允许 10 分钟」或「拒绝」。点通知正文打开待办。锁屏时需先解锁，55 秒内未确认、暂停、撤销或断开连接都会中止请求。通知能否在屏幕顶部弹出取决于 Android 的通知渠道与勿扰设置。请仅向可信应用开放通知读取权限，通知监听服务可能访问通知动作。
 
-## License
+**SSH 断开后继续运行**需要 Gateway 和任务进程都留在后台。先按[登录自启动](#登录自启动)启用服务。如需在最后一次注销后仍运行，管理员可以执行 `sudo loginctl enable-linger GATEWAY_USER`。这会让该账号的 systemd 用户管理器随系统启动，并在注销后继续运行，影响它管理的全部用户服务。用 `loginctl show-user GATEWAY_USER -p Linger` 检查，用 `sudo loginctl disable-linger GATEWAY_USER` 撤销。
 
-MIT
+在持有 Zellij 会话的账号下新建会话，可使用 `systemd-run --user --scope zellij attach -c phone-work`。在会话里按原来的方式启动 Agent，提交任务后 detach。再次登录时用 `zellij attach phone-work` 返回。`--user` 选择当前用户的服务管理器，切换账号需另行处理。若 Zellij 或 Agent 由另一个账号的用户管理器托管，需另行检查那个账号的生命周期。机器重启不会恢复原进程，手机、USB 转发或隧道也必须保持可用。
+
+### GPUI 管理面板
+
+在运行 Gateway 的桌面账号下打开应用菜单中的 **Prism Gateway**，或运行 `phone-mcp-view --panel`。自定义配置时加上与服务相同的 `--config /path/to/gateway.toml`。面板按需打开，关闭它不影响服务或已连接的客户端。只需要 MCP 时可一直使用无窗口版。
+
+- 每行对应本机配置的一条路由。可查看接入账号、证书剩余时间、连接数、授权方式和该身份可见的副屏。电量不可用时显示「—」。面板打开期间通过独立只读会话获取状态，点「刷新」可立即检查连接。
+- **断开**只结束当前客户端连接，客户端可重新连接。**暂停接入**同时拒绝后续连接，重启后仍生效。**暂停全部接入**作用于这一个 Gateway 的全部路由。恢复后按需重新连接客户端。其他电脑、手机上已经执行的操作和副屏均不受影响。
+- 操作路由有副屏时点「打开投屏」可查看和手动操作。需要独占本机控制时先暂停该路由。结束副屏需在投屏窗口单独确认。即使服务以 `--headless` 启动，桌面用户也可以手动打开投屏。
+- 面板只接受运行 Gateway 的账号管理。最近活动只在内存中保留时间和事件类型，不保存输入文字、画面或 MCP 参数。手机上的全局管理、授权和撤销仍在 Prism Manager。
+
+### 登录自启动
+
+在已安装 Gateway 并配置好路由的 Linux 账号下运行。用户服务默认读取 `XDG_CONFIG_HOME` 下的 `phone-mcp/gateway.toml`，通常是 `~/.config/phone-mcp/gateway.toml`。若手动启动过同一路由，请先用 Ctrl+C 停止。以下命令不加 `sudo`。
+
+```bash
+phone-mcp-proxy gateway --config "${XDG_CONFIG_HOME:-$HOME/.config}/phone-mcp/gateway.toml" --check
+systemctl --user daemon-reload
+systemctl --user enable --now phone-mcp-gateway.service
+systemctl --user status phone-mcp-gateway.service
+```
+
+服务随 systemd 用户管理器启动，默认无窗口。仅登录 SSH 即可使用。旧版从图形会话自启动，升级后执行一次以下命令迁移启动目标。
+
+```bash
+systemctl --user daemon-reload
+systemctl --user reenable phone-mcp-gateway.service
+systemctl --user restart phone-mcp-gateway.service
+```
+
+修改配置后执行 `systemctl --user restart phone-mcp-gateway.service`。要停用并取消自启动，执行 `systemctl --user disable --now phone-mcp-gateway.service`。若从源码构建版迁移，记得用安装后的 `phone-mcp-proxy gateway --config ~/.config/phone-mcp/gateway.toml --print-for 1001` 重新生成客户端配置，替换示例 UID。
+
+### 用 ADB 登记 Agent
+
+在有管理权限的可信电脑上，由桌面账号登记一次。使用常驻 Gateway 时，登记后回到路由配置，跳过最后一条命令。同账号直接连接单台手机时，才把最后一条命令输出的 `mcpServers` 合并到客户端。
+
+```bash
+profile="$HOME/.config/phone-mcp/agents/workstation-a"
+./target/release/phone-mcp-ctl --pki-dir "$profile/pki" agent enroll --name workstation-a
+./target/release/phone-mcp-ctl --pki-dir "$profile/pki" print-mcp-config
+```
+
+已登记的账号直接复用 `$profile/proxy.toml`。如果连接了多台手机，登记时用 `--serial` 选择目标。
+
+### 新电脑扫码接入
+
+适用于已初始化手机 CA 的 root 版和可信局域网。**确认扫码授权会打开手机的局域网监听。** 想保持关闭时，请用下一节的文件配对。
+
+在新电脑上将 `192.168.1.23` 换成本机局域网 IPv4 地址。电脑会生成两把客户端私钥，并在临时端口等待手机连接。
+
+```bash
+profile="$HOME/.config/phone-mcp/agents/office"
+./target/release/phone-mcp-ctl --pki-dir "$profile/pki" agent pair --name office --listen 192.168.1.23:0
+```
+
+1. 3 分钟内用可信的本地扫码工具读取终端中的二维码，在手机上选择 Prism Manager。若扫码工具只返回文本，打开「Agent 授权 → 配对新设备」粘贴配对链接。请勿转发链接或上传截图。终端放不下时可加 `--svg "$profile/invite.svg"`，扫码后删除文件。
+2. 在解锁的手机上核对电脑地址、Agent 名字和完整申请指纹，再点批准。手机会向这台电脑送回签发的证书。
+3. 在 Manager 的「手机服务端证书」下找到指纹，将前 16 个十六进制字符连续输入电脑终端。成功后可运行 `./target/release/phone-mcp-ctl --pki-dir "$profile/pki" print-mcp-config`。此配置直连手机，无需管理 ADB。
+
+「Agent 授权」可以随时关闭局域网，断开局域网会话。daemon 重启时默认关闭，地址没变时可在此页恢复。地址变化时先确认手机当前的私网地址和监听状态，再更新电脑 `proxy.toml` 中的 `target_addr`。如旧地址已不可用，可由机主撤销旧登记并用新配置重新扫码。
+
+### 另一台电脑通过隧道接入
+
+把管理用的 root ADB 权限留给手机主人。远端电脑需要一条由主人提供的专用隧道，把本机回环端口转发到手机的 `127.0.0.1:8765`。以下步骤只交换申请和批准文件，双方通过另一条可信渠道核对命令输出的 SHA-384 摘要。
+
+1. 新电脑生成本地密钥，将 `$profile/pki/request.json` 交给主人。
+
+```bash
+profile="$HOME/.config/phone-mcp/agents/workstation-b"
+./target/release/phone-mcp-ctl --pki-dir "$profile/pki" agent request --name workstation-b
+```
+
+2. 主人在管理电脑核对申请人、名字和摘要，用实际摘要替换 `REQUEST_DIGEST`，把申请交给手机。
+
+```bash
+./target/release/phone-mcp-ctl agent submit --name workstation-b --request request.json --sha384 REQUEST_DIGEST
+```
+
+在解锁的手机上打开 **Prism Manager → Agent 授权**，点击刷新，核对名称和完整指纹，选择批准或拒绝。批准后在管理电脑取回 `grant.json`，交给申请人。
+
+```bash
+./target/release/phone-mcp-ctl agent collect --name workstation-b --sha384 REQUEST_DIGEST --output grant.json
+```
+
+已有管理权限的主人也可直接用 `agent approve` 代替上述提交、手机确认和取回步骤。请始终把有 root 权限的 ADB 电脑视为管理员。
+
+3. 新电脑核对批准文件摘要，替换 `GRANT_DIGEST`，安装证书并导出使用现有隧道的配置。
+
+```bash
+./target/release/phone-mcp-ctl --pki-dir "$profile/pki" agent install --grant grant.json --sha384 GRANT_DIGEST
+./target/release/phone-mcp-ctl --pki-dir "$profile/pki" print-mcp-config --auto-adb-forward=false
+```
+
+### 管理 Agent
+
+在 Manager 的「Agent 授权」页查看当前连接、最近活动、副屏应用和到期时间。顶部「已连接」指 Manager 已连接手机服务。每个 Agent 的「已连接」表示该身份有通过认证的连接，「空闲」表示当前没有连接。Gateway 等待客户端接入时可以保持空闲。最近活动只保留到本次 daemon 结束。点选 Agent 后，打开「限制可用应用」，每行填写一个应用包名。默认沿用全局安全限制，勾选限制但留空会阻止所有应用。修改权限后请重连。即使加入白名单，受保护的应用和安全窗口仍受全局限制。
+
+主人可以在这里撤销登记。命令行对应 `./target/release/phone-mcp-ctl agent list` 和 `./target/release/phone-mcp-ctl agent revoke --name workstation-b`。撤销会使该 Agent 的两张证书同时失效。
+
+## 证书续期
+
+客户端证书有效期为 30 天。**常驻 Gateway 自动续期需两边都同意**。在手机 Manager 为该 Agent 开启「允许到期前 7 天自动续期」，并在电脑上对应的 `[[route]]` 段加入 `auto_renew = true`，重启 Gateway。两边默认都关闭。
+
+Gateway 启动后和路由空闲时检查有效期，通常每小时一次。到期前 7 天才会通过手机已授权的签名通道申请续期。USB 复用独立转发，局域网使用原地址。只读客户端仍只有只读权限。续期后新连接自动加载证书。**持续使用的连接和投屏窗口会推迟续期**，请在到期前留出空闲时间。临近到期时可停用客户端、关闭投屏并重启 Gateway。
+
+普通单配置代理直连局域网时在启动阶段检查。手动维护时，选用下列一种方式。
+
+```bash
+profile="$HOME/.config/phone-mcp/agents/workstation-a"
+# 使用已连通的地址，需手机预授权
+./target/release/phone-mcp-ctl --pki-dir "$profile/pki" agent sync
+
+# 手机主人通过管理 ADB 按需续期
+./target/release/phone-mcp-ctl --pki-dir "$profile/pki" agent renew --if-due
+```
+
+- 管理 ADB 可去掉 `--if-due` 提前续期。手动更新后请重启正在使用该配置的客户端和 Gateway。
+- 保留原配置目录，包括 `pki/request.json` 和两把客户端私钥。续期后重新连接客户端即可使用原副屏。旧连接会失效，其他 Agent 不受影响。
+- 若签名续期请求已发出但结果不明，`pki/renewal.pending` 会阻止自动重发。先在手机核对当前 Act 指纹。若已换证，用原申请摘要执行 `agent collect`，再对原配置运行 `agent install --renewal --grant grant.json --sha384 GRANT_DIGEST`。安装成功会清除标记。只有确认请求已经结束且手机仍使用原证书时，才可手动移除此标记。
+- 已过期或已撤销的证书不能通过网络自助续期。重新登记时使用新配置目录，复用名字前先撤销旧登记。
+
+### 更换手机服务端证书
+
+服务端证书有效期为 365 天。机主可在「Agent 授权」页核对当前指纹后更换证书，手机 CA 保留。每台电脑都需要通过可信渠道核对 Manager 显示的 **新指纹全文**，再更新各自的配置并重连。把下面的占位符换成不含空格的 96 位十六进制指纹。
+
+```bash
+./target/release/phone-mcp-ctl --pki-dir "$profile/pki" agent trust-server --sha384 NEW_SERVER_SHA384
+```
+
+## 查看投屏
+
+如果窗口显示 **Waiting for virtual display**，试着对已接入的 Agent 说「请在新副屏上打开计算器，算一下 23 × 19」。按所选授权方式批准后，窗口应出现计算器。若使用其他品牌的计算器，请换成手机上实际安装的包名。
+
+对应的 `phone-act` 工具是 `manage_virtual_display`。创建时可以传入以下参数，后续操作使用返回的 `display_id`。
+
+```json
+{"op":"create","name":"demo","package":"com.android.calculator2","width":720,"height":1280,"dpi":300}
+```
+
+| 看到的现象 | 如何处理 |
+| --- | --- |
+| 窗口没有系统标题栏 | 拖动工具栏左侧六个点或空白处。GNOME 下优先使用原生 Wayland，也支持 X11 |
+| 电脑显示 **Moved to your phone** | 主屏已接手。先在手机上离开该应用，再点 **Reopen on virtual display** |
+| 电脑显示 **Privacy Shield Active** | 检查锁屏策略和当前应用。安全窗口或无法确认窗口状态时，视频会暂停 |
+| Codex 列出端点却显示 0 个工具 | 若启动错误含 `-32020` 和 `MCP-Protocol-Version`，更新客户端配置引用的 `phone-mcp-proxy`，重新加载 MCP 或重启客户端。还需检查桌面上的用户服务、UID、路由暂停状态和手机连接 |
+| 想结束一个副屏 | 点击工具栏的显示器与垃圾桶图标，确认 **End display**。这会结束该任务和气泡，其他副屏及 MCP 共享继续运行 |
+| 只想试一下投屏 | 在桌面运行 `python3 scripts/test-adb-linux.py --live-preview`。它使用临时服务，不接入正式气泡和锁屏策略 |
+
+## 权限和数据
+
+- `phone-readonly` 提供本 Agent 的界面树、截图和 `phone://status`。`phone-act` 提供副屏管理、点击、滑动、按键、输入、启动应用和滚动阅读。手机最多同时运行三个副屏，同名副屏也按证书身份区分。
+- 手机签发的 Agent 无权读取主屏、剪贴板、通知或采集规则，也不能暂停整台手机的服务。主人可以在 Manager 统一管理。普通 Agent 不能签发证书或批准自己的续期。
+- 电脑和手机使用 TLS 1.3 双向认证并核对双方叶证书的 SHA-384 指纹。Act 请求另有绑定当前连接的签名。手机的 root 权限和管理员 ADB 连接都属于信任边界。
+- 守护进程对 SQLite 中的事件内容加密，搜索索引驻留内存。部分元数据仍可见。授权的机主客户端按规则读取脱敏内容，Manager 可显示真实发送人。Capture 无法立即投递的分享由 Android Keystore 保护，最多 100 条、1 MiB，读取时清理超过 7 天的记录。
+
+## 更新已有设备
+
+1. 先备份仓库 `.cache/` 中三组 `*_release_key.pem` 和配套的 `*_release_cert.der`、`*_release_pub.der`。构建脚本遇到缺失的密钥会生成新签名。请勿把它们提交到 Git。
+2. 从旧版单体棱镜升级前，先同步积压的分享。新 Capture 使用独立身份，无法读取旧应用的加密队列。更新后把通知使用权移交给 Capture。
+3. 重新构建并检查 APK，保存副屏中未完成的工作。运行 `./target/release/phone-mcp-ctl deploy --mode root` 更新应用、守护进程和独立 DEX。重启会中断副屏。用 `./target/release/phone-mcp-ctl status --mode root` 确认状态，再按需开启锁屏副屏。
+
+<details>
+<summary>有意更换 Android 应用签名</summary>
+
+root 模式为三个 APK 分别记录签名证书。先通过下面的命令记下 `Approved` 行里原证书的 SHA-384 指纹。以管理组件 `bridge` 为例，另外两个角色名是 `capture` 和 `vdhost`。
+
+```bash
+adb shell "su -c '/data/adb/phone_mcpd/bin/phone-mcpd peer-cert --peer bridge'"
+```
+
+确认新 APK 来源并完成安装。不同签名通常需要先卸载，应用本地数据和系统授权可能丢失。将旧证书指纹赋给 `PREVIOUS_SIGNER_SHA384`，再用新 APK 的文件摘要批准替换。
+
+```bash
+apk=phone-bridge/dist/phone-bridge-root.apk
+digest=$(sha384sum "$apk" | cut -d ' ' -f1)
+adb shell "su -c '/data/adb/phone_mcpd/bin/phone-mcpd peer-cert --peer bridge --apk-sha384 $digest --replace $PREVIOUS_SIGNER_SHA384'"
+```
+
+</details>
+
+## 非 root 实验路线
+
+shell 版使用 Android 的 shell 身份。三个 APK 与 root 版包名相同，请在独立测试环境部署。只想在已安装 root 版的手机上检查兼容性，可运行 `python3 scripts/test-adb-linux.py --agents`，它会创建临时 shell 实例，结束时清理。
+
+在全新设备上执行以下命令。`agent init` 只用于空的证书目录。Manager、Capture 和 Display 各导入一次独立的配对密钥。Capture 和 Display 通过各自的配对组件向本机 shell 提供密钥。Manager 仍需在应用内复制配对码，再从剪贴板导入。
+
+```bash
+ctl=./target/release/phone-mcp-ctl
+profile="$HOME/.config/phone-mcp/agents/shell-office"
+"$ctl" deploy --mode shell
+"$ctl" agent init --mode shell
+"$ctl" --pki-dir "$profile/pki" agent enroll --mode shell --name shell-office
+daemon=/data/local/tmp/phone_mcpd/bin/phone-mcpd
+adb shell "$daemon" --mode shell import-noroot-key --peer vdhost --from-provider
+adb shell "$daemon" --mode shell import-noroot-key --peer capture --from-provider
+# 在 Manager 内复制配对码后执行
+adb shell "$daemon" --mode shell import-noroot-key --peer bridge --from-clipboard
+adb shell "$daemon" --mode shell serve
+```
+
+也可以从 Manager 尝试 Shizuku 启动。shell 版保留桌面授权，不开放 Manager 的手机审批、扫码、签发、撤销和局域网开关，机主通过管理 ADB 使用 `agent` 子命令。比如只允许计算器，先从本地 Act 证书取得当前指纹。
+
+```bash
+pin=$(openssl x509 -in "$profile/pki/client-act-cert.pem" -outform DER | sha384sum | cut -d' ' -f1)
+"$ctl" agent policy --mode shell --name shell-office --sha384 "$pin" --package com.android.calculator2
+```
+
+`--package` 可重复。`--no-apps` 禁止全部应用，`--all-apps` 恢复全局范围。每次都会重设该 Agent 的续期许可，需要保留时加 `--auto-renew`。
+
+<details>
+<summary>其他运行方式</summary>
+
+- 桌面离线 CA 的单机部署使用 `init-ca`、`pair`、`rotate` 和 `revoke` 流程。该模式的机主凭据权限更大，请勿给共享 Agent 使用，也不要和手机签发模式混用。`backup-master-key` 只备份加密后的数据库主密钥，恢复事件还需要数据库文件。
+- 本机 HTTP 接入使用 `phone-mcp-proxy serve --help`。仅允许回环监听，`--token-file` 需要当前用户私有的令牌文件，内容为 32 个随机字节编码成的 64 个十六进制字符。每次请求带 Bearer 令牌并使用实际监听地址和端口，携带 `Origin` 的请求会被拒绝。
+- macOS 构建入口为 `./scripts/build-mac.sh` 和 `./scripts/build-view.sh`。平台限制和完整测试命令见 [AGENTS.md](AGENTS.md)。
+
+</details>
+
+许可协议为 MIT。

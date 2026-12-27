@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Zero-bloat dual-flavor APK builder for 棱镜 / Prism (io.local.phonebridge).
+Build Prism and the independent phone-mcpd Android capture adapter (root and noroot).
 - Zero Android SDK / Zero Gradle / Zero host JDK / Zero aapt2 / Zero checked-in binary icons.
 - Generates 4x supersampled antialiased Adaptive Icon PNGs programmatically from vector SVG
   using local rsvg-convert + ImageMagick Lanczos downsampling into gitignored build/res/.
@@ -10,7 +10,7 @@ Zero-bloat dual-flavor APK builder for 棱镜 / Prism (io.local.phonebridge).
   resources.arsc (mipmap xxxhdpi + anydpi-v26), 4-byte-aligned ZIP, and APK Signature Scheme
   v2 + v3 (APK Sig Block 42) in pure Python + local openssl.
 - Outputs (all versionCode=1, versionName="0.1.0"):
-    phone-bridge/dist/phone-bridge-root.apk   (LITERAL 0 PERMISSIONS — ZERO POST_NOTIFICATIONS, ZERO INTERNET, ZERO Shizuku)
+    phone-bridge/dist/phone-bridge-root.apk   (POST_NOTIFICATIONS for owner approvals only)
     phone-bridge/dist/phone-bridge-noroot.apk (INTERNET + moe.shizuku.manager.permission.API_V23 + ShizukuReceiverProvider)
 """
 from __future__ import annotations
@@ -29,6 +29,9 @@ from pathlib import Path
 
 BRIDGE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BRIDGE_DIR.parent
+sys.path.insert(0, str(REPO_ROOT / "android-common"))
+from apk_resources import app_name_id, build_arsc, encode_string_pool_utf16
+
 SHARED_CACHE = REPO_ROOT / ".cache"
 BUILD_DIR = BRIDGE_DIR / "build"
 DIST_DIR = BRIDGE_DIR / "dist"
@@ -42,13 +45,13 @@ R8_JAR = SHARED_CACHE / "r8.jar"
 PODMAN_IMAGE = "docker.io/library/eclipse-temurin:21-jdk-alpine"
 
 PKG_NAME = "io.local.phonebridge"
-APP_LABEL = "棱镜"
-SHARE_LABEL = "存入棱镜"
+CAPTURE_DIR = REPO_ROOT / "phone-capture"
+CAPTURE_PKG = "io.local.phonecapture"
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
 
 # Framework style IDs (immutable AOSP public.xml)
 THEME_TRANSLUCENT_NO_TITLE_BAR = 0x01030010
-THEME_MATERIAL_NO_ACTION_BAR = 0x0103022E
+THEME_MATERIAL_LIGHT_NO_ACTION_BAR = 0x01030241
 
 # Package 0x7f mipmap resource IDs
 RES_MIPMAP_IC_LAUNCHER = 0x7F010000
@@ -70,6 +73,8 @@ MANIFEST_ATTR_RES_IDS = [
     ("launchMode", 0x0101001D),
     ("configChanges", 0x0101001F),
     ("mimeType", 0x01010026),
+    ("scheme", 0x01010027),
+    ("host", 0x01010028),
     ("minSdkVersion", 0x0101020C),
     ("versionCode", 0x0101021B),
     ("versionName", 0x0101021C),
@@ -315,29 +320,6 @@ def generate_prism_icons(res_dir: Path) -> dict[str, bytes]:
 # 2. Binary XML (AXML) Encoder (AndroidManifest.xml + <adaptive-icon> XML)
 # ---------------------------------------------------------------------------
 
-def encode_string_pool_utf16(strings: list[str]) -> bytes:
-    """Encode an AOSP ResStringPool chunk in UTF-16LE."""
-    if not strings:
-        return struct.pack("<HHIIIIII", 0x0001, 28, 28, 0, 0, 0x0100, 0, 0)
-    offsets = []
-    str_blob = bytearray()
-    for s in strings:
-        offsets.append(len(str_blob))
-        u16 = s.encode("utf-16le")
-        str_blob += struct.pack("<H", len(u16) // 2) + u16 + b"\x00\x00"
-    while len(str_blob) % 4 != 0:
-        str_blob += b"\x00"
-    hdr_size = 28
-    offsets_bytes = struct.pack(f"<{len(offsets)}I", *offsets)
-    strings_start = hdr_size + len(offsets_bytes)
-    sp_total = strings_start + len(str_blob)
-    return struct.pack(
-        "<HHIIIIII",
-        0x0001, hdr_size, sp_total,
-        len(strings), 0, 0, strings_start, 0,
-    ) + offsets_bytes + bytes(str_blob)
-
-
 class AxmlBuilder:
     def __init__(self, attr_res_ids: list[tuple[str, int]]):
         self.attr_res_ids = list(attr_res_ids)
@@ -440,11 +422,11 @@ def build_adaptive_icon_xml() -> bytes:
     return ax.build()
 
 
-def build_manifest(include_internet: bool) -> bytes:
+def build_capture_manifest(include_internet: bool) -> bytes:
     ax = AxmlBuilder(MANIFEST_ATTR_RES_IDS)
     ax.start_ns("android", ANDROID_NS)
     ax.start_tag("manifest", [
-        (None, "package", TYPE_STRING, PKG_NAME),
+        (None, "package", TYPE_STRING, CAPTURE_PKG),
         (ANDROID_NS, "versionCode", TYPE_INT_DEC, 1),
         (ANDROID_NS, "versionName", TYPE_STRING, "0.1.0"),
         (ANDROID_NS, "compileSdkVersion", TYPE_INT_DEC, 37),
@@ -456,47 +438,23 @@ def build_manifest(include_internet: bool) -> bytes:
     ])
     ax.end_tag("uses-sdk")
 
-    # Root flavor: LITERAL ZERO <uses-permission>! (No POST_NOTIFICATIONS, no INTERNET, no Shizuku)
     if include_internet:
         ax.start_tag("uses-permission", [
             (ANDROID_NS, "name", TYPE_STRING, "android.permission.INTERNET"),
         ])
         ax.end_tag("uses-permission")
-        ax.start_tag("uses-permission", [
-            (ANDROID_NS, "name", TYPE_STRING, "moe.shizuku.manager.permission.API_V23"),
-        ])
-        ax.end_tag("uses-permission")
 
     ax.start_tag("application", [
-        (ANDROID_NS, "name", TYPE_STRING, ".BridgeApp"),
-        (ANDROID_NS, "label", TYPE_STRING, APP_LABEL),
-        (ANDROID_NS, "icon", TYPE_REFERENCE, RES_MIPMAP_IC_LAUNCHER),
-        (ANDROID_NS, "roundIcon", TYPE_REFERENCE, RES_MIPMAP_IC_LAUNCHER_ROUND),
+        (ANDROID_NS, "name", TYPE_STRING, ".CaptureApp"),
+        (ANDROID_NS, "label", TYPE_REFERENCE, app_name_id(CAPTURE_PKG)),
         (ANDROID_NS, "allowBackup", TYPE_INT_BOOLEAN, False),
         (ANDROID_NS, "usesCleartextTraffic", TYPE_INT_BOOLEAN, False),
     ])
 
-    # 1. Offline WebView Control UI Activity (adaptive Material 3 Day/Night from frame 0)
-    ax.start_tag("activity", [
-        (ANDROID_NS, "name", TYPE_STRING, ".MainActivity"),
-        (ANDROID_NS, "label", TYPE_STRING, APP_LABEL),
-        (ANDROID_NS, "theme", TYPE_REFERENCE, THEME_MATERIAL_NO_ACTION_BAR),
-        (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, True),
-        (ANDROID_NS, "launchMode", TYPE_INT_DEC, 1),  # singleTop
-        (ANDROID_NS, "configChanges", TYPE_INT_HEX, 0x0F84),  # uiMode|locale|orientation|screenLayout|screenSize|smallestScreenSize
-    ])
-    ax.start_tag("intent-filter", [])
-    ax.start_tag("action", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.action.MAIN")])
-    ax.end_tag("action")
-    ax.start_tag("category", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.category.LAUNCHER")])
-    ax.end_tag("category")
-    ax.end_tag("intent-filter")
-    ax.end_tag("activity")
-
     # 2. Translucent Share Intent Receiver Activity
     ax.start_tag("activity", [
         (ANDROID_NS, "name", TYPE_STRING, ".ShareReceiverActivity"),
-        (ANDROID_NS, "label", TYPE_STRING, SHARE_LABEL),
+        (ANDROID_NS, "label", TYPE_REFERENCE, app_name_id(CAPTURE_PKG)),
         (ANDROID_NS, "theme", TYPE_REFERENCE, THEME_TRANSLUCENT_NO_TITLE_BAR),
         (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, True),
         (ANDROID_NS, "excludeFromRecents", TYPE_INT_BOOLEAN, True),
@@ -520,11 +478,11 @@ def build_manifest(include_internet: bool) -> bytes:
     ax.end_tag("intent-filter")
     ax.end_tag("activity")
 
-    # 3. Silent Capture NotificationListenerService
+    # The OS alone binds this service.
     ax.start_tag("service", [
-        (ANDROID_NS, "name", TYPE_STRING, ".BridgeNotificationService"),
-        (ANDROID_NS, "label", TYPE_STRING, APP_LABEL),
-        (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, True),
+        (ANDROID_NS, "name", TYPE_STRING, ".CaptureService"),
+        (ANDROID_NS, "label", TYPE_REFERENCE, app_name_id(CAPTURE_PKG)),
+        (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, False),
         (ANDROID_NS, "permission", TYPE_STRING, "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"),
     ])
     ax.start_tag("intent-filter", [])
@@ -532,6 +490,97 @@ def build_manifest(include_internet: bool) -> bytes:
     ax.end_tag("action")
     ax.end_tag("intent-filter")
     ax.end_tag("service")
+
+    if include_internet:
+        ax.start_tag("provider", [
+            (ANDROID_NS, "name", TYPE_STRING, ".CapturePairProvider"),
+            (ANDROID_NS, "authorities", TYPE_STRING, CAPTURE_PKG + ".pair"),
+            (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, True),
+            (ANDROID_NS, "multiprocess", TYPE_INT_BOOLEAN, False),
+            (ANDROID_NS, "permission", TYPE_STRING, "android.permission.INTERACT_ACROSS_USERS_FULL"),
+        ])
+        ax.end_tag("provider")
+
+    ax.end_tag("application")
+    ax.end_tag("manifest")
+    ax.end_ns("android", ANDROID_NS)
+    return ax.build()
+
+
+def build_manifest(include_internet: bool) -> bytes:
+    ax = AxmlBuilder(MANIFEST_ATTR_RES_IDS)
+    ax.start_ns("android", ANDROID_NS)
+    ax.start_tag("manifest", [
+        (None, "package", TYPE_STRING, PKG_NAME),
+        (ANDROID_NS, "versionCode", TYPE_INT_DEC, 1),
+        (ANDROID_NS, "versionName", TYPE_STRING, "0.1.0"),
+        (ANDROID_NS, "compileSdkVersion", TYPE_INT_DEC, 37),
+        (ANDROID_NS, "compileSdkVersionCodename", TYPE_STRING, "17"),
+    ])
+    ax.start_tag("uses-sdk", [
+        (ANDROID_NS, "minSdkVersion", TYPE_INT_DEC, 31),
+        (ANDROID_NS, "targetSdkVersion", TYPE_INT_DEC, 37),
+    ])
+    ax.end_tag("uses-sdk")
+
+    if not include_internet:
+        ax.start_tag("uses-permission", [
+            (ANDROID_NS, "name", TYPE_STRING, "android.permission.POST_NOTIFICATIONS"),
+        ])
+        ax.end_tag("uses-permission")
+    else:
+        ax.start_tag("uses-permission", [
+            (ANDROID_NS, "name", TYPE_STRING, "android.permission.INTERNET"),
+        ])
+        ax.end_tag("uses-permission")
+        ax.start_tag("uses-permission", [
+            (ANDROID_NS, "name", TYPE_STRING, "moe.shizuku.manager.permission.API_V23"),
+        ])
+        ax.end_tag("uses-permission")
+
+    ax.start_tag("application", [
+        (ANDROID_NS, "name", TYPE_STRING, ".BridgeApp"),
+        (ANDROID_NS, "label", TYPE_REFERENCE, app_name_id(PKG_NAME)),
+        (ANDROID_NS, "icon", TYPE_REFERENCE, RES_MIPMAP_IC_LAUNCHER),
+        (ANDROID_NS, "roundIcon", TYPE_REFERENCE, RES_MIPMAP_IC_LAUNCHER_ROUND),
+        (ANDROID_NS, "allowBackup", TYPE_INT_BOOLEAN, False),
+        (ANDROID_NS, "usesCleartextTraffic", TYPE_INT_BOOLEAN, False),
+    ])
+
+    # 1. Offline WebView Control UI Activity (adaptive Material 3 Day/Night from frame 0)
+    ax.start_tag("activity", [
+        (ANDROID_NS, "name", TYPE_STRING, ".MainActivity"),
+        (ANDROID_NS, "label", TYPE_REFERENCE, app_name_id(PKG_NAME)),
+        (ANDROID_NS, "theme", TYPE_REFERENCE, THEME_MATERIAL_LIGHT_NO_ACTION_BAR),
+        (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, True),
+        (ANDROID_NS, "launchMode", TYPE_INT_DEC, 1),  # singleTop
+        (ANDROID_NS, "configChanges", TYPE_INT_HEX, 0x0F84),  # uiMode|locale|orientation|screenLayout|screenSize|smallestScreenSize
+    ])
+    ax.start_tag("intent-filter", [])
+    ax.start_tag("action", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.action.MAIN")])
+    ax.end_tag("action")
+    ax.start_tag("category", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.category.LAUNCHER")])
+    ax.end_tag("category")
+    ax.end_tag("intent-filter")
+    if not include_internet:
+        # System scanner hands over an untrusted invitation, never automatic approval.
+        ax.start_tag("intent-filter", [])
+        ax.start_tag("action", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.action.VIEW")])
+        ax.end_tag("action")
+        for category in ("DEFAULT", "BROWSABLE"):
+            ax.start_tag("category", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.category." + category)])
+            ax.end_tag("category")
+        ax.start_tag("data", [(ANDROID_NS,"scheme",TYPE_STRING,"prism-mcp"),(ANDROID_NS,"host",TYPE_STRING,"pair")])
+        ax.end_tag("data")
+        ax.end_tag("intent-filter")
+    ax.end_tag("activity")
+
+    if not include_internet:
+        ax.start_tag("receiver", [
+            (ANDROID_NS, "name", TYPE_STRING, ".ApprovalReceiver"),
+            (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, False),
+        ])
+        ax.end_tag("receiver")
 
     # 4. NoRoot flavor ONLY: Shizuku v13 binder receiver ContentProvider
     if include_internet:
@@ -548,105 +597,6 @@ def build_manifest(include_internet: bool) -> bytes:
     ax.end_tag("manifest")
     ax.end_ns("android", ANDROID_NS)
     return ax.build()
-
-
-# ---------------------------------------------------------------------------
-# 3. Full aapt2-Compliant resources.arsc (mipmap xxxhdpi + anydpi-v26)
-# ---------------------------------------------------------------------------
-
-def _build_res_table_config(density: int, sdk_version: int) -> bytes:
-    """Build 64-byte AOSP ResTable_config (verified byte-for-byte against aapt2)."""
-    cfg = bytearray(64)
-    struct.pack_into("<I", cfg, 0, 64)
-    struct.pack_into("<H", cfg, 14, density)
-    struct.pack_into("<H", cfg, 24, sdk_version)
-    return bytes(cfg)
-
-
-def _build_res_table_type(type_id: int, density: int, sdk_version: int, entries: list) -> bytes:
-    """
-    entries: list of (key_idx, global_str_idx) or None for NO_ENTRY.
-    Header = 20B + 64B ResTable_config = 84B.
-    """
-    cfg = _build_res_table_config(density, sdk_version)
-    hdr_size = 20 + len(cfg)  # 84
-    ecnt = len(entries)
-    entries_start = hdr_size + ecnt * 4
-
-    offsets = []
-    entry_blob = bytearray()
-    for item in entries:
-        if item is None:
-            offsets.append(0xFFFFFFFF)
-        else:
-            key_idx, gstr_idx = item
-            offsets.append(len(entry_blob))
-            # ResTable_entry (8B: size=8, flags=0, key=key_idx) + Res_value (8B: size=8, res0=0, type=STRING, data=gstr_idx)
-            entry_blob += struct.pack("<HHIHBBI", 8, 0, key_idx, 8, 0, TYPE_STRING, gstr_idx)
-
-    total_size = entries_start + len(entry_blob)
-    header = struct.pack("<HHIBBHII", 0x0201, hdr_size, total_size, type_id, 0, 0, ecnt, entries_start) + cfg
-    offsets_bytes = struct.pack(f"<{ecnt}I", *offsets)
-    return header + offsets_bytes + bytes(entry_blob)
-
-
-def build_prism_arsc() -> bytes:
-    global_strings = [
-        "res/mipmap-xxxhdpi-v4/ic_launcher.png",
-        "res/mipmap-xxxhdpi-v4/ic_launcher_round.png",
-        "res/mipmap-xxxhdpi-v4/ic_launcher_background.png",
-        "res/mipmap-xxxhdpi-v4/ic_launcher_foreground.png",
-        "res/mipmap-anydpi-v26/ic_launcher.xml",
-        "res/mipmap-anydpi-v26/ic_launcher_round.xml",
-    ]
-    global_sp = encode_string_pool_utf16(global_strings)
-
-    type_sp = encode_string_pool_utf16(["mipmap"])
-    key_sp = encode_string_pool_utf16([
-        "ic_launcher",
-        "ic_launcher_round",
-        "ic_launcher_background",
-        "ic_launcher_foreground",
-    ])
-
-    # RES_TABLE_TYPE_SPEC_TYPE (0x0202): tid=1, ecnt=4
-    # Flags: CONFIG_DENSITY (0x100) | CONFIG_VERSION (0x400) = 0x500 for adaptive-icon entries
-    spec_flags = struct.pack("<4I", 0x0500, 0x0500, 0x0100, 0x0100)
-    type_spec = struct.pack("<HHIBBHI", 0x0202, 16, 16 + len(spec_flags), 1, 0, 0, 4) + spec_flags
-
-    # Config 1: xxxhdpi (density=640, sdk=0) -> PNGs for all 4 mipmaps
-    type_xxxhdpi = _build_res_table_type(
-        type_id=1,
-        density=640,
-        sdk_version=0,
-        entries=[(0, 0), (1, 1), (2, 2), (3, 3)],
-    )
-
-    # Config 2: anydpi-v26 (density=0xfffe, sdk=26) -> <adaptive-icon> XMLs for ic_launcher & ic_launcher_round
-    type_anydpi_v26 = _build_res_table_type(
-        type_id=1,
-        density=0xFFFE,
-        sdk_version=26,
-        entries=[(0, 4), (1, 5), None, None],
-    )
-
-    pkg_name_u16 = PKG_NAME.encode("utf-16le").ljust(256, b"\x00")[:256]
-    pkg_hdr_size = 288
-    type_strings_off = pkg_hdr_size
-    key_strings_off = pkg_hdr_size + len(type_sp)
-    pkg_body = type_sp + key_sp + type_spec + type_xxxhdpi + type_anydpi_v26
-    pkg_total = pkg_hdr_size + len(pkg_body)
-
-    pkg_chunk = (
-        struct.pack("<HHI", 0x0200, pkg_hdr_size, pkg_total)
-        + struct.pack("<I", 0x7F)
-        + pkg_name_u16
-        + struct.pack("<IIIII", type_strings_off, 1, key_strings_off, 4, 0)
-        + pkg_body
-    )
-
-    table_body = global_sp + pkg_chunk
-    return struct.pack("<HHII", 0x0002, 12, 12 + len(table_body), 1) + table_body
 
 
 # ---------------------------------------------------------------------------
@@ -712,11 +662,11 @@ def chunked_sha256(sections: list[bytes]) -> bytes:
     return top.digest()
 
 
-def ensure_persistent_signing_key() -> tuple[Path, bytes, bytes]:
+def ensure_persistent_signing_key(peer: str) -> tuple[Path, bytes, bytes]:
     SHARED_CACHE.mkdir(parents=True, exist_ok=True)
-    key_pem = SHARED_CACHE / "bridge_release_key.pem"
-    cert_der = SHARED_CACHE / "bridge_release_cert.der"
-    pub_der = SHARED_CACHE / "bridge_release_pub.der"
+    key_pem = SHARED_CACHE / f"{peer}_release_key.pem"
+    cert_der = SHARED_CACHE / f"{peer}_release_cert.der"
+    pub_der = SHARED_CACHE / f"{peer}_release_pub.der"
     if not key_pem.exists():
         subprocess.run(
             ["openssl", "genrsa", "-out", str(key_pem), "2048"],
@@ -727,7 +677,7 @@ def ensure_persistent_signing_key() -> tuple[Path, bytes, bytes]:
         subprocess.run([
             "openssl", "req", "-new", "-x509", "-key", str(key_pem),
             "-outform", "DER", "-out", str(cert_der),
-            "-days", "3650", "-subj", "/CN=LocalBridge",
+            "-days", "3650", "-subj", f"/CN=Local{peer.title()}",
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if not pub_der.exists():
         subprocess.run([
@@ -745,8 +695,8 @@ def rsa_sha256_sign(key_pem: Path, data: bytes) -> bytes:
     return proc.stdout
 
 
-def sign_apk_v2_v3(entries_sec: bytes, cd_sec: bytes, eocd: bytes) -> bytes:
-    key_pem, cert_der, pub_der = ensure_persistent_signing_key()
+def sign_apk_v2_v3(entries_sec: bytes, cd_sec: bytes, eocd: bytes, peer: str = "bridge") -> bytes:
+    key_pem, cert_der, pub_der = ensure_persistent_signing_key(peer)
     alg_id = 0x0103  # RSA PKCS#1 v1.5 with SHA-256
 
     digest = chunked_sha256([entries_sec, cd_sec, eocd])
@@ -793,8 +743,7 @@ def sign_apk_v2_v3(entries_sec: bytes, cd_sec: bytes, eocd: bytes) -> bytes:
 # ---------------------------------------------------------------------------
 
 def compile_dex_in_podman() -> float:
-    if not R8_JAR.exists():
-        raise SystemExit(f"Missing shared r8.jar at {R8_JAR}")
+    subprocess.run([sys.executable, str(REPO_ROOT / "scripts/prepare-r8.py")], check=True)
 
     if BUILD_DIR.exists():
         shutil.rmtree(BUILD_DIR)
@@ -824,7 +773,7 @@ tar xf - -C /work
 cd /work
 
 # 1. Compile minimal compile-time Android SDK stubs
-javac -encoding UTF-8 --release 11 -d build/cls_stubs $(find stubs -name '*.java') >&2
+javac -encoding UTF-8 --release 11 -d build/cls_stubs $(find stubs shared_stubs -name '*.java') >&2
 
 # 2. Compile root flavor -> classes.dex (src + src_root ONLY — ZERO Shizuku bytecode!)
 javac -encoding UTF-8 --release 11 -cp build/cls_stubs -d build/cls_root \
@@ -840,12 +789,29 @@ javac -encoding UTF-8 --release 11 -cp build/cls_stubs -d build/cls_noroot \
 java -cp r8.jar com.android.tools.r8.D8 --release --min-api 31 \
   --output build/dex_noroot $(find build/cls_noroot -name '*.class') >&2
 
-tar cf - -C /work/build dex_root/classes.dex dex_noroot/classes.dex
+# Separate DEX inputs. No Prism activity, WebView, or management RPCs in capture.
+for flavor in root noroot; do
+  mkdir -p build/capture_cls_$flavor build/capture_dex_$flavor
+  extra=""
+  if [ "$flavor" = noroot ]; then extra=capture_noroot; fi
+  javac -encoding UTF-8 --release 11 -cp build/cls_stubs -d build/capture_cls_$flavor \
+    $(find capture $extra src/io/local/phonemcp -name '*.java') \
+    src/io/local/phonebridge/HardDenyList.java src/io/local/phonebridge/MiniJson.java \
+    build/gen_$flavor/io/local/phonebridge/BuildFlavor.java >&2
+  java -cp r8.jar com.android.tools.r8.D8 --release --min-api 31 \
+    --output build/capture_dex_$flavor $(find build/capture_cls_$flavor -name '*.class') >&2
+done
+tar cf - -C /work/build dex_root/classes.dex dex_noroot/classes.dex capture_dex_root/classes.dex capture_dex_noroot/classes.dex
 """
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tf:
+        tf.add(REPO_ROOT / "android-common/stubs", arcname="shared_stubs")
         tf.add(STUBS_DIR, arcname="stubs")
         tf.add(SRC_DIR, arcname="src")
+        tf.add(BRIDGE_DIR / "transport/io", arcname="src/io")
+        tf.add(CAPTURE_DIR / "src", arcname="capture")
+        tf.add(CAPTURE_DIR / "src_noroot", arcname="capture_noroot")
+        tf.add(SRC_DIR.parent.parent / "android-common/src/io", arcname="src/io")
         tf.add(SRC_ROOT_DIR, arcname="src_root")
         tf.add(SRC_NOROOT_DIR, arcname="src_noroot")
         tf.add(BUILD_DIR / "gen_root", arcname="build/gen_root")
@@ -855,7 +821,7 @@ tar cf - -C /work/build dex_root/classes.dex dex_noroot/classes.dex
     t0 = time.monotonic()
     proc = subprocess.run(
         [
-            "podman", "run", "--rm", "-i", "--platform", "linux/arm64",
+            "podman", "run", "--rm", "-i",
             PODMAN_IMAGE, "sh", "-c", script,
         ],
         input=buf.getvalue(),
@@ -907,10 +873,22 @@ def main():
     t_total = time.monotonic()
     t_compile = compile_dex_in_podman()
 
+    capture_arsc = build_arsc(CAPTURE_PKG)
+    for flavor in ("root", "noroot"):
+        apk = CAPTURE_DIR / "dist" / f"phone-capture-{flavor}.apk"
+        apk.parent.mkdir(parents=True, exist_ok=True)
+        entries = [
+            ("AndroidManifest.xml", build_capture_manifest(flavor == "noroot"), True),
+            ("resources.arsc", capture_arsc, False),
+            ("classes.dex", (BUILD_DIR / f"capture_dex_{flavor}/classes.dex").read_bytes(), False),
+        ]
+        apk.write_bytes(sign_apk_v2_v3(*build_aligned_zip(entries), peer="capture"))
+        print(f"CAPTURE {flavor} APK: {apk} ({apk.stat().st_size} bytes)")
+
     t_icon0 = time.monotonic()
     icon_pngs = generate_prism_icons(BUILD_DIR / "res")
     adaptive_xml = build_adaptive_icon_xml()
-    arsc = build_prism_arsc()
+    arsc = build_arsc(PKG_NAME)
     t_icons = time.monotonic() - t_icon0
 
     root_apk = DIST_DIR / "phone-bridge-root.apk"

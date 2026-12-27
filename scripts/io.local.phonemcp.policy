@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<policyconfig>
+  <vendor>MCPify-Your-Phone</vendor>
+  <action id="io.local.phonemcp.unlock">
+    <description>Unlock Phone MCP actuation</description>
+    <message>Authenticate to unlock Phone MCP control of your paired device</message>
+    <message xml:lang="zh_CN">请验证身份，允许 Phone MCP 控制已配对的手机</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+  <action id="io.local.phonemcp.confirm">
+    <description>Confirm one Phone MCP operation</description>
+    <message>Authenticate to authorize the Phone MCP operation you just reviewed</message>
+    <message xml:lang="zh_CN">请验证身份，授权刚才预览的单次 Phone MCP 操作</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

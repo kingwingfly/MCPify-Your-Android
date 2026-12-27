@@ -60,7 +60,7 @@ public final class VdPipActivity extends Activity implements TextureView.Surface
     private volatile boolean mClosingOrHandled = false;
     private boolean mPendingExpandFromPip = false;
     private volatile int mDisplayId = -1;
-    private volatile String mLabel = "后台副屏";
+    private volatile String mLabel = VdBubbleManager.displayName(-1);
     private volatile int mVdWidth = 720;
     private volatile int mVdHeight = 1560;
 
@@ -103,7 +103,7 @@ public final class VdPipActivity extends Activity implements TextureView.Surface
             Intent i = new Intent(ctx, VdPipActivity.class);
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             i.putExtra("display_id", displayId);
-            i.putExtra("label", label != null ? label : ("副屏 #" + displayId));
+            i.putExtra("label", label != null ? label : VdBubbleManager.displayName(displayId));
             i.putExtra("enter_pip", true);
             ctx.startActivity(i);
         } catch (Throwable t) {
@@ -120,7 +120,7 @@ public final class VdPipActivity extends Activity implements TextureView.Surface
                 final int oldDisplayId = mDisplayId;
                 Log.i(TAG, "swapDisplayInPlace old=" + oldDisplayId + " -> new=" + newDisplayId + " label=" + newLabel);
                 mDisplayId = newDisplayId;
-                mLabel = (newLabel != null && !newLabel.isEmpty()) ? newLabel : ("副屏 #" + newDisplayId);
+                mLabel = (newLabel != null && !newLabel.isEmpty()) ? newLabel : VdBubbleManager.displayName(newDisplayId);
                 syncDimsFromManager(newDisplayId);
                 applyTextureBufferSizeLockedCheck(mVdWidth, mVdHeight);
                 updatePipParamsQuietly();

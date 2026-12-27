@@ -185,7 +185,7 @@ java -cp cls ShizukuProtocolTest
         tf.add(TESTS_DIR / "ShizukuProtocolTest.java", arcname="tests/ShizukuProtocolTest.java")
 
     proc = subprocess.run(
-        ["podman", "run", "--rm", "-i", "--platform", "linux/arm64", PODMAN_IMAGE, "sh", "-c", script],
+        ["podman", "run", "--rm", "-i", PODMAN_IMAGE, "sh", "-c", script],
         input=buf.getvalue(),
         capture_output=True,
     )

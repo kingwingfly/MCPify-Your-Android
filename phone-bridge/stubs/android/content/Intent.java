@@ -19,6 +19,7 @@ public class Intent {
     public Intent putExtra(String name, int value) { return this; }
     public Intent putExtra(String name, boolean value) { return this; }
     public Intent putExtra(String name, String value) { return this; }
+    public String getDataString() { return null; }
     public String getAction() { return null; }
     public String getType() { return null; }
     public int getIntExtra(String name, int defaultValue) { return defaultValue; }

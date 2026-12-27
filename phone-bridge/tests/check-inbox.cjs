@@ -1,0 +1,440 @@
+// Exercise the shipped document in a local browser with synthetic records only.
+// CHROME may point to any installed Chromium-compatible executable.
+const assert = require('node:assert/strict')
+const {execFileSync} = require('node:child_process')
+const {readFileSync, mkdtempSync, writeFileSync, rmSync} = require('node:fs')
+const {tmpdir} = require('node:os')
+const {join} = require('node:path')
+const {pathToFileURL} = require('node:url')
+
+const html = process.argv[2]
+  ? execFileSync('unzip', ['-p', process.argv[2], 'assets/ui.html'], {encoding:'utf8'})
+  : readFileSync('phone-bridge/assets/ui.html', 'utf8')
+
+async function exercise() {
+  function check(ok, name) {
+    if (!ok) throw new Error(name)
+  }
+  const $ = selector => document.querySelector(selector)
+  const all = selector => document.querySelectorAll(selector)
+  const touch = (el, type, x, y, time) => {
+    const point = new Touch({identifier:1, target:el, clientX:x, clientY:y})
+    const event = new TouchEvent(type, {
+      bubbles:true, cancelable:true, touches:['touchend','touchcancel'].includes(type) ? [] : [point], changedTouches:[point]
+    })
+    Object.defineProperty(event, 'timeStamp', {value:time})
+    return el.dispatchEvent(event)
+  }
+  const drag = (el, dx, dy = 0, x = 170, end = 'touchend', duration = 250) => {
+    touch(el, 'touchstart', x, 300, 0)
+    touch(el, 'touchmove', x + dx, 300 + dy, duration)
+    touch(el, end, x + dx, 300 + dy, duration + 5)
+  }
+  function checkCover(row, side = '') {
+    // Complete the cover and the delayed hide in virtual time, including on cancel.
+    row.getBoundingClientRect()
+    row.getAnimations({subtree:true}).forEach(animation => animation.finish())
+    const cover = row.querySelector('.conv-row').getBoundingClientRect()
+    const outer = row.getBoundingClientRect()
+    check(cover.top === outer.top && cover.bottom === outer.bottom, 'full height cover')
+    if (!side) check(cover.left === outer.left && cover.right === outer.right, 'full width cover')
+    for (const action of row.querySelectorAll('.conv-action')) {
+      const exposed = !!side && action.classList.contains(side)
+      const css = getComputedStyle(action)
+      check(css.opacity === (exposed ? '1' : '0'), 'only the exposed action may be painted')
+      check((css.pointerEvents !== 'none') === exposed, 'covered actions ignore taps')
+      if (exposed) {
+        const rect = action.getBoundingClientRect()
+        check(side === 'pin' ? rect.right === cover.left : rect.left === cover.right, 'action aligns with cover')
+      }
+    }
+  }
+  const event = (id, title = 'Tea Club') => ({
+    id, title, source:'notification', package:'example.chat', text:'Full message ' + id,
+    captured_at_ms:1700000000000 + id * 1000
+  })
+  const keys = ['a'.repeat(32), 'b'.repeat(32)]
+  const chats = [
+    {thread_id:keys[0], latest:event(128), count:126, unread:2},
+    {thread_id:keys[1], latest:event(2, '<img src=x>'), count:1, unread:1}
+  ]
+  const history = Array.from({length:126}, (_, i) => event(128 - i))
+  const meta = {ipc_connected:true, system_lang:'en', system_dark:false, pinned_threads:[]}
+  window.LocalBridge = {
+    getAppMeta() { return JSON.stringify(meta) },
+    setThreadPinned(id, pinned) {
+      meta.pinned_threads = pinned ? [id] : []
+      return true
+    }
+  }
+  let deleted, delta, failStatus = false
+  const requests = []
+  callRpc = async (method, query) => {
+    requests.push(method)
+    if (method === 'get_status') return failStatus ? {ok:false} : {ok:true, data:{
+      capture_connected:true, listener_connected:true, capture_battery_exempt:true, queued_shares:0,
+      vdhost_connected:true, event_count:127, unread_events:3, rule_count:4
+    }}
+    if (method === 'delete_event') {
+      deleted = query
+      return {ok:true, data:{deleted:1}}
+    }
+    if (method !== 'list_inbox') return {ok:false}
+    const data = {total_events:127, unread_events:3}
+    if (query.group_by_thread) {
+      data.threads = structuredClone([query.before_id ? chats[1] : chats[0]])
+      data.has_more = !query.before_id
+    } else {
+      delta = query.after_id
+      const rest = history.filter(m => (!query.before_id || m.id < query.before_id) && (!delta || m.id > delta))
+      data.items = rest.slice(0, query.limit)
+      data.has_more = rest.length > query.limit
+    }
+    return {ok:true, data}
+  }
+
+  const stale = refreshAll()
+  meta.ipc_connected = false
+  await refreshAll()
+  await stale
+  check(!$('#selfCheckPending.hidden') && $('#pendingText').textContent === tr('await_service') &&
+    $('#selfCheckCard.hidden') && $('#selfCheckCollapsed.hidden') && !$('#selfCheckBadge').textContent &&
+    !$('#selfCheckList').children.length && $('#swAct').disabled && $('#heroGreeting').textContent === '—',
+    'disconnected state hides stale results, counts and controls')
+  meta.ipc_connected = true
+  failStatus = true
+  const checking = window.__bridgeRefresh()
+  check($('#pendingText').textContent === tr('checking') && $('#selfCheckCard.hidden'), 'checking before first response')
+  await checking
+  check($('#pendingText').textContent === tr('check_retry') && $('#selfCheckCard.hidden'), 'retry without alarm')
+  failStatus = false
+  requests.length = 0
+  await refreshAll()
+  check(requests.join(',') === 'get_status' && !$('#selfCheckCollapsed.hidden') &&
+    $('#selfCheckPending.hidden') && !$('#swAct').disabled, 'one status request renders overview')
+  for (const [month, season] of [[0,'winter'], [3,'spring'], [6,'summer'], [10,'autumn']]) {
+    for (const hour of [0, 6, 12, 18, 23]) {
+      const sky = meadowLight(new Date(2026, month, 16, hour))
+      check(sky.season === season && (hour !== 12 || sky.day === 1) &&
+        (hour !== 0 || sky.day === 0), 'local time and seasons')
+      const choices = storiesFor(sky)
+      check(new Set(choices).size === 3, 'three distinct stories in each light')
+      if (season === 'winter') {
+        check(choices.includes('cottage') && choices.every(name =>
+          ['cottage', 'snowman', 'sled', 'fir'].includes(name)), 'winter keeps the cat indoors')
+      }
+      if (season === 'summer' && hour === 0) check(choices.includes('pond'), 'summer pond at night')
+      for (const story of choices) paintMeadow(heroCtx, 298, 152, sky, story, 2)
+    }
+  }
+  const seen = new Set()
+  for (const _ of stories) {
+    seen.add(heroStory)
+    const before = heroStory
+    $('#heroStage .hero-change').click()
+    check(before !== heroStory, 'tapping always changes the scene')
+  }
+  check(seen.size === stories.length, 'each story once per shuffle')
+  const scene = heroStory
+  setThemeMode('dark')
+  check(document.documentElement.dataset.theme === 'dark', 'manual dark')
+  setThemeMode('system')
+  check(document.documentElement.dataset.theme === 'light', 'system light')
+  meta.system_dark = true
+  await refreshAll()
+  check(document.documentElement.dataset.theme === 'dark', 'system dark')
+  meta.system_dark = false
+  await refreshAll()
+  check(document.documentElement.dataset.theme === 'light' &&
+    $('#themeSeg .active').dataset.themeMode === 'system', 'system changed')
+  check($('#heroGreeting').textContent === '3', 'overview shows unread count')
+  check(scene === heroStory, 'theme and count updates preserve the story')
+  check($('#overviewQueueBadge.hidden') && $('#noteQueueChip.hidden'), 'hide empty queue')
+  for (const mode of ['zh','en']) {
+    setLangMode(mode)
+    check($('#tagChips button').textContent === (mode === 'zh' ? '#书摘' : '#Quote'), 'localized tags')
+    check($('#inboxActions summary').getAttribute('aria-label') ===
+      (mode === 'zh' ? '消息操作' : 'Message actions'), 'localized inbox menu')
+  }
+  renderRules([{id:'one',package:'com.tencent.mm',action:'capture_only',enabled:false,title_regex:'<img src=x>'}])
+  check($('#rulesCountBadge').textContent === '0/1' && !$('#rulesList img'), 'active count and escaped filter')
+  $('#rulesList .rule-actions button').click()
+  check($('#ruleFilters').open && $('#ruleTitleRe').value === '<img src=x>' &&
+    $('#swEnabled').getAttribute('aria-checked') === 'false', 'show existing filters and switch state')
+  closeRuleSheet()
+  openRuleSheet(null)
+  check(!$('#ruleFilters').open && !$('#ruleTitleRe').value, 'hide unused filters')
+  drag($('#rulePkg'), 0, 170)
+  check($('#ruleSheetScrim.open'), 'leave text fields to the system')
+  drag($('#ruleSheetTitle'), 0, 170)
+  check(!$('#ruleSheetScrim.open') && !editingRuleId, 'dismiss rule editor from title')
+  drag($('#topbarTitle'), 38)
+  check(!$('#navDrawer.open'), 'short slow pull returns to rest')
+  drag($('#topbarTitle'), 38, 2, 170, 'touchend', 40)
+  check($('#navDrawer.open'), 'short flick opens drawer')
+  drag($('#drawerScrim'), -106, 0, 360, 'touchcancel')
+  check($('#navDrawer.open') && !$('.dragging') && !$('#drawerScrim').style.opacity, 'cancel restores drawer')
+  drag($('#drawerScrim'), -38, 0, 360, 'touchend', 40)
+  check(!$('#navDrawer.open'), 'flick from backdrop closes drawer')
+  const title = $('#topbarTitle')
+  drag(title, 58, 0, 170, 'touchend', 104)
+  check($('#navDrawer.open'), 'short swipe survives sparse movement samples')
+  drag($('.drawer-item'), -59, 0, 170, 'touchend', 104)
+  check(!$('#navDrawer.open'), 'short left swipe closes from navigation item')
+  touch(title, 'touchstart', 60, 300, 0)
+  touch(title, 'touchmove', 250, 300, 150)
+  touch(title, 'touchmove', 180, 300, 200)
+  touch(title, 'touchend', 180, 300, 210)
+  check(!$('#navDrawer.open'), 'reverse flick cancels open')
+  drag($('#topbarTitle'), 105)
+  check($('#navDrawer.open'), 'open navigation')
+  drag($('.drawer-item'), -108)
+  check(!$('#navDrawer.open'), 'close navigation')
+  selectView('messages')
+  await loadMessages()
+  check(all('.conv-row').length === 2 && !$('.conv-title img'), 'complete list with escaped preview')
+  check($('#msgSummaryText').textContent.includes('127 messages'), 'matching message count')
+  const virtualChats = Array.from({length:79}, (_, i) => ({...conversationRows()[0],key:String(i)}))
+  renderConversationList(virtualChats)
+  window.scrollTo(0, document.documentElement.scrollHeight)
+  updateVirtualWindow()
+  check(all('.conv-row').length === 72 && $('.conv-swipe:last-child').dataset.tkey === '78', 'list tail')
+  window.scrollTo(0, 0)
+  updateVirtualWindow()
+  check($('.conv-swipe').dataset.tkey === '0', 'list head')
+  renderMessagesView(false)
+  check(!$('#msgHint'), 'no gesture hint in conversation list')
+  check(!document.body.innerText.includes('Load More'), 'no manual pagination')
+  checkCover($('.conv-swipe'))
+  drag($('.conv-row'), -80, 0, 170, 'touchcancel')
+  checkCover($('.conv-swipe'))
+  $('#inboxActions summary').click()
+  check($('#inboxActions').open, 'show inbox actions')
+  window.__bridgeHandleBack()
+  check(!$('#inboxActions').open && currentView === 'messages', 'back closes only the menu')
+  $('#inboxActions summary').click()
+  $('#inboxActions [data-i18n="btn_clear_read"]').click()
+  check($('#confirmSheetScrim.open') && !$('#inboxActions').open, 'confirm before clearing read messages')
+  closeConfirm()
+  $('#dateButton').click()
+  check(!$('#dateRange.hidden') && $('#dateButton').getAttribute('aria-expanded') === 'true', 'expand dates')
+  $('#dateButton').click()
+  drag($('.conv-row'), 22, 145)
+  check(!revealedRow, 'vertical scroll')
+  drag($('.filter-strip button'), 105)
+  check(!$('#navDrawer.open'), 'horizontal filters keep native scrolling')
+  drag($('.conv-row'), 108, 0, 40)
+  check($('#navDrawer.open') && !revealedRow, 'left edge priority')
+  closeDrawer()
+  drag(all('.conv-title')[1], 100)
+  check($('.conv-swipe[data-side="pin"]'), 'swipe right')
+  checkCover($('.conv-swipe[data-side="pin"]'), 'pin')
+  $('.conv-swipe[data-side="pin"] .pin').click()
+  check(meta.pinned_threads[0] === keys[1] && $('.conv-swipe').dataset.tkey === keys[1], 'persist and sort pin')
+  await refreshAll()
+  check($('.pinned .pin').textContent.trim() === 'Unpin', 'reload pin')
+  checkCover($('.pinned'))
+  drag($('.conv-row'), -115)
+  checkCover($('.pinned'), 'delete')
+  drag($('.conv-row'), 14)
+  checkCover($('.pinned'), 'delete')
+  drag($('.conv-row'), 60)
+  checkCover($('.pinned'))
+  drag($('.conv-row'), -115)
+  check(!deleted && $('.conv-swipe[data-side="delete"]'), 'swipe only reveals action')
+  $('.conv-swipe[data-side="delete"] .delete').click()
+  check(!deleted && $('#confirmSheetScrim.open'), 'confirmation')
+  closeConfirm()
+  check(!deleted, 'cancel')
+  await openMsgThread(keys[0])
+  check(all('.chat-row').length === 126 && $('.bubble-text').textContent === 'Full message 3', 'auto history')
+  check(document.documentElement.scrollHeight - innerHeight - scrollY < 4, 'initial scroll position')
+  history.unshift(event(129))
+  chats[0].latest = history[0]
+  chats[0].count++
+  chats[0].unread++
+  await loadMessages()
+  check(delta === 128 && msgItems.length === 127, 'incremental refresh')
+  closeMsgThread()
+  history.splice(0, history.length, ...Array.from({length:10000}, (_, i) => event(10002-i)))
+  chats[0].count = history.length
+  chats[0].latest = history[0]
+  await loadMessages()
+  await openMsgThread(keys[0])
+  check(msgItems.length === 10000 && all('.chat-row').length <= 144, 'bounded 10k history')
+  check($('.chat-row:last-child').dataset.mid === '10002', 'newest visible')
+  window.scrollTo(0, 0)
+  updateVirtualWindow()
+  check($('.chat-row').dataset.mid === '3', 'oldest reachable')
+  window.scrollTo(0, document.documentElement.scrollHeight)
+  updateVirtualWindow()
+  check($('.chat-row:last-child').dataset.mid === '10002', 'return to newest')
+  closeMsgThread()
+  msgFilter = 'groups'
+  $('#dateStart').value = '2026-10-02'
+  $('#dateEnd').value = '2026-10-03'
+  $('#msgSearch').value = 'Alice'
+  const q = buildInboxQuery()
+  check(q.query === 'Alice' && q.source === 'notification' && q.is_group && q.until_ms > q.since_ms,
+    'sender, group and time filters')
+  msgFilter = 'contacts'
+  check(buildInboxQuery().is_group === false, 'contacts')
+  msgFilter = 'all'
+  $('#dateStart').value = $('#dateEnd').value = $('#msgSearch').value = ''
+  promptDeleteThread(keys[1])
+  await runConfirmAction()
+  check(deleted.thread_id === keys[1] && Object.keys(deleted).length === 1, 'single thread selector')
+  check(!meta.pinned_threads.length, 'clear pin on delete')
+  renderRetention({days:7,max_events:50000,db_bytes:2097152})
+  check($('#storageUsed').textContent === '2.0 MiB', 'storage')
+  saveRetention()
+  check($('#confirmSheetScrim.open'), 'retention confirmation')
+  closeConfirm()
+  const invite = 'prism-mcp://pair/192.168.1.12:32100/laptop/' + 'ab'.repeat(48) + '/' +
+    (Math.floor(Date.now()/1000)+60) + '/' + 'ce'.repeat(32)
+  window.__bridgeInvite(invite)
+  check($('#confirmSheetScrim.open') && $('#confirmTitle').textContent.includes('laptop'), 'pairing consent')
+  closeConfirm()
+  await loadAgents()
+  const queue = [{name:'<img src=x>',sha384:'cd'.repeat(48),request:'ab'.repeat(32),seconds:52,
+                    operation:{kind:'session',tool:'manage_virtual_display'}}]
+  renderOperations([{...queue[0], operation:{kind:'tap', x:1, y:2, display_id:3, package:'org.example.demo',
+    long_press_ms:120, keyword:'Delete <img src=x>'}}])
+  check(!$('#operationList img') && $('#operationList').textContent.includes('Delete') &&
+    $('#operationList').textContent.includes('120 ms'), 'sensitive operation details are escaped')
+  const agent = {name:'workstation',sha384:'bc'.repeat(48),policy:{approval:'phone'}}
+  const centerY = el => {
+    const rect = el.getBoundingClientRect()
+    return rect.top + rect.height / 2
+  }
+  for (const online of [false,true]) {
+    renderAgents({managed:true, phone_approval:true, operations:[], pending:[],agents:[{...agent,online}]})
+    const row = $('.agent-line')
+    const state = $('.agent-state')
+    check(state.textContent === (online ? 'Connected' : 'Idle'), 'report the authenticated connection')
+    check(row.offsetWidth > 0 && row.scrollWidth === row.clientWidth &&
+      [state,$('.agent-copy'),$('.agent-line > .glyph')].every(el => Math.abs(centerY(el)-centerY(row)) < 1),
+      'agent state, text block and arrow centered on the same row')
+  }
+  renderAgents({managed:true, phone_approval:true, operations:queue,
+    pending:[{name:'new',sha384:'ef'.repeat(48)}], server_sha384:'ab'.repeat(48), agents:[{
+    name:'desktop',sha384:'cd'.repeat(48),online:true,last_ms:Date.now(),
+    displays:[{id:1,package:'<img src=x>'}],policy:{packages:['org.example.chat'],auto_renew:true}
+  }]})
+  check(!$('.agent-apps img') && $('.agent-line').textContent.includes('desktop'), 'safe activity')
+  check(!$('#operationList img') && $('#operationList .btn-primary').textContent.includes('10'),
+    'escaped one-session request')
+  check(!$('.agent-server details').open && $('.agent-server code').textContent.replace(/\s/g, '') ===
+    'ab'.repeat(48), 'server fingerprint remains available on demand')
+  check(!$('#view-agents select') && !$('#accessScrim select'), 'no browser-select popups')
+  openAccessSheet('pair')
+  check($('#pairApproval .approval-mode:checked').value === 'phone', 'new pairing defaults to phone')
+  $('#inviteCode').value = 'example'
+  drag($('#accessScrim .sheet-handle'), 0, 170)
+  check(!$('#accessScrim.open') && !$('#inviteCode').value, 'handle dismisses and clears pairing code')
+  openAccessSheet('pair')
+  window.__bridgeHandleBack()
+  check(!$('#accessScrim.open') && !document.body.classList.contains('drawer-open'), 'back closes editor')
+  drag($('.agent-line'), 115, 8)
+  check($('#navDrawer.open') && !$('#accessScrim.open'), 'navigation can start from agent row')
+  closeDrawer()
+  const body = $('.access-body')
+  body.style.maxHeight = '170px'
+  $('.agent-line').click()
+  body.scrollTop = 80
+  check(body.scrollTop > 0, 'scrollable editor')
+  drag(body, 0, 140)
+  check($('#accessScrim.open') && !$('.dragging'), 'scroll before dismissing')
+  drag($('#accessTitle'), 0, 140, 170, 'touchcancel')
+  check($('#accessScrim.open') && !$('.access-sheet').style.transform, 'cancelled sheet drag')
+  drag($('#accessTitle'), 0, 145)
+  check(!$('#accessScrim.open'), 'fixed heading dismisses scrolled editor')
+  $('.agent-line').click()
+  drag(body, 120, 5)
+  drag(body, 0, 32)
+  check($('#accessScrim.open') && !$('#navDrawer.open'), 'short pull and horizontal gestures stay in editor')
+  body.scrollTop = 70
+  touch(body, 'touchstart', 160, 200, 0)
+  check(touch(body, 'touchmove', 160, 240, 40), 'native scroll enabled')
+  body.scrollTop = 0
+  touch(body, 'touchmove', 160, 280, 90)
+  check(!touch(body, 'touchmove', 160, 330, 130), 'pull takes over at the top')
+  check($('.access-sheet').style.transform.includes('44px') &&
+    Number($('#accessScrim').style.getPropertyValue('--shade')) < 1, 'only the extra distance moves sheet and fades backdrop')
+  touch(body, 'touchend', 160, 330, 135)
+  check(!$('#accessScrim.open') && !$('.dragging') && !document.body.classList.contains('drawer-open'),
+    'short flick at top closes and unlocks')
+  body.style.maxHeight = ''
+  $('.agent-line').click()
+  check($('#accessScrim.open') && document.body.classList.contains('drawer-open'), 'access sheet opened')
+  check(all('.agent-policy .limited').length === 1 && $('.agent-policy .limited').checked &&
+    $('.agent-policy .renew').checked, 'agent policy retained')
+  check($('#agentList .approval-mode:checked').value === 'phone' &&
+    $('.agent-policy .approval-mode:checked').value === 'desktop' && $('#saveAccessBtn').disabled,
+    'phone approval for new pairings, desktop retained on existing profiles')
+  $('.agent-policy .approval-mode[value=allowed_apps]').click()
+  check($('.agent-policy .limited').checked && $('.agent-policy .limited').disabled, 'limited mode forces an allowlist')
+  const apps = $('.agent-policy textarea')
+  apps.value = ''
+  apps.dispatchEvent(new Event('input', {bubbles:true}))
+  $('#saveAccessBtn').click()
+  check($('#saveAccessBtn').disabled && !$('#confirmSheetScrim.open'), 'empty automatic approval rejected')
+  apps.value = 'org.example.chat\norg.example.edited'
+  apps.dispatchEvent(new Event('input', {bubbles:true}))
+  await loadAgents(true)
+  check($('.agent-policy textarea').value.includes('edited'), 'retain draft during live refresh')
+  $('#saveAccessBtn').click()
+  check($('#confirmSheetScrim.open') && $('#confirmDesc').textContent.includes('org.example.chat'), 'policy consent')
+  drag($('#confirmDesc'), 5, 160)
+  check($('#accessScrim.open') && !$('#confirmSheetScrim.open') && !pendingConfirmFn &&
+    document.body.classList.contains('drawer-open') && apps.value.includes('edited') &&
+    !requests.includes('set_agent_policy'), 'pull cancels only top confirmation, preserving draft and scroll lock')
+  $('#saveAccessBtn').click()
+  window.__bridgeHandleBack()
+  check($('#accessScrim.open') && !$('#confirmSheetScrim.open'), 'back preserves editor draft')
+  $('.agent-policy .approval-mode[value=phone]').click()
+  $('#saveAccessBtn').click()
+  let saved
+  callRpc = async (method, query) => {
+    if (method === 'set_agent_policy') saved = query
+    return {ok:true, data:{managed:true, phone_approval:true, operations:queue, agents:[],pending:[]}}
+  }
+  await runConfirmAction()
+  check(saved?.policy.approval === 'phone' && saved.policy.auto_renew && saved.policy.packages.length === 2 &&
+    saved.sha384 === 'cd'.repeat(48) && !$('#accessScrim.open') && !document.body.classList.contains('drawer-open'),
+    'new mode committed to the displayed identity, other settings preserved')
+  let decision
+  callRpc = async (method, query) => {
+    if (method === 'decide_operation') decision = query
+    return {ok:true, data:{operations:[]}}
+  }
+  window.__bridgeRefresh = () => {}
+  await decideOperation($('#operationList .btn-primary'),true)
+  check(decision.allow && decision.request === queue[0].request && decision.sha384 === queue[0].sha384 &&
+    !$('#operationList .approval-request'), 'approval bound to exact request and leaf')
+  queue[0].operation = {kind:'tap',display_id:1,package:'<img src=x>',x:10,y:20}
+  renderOperations(queue)
+  check(!$('#operationList img') && !$('#operationList .btn-primary').textContent.includes('10'),
+    'sensitive request requires separate one-time approval')
+  await decideOperation($('#operationList .btn-tonal'),false)
+  check(!decision.allow && !$('#operationList .approval-request'), 'phone denial')
+}
+
+const dir = mkdtempSync(join(tmpdir(), 'prism-inbox-'))
+try {
+  const file = join(dir, 'test.html')
+  const script = `<script>(${exercise.toString()})().then(
+    () => document.body.dataset.result = 'pass',
+    err => document.body.dataset.result = err.message
+  )</script>`
+  writeFileSync(file, html.replace('</body>', () => script + '</body>'))
+  const dom = execFileSync(process.env.CHROME || 'google-chrome-stable', [
+    '--headless', '--no-first-run', '--disable-background-networking', '--disable-component-update',
+    '--disable-gpu', '--window-size=412,860', '--virtual-time-budget=1200',
+    '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(file).href
+  ], {encoding:'utf8', timeout:25000, stdio:['ignore', 'pipe', 'pipe']})
+  assert.equal(dom.match(/<body[^>]*data-result="([^"]+)"/)?.[1], 'pass')
+  console.log('Manager theme, navigation, gestures, pinning, pagination and deletion passed')
+} finally {
+  rmSync(dir, {recursive:true, force:true, maxRetries:3})
+}

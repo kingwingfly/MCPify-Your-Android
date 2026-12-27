@@ -1,0 +1,905 @@
+use super::Panel;
+use gpui::{
+    Context, Div, FontWeight, MouseButton, Render, SharedString, Window, WindowAppearance, div,
+    prelude::*, px, rgb, svg,
+};
+use phone_mcp_core::config::AgentApproval;
+use phone_mcp_core::desktop::{Connection, Event, Outcome, Request, RouteInfo};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy)]
+struct Palette {
+    rail: u32,
+    canvas: u32,
+    surface: u32,
+    text: u32,
+    muted: u32,
+    border: u32,
+    accent: u32,
+    soft: u32,
+    hover: u32,
+    green: u32,
+    mint: u32,
+    red: u32,
+    peach: u32,
+    amber: u32,
+}
+
+impl Palette {
+    fn new(appearance: WindowAppearance) -> Self {
+        if matches!(
+            appearance,
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        ) {
+            Self {
+                rail: 0x171921,
+                canvas: 0x1c1f29,
+                surface: 0x232733,
+                text: 0xf0f2fa,
+                muted: 0xabb2c6,
+                border: 0x353a49,
+                accent: 0xb7b4ff,
+                soft: 0x343450,
+                hover: 0x2b303f,
+                green: 0x61dabe,
+                mint: 0x193c3a,
+                red: 0xff9c99,
+                peach: 0x472a33,
+                amber: 0xffc477,
+            }
+        } else {
+            Self {
+                rail: 0xf4f5fa,
+                canvas: 0xffffff,
+                surface: 0xffffff,
+                text: 0x1c2034,
+                muted: 0x606a83,
+                border: 0xe3e6ef,
+                accent: 0x5346d3,
+                soft: 0xe9e8ff,
+                hover: 0xedeff5,
+                green: 0x087863,
+                mint: 0xe0f7ed,
+                red: 0xbc354b,
+                peach: 0xffe9ed,
+                amber: 0xb4670a,
+            }
+        }
+    }
+}
+fn row() -> Div {
+    div().flex().items_center()
+}
+fn col() -> Div {
+    div().flex().flex_col()
+}
+fn label(s: impl Into<SharedString>, size: f32, color: u32) -> Div {
+    div()
+        .text_size(px(size))
+        .line_height(px(size * 1.4))
+        .text_color(rgb(color))
+        .child(s.into())
+}
+fn bold(s: impl Into<SharedString>, size: f32, color: u32) -> Div {
+    label(s, size, color).font_weight(FontWeight::SEMIBOLD)
+}
+fn icon(path: &'static str, sz: f32, color: u32) -> impl IntoElement {
+    svg()
+        .path(path)
+        .size(px(sz))
+        .flex_shrink_0()
+        .text_color(rgb(color))
+}
+fn dot(color: u32) -> Div {
+    div()
+        .size(px(8.))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(rgb(color))
+}
+fn pill(title: impl Into<SharedString>, fg: u32, bg: u32) -> Div {
+    row()
+        .gap(px(6.))
+        .px(px(10.))
+        .h(px(26.))
+        .flex_shrink_0()
+        .bg(rgb(bg))
+        .rounded_full()
+        .child(dot(fg))
+        .child(bold(title, 13., fg))
+}
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[derive(Clone, Copy)]
+enum Style {
+    Plain,
+    Accent,
+    Stop,
+}
+
+impl Panel {
+    fn button(
+        &self,
+        title: &'static str,
+        glyph: &'static str,
+        cmd: Request,
+        style: Style,
+        t: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (fg, bg, hover, border) = match style {
+            Style::Plain => (t.text, t.surface, t.hover, t.border),
+            Style::Accent => (0xffffff, 0x5b50dc, 0x4a3ec7, 0x5b50dc),
+            Style::Stop => (t.red, t.peach, t.hover, t.peach),
+        };
+        row()
+            .id(glyph)
+            .gap(px(7.))
+            .px(px(13.))
+            .h(px(37.))
+            .rounded(px(10.))
+            .justify_center()
+            .border_1()
+            .border_color(rgb(border))
+            .bg(rgb(bg))
+            .cursor_pointer()
+            .hover(move |s| s.bg(rgb(hover)))
+            .when(self.waiting, |s| s.opacity(0.55))
+            .on_click(cx.listener(move |this, _, _, cx| this.send(cmd.clone(), cx)))
+            .child(icon(glyph, 16., fg))
+            .child(bold(title, 14., fg))
+    }
+
+    fn state(&self, r: &RouteInfo, t: Palette) -> (&'static str, u32, u32) {
+        if r.paused {
+            return (self.tr("已暂停", "Paused"), t.red, t.peach);
+        }
+        match &r.connection {
+            Connection::Online(phone) if phone.act_paused => {
+                (self.tr("手机已暂停", "Paused on phone"), t.amber, t.rail)
+            }
+            Connection::Online(_) => (self.tr("在线", "Online"), t.green, t.mint),
+            Connection::Pending => (self.tr("正在连接", "Connecting"), t.accent, t.soft),
+            Connection::Offline => (self.tr("离线", "Offline"), t.muted, t.hover),
+        }
+    }
+
+    fn sidebar(&self, routes: &[RouteInfo], t: Palette, cx: &Context<Self>) -> Div {
+        let brand = row()
+            .gap(px(11.))
+            .h(px(75.))
+            .px(px(10.))
+            .child(
+                row()
+                    .size(px(40.))
+                    .rounded(px(13.))
+                    .bg(rgb(0x5b50dc))
+                    .justify_center()
+                    .child(icon("panel/prism.svg", 29., 0xffffff)),
+            )
+            .child(
+                col()
+                    .child(bold("Prism", 20., t.text))
+                    .child(label("Gateway", 13., t.muted)),
+            );
+        let list = col()
+            .id("routes")
+            .flex_1()
+            .overflow_y_scroll()
+            .gap(px(6.))
+            .children(routes.iter().enumerate().map(|(ix, route)| {
+                let name = route.name.clone();
+                let selected = self.selected.as_ref() == Some(&name);
+                let (_, status, _) = self.state(route, t);
+                row()
+                    .id(("route", ix))
+                    .flex_shrink_0()
+                    .gap(px(11.))
+                    .h(px(64.))
+                    .px(px(12.))
+                    .rounded(px(12.))
+                    .cursor_pointer()
+                    .when(selected, |s| s.bg(rgb(t.soft)))
+                    .when(!selected, |s| s.hover(move |s| s.bg(rgb(t.hover))))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected = Some(name.clone());
+                        this.notice = None;
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        "icons/phone.svg",
+                        22.,
+                        if selected { t.accent } else { t.muted },
+                    ))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                bold(
+                                    route.name.clone(),
+                                    15.,
+                                    if selected { t.accent } else { t.text },
+                                )
+                                .truncate(),
+                            )
+                            .child(label(
+                                format!(
+                                    "UID {}  ·  {}",
+                                    route.client_uid,
+                                    if route.adb {
+                                        "ADB"
+                                    } else {
+                                        self.tr("直连", "Direct")
+                                    }
+                                ),
+                                13.,
+                                t.muted,
+                            )),
+                    )
+                    .child(dot(status))
+            }));
+        col()
+            .w(px(231.))
+            .h_full()
+            .flex_shrink_0()
+            .px(px(14.))
+            .pb(px(20.))
+            .bg(rgb(t.rail))
+            .border_r_1()
+            .border_color(rgb(t.border))
+            .child(brand)
+            .child(
+                row()
+                    .px(px(12.))
+                    .mt(px(19.))
+                    .mb(px(13.))
+                    .justify_between()
+                    .child(bold(self.tr("接入列表", "Connections"), 14., t.muted))
+                    .child(bold(routes.len().to_string(), 14., t.muted)),
+            )
+            .child(list)
+            .child(
+                col()
+                    .gap(px(12.))
+                    .pt(px(17.))
+                    .border_t_1()
+                    .border_color(rgb(t.border))
+                    .child(
+                        row()
+                            .px(px(8.))
+                            .gap(px(8.))
+                            .child(dot(if self.data.is_some() {
+                                t.green
+                            } else {
+                                t.muted
+                            }))
+                            .child(label(
+                                if self.loading {
+                                    self.tr("正在连接", "Connecting")
+                                } else if self.data.is_some() {
+                                    self.tr("网关正在运行", "Gateway running")
+                                } else {
+                                    self.tr("网关未连接", "Gateway unavailable")
+                                },
+                                14.,
+                                t.text,
+                            )),
+                    )
+                    .when(!routes.is_empty(), |s| {
+                        s.child(self.button(
+                            self.tr("暂停全部接入", "Pause all routes"),
+                            "icons/stop.svg",
+                            Request::PauseAll,
+                            Style::Stop,
+                            t,
+                            cx,
+                        ))
+                    }),
+            )
+    }
+
+    fn event_name(&self, event: Event) -> &'static str {
+        use Event::*;
+        match event {
+            ReaderOpened => self.tr("只读客户端已连接", "Read-only client connected"),
+            ReaderClosed => self.tr("只读客户端已断开", "Read-only client disconnected"),
+            ActOpened => self.tr("操作客户端已连接", "Control client connected"),
+            ActClosed => self.tr("操作客户端已断开", "Control client disconnected"),
+            Granted => self.tr("桌面授权通过", "Desktop access approved"),
+            Denied => self.tr("授权未通过", "Authorization declined"),
+            Confirmed => self.tr("已确认单次操作", "One-time approval granted"),
+            Disconnected => self.tr("已断开客户端", "Clients disconnected"),
+            Paused => self.tr("已暂停此路由", "Access paused here"),
+            Resumed => self.tr("已允许客户端重新连接", "Client access resumed"),
+            ViewerOpened => self.tr("已打开投屏", "Viewer opened"),
+            ViewerClosed => self.tr("已关闭投屏", "Viewer closed"),
+            Online => self.tr("手机已连接", "Phone connected"),
+            Offline => self.tr("无法连接手机", "Phone unreachable"),
+            InputRequested => self.tr("请求输入操作", "Input requested"),
+            ReadRequested => self.tr("请求读取副屏", "Display read requested"),
+            DisplayRequested => self.tr("请求管理副屏", "Display management requested"),
+            LaunchRequested => self.tr("请求启动应用", "App launch requested"),
+        }
+    }
+    fn age(&self, when: u64) -> String {
+        let sec = now().saturating_sub(when);
+        match sec {
+            0..=59 => self.tr("刚刚", "Just now").into(),
+            60..=3599 => format!("{}{}", sec / 60, self.tr(" 分钟前", "m ago")),
+            3600..=86399 => format!("{}{}", sec / 3600, self.tr(" 小时前", "h ago")),
+            _ => format!("{}{}", sec / 86400, self.tr(" 天前", "d ago")),
+        }
+    }
+    fn lifetime(&self, route: &RouteInfo) -> String {
+        let Some(exp) = route.expires_at else {
+            return "—".into();
+        };
+        let left = exp - now() as i64;
+        if left <= 0 {
+            self.tr("已到期", "Expired").into()
+        } else if left < 86400 {
+            self.tr("不足一天", "< 1 day").into()
+        } else if left < 2 * 86400 {
+            self.tr("1 天", "1 day").into()
+        } else {
+            format!("{}{}", left / 86400, self.tr(" 天", " days"))
+        }
+    }
+
+    fn details(&self, r: &RouteInfo, t: Palette, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let phone = match &r.connection {
+            Connection::Online(s) => Some(s),
+            _ => None,
+        };
+        let count = r.readers + r.controllers;
+        let (state, fg, bg) = self.state(r, t);
+        let approval = phone.and_then(|p| p.approval);
+        let control = r.act && approval != Some(AgentApproval::ReadOnly);
+        let label_access = if control {
+            self.tr("读取和操作", "Read & control")
+        } else {
+            self.tr("只读", "Read only")
+        };
+        let main_title = row()
+            .gap(px(12.))
+            .child(bold(r.name.clone(), 29., t.text).min_w_0().truncate())
+            .child(pill(state, fg, bg));
+        let header = row()
+            .gap(px(12.))
+            .justify_between()
+            .child(
+                col()
+                    .min_w_0()
+                    .flex_1()
+                    .gap(px(6.))
+                    .child(main_title)
+                    .child(
+                        row()
+                            .gap(px(7.))
+                            .child(icon("panel/person.svg", 16., t.muted))
+                            .child(
+                                label(
+                                    format!(
+                                        "{}   ·   {}",
+                                        self.account(r.client_uid),
+                                        label_access
+                                    ),
+                                    15.,
+                                    t.muted,
+                                )
+                                .min_w_0()
+                                .truncate(),
+                            ),
+                    ),
+            )
+            .when(count > 0, |s| {
+                s.child(self.button(
+                    self.tr("断开", "Disconnect"),
+                    "panel/exit.svg",
+                    Request::Disconnect {
+                        route: r.name.clone(),
+                    },
+                    Style::Plain,
+                    t,
+                    cx,
+                ))
+            })
+            .child(if r.paused {
+                self.button(
+                    self.tr("恢复接入", "Resume access"),
+                    "icons/play.svg",
+                    Request::Resume {
+                        route: r.name.clone(),
+                    },
+                    Style::Accent,
+                    t,
+                    cx,
+                )
+            } else {
+                self.button(
+                    self.tr("暂停接入", "Pause access"),
+                    "panel/pause.svg",
+                    Request::Pause {
+                        route: r.name.clone(),
+                    },
+                    Style::Plain,
+                    t,
+                    cx,
+                )
+            });
+        let battery = phone
+            .and_then(|p| p.battery_pct)
+            .map(|p| format!("{p}%"))
+            .unwrap_or_else(|| "—".into());
+        let transport = if r.adb {
+            "ADB"
+        } else {
+            self.tr("直连", "Direct")
+        };
+        let highlights = [
+            (
+                if r.adb {
+                    "panel/usb.svg"
+                } else {
+                    "panel/link.svg"
+                },
+                self.tr("连接方式", "Transport"),
+                transport.to_owned(),
+            ),
+            (
+                if phone.is_some_and(|p| p.charging == Some(true)) {
+                    "panel/bolt.svg"
+                } else {
+                    "panel/battery.svg"
+                },
+                self.tr("手机电量", "Battery"),
+                battery,
+            ),
+            (
+                "panel/link.svg",
+                self.tr("MCP 连接", "MCP clients"),
+                count.to_string(),
+            ),
+            (
+                "panel/shield.svg",
+                self.tr("证书剩余", "Certificate"),
+                self.lifetime(r),
+            ),
+        ];
+        let summary = row()
+            .bg(rgb(t.surface))
+            .rounded(px(15.))
+            .border_1()
+            .border_color(rgb(t.border))
+            .py(px(18.))
+            .children(
+                highlights
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (glyph, title, value))| {
+                        col()
+                            .gap(px(6.))
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(16.))
+                            .when(i != 0, |s| s.border_l_1().border_color(rgb(t.border)))
+                            .child(
+                                row()
+                                    .gap(px(7.))
+                                    .child(icon(glyph, 16., t.muted))
+                                    .child(label(title, 14., t.muted)),
+                            )
+                            .child(bold(value, 20., t.text))
+                    }),
+            );
+        let screens = phone.map(|p| p.displays.as_slice()).unwrap_or_default();
+        let screen_header = row()
+            .gap(px(10.))
+            .justify_between()
+            .h(px(38.))
+            .child(
+                row()
+                    .gap(px(8.))
+                    .child(bold(self.tr("虚拟副屏", "Virtual displays"), 19., t.text))
+                    .child(label(screens.len().to_string(), 16., t.muted)),
+            )
+            .when(r.viewer, |s| {
+                s.child(self.button(
+                    self.tr("关闭投屏", "Close viewer"),
+                    "panel/close.svg",
+                    Request::CloseViewer {
+                        route: r.name.clone(),
+                    },
+                    Style::Plain,
+                    t,
+                    cx,
+                ))
+            })
+            .when(!screens.is_empty() && control && !r.viewer, |s| {
+                s.child(self.button(
+                    self.tr("打开投屏", "Open viewer"),
+                    "panel/screen.svg",
+                    Request::OpenViewer {
+                        route: r.name.clone(),
+                    },
+                    Style::Accent,
+                    t,
+                    cx,
+                ))
+            });
+        let screen_body = if screens.is_empty() {
+            let (glyph, title, sub) = match &r.connection {
+                Connection::Pending => (
+                    "icons/refresh.svg",
+                    self.tr("正在检查手机", "Connecting to phone"),
+                    self.tr("正在验证设备身份", "Verifying device identity"),
+                ),
+                Connection::Offline => (
+                    "panel/off.svg",
+                    self.tr("手机暂时不可用", "Phone unavailable"),
+                    if r.adb {
+                        self.tr(
+                            "检查 ADB 连接和手机授权",
+                            "Check the ADB connection and device authorization",
+                        )
+                    } else {
+                        self.tr(
+                            "检查隧道或手机的局域网监听",
+                            "Check the tunnel or LAN access on the phone",
+                        )
+                    },
+                ),
+                Connection::Online(_) => (
+                    "panel/screen.svg",
+                    self.tr("暂无运行中的副屏", "No active displays"),
+                    self.tr(
+                        "此 Agent 创建的副屏将显示在这里",
+                        "Displays created by this agent will appear here",
+                    ),
+                ),
+            };
+            row()
+                .gap(px(17.))
+                .p(px(22.))
+                .rounded(px(14.))
+                .bg(rgb(t.rail))
+                .child(
+                    row()
+                        .justify_center()
+                        .size(px(48.))
+                        .rounded(px(15.))
+                        .bg(rgb(t.soft))
+                        .child(icon(glyph, 26., t.accent)),
+                )
+                .child(
+                    col()
+                        .gap(px(3.))
+                        .min_w_0()
+                        .child(bold(title, 16., t.text))
+                        .child(label(sub, 14., t.muted)),
+                )
+        } else {
+            col().gap(px(8.)).children(screens.iter().map(|display| {
+                let size = match (display.width, display.height) {
+                    (Some(w), Some(h)) => format!("  ·  {w} × {h}"),
+                    _ => String::new(),
+                };
+                let title = display
+                    .app
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| self.tr("等待应用", "Waiting for app").into());
+                row()
+                    .gap(px(14.))
+                    .p(px(16.))
+                    .rounded(px(14.))
+                    .bg(rgb(t.rail))
+                    .child(
+                        row()
+                            .justify_center()
+                            .size(px(44.))
+                            .rounded(px(12.))
+                            .bg(rgb(t.soft))
+                            .child(icon("icons/phone.svg", 25., t.accent)),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(3.))
+                            .child(bold(title, 16., t.text).truncate())
+                            .child(
+                                label(
+                                    format!("{}  ·  #{}{}", display.name, display.id, size),
+                                    14.,
+                                    t.muted,
+                                )
+                                .truncate(),
+                            ),
+                    )
+                    .when(display.human_locked, |s| {
+                        s.child(pill(
+                            self.tr("手动接管", "Manual control"),
+                            t.accent,
+                            t.soft,
+                        ))
+                    })
+            }))
+        };
+        let access = col()
+            .flex_1()
+            .gap(px(13.))
+            .min_w_0()
+            .child(bold(self.tr("访问权限", "Access"), 18., t.text))
+            .children(
+                [
+                    (
+                        self.tr("只读连接", "Read-only clients"),
+                        r.readers.to_string(),
+                    ),
+                    (
+                        self.tr("操作连接", "Control clients"),
+                        r.controllers.to_string(),
+                    ),
+                    if !control || approval.is_some_and(AgentApproval::uses_phone) {
+                        (
+                            self.tr("操作授权", "Approval"),
+                            match (control, approval) {
+                                (true, Some(AgentApproval::Phone)) => self.tr("手机", "Phone"),
+                                (true, Some(AgentApproval::AllowedApps)) => {
+                                    self.tr("指定应用", "App list")
+                                }
+                                _ => self.tr("只读", "Read only"),
+                            }
+                            .to_owned(),
+                        )
+                    } else {
+                        (
+                            self.tr("桌面已授权", "Desktop approvals"),
+                            r.authorized.to_string(),
+                        )
+                    },
+                    (
+                        self.tr("自动续期", "Auto-renewal"),
+                        if r.auto_renew {
+                            self.tr("已开启", "On")
+                        } else {
+                            self.tr("已关闭", "Off")
+                        }
+                        .to_string(),
+                    ),
+                ]
+                .into_iter()
+                .map(|(k, v)| {
+                    row()
+                        .justify_between()
+                        .child(label(k, 14., t.muted))
+                        .child(bold(v, 14., t.text))
+                }),
+            );
+        let history = col()
+            .flex_1()
+            .min_w_0()
+            .gap(px(12.))
+            .child(
+                row()
+                    .gap(px(8.))
+                    .child(icon("panel/history.svg", 19., t.muted))
+                    .child(bold(self.tr("最近活动", "Recent activity"), 18., t.text)),
+            )
+            .when(r.events.is_empty(), |s| {
+                s.child(label(self.tr("暂无活动", "No activity yet"), 14., t.muted))
+            })
+            .children(r.events.iter().map(|entry| {
+                let color = match entry.event {
+                    Event::Online | Event::Granted | Event::Confirmed | Event::Resumed => t.green,
+                    Event::Offline | Event::Denied | Event::Paused => t.red,
+                    _ => t.accent,
+                };
+                row()
+                    .gap(px(9.))
+                    .child(dot(color))
+                    .child(
+                        label(self.event_name(entry.event), 14., t.text)
+                            .min_w_0()
+                            .flex_1()
+                            .truncate(),
+                    )
+                    .child(label(self.age(entry.at), 13., t.muted).flex_shrink_0())
+            }));
+        let footer = div()
+            .flex()
+            .gap(px(27.))
+            .child(
+                div()
+                    .w(px(219.))
+                    .pr(px(24.))
+                    .border_r_1()
+                    .border_color(rgb(t.border))
+                    .child(access),
+            )
+            .child(history);
+        let mut body = col().gap(px(24.)).p(px(30.)).pt(px(20.)).child(header);
+        if let Some((outcome, _)) = self.notice {
+            let msg = match outcome {
+                Outcome::ReadOnly => self.tr(
+                    "只读路由不能打开操作窗口",
+                    "Control is disabled for this route",
+                ),
+                Outcome::ViewerUnavailable => self.tr(
+                    "暂时无法投屏，请检查副屏和查看器",
+                    "Could not open the viewer. Check the display and viewer installation.",
+                ),
+                Outcome::StorageFailure => self.tr(
+                    "无法保存状态，请检查配置目录权限",
+                    "Could not save access state. Check profile permissions.",
+                ),
+                _ => self.tr(
+                    "操作未确认，请刷新后检查",
+                    "Operation unconfirmed. Refresh to check its result.",
+                ),
+            };
+            body = body.child(label(msg, 14., t.red));
+        }
+        if r.paused {
+            body = body.child(label(
+                self.tr(
+                    "已阻止此路由的 MCP 连接。手机上的应用继续运行。",
+                    "MCP access is blocked on this route. Apps on the phone keep running.",
+                ),
+                14.,
+                t.red,
+            ));
+        }
+        if r.renewal_pending {
+            body = body.child(label(
+                self.tr(
+                    "续期结果待核对，请在手机上检查证书。",
+                    "Renewal result unknown. Verify the certificate on the phone.",
+                ),
+                14.,
+                t.amber,
+            ));
+        }
+        body = body
+            .child(summary)
+            .child(col().gap(px(10.)).child(screen_header).child(screen_body))
+            .child(footer);
+        div()
+            .id(SharedString::from(format!("detail-{}", r.name)))
+            .min_h_0()
+            .flex_1()
+            .overflow_y_scroll()
+            .child(body)
+    }
+}
+
+impl Render for Panel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Palette::new(window.appearance());
+        let routes = self
+            .data
+            .as_ref()
+            .map(|d| d.routes.as_slice())
+            .unwrap_or_default();
+        let chosen = routes
+            .iter()
+            .find(|r| Some(&r.name) == self.selected.as_ref());
+        let title = row()
+            .flex_1()
+            .h_full()
+            .gap(px(8.))
+            .cursor(gpui::CursorStyle::OpenHand)
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                cx.stop_propagation();
+                window.start_window_move();
+            })
+            .child(icon("panel/shield.svg", 17., t.accent))
+            .min_w_0()
+            .child(
+                bold(
+                    format!(
+                        "{}   ·   {}",
+                        self.tr("本机网关", "Local Gateway"),
+                        self.account(unsafe { libc::geteuid() })
+                    ),
+                    14.,
+                    t.muted,
+                )
+                .min_w_0()
+                .truncate(),
+            );
+        let toolbar = row()
+            .gap(px(10.))
+            .h(px(63.))
+            .flex_shrink_0()
+            .pl(px(30.))
+            .pr(px(20.))
+            .child(title)
+            .when_some(chosen, |s, r| {
+                s.child(self.button(
+                    if r.checking {
+                        self.tr("正在检查", "Checking")
+                    } else {
+                        self.tr("刷新", "Refresh")
+                    },
+                    "icons/refresh.svg",
+                    Request::Refresh {
+                        route: r.name.clone(),
+                    },
+                    Style::Plain,
+                    t,
+                    cx,
+                ))
+            })
+            .child(
+                row()
+                    .id("dismiss")
+                    .size(px(34.))
+                    .justify_center()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(rgb(t.hover)))
+                    .on_click(|_, window, _| window.remove_window())
+                    .child(icon("panel/close.svg", 18., t.muted)),
+            );
+        let mut body = col().min_w_0().flex_1().h_full().child(toolbar);
+        if let Some(route) = chosen {
+            body = body.child(self.details(route, t, cx));
+        } else {
+            body = body.child(
+                col()
+                    .gap(px(14.))
+                    .items_center()
+                    .justify_center()
+                    .flex_1()
+                    .px(px(45.))
+                    .child(icon("panel/prism.svg", 55., t.accent))
+                    .child(bold(
+                        if self.loading {
+                            self.tr("正在连接网关", "Connecting to Gateway")
+                        } else {
+                            self.tr("等待本机网关", "Waiting for Gateway")
+                        },
+                        24.,
+                        t.text,
+                    ))
+                    .when(!self.loading, |s| {
+                        s.child(label(
+                            self.tr(
+                                "请在运行 Gateway 的桌面账号下打开面板。",
+                                "Open this panel as the desktop user running Gateway.",
+                            ),
+                            15.,
+                            t.muted,
+                        ))
+                        .child(
+                            label(
+                                "systemctl --user status phone-mcp-gateway.service",
+                                14.,
+                                t.accent,
+                            )
+                            .bg(rgb(t.rail))
+                            .p(px(13.))
+                            .rounded(px(10.)),
+                        )
+                    }),
+            );
+        }
+        div()
+            .flex()
+            .size_full()
+            .font_family(self.font.clone())
+            .bg(rgb(t.canvas))
+            .text_color(rgb(t.text))
+            .child(self.sidebar(routes, t, cx))
+            .child(body)
+    }
+}

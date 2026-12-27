@@ -1,0 +1,20 @@
+package io.local.phonebridge;
+
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+
+/** Private, explicit target. The daemon can wake Manager without granting anything. */
+public final class ApprovalReceiver extends BroadcastReceiver {
+    static final String WAKE = "io.local.phonebridge.REVIEW_PENDING";
+    static final String ALLOW = "io.local.phonebridge.ALLOW_SESSION";
+    static final String DENY = "io.local.phonebridge.DENY";
+
+    @Override public void onReceive(Context context, Intent intent) {
+        String action = intent.getAction();
+        if (!WAKE.equals(action) && !ALLOW.equals(action) && !DENY.equals(action)) return;
+        BridgeIpcServer ipc = BridgeApp.ensureIpc(context);
+        PendingResult pending = goAsync();
+        ipc.approvals.handle(ipc, action, intent.getStringExtra("request"), pending);
+    }
+}

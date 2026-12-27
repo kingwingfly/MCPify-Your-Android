@@ -1,0 +1,392 @@
+//! Desktop-only control plane. No TCP listener, phone credentials, arbitrary
+//! MCP calls or user-provided executable paths are exposed here.
+use super::{
+    BiometricGate, ClientRole, PqcMtlsClient, PreviewMode, Route, UnixListener, UnixStream,
+    build_preview_manager, observe, owner_uid,
+};
+use anyhow::{Result, ensure};
+use parking_lot::Mutex;
+use phone_mcp_core::{
+    desktop::{
+        Activity, Connection, Event, MAX_COMMAND, MAX_REPLY, Outcome, Request, RouteInfo, Snapshot,
+    },
+    enrollment::certificate_expiry,
+    pqc::write_secret_file,
+};
+use std::{
+    collections::VecDeque,
+    fs,
+    sync::{Arc, Weak},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    task::JoinSet,
+    time::timeout,
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Default)]
+struct Local {
+    paused: bool,
+    stop: CancellationToken,
+    sessions: Vec<(ClientRole, Weak<BiometricGate>)>,
+    activity: VecDeque<Activity>,
+    checked: Option<Instant>,
+    checking: bool,
+    connection: Connection,
+}
+
+impl Local {
+    fn record(&mut self, event: Event) {
+        let at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if self
+            .activity
+            .front()
+            .is_some_and(|a| a.at == at && a.event == event)
+        {
+            return;
+        }
+        self.activity.push_front(Activity { at, event });
+        self.activity.truncate(32);
+    }
+    fn disconnect(&mut self) {
+        self.stop.cancel();
+        self.stop = CancellationToken::new();
+        self.sessions.clear();
+    }
+}
+
+pub(crate) struct Control(Mutex<Local>);
+
+pub(super) struct Session<'a> {
+    control: &'a Control,
+    role: ClientRole,
+    gate: Weak<BiometricGate>,
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        let mut local = self.control.0.lock();
+        local.sessions.retain(|(_, gate)| !gate.ptr_eq(&self.gate));
+        local.record(if self.role.allows_act() {
+            Event::ActClosed
+        } else {
+            Event::ReaderClosed
+        });
+    }
+}
+
+impl Control {
+    pub fn new(paused: bool) -> Self {
+        Self(Mutex::new(Local {
+            paused,
+            ..Default::default()
+        }))
+    }
+
+    pub fn token(&self) -> Option<CancellationToken> {
+        let local = self.0.lock();
+        (!local.paused).then(|| local.stop.clone())
+    }
+
+    pub fn record(&self, event: Event) {
+        self.0.lock().record(event)
+    }
+
+    pub(super) fn register(&self, role: ClientRole, gate: &Arc<BiometricGate>) -> Session<'_> {
+        let mut local = self.0.lock();
+        let gate = Arc::downgrade(gate);
+        local.sessions.push((role, gate.clone()));
+        local.record(if role.allows_act() {
+            Event::ActOpened
+        } else {
+            Event::ReaderOpened
+        });
+        Session {
+            control: self,
+            role,
+            gate,
+        }
+    }
+
+    // Only fixed categories enter the bounded activity list. Never retain a
+    // JSON body, free-form method, typed text, session ID or display content.
+    pub(crate) fn request(&self, value: &serde_json::Value) {
+        if value["method"] != "tools/call" {
+            return;
+        }
+        let event = match value["params"]["name"].as_str() {
+            Some("tap" | "input_text" | "swipe" | "press_key" | "read_scroll_feed") => {
+                Event::InputRequested
+            }
+            Some("get_screen_tree" | "get_screen_image") => Event::ReadRequested,
+            Some("manage_virtual_display") => Event::DisplayRequested,
+            Some("launch_app") => Event::LaunchRequested,
+            _ => return,
+        };
+        self.record(event);
+    }
+}
+
+impl Route {
+    fn set_paused(&self, paused: bool) -> Outcome {
+        let mut local = self.control.0.lock();
+        let marker = self.profile.path.with_file_name("desktop-paused");
+        if paused {
+            local.paused = true;
+            local.disconnect();
+            local.record(Event::Paused);
+            if write_secret_file(&marker, b"paused\n").is_err() {
+                return Outcome::StorageFailure;
+            }
+        } else {
+            if let Err(e) = fs::remove_file(&marker)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Outcome::StorageFailure;
+            }
+            local.paused = false;
+            local.record(Event::Resumed);
+        }
+        Outcome::Ok
+    }
+
+    async fn overview(&self) -> RouteInfo {
+        let profile = &self.profile;
+        let viewer = match self.preview.get() {
+            Some(Some(manager)) => manager.is_viewer_running().await,
+            _ => false,
+        };
+        let mut ro = 0;
+        let mut act = 0;
+        let mut authorized = 0;
+        let cfg = &profile.config;
+        let expires_at = std::iter::once(&cfg.readonly_cert_path)
+            .chain(
+                cfg.act_cert_path
+                    .iter()
+                    .filter(|_| profile.access.allows_act() || profile.auto_renew),
+            )
+            .map(|p| {
+                fs::read(p)
+                    .ok()
+                    .and_then(|pem| certificate_expiry(&pem).ok())
+            })
+            .collect::<Option<Vec<_>>>()
+            .and_then(|dates| dates.into_iter().min());
+        let local = self.control.0.lock();
+        for (role, gate) in &local.sessions {
+            if role.allows_act() {
+                act += 1;
+                if gate.upgrade().is_some_and(|g| g.is_unlocked()) {
+                    authorized += 1;
+                }
+            } else {
+                ro += 1;
+            }
+        }
+        RouteInfo {
+            name: profile.name.clone(),
+            client_uid: profile.uid,
+            act: profile.access.allows_act(),
+            adb: profile.forward.is_some(),
+            auto_renew: profile.auto_renew,
+            expires_at,
+            renewal_pending: profile
+                .path
+                .with_file_name("pki")
+                .join("renewal.pending")
+                .exists(),
+            paused: local.paused,
+            readers: ro,
+            controllers: act,
+            authorized,
+            viewer,
+            checking: local.checking,
+            connection: local.connection.clone(),
+            events: local.activity.iter().copied().collect(),
+        }
+    }
+
+    async fn show_display(&self) -> Result<bool> {
+        let _lease = self.renewal.try_read()?;
+        let id = {
+            let local = self.control.0.lock();
+            let Connection::Online(phone) = &local.connection else {
+                return Ok(false);
+            };
+            if phone.approval == Some(phone_mcp_core::config::AgentApproval::ReadOnly) {
+                return Ok(false);
+            }
+            let Some(display) = phone.displays.first() else {
+                return Ok(false);
+            };
+            display.id
+        };
+        let mut cfg = self.profile.config.clone();
+        if let Some(forward) = &self.profile.forward {
+            // A successful probe already established this mapping. Never
+            // hold up pause/disconnect while a phone is being reconnected.
+            cfg.target_addr = forward.active_address()?.to_string();
+        }
+        let client = Arc::new(PqcMtlsClient::new(
+            cfg,
+            ClientRole::Act,
+            false,
+            Arc::new(BiometricGate::new(true, Duration::ZERO)),
+        )?);
+        let preview = self
+            .preview
+            .get_or_init(|| async {
+                build_preview_manager(
+                    &client,
+                    ClientRole::Act,
+                    &self.profile.path,
+                    PreviewMode::Native,
+                    false,
+                    false,
+                )
+            })
+            .await;
+        let Some(manager) = preview else {
+            return Ok(false);
+        };
+        let opened = manager.open_from_panel(id).await;
+        if opened {
+            self.control.record(Event::ViewerOpened);
+        }
+        Ok(opened)
+    }
+
+    fn schedule(self: &Arc<Self>, work: &mut JoinSet<()>, force: bool) {
+        let mut local = self.control.0.lock();
+        if local.checking
+            || (!force
+                && local
+                    .checked
+                    .is_some_and(|last| last.elapsed() < Duration::from_secs(8)))
+        {
+            return;
+        }
+        local.checking = true;
+        if local
+            .checked
+            .is_some_and(|last| last.elapsed() > Duration::from_secs(30))
+        {
+            local.connection = Connection::Pending;
+        }
+        let route = self.clone();
+        work.spawn(async move {
+            let connection = match timeout(Duration::from_secs(16), observe::probe(&route)).await {
+                Ok(Ok(phone)) => Connection::Online(phone),
+                _ => Connection::Offline,
+            };
+            let mut local = route.control.0.lock();
+            if std::mem::discriminant(&local.connection) != std::mem::discriminant(&connection) {
+                local.record(if matches!(connection, Connection::Online(_)) {
+                    Event::Online
+                } else {
+                    Event::Offline
+                });
+            }
+            local.connection = connection;
+            local.checked = Some(Instant::now());
+            local.checking = false;
+        });
+    }
+}
+
+async fn apply(routes: &[Arc<Route>], req: Request, work: &mut JoinSet<()>) -> Outcome {
+    let name = match &req {
+        Request::Snapshot => {
+            for route in routes {
+                route.schedule(work, false);
+            }
+            return Outcome::Ok;
+        }
+        Request::PauseAll => {
+            let mut outcome = Outcome::Ok;
+            for route in routes {
+                if route.set_paused(true) != Outcome::Ok {
+                    outcome = Outcome::StorageFailure;
+                }
+            }
+            return outcome;
+        }
+        Request::Refresh { route }
+        | Request::Disconnect { route }
+        | Request::Pause { route }
+        | Request::Resume { route }
+        | Request::OpenViewer { route }
+        | Request::CloseViewer { route } => route,
+    };
+    let Some(route) = routes.iter().find(|r| r.profile.name == *name) else {
+        return Outcome::UnknownRoute;
+    };
+    match req {
+        Request::Refresh { .. } => route.schedule(work, true),
+        Request::Pause { .. } => return route.set_paused(true),
+        Request::Resume { .. } => return route.set_paused(false),
+        Request::Disconnect { .. } => {
+            let mut local = route.control.0.lock();
+            local.disconnect();
+            local.record(Event::Disconnected);
+        }
+        Request::OpenViewer { .. } => {
+            if !route.profile.access.allows_act() {
+                return Outcome::ReadOnly;
+            }
+            if !route.show_display().await.unwrap_or(false) {
+                return Outcome::ViewerUnavailable;
+            }
+        }
+        Request::CloseViewer { .. } => {
+            if let Some(Some(viewer)) = route.preview.get() {
+                viewer.close_from_panel();
+                route.control.record(Event::ViewerClosed);
+            }
+        }
+        _ => unreachable!(),
+    }
+    Outcome::Ok
+}
+
+async fn receive(socket: &mut UnixStream) -> Result<Request> {
+    let mut line = Vec::new();
+    BufReader::new(socket.take(MAX_COMMAND + 1))
+        .read_until(b'\n', &mut line)
+        .await?;
+    ensure!(
+        line.len() as u64 <= MAX_COMMAND && line.last() == Some(&b'\n'),
+        "invalid control frame"
+    );
+    Ok(serde_json::from_slice(&line)?)
+}
+
+// One bounded frame per socket, no secrets or paths from the caller. Serialize
+// owner decisions, while status probes run concurrently off the control loop.
+pub(super) async fn serve(listener: UnixListener, routes: Vec<Arc<Route>>) -> Result<()> {
+    let mut probes = JoinSet::new();
+    loop {
+        tokio::select! {
+            Some(_) = probes.join_next()=>{}
+            accepted=listener.accept()=>{
+                let (mut socket,_)=accepted?;
+                if !socket.peer_cred().is_ok_and(|p|p.uid()==owner_uid()) {continue;}
+                let Ok(Ok(request))=timeout(Duration::from_secs(1),receive(&mut socket)).await else {continue};
+                let outcome=apply(&routes, request,&mut probes).await;
+                let mut data=Vec::with_capacity(routes.len());
+                for route in &routes {data.push(route.overview().await);}
+                let mut reply=serde_json::to_vec(&Snapshot{routes:data,outcome})?;
+                if reply.len()<=MAX_REPLY {
+                    reply.push(b'\n');
+                    let _=timeout(Duration::from_secs(1),socket.write_all(&reply)).await;
+                }
+            }
+        }
+    }
+}

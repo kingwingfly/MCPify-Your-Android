@@ -479,7 +479,7 @@ public final class VdIpcServer {
         private final DataInputStream mIn;
         private final DataOutputStream mOut;
         private final java.io.Closeable mCloseable;
-        private final SecretKeySpec mKeySpec;
+        private SecretKeySpec mKeySpec;
         private final String mPeerDesc;
         private final Runnable mClearTimeout;
         private final Object mTxLock = new Object();
@@ -505,6 +505,14 @@ public final class VdIpcServer {
 
         boolean performHandshake() {
             try {
+                if (!BuildFlavor.IS_ROOT) {
+                    byte[] pairingKey = mKeySpec.getEncoded();
+                    try {
+                        mKeySpec = io.local.phonemcp.ShellSession.accept(mIn, mOut, pairingKey, "vdhost");
+                    } finally {
+                        java.util.Arrays.fill(pairingKey, (byte) 0);
+                    }
+                }
                 String helloJson = readEncryptedFrame();
                 Map<String, Object> hello = MiniJson.parseObject(helloJson);
                 if (!"hello".equals(MiniJson.getString(hello, "type"))) {

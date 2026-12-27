@@ -1,9 +1,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
+#[cfg(any(not(target_os = "linux"), test))]
+use anyhow::bail;
 use tokio::sync::Mutex;
-use tracing::{info, warn};
+use tracing::info;
+#[cfg(not(target_os = "linux"))]
+use tracing::warn;
 
 pub type VerifyFn = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
 
@@ -17,8 +21,7 @@ pub enum ElicitationDecision {
     Unavailable,
 }
 
-pub type ElicitationVerifyFn =
-    Arc<dyn Fn(&str) -> Result<ElicitationDecision> + Send + Sync>;
+pub type ElicitationVerifyFn = Arc<dyn Fn(&str) -> Result<ElicitationDecision> + Send + Sync>;
 
 /// RAM-only 10-minute session unlock gate for `/mcp/act` plus uncached per-elicitation
 /// native macOS `LocalAuthentication` verifier (Touch ID / Apple Watch / macOS login password).
@@ -33,6 +36,15 @@ pub struct BiometricGate {
 }
 
 impl BiometricGate {
+    #[cfg(target_os = "linux")]
+    pub fn is_unlocked(&self) -> bool {
+        self.enabled
+            && self
+                .unlocked_until
+                .try_lock()
+                .is_ok_and(|expires| expires.is_some_and(|until| Instant::now() < until))
+    }
+
     pub fn new(enabled: bool, ttl: Duration) -> Self {
         Self::with_verifiers(
             enabled,
@@ -74,12 +86,12 @@ impl BiometricGate {
         }
         let mut guard = self.unlocked_until.lock().await;
         let now = Instant::now();
-        if let Some(until) = *guard {
-            if now < until {
-                // Sliding idle window: keep session alive while actively used within TTL
-                *guard = Some(now + self.ttl);
-                return Ok(());
-            }
+        if let Some(until) = *guard
+            && now < until
+        {
+            // Sliding idle window: keep session alive while actively used within TTL
+            *guard = Some(now + self.ttl);
+            return Ok(());
         }
 
         let reason_owned = reason.to_string();
@@ -90,7 +102,10 @@ impl BiometricGate {
 
         let next_until = Instant::now() + self.ttl;
         *guard = Some(next_until);
-        info!(ttl_secs = self.ttl.as_secs(), "biometric /mcp/act session unlocked");
+        info!(
+            ttl_secs = self.ttl.as_secs(),
+            "biometric /mcp/act session unlocked"
+        );
         Ok(())
     }
 
@@ -154,17 +169,13 @@ fn platform_authenticate(reason: &str) -> Result<()> {
         4 => bail!(
             "BIOMETRIC_SESSION_TIMEOUT: macOS Touch ID / password session unlock timed out after 60s (user may not have noticed the Mac prompt)"
         ),
-        2 => {
-            warn!(error = %err_msg, "LAContext unavailable; attempting osascript GUI confirmation fallback");
-            osascript_confirm_fallback(reason, &err_msg)
-        }
+        2 => bail!("AUTH_UNAVAILABLE: LocalAuthentication unavailable: {err_msg}"),
         other => bail!("unexpected LocalAuthentication status {other}: {err_msg}"),
     }
 }
 
 /// Strictly fail-closed per-elicitation macOS `LocalAuthentication` prompt (55s timeout so the
 /// signed timeout error reaches the daemon before its 60s `ELICITATION_TIMEOUT`).
-/// Never uses `AppKit` and never falls back to `osascript`.
 #[cfg(target_os = "macos")]
 fn platform_authenticate_elicitation(reason: &str) -> Result<ElicitationDecision> {
     let (rc, err_msg) = invoke_macos_la(reason, 55);
@@ -196,47 +207,23 @@ fn platform_authenticate_elicitation(reason: &str) -> Result<ElicitationDecision
     }
 }
 
-#[cfg(target_os = "macos")]
-fn osascript_confirm_fallback(reason: &str, la_err: &str) -> Result<()> {
-    let safe_reason = reason.replace('\\', "\\\\").replace('"', "\\\"");
-    let script = format!(
-        "display dialog \"{safe_reason}\" with title \"Phone MCP /mcp/act\" buttons {{\"Cancel\", \"Authorize\"}} default button \"Authorize\" giving up after 45"
-    );
-    let out = std::process::Command::new("/usr/bin/osascript")
-        .arg("-e")
-        .arg(&script)
-        .output();
-    match out {
-        Ok(o) if o.status.success() => {
-            let stdout = String::from_utf8_lossy(&o.stdout);
-            if stdout.contains("button returned:Authorize") && !stdout.contains("gave up:true") {
-                Ok(())
-            } else if stdout.contains("gave up:true") {
-                bail!(
-                    "BIOMETRIC_SESSION_TIMEOUT: macOS Touch ID / password session unlock timed out after 60s (user may not have noticed the Mac prompt)"
-                )
-            } else {
-                bail!("osascript authorization declined")
-            }
-        }
-        Ok(o) => bail!(
-            "LocalAuthentication unavailable ({la_err}) and osascript fallback failed ({}); run inside a macOS GUI session or pass --no-biometric for automated tests",
-            String::from_utf8_lossy(&o.stderr).trim()
-        ),
-        Err(e) => bail!(
-            "LocalAuthentication unavailable ({la_err}) and osascript spawn failed ({e})"
-        ),
-    }
-}
+#[cfg(target_os = "linux")]
+use crate::linux_auth::{
+    confirm as platform_authenticate_elicitation, unlock as platform_authenticate,
+};
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn platform_authenticate(_reason: &str) -> Result<()> {
-    bail!("biometric session unlock requires macOS LocalAuthentication (pass --no-biometric for headless/non-macOS tests)")
+    bail!(
+        "biometric session unlock requires macOS LocalAuthentication (pass --no-biometric for headless/non-macOS tests)"
+    )
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn platform_authenticate_elicitation(_reason: &str) -> Result<ElicitationDecision> {
-    warn!("local-biometric elicitation requires macOS LocalAuthentication; failing closed as unavailable");
+    warn!(
+        "local-biometric elicitation requires macOS LocalAuthentication; failing closed as unavailable"
+    );
     Ok(ElicitationDecision::Unavailable)
 }
 
@@ -324,7 +311,9 @@ mod tests {
             ElicitationDecision::Accept
         );
         assert_eq!(
-            gate.verify_elicitation("Confirm tap Send again").await.unwrap(),
+            gate.verify_elicitation("Confirm tap Send again")
+                .await
+                .unwrap(),
             ElicitationDecision::Accept
         );
         assert_eq!(
@@ -358,7 +347,10 @@ mod tests {
                 Ok(ElicitationDecision::Decline)
             }),
         );
-        gate_no_session_bio.ensure_unlocked("bypassed").await.unwrap();
+        gate_no_session_bio
+            .ensure_unlocked("bypassed")
+            .await
+            .unwrap();
         assert_eq!(
             gate_no_session_bio
                 .verify_elicitation("high-risk delete")

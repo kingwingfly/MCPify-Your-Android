@@ -1,0 +1,14 @@
+# Copy to ~/.config/phone-mcp/gateway.toml with mode 0600.
+# Use the directory name of an already enrolled phone-issued agent.
+[[route]]
+name = "desk"
+profile = "agents/workstation-a/proxy.toml"
+transport = "adb"
+
+# Defaults to the desktop account and readonly access. Uncomment only
+# the settings required for this agent. A UID grants access to all its processes.
+# client_uid = 1001
+# access = "act"
+
+# Also grant renewal in Prism Manager. The client cannot enable it.
+# auto_renew = true

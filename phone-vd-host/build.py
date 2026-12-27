@@ -26,6 +26,9 @@ from pathlib import Path
 
 HOST_DIR = Path(__file__).resolve().parent
 REPO_ROOT = HOST_DIR.parent
+sys.path.insert(0, str(REPO_ROOT / "android-common"))
+from apk_resources import app_name_id, build_arsc, encode_string_pool_utf16
+
 SHARED_CACHE = REPO_ROOT / ".cache"
 BUILD_DIR = HOST_DIR / "build"
 DIST_DIR = HOST_DIR / "dist"
@@ -37,7 +40,6 @@ R8_JAR = SHARED_CACHE / "r8.jar"
 PODMAN_IMAGE = "docker.io/library/eclipse-temurin:21-jdk-alpine"
 
 PKG_NAME = "io.local.vdhost"
-APP_LABEL = "虚拟副屏宿主"
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
 
 THEME_MATERIAL_NO_ACTION_BAR = 0x0103022E
@@ -179,28 +181,6 @@ def generate_icons(res_dir: Path) -> dict[str, bytes]:
     }
 
 
-def encode_string_pool_utf16(strings: list[str]) -> bytes:
-    if not strings:
-        return struct.pack("<HHIIIIII", 0x0001, 28, 28, 0, 0, 0x0100, 0, 0)
-    offsets = []
-    str_blob = bytearray()
-    for s in strings:
-        offsets.append(len(str_blob))
-        u16 = s.encode("utf-16le")
-        str_blob += struct.pack("<H", len(u16) // 2) + u16 + b"\x00\x00"
-    while len(str_blob) % 4 != 0:
-        str_blob += b"\x00"
-    hdr_size = 28
-    offsets_bytes = struct.pack(f"<{len(offsets)}I", *offsets)
-    strings_start = hdr_size + len(offsets_bytes)
-    sp_total = strings_start + len(str_blob)
-    return struct.pack(
-        "<HHIIIIII",
-        0x0001, hdr_size, sp_total,
-        len(strings), 0, 0, strings_start, 0,
-    ) + offsets_bytes + bytes(str_blob)
-
-
 class AxmlBuilder:
     def __init__(self, attr_res_ids: list[tuple[str, int]]):
         self.attr_res_ids = list(attr_res_ids)
@@ -328,7 +308,7 @@ def build_manifest(include_internet: bool) -> bytes:
 
     ax.start_tag("application", [
         (ANDROID_NS, "name", TYPE_STRING, ".VdHostApp"),
-        (ANDROID_NS, "label", TYPE_STRING, APP_LABEL),
+        (ANDROID_NS, "label", TYPE_REFERENCE, app_name_id(PKG_NAME)),
         (ANDROID_NS, "icon", TYPE_REFERENCE, RES_MIPMAP_IC_LAUNCHER),
         (ANDROID_NS, "roundIcon", TYPE_REFERENCE, RES_MIPMAP_IC_LAUNCHER_ROUND),
         (ANDROID_NS, "allowBackup", TYPE_INT_BOOLEAN, False),
@@ -338,7 +318,7 @@ def build_manifest(include_internet: bool) -> bytes:
     # 1. Zero-Launcher-Icon anchor for Android 17 ShortcutManager (ACTION_MAIN ONLY, NO CATEGORY_LAUNCHER!)
     ax.start_tag("activity", [
         (ANDROID_NS, "name", TYPE_STRING, ".DummyMainActivity"),
-        (ANDROID_NS, "label", TYPE_STRING, APP_LABEL),
+        (ANDROID_NS, "label", TYPE_REFERENCE, app_name_id(PKG_NAME)),
         (ANDROID_NS, "theme", TYPE_REFERENCE, THEME_MATERIAL_NO_ACTION_BAR),
         (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, True),
         (ANDROID_NS, "excludeFromRecents", TYPE_INT_BOOLEAN, True),
@@ -352,7 +332,7 @@ def build_manifest(include_internet: bool) -> bytes:
     # 2. Pure Fullscreen Interactive Bubble Activity (1 instance per VD via documentLaunchMode=always)
     ax.start_tag("activity", [
         (ANDROID_NS, "name", TYPE_STRING, ".VdBubbleActivity"),
-        (ANDROID_NS, "label", TYPE_STRING, APP_LABEL),
+        (ANDROID_NS, "label", TYPE_REFERENCE, app_name_id(PKG_NAME)),
         (ANDROID_NS, "theme", TYPE_REFERENCE, THEME_MATERIAL_NO_ACTION_BAR),
         (ANDROID_NS, "allowEmbedded", TYPE_INT_BOOLEAN, True),
         (ANDROID_NS, "resizeableActivity", TYPE_INT_BOOLEAN, True),
@@ -365,7 +345,7 @@ def build_manifest(include_internet: bool) -> bytes:
     # 3. Seamless In-Place Channel-Switching 9:19 Portrait PiP Activity
     ax.start_tag("activity", [
         (ANDROID_NS, "name", TYPE_STRING, ".VdPipActivity"),
-        (ANDROID_NS, "label", TYPE_STRING, APP_LABEL),
+        (ANDROID_NS, "label", TYPE_REFERENCE, app_name_id(PKG_NAME)),
         (ANDROID_NS, "theme", TYPE_REFERENCE, THEME_MATERIAL_NO_ACTION_BAR),
         (ANDROID_NS, "supportsPictureInPicture", TYPE_INT_BOOLEAN, True),
         (ANDROID_NS, "resizeableActivity", TYPE_INT_BOOLEAN, True),
@@ -430,73 +410,6 @@ def build_manifest(include_internet: bool) -> bytes:
     ax.end_tag("manifest")
     ax.end_ns("android", ANDROID_NS)
     return ax.build()
-
-
-def _build_res_table_config(density: int, sdk_version: int) -> bytes:
-    cfg = bytearray(64)
-    struct.pack_into("<I", cfg, 0, 64)
-    struct.pack_into("<H", cfg, 14, density)
-    struct.pack_into("<H", cfg, 24, sdk_version)
-    return bytes(cfg)
-
-
-def _build_res_table_type(type_id: int, density: int, sdk_version: int, entries: list) -> bytes:
-    cfg = _build_res_table_config(density, sdk_version)
-    hdr_size = 20 + len(cfg)
-    ecnt = len(entries)
-    entries_start = hdr_size + ecnt * 4
-    offsets = []
-    entry_blob = bytearray()
-    for item in entries:
-        if item is None:
-            offsets.append(0xFFFFFFFF)
-        else:
-            key_idx, gstr_idx = item
-            offsets.append(len(entry_blob))
-            entry_blob += struct.pack("<HHIHBBI", 8, 0, key_idx, 8, 0, TYPE_STRING, gstr_idx)
-    total_size = entries_start + len(entry_blob)
-    header = struct.pack("<HHIBBHII", 0x0201, hdr_size, total_size, type_id, 0, 0, ecnt, entries_start) + cfg
-    offsets_bytes = struct.pack(f"<{ecnt}I", *offsets)
-    return header + offsets_bytes + bytes(entry_blob)
-
-
-def build_arsc() -> bytes:
-    global_strings = [
-        "res/mipmap-xxxhdpi-v4/ic_launcher.png",
-        "res/mipmap-xxxhdpi-v4/ic_launcher_round.png",
-        "res/mipmap-xxxhdpi-v4/ic_launcher_background.png",
-        "res/mipmap-xxxhdpi-v4/ic_launcher_foreground.png",
-        "res/mipmap-anydpi-v26/ic_launcher.xml",
-        "res/mipmap-anydpi-v26/ic_launcher_round.xml",
-    ]
-    global_sp = encode_string_pool_utf16(global_strings)
-    type_sp = encode_string_pool_utf16(["mipmap"])
-    key_sp = encode_string_pool_utf16([
-        "ic_launcher",
-        "ic_launcher_round",
-        "ic_launcher_background",
-        "ic_launcher_foreground",
-    ])
-    spec_flags = struct.pack("<4I", 0x0500, 0x0500, 0x0100, 0x0100)
-    type_spec = struct.pack("<HHIBBHI", 0x0202, 16, 16 + len(spec_flags), 1, 0, 0, 4) + spec_flags
-    type_xxxhdpi = _build_res_table_type(1, 640, 0, [(0, 0), (1, 1), (2, 2), (3, 3)])
-    type_anydpi_v26 = _build_res_table_type(1, 0xFFFE, 26, [(0, 4), (1, 5), None, None])
-
-    pkg_name_u16 = PKG_NAME.encode("utf-16le").ljust(256, b"\x00")[:256]
-    pkg_hdr_size = 288
-    type_strings_off = pkg_hdr_size
-    key_strings_off = pkg_hdr_size + len(type_sp)
-    pkg_body = type_sp + key_sp + type_spec + type_xxxhdpi + type_anydpi_v26
-    pkg_total = pkg_hdr_size + len(pkg_body)
-    pkg_chunk = (
-        struct.pack("<HHI", 0x0200, pkg_hdr_size, pkg_total)
-        + struct.pack("<I", 0x7F)
-        + pkg_name_u16
-        + struct.pack("<IIIII", type_strings_off, 1, key_strings_off, 4, 0)
-        + pkg_body
-    )
-    table_body = global_sp + pkg_chunk
-    return struct.pack("<HHII", 0x0002, 12, 12 + len(table_body), 1) + table_body
 
 
 def build_aligned_zip(entries: list) -> tuple[bytes, bytes, bytes]:
@@ -634,8 +547,7 @@ def sign_apk_v2_v3(entries_sec: bytes, cd_sec: bytes, eocd: bytes) -> bytes:
 
 
 def compile_dex_in_podman() -> float:
-    if not R8_JAR.exists():
-        raise SystemExit(f"Missing shared r8.jar at {R8_JAR}")
+    subprocess.run([sys.executable, str(REPO_ROOT / "scripts/prepare-r8.py")], check=True)
 
     if BUILD_DIR.exists():
         shutil.rmtree(BUILD_DIR)
@@ -666,7 +578,7 @@ tar xf - -C /work
 cd /work
 
 # 1. Compile minimal Android SDK stubs
-javac -encoding UTF-8 --release 11 -d build/cls_stubs $(find stubs -name '*.java') >&2
+javac -encoding UTF-8 --release 11 -d build/cls_stubs $(find stubs shared_stubs -name '*.java') >&2
 
 # 2. Compile root flavor -> classes.dex
 javac -encoding UTF-8 --release 11 -cp build/cls_stubs -d build/cls_root \
@@ -682,9 +594,11 @@ javac -encoding UTF-8 --release 11 -cp build/cls_stubs -d build/cls_noroot \
 java -cp r8.jar com.android.tools.r8.D8 --release --min-api 31 \
   --output build/dex_noroot $(find build/cls_noroot -name '*.class') >&2
 
-# 4. Compile standalone headless shell_helper.dex (ShellHelper + MiniJson ONLY)
+# 4. Compile standalone headless shell_helper.dex (ShellHelper + CaptureGuard + MiniJson)
 javac -encoding UTF-8 --release 11 -cp build/cls_stubs -d build/cls_helper \
+  helper/PeerIdentity.java \
   src/io/local/vdhost/MiniJson.java \
+  src/io/local/vdhost/CaptureGuard.java \
   src/io/local/vdhost/ShellHelper.java >&2
 java -cp r8.jar com.android.tools.r8.D8 --release --min-api 31 \
   --output build/dex_helper $(find build/cls_helper -name '*.class') >&2
@@ -693,8 +607,11 @@ tar cf - -C /work/build dex_root/classes.dex dex_noroot/classes.dex dex_helper/c
 """
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tf:
+        tf.add(REPO_ROOT / "android-common/stubs", arcname="shared_stubs")
         tf.add(STUBS_DIR, arcname="stubs")
+        tf.add(SRC_DIR.parent / "helper", arcname="helper")
         tf.add(SRC_DIR, arcname="src")
+        tf.add(SRC_DIR.parent.parent / "android-common/src/io", arcname="src/io")
         tf.add(SRC_NOROOT_DIR, arcname="src_noroot")
         tf.add(BUILD_DIR / "gen_root", arcname="build/gen_root")
         tf.add(BUILD_DIR / "gen_noroot", arcname="build/gen_noroot")
@@ -703,7 +620,7 @@ tar cf - -C /work/build dex_root/classes.dex dex_noroot/classes.dex dex_helper/c
     t0 = time.monotonic()
     proc = subprocess.run(
         [
-            "podman", "run", "--rm", "-i", "--platform", "linux/arm64",
+            "podman", "run", "--rm", "-i",
             PODMAN_IMAGE, "sh", "-c", script,
         ],
         input=buf.getvalue(),
@@ -747,7 +664,7 @@ def main():
     t_icon0 = time.monotonic()
     icon_pngs = generate_icons(BUILD_DIR / "res")
     adaptive_xml = build_adaptive_icon_xml()
-    arsc = build_arsc()
+    arsc = build_arsc(PKG_NAME)
     t_icons = time.monotonic() - t_icon0
 
     root_apk = DIST_DIR / "phone-vd-host-root.apk"

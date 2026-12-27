@@ -343,37 +343,38 @@ pub fn provision_bridge_secret_root(
     secret_hex: &str,
     bridge_uid: u32,
 ) -> Result<()> {
-    let tmp = app_files_dir.join(format!(".ipc.secret.tmp.{}", std::process::id()));
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .with_context(|| format!("open {}", tmp.display()))?;
-        f.write_all(secret_hex.as_bytes())?;
-        f.sync_all()?;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    // Pin the parent directory across the write and reject links or a UID change.
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(app_files_dir)?;
+    let meta = dir.metadata()?;
+    if meta.uid() != bridge_uid || secret_path != app_files_dir.join("ipc.secret") {
+        bail!("unexpected IPC secret directory or owner");
     }
-
-    let c_tmp = CString::new(tmp.as_os_str().as_bytes())?;
-    let rc_chown = unsafe { libc::chown(c_tmp.as_ptr(), bridge_uid, bridge_uid) };
-    if rc_chown != 0 {
+    let dir_path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    let tmp = dir_path.join(format!(".ipc.secret.tmp.{}", std::process::id()));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(secret_hex.as_bytes())?;
+    f.sync_all()?;
+    if unsafe { libc::fchown(f.as_raw_fd(), bridge_uid, bridge_uid) } != 0 {
+        let err = std::io::Error::last_os_error();
         let _ = std::fs::remove_file(&tmp);
-        bail!(
-            "chown({}, {bridge_uid}) failed: {}",
-            tmp.display(),
-            std::io::Error::last_os_error()
-        );
+        bail!("failed to assign IPC secret owner: {err}");
     }
 
     // Copy security.selinux MLS xattr (e.g. u:object_r:app_data_file:s0:c220,c256,c512,c768)
-    let c_dir = CString::new(app_files_dir.as_os_str().as_bytes())?;
     let c_attr = CString::new("security.selinux")?;
     let mut xattr_buf = vec![0u8; 256];
     let n = unsafe {
-        libc::getxattr(
-            c_dir.as_ptr(),
+        libc::fgetxattr(
+            dir.as_raw_fd(),
             c_attr.as_ptr(),
             xattr_buf.as_mut_ptr() as *mut libc::c_void,
             xattr_buf.len(),
@@ -381,8 +382,8 @@ pub fn provision_bridge_secret_root(
     };
     if n > 0 {
         let rc_set = unsafe {
-            libc::setxattr(
-                c_tmp.as_ptr(),
+            libc::fsetxattr(
+                f.as_raw_fd(),
                 c_attr.as_ptr(),
                 xattr_buf.as_ptr() as *const libc::c_void,
                 n as usize,
@@ -405,7 +406,7 @@ pub fn provision_bridge_secret_root(
         );
     }
 
-    std::fs::rename(&tmp, secret_path)
+    std::fs::rename(&tmp, dir_path.join("ipc.secret"))
         .with_context(|| format!("rename {} -> {}", tmp.display(), secret_path.display()))?;
     Ok(())
 }

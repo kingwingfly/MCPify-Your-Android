@@ -7,21 +7,22 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 aws-lc-rs.workspace = true
-base64 = "0.23"
+base64.workspace = true
 rcgen.workspace = true
 regex.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
-rustls-webpki = { version = "0.103.17", features = ["aws-lc-rs"] }
+rustls-webpki = { workspace = true, features = ["aws-lc-rs"] }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
+tempfile = "3"
 time.workspace = true
 tokio = { version = "1", features = ["io-util", "net", "sync"] }
-tokio-rustls.workspace = true
-toml = "1"
+toml.workspace = true
+x509-parser = "0.18.1"
 zeroize.workspace = true
 
 [dev-dependencies]
+tokio-rustls.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util"] }

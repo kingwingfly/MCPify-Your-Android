@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Verify Android labels, permissions and both signer records in all local APKs."""
+import hashlib
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+APPS = {
+    "phone-bridge": ("io.local.phonebridge", "Prism Manager", "棱镜管理"),
+    "phone-capture": ("io.local.phonecapture", "Prism Capture", "棱镜采集"),
+    "phone-vd-host": ("io.local.vdhost", "Prism Display", "棱镜副屏"),
+}
+
+
+def u32(data, offset):
+    return struct.unpack_from("<I", data, offset)[0]
+
+
+def field(data, offset=0):
+    start = offset + 4
+    end = start + u32(data, offset)
+    if end > len(data):
+        raise ValueError("truncated APK signer")
+    return data[start:end], end
+
+
+def chunks(blob):
+    offset = struct.unpack_from("<H", blob, 2)[0]
+    while offset < len(blob):
+        kind, header, size = struct.unpack_from("<HHI", blob, offset)
+        if size < header or header < 8 or offset + size > len(blob):
+            raise ValueError("invalid Android resource chunk")
+        yield kind, header, blob[offset:offset + size]
+        offset += size
+
+
+def strings(data, header):
+    base = u32(data, 20)
+    for index in range(u32(data, 8)):
+        start = base + u32(data, header + 4 * index)
+        length = struct.unpack_from("<H", data, start)[0]
+        yield data[start + 2:start + 2 + length * 2].decode("utf-16-le")
+
+
+def tags(xml):
+    """Read the UTF-16 string pool and typed start tags emitted by build.py."""
+    for kind, header, data in chunks(xml):
+        if kind == 1:
+            pool = list(strings(data, header))
+        elif kind == 0x102:
+            name = pool[u32(data, header + 4)]
+            first, step, count = struct.unpack_from("<HHH", data, header + 8)
+            attrs = {}
+            for n in range(count):
+                pos = header + first + step * n
+                if data[pos + 15] == 3:
+                    attrs[pool[u32(data, pos + 4)]] = pool[u32(data, pos + 16)]
+                elif data[pos + 15] == 1:
+                    attrs[pool[u32(data, pos + 4)]] = u32(data, pos + 16)
+                elif data[pos + 15] == 0x12:
+                    attrs[pool[u32(data, pos + 4)]] = bool(u32(data, pos + 16))
+            yield name, attrs
+
+
+def check_labels(package, archive, manifest):
+    """Follow the actual manifest reference through the compiled resource table."""
+    app_id, english, chinese = APPS[package]
+    assert manifest[0][1]["package"] == app_id
+    label = next(a["label"] for tag, a in manifest if tag == "application")
+    assert isinstance(label, int) and label >> 24 == 0x7f
+    assert all(a.get("label", label) == label for _, a in manifest)
+    (kind, header, pool), (pkg_kind, _, pkg) = chunks(archive.read("resources.arsc"))
+    assert kind == 1 and pkg_kind == 0x200 and u32(pkg, 8) == label >> 24
+    assert pkg[12:268].decode("utf-16-le").rstrip("\0") == app_id
+    values = list(strings(pool, header))
+    names = {}
+    for kind, header, data in chunks(pkg):
+        if kind != 0x201 or data[8] != (label >> 16) & 0xff:
+            continue
+        locale = data[28:30].rstrip(b"\0").decode("ascii")
+        entry = u32(data, 16) + u32(data, header + 4 * (label & 0xffff))
+        assert data[entry + 11] == 3 and locale not in names
+        names[locale] = values[u32(data, entry + 12)]
+    assert names == {"": english, "en": english, "zh": chinese}, names
+    if package == "phone-bridge":
+        ui = archive.read("assets/ui.html").decode()
+        for _, en, zh in APPS.values():
+            assert en in ui and zh in ui
+
+
+def digest(sections):
+    chunks = []
+    for part in sections:
+        for pos in range(0, len(part), 1 << 20):
+            piece = part[pos:pos + (1 << 20)]
+            chunks.append(hashlib.sha256(struct.pack("<BI", 0xa5, len(piece)) + piece).digest())
+    return hashlib.sha256(struct.pack("<BI", 0x5a, len(chunks)) + b"".join(chunks)).digest()
+
+
+def check_signers(apk):
+    end = apk.rindex(b"PK\x05\x06")
+    cd = u32(apk, end + 16)
+    assert apk[cd - 16:cd] == b"APK Sig Block 42"
+    block = cd - 8 - struct.unpack_from("<Q", apk, cd - 24)[0]
+    eocd = apk[end:end + 16] + struct.pack("<I", block) + apk[end + 20:]
+    expected = digest([apk[:block], apk[cd:end], eocd])
+    pos = block + 8
+    certs = {}
+    while pos < cd - 24:
+        size, kind = struct.unpack_from("<QI", apk, pos)
+        value = apk[pos + 12:pos + 8 + size]
+        pos += 8 + size
+        if kind not in (0x7109871a, 0xf05368c0):
+            continue
+        signer = field(field(value)[0])[0]
+        signed, index = field(signer)
+        if kind == 0xf05368c0:
+            index += 8
+        signatures, index = field(signer, index)
+        sig = field(signatures)[0]
+        digests, index = field(signed)
+        record = field(digests)[0]
+        assert u32(record, 0) == u32(sig, 0) == 0x0103
+        assert field(record, 4)[0] == expected
+        certs[kind] = field(field(signed, index)[0])[0]
+        pub = subprocess.check_output(
+            ["openssl", "x509", "-inform", "der", "-pubkey", "-noout"], input=certs[kind])
+        with tempfile.TemporaryDirectory() as tmp:
+            key, signature = Path(tmp) / "public", Path(tmp) / "signature"
+            key.write_bytes(pub)
+            signature.write_bytes(field(sig, 4)[0])
+            subprocess.run(["openssl", "dgst", "-sha256", "-verify", key, "-signature", signature],
+                           input=signed, check=True, stdout=subprocess.DEVNULL)
+    assert len(certs) == 2 and len(set(certs.values())) == 1
+    return next(iter(certs.values()))
+
+
+def check(package, flavor):
+    apk = ROOT / package / "dist" / f"{package}-{flavor}.apk"
+    cert = check_signers(apk.read_bytes())
+    with zipfile.ZipFile(apk) as archive:
+        manifest = list(tags(archive.read("AndroidManifest.xml")))
+        check_labels(package, archive, manifest)
+        permissions = [a["name"] for tag, a in manifest if tag.startswith("uses-permission")]
+        approvals = package == "phone-bridge" and flavor == "root"
+        expected = ["android.permission.POST_NOTIFICATIONS"] if package == "phone-vd-host" or approvals else []
+        if flavor == "noroot":
+            expected.append("android.permission.INTERNET")
+            if package == "phone-bridge":
+                expected.append("moe.shizuku.manager.permission.API_V23")
+        assert sorted(permissions) == sorted(expected), apk.name
+        if flavor == "root":
+            assert all(tag != "queries" for tag, _ in manifest)
+        dex = archive.read("classes.dex")
+        receivers = [a for tag, a in manifest if tag == "receiver" and a.get("name") == ".ApprovalReceiver"]
+        assert len(receivers) == int(approvals)
+        assert all(a.get("exported") is False for a in receivers)
+        assert (b"prism_approvals_v1" in dex) == approvals
+        if approvals:
+            assert b"setAuthenticationRequired" in dex and b"getBroadcast" in dex
+        links = [a for tag,a in manifest if tag=="data" and a.get("scheme")=="prism-mcp"]
+        if package == "phone-bridge" and flavor == "root":
+            assert len(links)==1 and links[0].get("host")=="pair"
+        else:
+            assert not links
+        if package in ("phone-capture", "phone-vd-host"):
+            authority = "io.local.phonecapture.pair" if package == "phone-capture" else "io.local.vdhost.pair"
+            providers = [a for tag, a in manifest if tag == "provider" and a.get("authorities") == authority]
+            assert len(providers) == int(flavor == "noroot"), apk.name
+            assert (b"get_secret" in dex) == (flavor == "noroot")
+        for cmd in (b"list_agents", b"decide_agent", b"decide_operation", b"set_agent_policy", b"rotate_server", b"pair_agent", b"start_lan", b"stop_lan", b"set_retention"):
+            assert (cmd in dex) == (package == "phone-bridge"), (apk.name, cmd)
+        listeners = [a for tag, a in manifest if tag == "service" and
+                     a.get("permission") == "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"]
+        shares = [a for tag, a in manifest if tag == "action" and a.get("name","").startswith("android.intent.action.SEND")]
+        if package == "phone-capture":
+            assert len(listeners) == 1 and listeners[0]["name"] == ".CaptureService"
+            assert len(shares) == 2
+            assert b"AndroidKeyStore" in dex and b"notif_posted" in dex
+            assert b"isIgnoringBatteryOptimizations" in dex
+            assert b"android.os.action.POWER_SAVE_WHITELIST_CHANGED" in dex
+            assert not any(name in dex for name in (b"ui_rpc", b"list_inbox", b"vd_human_input", b"android/webkit/WebView"))
+            assert all(a.get("name") != "android.intent.category.LAUNCHER" for _, a in manifest)
+            assert "assets/ui.html" not in archive.namelist()
+            assert (b"CapturePairProvider" in dex) == (flavor == "noroot")
+        else:
+            assert not listeners and not shares
+        if package == "phone-bridge":
+            assert b"isIgnoringBatteryOptimizations" not in dex
+            assert not any(name in dex for name in (b"notif_posted", b"share_ingested", b"ShareQueue", b"NotificationListenerService", b"AndroidKeyStore"))
+            assert b"list_inbox" in dex
+        if package == "phone-vd-host":
+            assert b"agent-edit" in dex
+            assert all(a.get("name") != "android.intent.category.LAUNCHER" for _, a in manifest)
+            assert not any(cmd in dex for cmd in [b"list_inbox", b"delete_event", b"clear_inbox"])
+        elif package == "phone-bridge" and flavor == "root":
+            html = archive.read("assets/ui.html").lower()
+            assert b"pairingcard" not in html and b"shizuku" not in html
+    print(f"{apk.name} passed v2/v3, en/zh labels and manifest checks ({len(expected)} permissions)")
+    return cert
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Run without -O to keep assertions enabled")
+    signers = set()
+    for package in ("phone-bridge", "phone-capture", "phone-vd-host"):
+        signer = check(package, "root")
+        assert signer == check(package, "noroot")
+        assert signer not in signers
+        signers.add(signer)

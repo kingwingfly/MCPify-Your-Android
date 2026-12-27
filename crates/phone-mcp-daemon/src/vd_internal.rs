@@ -185,7 +185,12 @@ pub fn parse_stream_query(query: Option<&str>) -> Result<StreamQueryParams> {
 /// Evaluate Layer 1 sensitive/bank blacklist + Layer 2 `FLAG_SECURE`/lockscreen gate on `display_id`.
 /// Uses `DaemonState::test_window_states` in unit tests so macOS tests execute the exact same
 /// `gate::evaluate_display_gate` production logic without requiring `/system/bin/dumpsys`.
-async fn check_internal_vd_gate(state: &DaemonState, display_id: u32) -> Result<()> {
+async fn check_internal_vd_gate(
+    state: &DaemonState,
+    display_id: u32,
+    stream: Option<u64>,
+) -> Result<()> {
+    let permit = state.act_permit()?;
     if state.kill_switch().act_paused {
         bail!("ACT_PAUSED_BY_USER: actuation is paused via kill-switch");
     }
@@ -193,7 +198,7 @@ async fn check_internal_vd_gate(state: &DaemonState, display_id: u32) -> Result<
         bail!("{}", state.format_inactive_vd_error(display_id));
     };
     if let Some(ref fg) = vd.foreground_pkg
-        && safety::is_hard_denied_package(fg)
+        && (safety::is_hard_denied_package(fg) || state.check_app(fg).is_err())
     {
         bail!("BLOCKED_SENSITIVE_CONTEXT: sensitive foreground '{fg}' on display {display_id}");
     }
@@ -206,6 +211,7 @@ async fn check_internal_vd_gate(state: &DaemonState, display_id: u32) -> Result<
         .as_ref()
         .and_then(|m| m.get(&display_id).cloned())
     {
+        state.check_window_apps(&mock_win)?;
         return match gate::evaluate_display_gate(
             &mock_win,
             Some(display_id),
@@ -213,13 +219,14 @@ async fn check_internal_vd_gate(state: &DaemonState, display_id: u32) -> Result<
             safety::is_hard_denied_package,
             safety::is_sensitive_activity,
         ) {
-            gate::GateDecision::Allow => Ok(()),
+            gate::GateDecision::Allow => state.publish_gate_check(&vd, stream, &permit),
             gate::GateDecision::Block { reason } => bail!("{reason}"),
         };
     }
 
-    gate::check_display_context(display_id, Some(display_id), effective_lockscreen).await?;
-    Ok(())
+    let window = gate::check_display_context(display_id, Some(display_id), effective_lockscreen).await?;
+    state.check_window_apps(&window)?;
+    state.publish_gate_check(&vd, stream, &permit)
 }
 
 /// Dispatch `/internal/vd/events`, `/internal/vd/{id}/stream`, or `/internal/vd/{id}/input`.
@@ -229,6 +236,7 @@ pub async fn dispatch_internal_vd_route(
     req: Request<Incoming>,
     state: DaemonState,
     auth: TlsSessionAuth,
+    connection: crate::state::approval::ConnectionPermit,
 ) -> Response {
     if !auth.role.allows_act() {
         return json_error(
@@ -237,12 +245,20 @@ pub async fn dispatch_internal_vd_route(
         );
     }
     match route {
-        InternalVdRoute::InvalidDisplayId => {
-            json_error(StatusCode::BAD_REQUEST, "INVALID_DISPLAY_ID: display_id must be > 0")
+        InternalVdRoute::Stream(id) | InternalVdRoute::Input(id) | InternalVdRoute::Icon(id)
+            if !state.can_access_display(id) =>
+        {
+            json_error(StatusCode::NOT_FOUND, "INVALID_DISPLAY_ID")
         }
+        InternalVdRoute::InvalidDisplayId => json_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_DISPLAY_ID: display_id must be > 0",
+        ),
         InternalVdRoute::Events => handle_vd_events(req, state).await,
         InternalVdRoute::Stream(display_id) => handle_vd_stream(req, state, display_id).await,
-        InternalVdRoute::Input(display_id) => handle_vd_input(req, state, display_id).await,
+        InternalVdRoute::Input(display_id) => {
+            handle_vd_input(req, state, display_id, connection).await
+        }
         InternalVdRoute::Icon(display_id) => handle_vd_icon(req, state, display_id).await,
     }
 }
@@ -261,7 +277,7 @@ async fn handle_vd_icon(req: Request<Incoming>, state: DaemonState, display_id: 
         );
     };
     if let Some(ref fg) = vd.foreground_pkg
-        && safety::is_hard_denied_package(fg)
+        && (safety::is_hard_denied_package(fg) || state.check_app(fg).is_err())
     {
         return json_error(
             StatusCode::FORBIDDEN,
@@ -338,6 +354,9 @@ async fn handle_vd_events(req: Request<Incoming>, state: DaemonState) -> Respons
                 recv = sub.recv() => {
                     match recv {
                         Ok(json) => {
+                            // Broadcast data belongs to the phone. Recompute only the
+                            // authorized view before sending an update to an agent.
+                            let json = if state.is_agent() { state.current_vd_events_json().await } else { json };
                             let frame = format!("event: vd_state\ndata: {json}\n\n");
                             if tx.send(Ok(Frame::data(Bytes::from(frame)))).await.is_err() {
                                 break;
@@ -495,11 +514,10 @@ async fn handle_vd_stream(
             state.format_inactive_vd_error(display_id),
         );
     }
-    if let Err(e) = check_internal_vd_gate(&state, display_id).await {
+    if let Err(e) = check_internal_vd_gate(&state, display_id, None).await {
         state.clear_vd_gate_cache(Some(display_id));
         return json_error(StatusCode::FORBIDDEN, e.to_string());
     }
-    state.record_vd_gate_ok(display_id);
     state.touch_vd(display_id);
 
     let token = match random_bytes::<32>() {
@@ -680,7 +698,7 @@ where
                     tokio::select! {
                         _ = watcher_token.cancelled() => break,
                         _ = gate_tick.tick() => {
-                            if let Err(e) = check_internal_vd_gate(&watcher_state, display_id).await {
+                            if let Err(e) = check_internal_vd_gate(&watcher_state, display_id, Some(stream_id)).await {
                                 tracing::info!(
                                     display_id,
                                     reason = %e,
@@ -694,7 +712,6 @@ where
                                 );
                                 break;
                             }
-                            watcher_state.record_vd_gate_ok(display_id);
                             watcher_state.touch_vd(display_id);
                         }
                     }
@@ -815,6 +832,7 @@ async fn handle_vd_input(
     req: Request<Incoming>,
     state: DaemonState,
     display_id: u32,
+    connection: crate::state::approval::ConnectionPermit,
 ) -> Response {
     if req.method() != http::Method::POST {
         return json_error(StatusCode::METHOD_NOT_ALLOWED, "expected POST");
@@ -863,6 +881,30 @@ async fn handle_vd_input(
         }
     };
 
+    if state.is_agent() {
+        if matches!(
+            cmd,
+            InternalVdInputReq::SetLock { .. } | InternalVdInputReq::Key { keycode: 3 }
+        ) {
+            return json_error(StatusCode::FORBIDDEN, "PHONE_OWNER_REQUIRED");
+        }
+        if vd.human_locked {
+            return json_error(StatusCode::FORBIDDEN, "VD_HUMAN_LOCKED");
+        }
+        if connection.approval().uses_phone() {
+            if connection.authorize_viewer(&state).await.is_err() {
+                return json_error(StatusCode::FORBIDDEN, "PHONE_APPROVAL_REQUIRED");
+            }
+            // An approval may take long enough for Android to recycle a display ID.
+            if !state.active_vd(display_id).is_some_and(|current| {
+                !current.human_locked
+                    && (current.created_seq, current.worker_gen, current.app_epoch)
+                        == (vd.created_seq, vd.worker_gen, vd.app_epoch)
+            }) {
+                return json_error(StatusCode::CONFLICT, "DISPLAY_CHANGED");
+            }
+        }
+    }
     match cmd {
         InternalVdInputReq::SetLock { locked } => {
             let changed = match state.set_vd_human_lock(display_id, locked) {
@@ -934,7 +976,7 @@ async fn handle_vd_input(
             // (or a prior input within 1500ms) already verified Layer 2 FLAG_SECURE:
             // always checks live act_paused + tracked foreground_pkg Layer 1 deny-list synchronously,
             // falling back to live dumpsys check_internal_vd_gate ONLY when cache is cold/invalidated.
-            if state.is_recent_vd_gate_ok(display_id) {
+            if !state.has_app_limits() && state.is_recent_vd_gate_ok(display_id) {
                 if let Some(ref fg) = vd.foreground_pkg
                     && safety::is_hard_denied_package(fg)
                 {
@@ -947,11 +989,10 @@ async fn handle_vd_input(
                     );
                 }
             } else {
-                if let Err(e) = check_internal_vd_gate(&state, display_id).await {
+                if let Err(e) = check_internal_vd_gate(&state, display_id, None).await {
                     state.clear_vd_gate_cache(Some(display_id));
                     return json_error(StatusCode::FORBIDDEN, e.to_string());
                 }
-                state.record_vd_gate_ok(display_id);
             }
 
             // Validate parameters BEFORE recording human yield so malformed inputs never trigger yield.
@@ -1288,6 +1329,7 @@ mod tests {
         let wgen = state.android.worker_generation();
         state
             .insert_vd_entry(crate::state::ManagedVdEntry {
+                owner: None,
                 display_id: 84,
                 name: "split_test".into(),
                 width: 1080,

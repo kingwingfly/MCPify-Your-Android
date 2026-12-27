@@ -101,6 +101,18 @@ where
         }
     }
 
+    if state.display_id == 0
+        && (!state.ce_unlocked
+            || state.foreground_pkg.is_empty()
+            || !state
+                .visible_windows
+                .iter()
+                .any(|w| w.display_id == 0 && w.is_on_screen))
+    {
+        return GateDecision::Block {
+            reason: "BLOCKED_SENSITIVE_CONTEXT: missing display 0 window or CE evidence".into(),
+        };
+    }
     if state.flag_secure {
         return GateDecision::Block {
             reason: format!(
@@ -215,10 +227,14 @@ pub async fn probe_and_check_launch_conflicts(
         run_dumpsys(&["window", "policy"]),
         run_dumpsys(&["window", "windows"]),
     );
+    let (disp, wdisp, wpolicy, wwins) = (disp?, wdisp?, wpolicy?, wwins?);
     let screen_on = parse_screen_on(&disp, &wpolicy);
     let locked = parse_keyguard_showing(&wpolicy);
     let (fg0, act0) = parse_foreground_for_display(&wdisp, 0);
-    let all_windows = parse_windows(&wwins);
+    let all_windows = checked_windows(&wdisp, &wpolicy, &wwins, 0)?;
+    for &other in other_vd_ids {
+        validate_display(&wdisp, &all_windows, other)?;
+    }
     let d0_windows: Vec<VisibleWindow> = all_windows
         .iter()
         .filter(|w| w.display_id == 0)
@@ -271,7 +287,7 @@ pub async fn check_display_context(
 
 /// Probe primary Keyguard lock state (fail-closed `true` if `dumpsys window policy` is unavailable).
 pub async fn probe_keyguard_locked() -> bool {
-    let wpolicy = run_dumpsys(&["window", "policy"]).await;
+    let wpolicy = run_dumpsys(&["window", "policy"]).await.unwrap_or_default();
     parse_keyguard_showing(&wpolicy)
 }
 
@@ -281,7 +297,13 @@ pub async fn probe_screen_and_lock_state() -> (bool, bool) {
         run_dumpsys(&["display"]),
         run_dumpsys(&["window", "policy"]),
     );
-    (parse_screen_on(&disp, &wpolicy), parse_keyguard_showing(&wpolicy))
+    let (Ok(disp), Ok(wpolicy)) = (disp, wpolicy) else {
+        return (false, true);
+    };
+    (
+        parse_screen_on(&disp, &wpolicy),
+        parse_keyguard_showing(&wpolicy),
+    )
 }
 
 pub async fn probe_window_state() -> Result<DeviceWindowState> {
@@ -297,14 +319,18 @@ pub async fn probe_display_window_state(display_id: u32) -> Result<DeviceWindowS
         probe_ce_unlocked(),
     );
 
+    let (disp, wdisp, wpolicy, wwins) = (disp?, wdisp?, wpolicy?, wwins?);
     let screen_on = parse_screen_on(&disp, &wpolicy);
     let locked = parse_keyguard_showing(&wpolicy);
     let (foreground_pkg, foreground_activity) = parse_foreground_for_display(&wdisp, display_id);
-    let visible_windows: Vec<VisibleWindow> = parse_windows(&wwins)
-        .into_iter()
-        .filter(|w| w.display_id == display_id)
-        .collect();
-    let flag_secure = visible_windows.iter().any(|w| w.is_on_screen && w.flag_secure);
+    let visible_windows: Vec<VisibleWindow> =
+        checked_windows(&wdisp, &wpolicy, &wwins, display_id)?
+            .into_iter()
+            .filter(|w| w.display_id == display_id)
+            .collect();
+    let flag_secure = visible_windows
+        .iter()
+        .any(|w| w.is_on_screen && w.flag_secure);
 
     Ok(DeviceWindowState {
         display_id,
@@ -321,7 +347,9 @@ pub async fn probe_display_window_state(display_id: u32) -> Result<DeviceWindowS
 /// Lightweight probe for current foreground package on a specific display (for status reporting).
 #[allow(dead_code)]
 pub async fn probe_display_foreground_pkg(display_id: u32) -> Option<String> {
-    let wdisp = run_dumpsys(&["window", "displays"]).await;
+    let wdisp = run_dumpsys(&["window", "displays"])
+        .await
+        .unwrap_or_default();
     let (pkg, _) = parse_foreground_for_display(&wdisp, display_id);
     let trimmed = pkg.trim();
     if trimmed.is_empty() {
@@ -339,7 +367,9 @@ pub async fn probe_foreground_pkgs_for_displays(
     if display_ids.is_empty() {
         return out;
     }
-    let wdisp = run_dumpsys(&["window", "displays"]).await;
+    let wdisp = run_dumpsys(&["window", "displays"])
+        .await
+        .unwrap_or_default();
     for &did in display_ids {
         let (pkg, _) = parse_foreground_for_display(&wdisp, did);
         let trimmed = pkg.trim();
@@ -356,29 +386,80 @@ pub async fn probe_ce_unlocked() -> bool {
         DUMPSYS_TIMEOUT,
         Command::new("/system/bin/getprop")
             .arg("sys.user.0.ce_available")
+            .kill_on_drop(true)
             .output(),
     )
     .await
     else {
         return false;
     };
-    parse_ce_available(&String::from_utf8_lossy(&out.stdout))
+    out.status.success() && parse_ce_available(&String::from_utf8_lossy(&out.stdout))
 }
 
 pub fn parse_ce_available(getprop_out: &str) -> bool {
     getprop_out.trim() == "true"
 }
 
-async fn run_dumpsys(args: &[&str]) -> String {
-    let Ok(Ok(out)) = tokio::time::timeout(
+async fn run_dumpsys(args: &[&str]) -> Result<String> {
+    let out = tokio::time::timeout(
         DUMPSYS_TIMEOUT,
-        Command::new("/system/bin/dumpsys").args(args).output(),
+        Command::new("/system/bin/dumpsys")
+            .args(args)
+            .kill_on_drop(true)
+            .output(),
     )
     .await
-    else {
-        return String::new();
-    };
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    .map_err(|_| anyhow::anyhow!("dumpsys {args:?} timed out"))??;
+    let dump = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success()
+        || dump.trim().is_empty()
+        || dump.contains("DUMP TIMEOUT")
+        || dump.contains("Permission Denial:")
+    {
+        bail!("BLOCKED_SENSITIVE_CONTEXT: dumpsys {args:?} failed");
+    }
+    Ok(dump.into_owned())
+}
+
+fn checked_windows(
+    displays: &str,
+    policy: &str,
+    windows: &str,
+    id: u32,
+) -> Result<Vec<VisibleWindow>> {
+    if keyguard_status(policy).is_none() {
+        bail!("BLOCKED_SENSITIVE_CONTEXT: unknown keyguard state");
+    }
+    let parsed = parse_windows(windows)?;
+    if parsed.is_empty() {
+        bail!("BLOCKED_SENSITIVE_CONTEXT: unrecognized window dump");
+    }
+    validate_display(displays, &parsed, id)?;
+    Ok(parsed)
+}
+
+fn validate_display(displays: &str, windows: &[VisibleWindow], id: u32) -> Result<()> {
+    let header = Regex::new(r"Display:\s*mDisplayId=(\d+)\b").unwrap();
+    let mut found = false;
+    let mut empty = false;
+    for line in displays.lines() {
+        if let Some(caps) = header.captures(line) {
+            if found {
+                break;
+            }
+            found = caps[1].parse::<u32>().ok() == Some(id);
+        } else if found && line.trim() == "mCurrentFocus=null" {
+            empty = true;
+        }
+    }
+    let (pkg, _) = parse_foreground_for_display(displays, id);
+    let visible = windows.iter().any(|w| w.display_id == id && w.is_on_screen);
+    // A freshly-created private VD can have explicit null focus and no app yet.
+    let blank_vd = id != 0 && empty && pkg.is_empty() && !visible;
+    if !found || (!blank_vd && (pkg.is_empty() || !windows.iter().any(|w| w.display_id == id))) {
+        bail!("BLOCKED_SENSITIVE_CONTEXT: missing window evidence for display {id}");
+    }
+    Ok(())
 }
 
 /// Determine primary physical display 0 screen-ON state.
@@ -402,18 +483,19 @@ pub fn parse_screen_on(dumpsys_display: &str, dumpsys_policy: &str) -> bool {
     false
 }
 
+fn keyguard_status(policy: &str) -> Option<bool> {
+    policy.lines().find_map(|line| {
+        let line = line.trim();
+        line.strip_prefix("showing=")
+            .or_else(|| line.strip_prefix("mShowingLockscreen="))?
+            .trim()
+            .parse()
+            .ok()
+    })
+}
+
 pub fn parse_keyguard_showing(dumpsys_policy: &str) -> bool {
-    for line in dumpsys_policy.lines() {
-        let l = line.trim();
-        if let Some(val) = l.strip_prefix("showing=") {
-            return val.trim() == "true";
-        }
-        if let Some(val) = l.strip_prefix("mShowingLockscreen=") {
-            return val.trim() == "true";
-        }
-    }
-    // Fail-closed if dumpsys policy could not be read
-    true
+    keyguard_status(dumpsys_policy).unwrap_or(true)
 }
 
 #[allow(dead_code)]
@@ -482,51 +564,72 @@ pub fn parse_foreground_for_display(
     (pkg, component)
 }
 
-pub fn parse_windows(dumpsys_window_windows: &str) -> Vec<VisibleWindow> {
-    let re_hdr = Regex::new(r"Window #\d+\s+Window\{[^\s]+\s+u\d+\s+([^\}]+)\}:").unwrap();
-    let re_disp = Regex::new(r"\bmDisplayId=(\d+)").unwrap();
-    let re_pkg = Regex::new(r"package=([^\s\}]+)").unwrap();
+pub fn parse_windows(dump: &str) -> Result<Vec<VisibleWindow>> {
+    let header = Regex::new(r"^Window #\d+\s+Window\{[^\s]+\s+u\d+\s+([^\}]+)\}:").unwrap();
+    let display = Regex::new(r"\bmDisplayId=(\d+)\b").unwrap();
+    let package = Regex::new(r"\bpackage=([^\s\}]+)").unwrap();
+    let flags = Regex::new(r"\bfl=\S+").unwrap();
+    let visibility = Regex::new(r"\bisOnScreen=(true|false)\b").unwrap();
 
-    let mut out = Vec::new();
-    let mut cur: Option<VisibleWindow> = None;
-
-    for line in dumpsys_window_windows.lines() {
-        if let Some(caps) = re_hdr.captures(line) {
-            if let Some(w) = cur.take() {
-                out.push(w);
-            }
-            let title = caps[1].trim().to_string();
-            let pkg_guess = title.split('/').next().unwrap_or("").to_string();
-            cur = Some(VisibleWindow {
-                display_id: 0,
-                title,
-                package: pkg_guess,
-                is_on_screen: false,
-                flag_secure: false,
-            });
+    let mut windows = Vec::new();
+    let mut lines = dump.lines().peekable();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with("Window #") {
             continue;
         }
-        if let Some(ref mut w) = cur {
-            if let Some(caps) = re_disp.captures(line)
-                && let Ok(did) = caps[1].parse::<u32>()
-            {
-                w.display_id = did;
+        let Some(caps) = header.captures(trimmed) else {
+            bail!("BLOCKED_SENSITIVE_CONTEXT: unrecognized window header");
+        };
+        let title = caps[1].trim().to_owned();
+        let mut pkg = title.split('/').next().unwrap_or("").to_owned();
+        let mut display_id = None;
+        let mut on_screen = None;
+        let mut has_flags = false;
+        let mut flag_secure = false;
+
+        // Android 17 appends a sibling "Hiding System Alert Windows:" section on
+        // lock. Its unnumbered window details must never fill or replace fields
+        // in the last numbered window. Also accept flat, unindented dumps.
+        let indent = line.len() - trimmed.len();
+        while let Some(field) = lines.next_if(|line| {
+            let text = line.trim_start();
+            text.is_empty()
+                || (!text.starts_with("Window #")
+                    && !text.starts_with("Hiding System Alert Windows:")
+                    && !text.starts_with('#')
+                    && (indent == 0 || line.len() - text.len() > indent))
+        }) {
+            for caps in display.captures_iter(field) {
+                if display_id.is_some() {
+                    bail!("BLOCKED_SENSITIVE_CONTEXT: ambiguous window display");
+                }
+                display_id = Some(caps[1].parse::<u32>()?);
             }
-            if let Some(caps) = re_pkg.captures(line) {
-                w.package = caps[1].trim().to_string();
+            if let Some(caps) = package.captures(field) {
+                pkg = caps[1].to_owned();
             }
-            if line.contains("isOnScreen=true") {
-                w.is_on_screen = true;
+            for caps in visibility.captures_iter(field) {
+                if on_screen.is_some() {
+                    bail!("BLOCKED_SENSITIVE_CONTEXT: ambiguous window visibility");
+                }
+                on_screen = Some(&caps[1] == "true");
             }
-            if line_has_flag_secure(line) {
-                w.flag_secure = true;
-            }
+            has_flags |= flags.is_match(field);
+            flag_secure |= line_has_flag_secure(field);
         }
+        let (Some(display_id), Some(is_on_screen), true) = (display_id, on_screen, has_flags) else {
+            bail!("BLOCKED_SENSITIVE_CONTEXT: incomplete window flags");
+        };
+        windows.push(VisibleWindow {
+            display_id,
+            title,
+            package: pkg,
+            is_on_screen,
+            flag_secure,
+        });
     }
-    if let Some(w) = cur {
-        out.push(w);
-    }
-    out
+    Ok(windows)
 }
 
 fn line_has_flag_secure(line: &str) -> bool {
@@ -571,7 +674,7 @@ mod tests {
     mAttrs={(0,0)(fillxfill) fl=LAYOUT_IN_SCREEN SECURE}
     isOnScreen=true
 "#;
-        let wins = parse_windows(wwins);
+        let wins = parse_windows(wwins).unwrap();
         let state = DeviceWindowState {
             display_id: 0,
             screen_on: parse_screen_on(disp, policy),
@@ -653,7 +756,7 @@ mod tests {
     mAttrs={(0,0)(fillxfill) fl=LAYOUT_IN_SCREEN}
     isOnScreen=true
 "#;
-        let all_wins = parse_windows(wwins);
+        let all_wins = parse_windows(wwins).unwrap();
         assert_eq!(all_wins.len(), 2);
         assert_eq!(all_wins[0].display_id, 0);
         assert_eq!(all_wins[1].display_id, 3);
@@ -851,5 +954,69 @@ Display Power Controller:
         assert!(parse_ce_available("true\n"));
         assert!(!parse_ce_available("false\n"));
         assert!(!parse_ce_available(""));
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_probe_data_is_not_an_empty_vd() {
+        let windows = "Window #1 Window{123 u0 pkg/.Main}:\nmDisplayId=0\nfl=0x0\nisOnScreen=true";
+        let displays = "Display: mDisplayId=4\nmCurrentFocus=null";
+        assert!(checked_windows(displays, "showing=false", windows, 4).is_ok());
+        assert!(checked_windows(displays, "showing=false", windows, 5).is_err());
+        assert!(checked_windows(displays, "showing=?", windows, 4).is_err());
+        assert!(checked_windows(displays, "showing=false", "truncated", 4).is_err());
+        assert!(
+            checked_windows(displays, "showing=false", &windows.replace("fl=", ""), 4).is_err()
+        );
+    }
+
+    #[test]
+    fn locked_android17_summary_is_not_part_of_the_last_window() {
+        let displays = "Display: mDisplayId=7\nmCurrentFocus=Window{abc u0 pkg/.Calc}";
+        let windows = r#"
+  Window #9 Window{abc u0 pkg/.Calc}:
+    mDisplayId=7 mSession=Session{123}
+    mOwnerUid=10123 package=pkg
+    mAttrs={(0,0)(fillxfill) fl=HARDWARE_ACCELERATED}
+    isOnScreen=true
+
+  Hiding System Alert Windows:
+  #0 Window{def u0 Keyguard}
+    mDisplayId=0 mSession=Session{456}
+    mOwnerUid=1000 package=com.android.systemui
+    mAttrs={(0,0)(fillxfill) fl=SECURE}
+    isOnScreen=true
+"#;
+        let probe = |dump: &str| checked_windows(displays, "showing=true", dump, 7);
+        let parsed = probe(windows).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].display_id, 7);
+        assert_eq!(parsed[0].package, "pkg");
+        assert!(parsed[0].is_on_screen && !parsed[0].flag_secure);
+        let secure = windows.replace("HARDWARE_ACCELERATED", "SECURE");
+        assert!(probe(&secure).unwrap()[0].flag_secure);
+        for missing in ["fl=HARDWARE_ACCELERATED", "mDisplayId=7", "isOnScreen=true"] {
+            assert!(probe(&windows.replacen(missing, "", 1)).is_err());
+        }
+        assert!(probe(&windows.replace("mSession=Session{123}", "mDisplayId=0")).is_err());
+        assert!(probe(&windows.replace("Window #9", "Window #?")).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires adb shell on Android, reads window metadata only"]
+    async fn android_window_probe() {
+        let state = probe_display_window_state(0).await.unwrap();
+        assert!(!state.visible_windows.is_empty());
+        if state.locked || !state.screen_on {
+            assert!(matches!(
+                evaluate_display_gate(&state, None, false, |_| false, |_| false),
+                GateDecision::Block { .. }
+            ));
+        }
+        assert!(probe_display_window_state(u32::MAX).await.is_err());
     }
 }

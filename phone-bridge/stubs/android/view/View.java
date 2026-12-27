@@ -8,6 +8,7 @@ public class View {
         void onClick(View v);
     }
     public View(Context context) {}
+    public void setForceDarkAllowed(boolean allowed) {}
     public void setBackgroundColor(int color) {}
     public void setBackground(Drawable background) {}
     public void setPadding(int left, int top, int right, int bottom) {}

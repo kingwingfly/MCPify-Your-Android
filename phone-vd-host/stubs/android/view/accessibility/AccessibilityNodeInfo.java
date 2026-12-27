@@ -2,6 +2,8 @@ package android.view.accessibility;
 import android.graphics.Rect;
 import android.os.Bundle;
 public class AccessibilityNodeInfo {
+    public static final int ACTION_FOCUS = 1;
+    public int getWindowId() { return 0; }
     public static final int FOCUS_INPUT = 1;
     public static final int ACTION_SET_SELECTION = 0x00020000;
     public static final int ACTION_SET_TEXT = 0x00200000;

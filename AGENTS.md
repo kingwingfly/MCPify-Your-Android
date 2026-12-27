@@ -1,140 +1,166 @@
 # AGENTS.md — Contributor & AI Agent Guide for `MCPify-Your-Phone`
 
-This file defines the repository architecture, hard security/platform invariants, build & test commands, platform gotchas, and hygiene rules for contributors and AI coding agents working in `MCPify-Your-Phone`.
+See [README.md](README.md) for setup and [HANDOFF.md](HANDOFF.md) for verified behavior and open work. Keep test counts and migration history in HANDOFF.
 
----
+## 1. Component ownership
 
-## 1. Repository Layout & Component Ownership
+| Path | Responsibility |
+| --- | --- |
+| `crates/phone-mcp-core` | Shared TLS provider, enrollment and PKI, signed requests, master-key backup, IPC, safety rules, shared DTOs |
+| `crates/phone-mcp-daemon` | On-device ARM64 musl `phone-mcpd`, MCP, agent scope, Android peers, display lifecycle, encrypted event payloads and RAM FTS5 |
+| `crates/phone-mcp-ctl` | Deploy over ADB, phone-managed registration, legacy owner pairing, backup and status |
+| `crates/phone-mcp-proxy` | Headless stdio and loopback HTTP, Linux multi-device Gateway and stdio connector, mTLS, desktop authorization and optional sibling viewer |
+| `crates/phone-mcp-view` | Standalone GPUI and FFmpeg viewer and optional Linux Gateway panel with their own Cargo.toml and Cargo.lock |
+| `phone-bridge` | Prism Manager (`io.local.phonebridge`), offline WebView, owner controls, inbox UI. Its `build.py` builds Manager and Capture |
+| `phone-capture` | Prism Capture (`io.local.phonecapture`), notification listener, Android text shares and encrypted queue |
+| `phone-vd-host` | Prism Display (`io.local.vdhost`), Bubble, PiP, ShellHelper and the standalone trusted `shell_helper.dex` |
+| `android-common` | Localized APK resources, shell session protocol, tests and shared compile-only stubs. Keep project-specific stubs local |
+| `scripts` | Linux, Android and macOS builds, APK verification, tests, Linux packaging, polkit actions and root service startup |
+| `packaging` | Linux desktop launcher and icon, systemd user service, example Gateway config and local Arch PKGBUILD |
 
-```text
-.
-├── Cargo.toml                 # Workspace root (excludes `crates/phone-mcp-view` for stable headless builds)
-├── Cargo.lock                 # Reproducible lockfile for workspace crates
-├── README.md                  # Architecture, security model, build & quickstart documentation
-├── HANDOFF.md                 # Current milestone state (v0.1.0 / Phase 5.2) & prioritized roadmap
-├── AGENTS.md                  # This file — invariants, commands & gotchas
-├── crates/
-│   ├── phone-mcp-core/        # CNSA 2.0 rustls provider, ML-DSA-87 PKI/CSR/signing, ML-KEM-1024 backup,
-│   │                          # Wire v1 AES-256-GCM IPC framing, PeerRole allowlists, Layer 1 deny-list,
-│   │                          # CJK-safe PII/OTP redactor, HMAC-SHA384 pseudonymizer, shared DTOs
-│   ├── phone-mcp-daemon/      # Static ARM64 musl on-device daemon (`phone-mcpd`, --mode=root|shell),
-│   │                          # /mcp/readonly & /mcp/act rmcp servers, /internal/vd/* Act-only routes,
-│   │                          # encrypted SQLite + :memory: FTS5 trigram, ShellHelper & dual Peer IPC
-│   ├── phone-mcp-proxy/       # 100% headless host stdio/HTTP PQC mTLS proxy, macOS Touch ID elicitation,
-│   │                          # sibling `phone-mcp-view` launcher (`--preview=native|silent`)
-│   ├── phone-mcp-ctl/         # Offline ML-DSA-87 Root CA, ADB pairing, deploy, signed pause/resume,
-│   │                          # cert rotate/revoke, ML-KEM-1024 backup verify, status inspection
-│   └── phone-mcp-view/        # Standalone cross-platform native viewer (gpui 0.3.0 + ffmpeg-next 9.1.0),
-│                              # kept in `workspace.exclude` with its own Cargo.toml & Cargo.lock
-├── phone-vd-host/             # Launcher-invisible VD runtime APK (`io.local.vdhost`, v0.1.0),
-│                              # ShellHelper (+ standalone `shell_helper.dex`), 60 FPS SurfaceView Bubble
-│                              # & TextureView PiP, pure-Python zero-SDK build (`build.py`)
-├── phone-bridge/              # Optional standalone companion app 棱镜 / Prism (`io.local.phonebridge`, v0.1.0),
-│                              # NotificationListenerService, ShareReceiverActivity, Material 3 Expressive +
-│                              # HTML-in-Canvas offline WebView UI, zero-SDK build (`build.py`)
-└── scripts/
-    ├── build-android.sh       # Cross-compile static aarch64-unknown-linux-musl `phone-mcpd` (cargo-zigbuild)
-    ├── build-mac.sh           # Build headless macOS `phone-mcp-proxy` & `phone-mcp-ctl` (AMFI-safe unlink)
-    ├── build-view.sh          # Build standalone `phone-mcp-view` (+nightly) & copy beside proxy (AMFI-safe)
-    └── 90-phone-mcpd.sh       # Universal `/data/adb/service.d/` root boot script (Magisk/KernelSU/APatch)
-```
+The stable workspace includes core, daemon, proxy and ctl. Keep both lockfiles current when changing shared dependencies. The APK builders use Python, OpenSSL, D8 and an ephemeral JDK container. No host Android SDK, NDK, Gradle or JDK is needed.
 
 ---
 
 ## 2. Hard Architectural & Security Invariants (Never Violate)
 
-1. **CNSA 2.0 PQC Transport & Pinning**:
-   - TLS 1.3 only, ALPN `["h2", "http/1.1"]`, key exchange strictly **`SECP384R1MLKEM1024`** (hybrid P-384 + FIPS 203 ML-KEM-1024), cipher suite **`TLS13_AES_256_GCM_SHA384`**, mutual authentication via **RFC 9881 `ML-DSA-87` (FIPS 204)** certificates with exact **SHA-384 leaf pinning** on both ends.
-   - Zero RSA-2048, Ed25519, X25519, or P-256 on the wire; zero unauthenticated HTTP routes (every non-MCP path returns `404` behind mTLS; local health lives in `0600` `run/health.json`).
-   - `/mcp/act`, `POST /internal/vd/pause`, and `POST /internal/vd/resume` require channel-bound detached `ML-DSA-87` signatures bound to `export_keying_material("EXPORTER-phone-mcp-act-v1")`.
-   - `ClientRole::Readonly` MUST always receive `403 Forbidden` on `/mcp/act` and `/internal/vd/*`.
+1. **Transport, identity and authorization**
+   - Use TLS 1.3 only, ALPN `["h2", "http/1.1"]`, `SECP384R1MLKEM1024` (P-384 + ML-KEM-1024), `TLS13_AES_256_GCM_SHA384` and mutual authentication with RFC 9881 ML-DSA-87 certificates. No RSA-2048, Ed25519, X25519 or P-256 on the wire.
+   - Require exact SHA-384 leaf pins on both ends in addition to normal certificate verification. `build_client_tls_config` requires the server pin. Check the current client pin, role and scope throughout a connection, including streaming and revocation.
+   - No unauthenticated daemon routes. Unknown routes return 404 behind mTLS. Keep health local in `0600` `run/health.json`. Readonly clients must receive 403 on `/mcp/act`, supported `/internal/vd/*` routes and `/internal/agent/renew`.
+   - `/mcp/act`, `POST /internal/agent/renew` and POSTs to `/internal/vd/{pause,resume,reopen}` require detached ML-DSA-87 signatures bound to `export_keying_material("EXPORTER-phone-mcp-act-v1")`. Preserve nonce, time, body and rate checks. Never retry an ambiguous write automatically.
+   - Keep the managed CA private key on the phone. Only local administration may issue or revoke. Legacy desktop CA pairing is a separate owner mode. Never overwrite a live PKI during setup.
+   - Derive agent identity from registered leaf pins. Both roles belong to one agent. Enforce ownership in discovery, MCP requests, resources, snapshots, events, icons, streams, input and handoff. Names and session IDs confer no rights. Delegated agents have no main display, clipboard, inbox, rule management or global pause/resume access. Preserve owner management of the entire pool.
+   - Keep the current Act pin as the pair identifier. Renewal validates both existing leaves and the original CSR keys. Use `AllowedClientEntry::scope()` for stable display ownership and `find_by_sha384` for current, unexpired permissions. Never use the enrollment ID alone for TLS authentication.
+   - Both leaves carry the same `AgentPolicy`. Missing `packages` inherits global gates. An explicit empty list denies every app. Check the requested package before launch, then the current foreground and visible windows on observation and input. The app list never overrides hard denials. Disconnect sessions on policy changes.
+   - Require owner opt-in for remote renewal on a signed, unexpired Act connection during the last seven days. Recheck scope, pins, validity and keys under the phone PKI lock. Server rotation keeps the CA. Client pin changes require independent owner verification.
+   - Gateway renewal is opt-in per route. Run it only while idle via the sibling `phone-mcp-ctl agent sync`. For USB pass the route's verified loopback port. Keep administrative ADB separate. Preserve `pki/renewal.pending` on unknown outcomes to prevent automatic replay across restarts.
+   - QR links are short-lived credentials. Never log or upload them. The unlocked root Manager must approve the displayed identity, address and request digest. Only authenticated temporary public anchors may precede mutual TLS. Keep requests and grants inside the pinned TLS channel. LAN defaults off on each daemon start. Bind only the selected private IPv4 address and close LAN sessions on stop.
+   - Keep local HTTP loopback-only with a private bearer token, strict authority checks and rejection of `Origin`. On Linux check the kernel UID on both ends of the desktop socket, bind profiles to one client UID and use polkit and Zenity for local approval. Keep `--no-biometric` confined to isolated tests.
+   - The Linux Gateway fixes the desktop UID, client UID, route and role on each listener. Keep credentials and phone addresses with the desktop account. Use a dedicated phone-issued profile for each cross-user route. Isolate TLS, MCP sessions and approval state per connection. Allocate ADB forwards per route, verify the device and port mapping on reconnect and leave unrelated forwards intact.
+   - Legacy profiles default to desktop approval. The Linux Gateway may skip desktop prompts only after an affirmative phone approval capability on the same authenticated Act connection. The daemon enforces read-only, explicitly listed apps and per-connection phone sessions. Bind decisions to the current Act leaf and a fresh pending request. Recheck policy, lock state and lifetime before accepting. Never share a viewer grant with MCP or cache a sensitive MCP decision.
+   - Keep the panel on a separate owner-only Unix socket. Verify the desktop UID on both ends. Only expose typed control messages and bounded summaries from independent, scoped read-only probes. Never log tool arguments or give the panel signing keys. Local pause cancels connections and blocks reconnection across restarts. It must not pause the phone or close another Gateway.
 
-2. **Zero Bloat & Headless Proxy Isolation**:
-   - `crates/phone-mcp-view` MUST remain in root `workspace.exclude` so `cargo test --workspace` and `scripts/build-android.sh` / `scripts/build-mac.sh` build cleanly on stable Rust with zero GUI or FFmpeg dependencies.
-   - `phone-mcp-proxy` MUST remain 100% headless on macOS: `otool -L target/release/phone-mcp-proxy` may link ONLY `LocalAuthentication` and `Foundation` — **zero `AppKit`, zero `CoreGraphics`, zero `gpui`, zero `ffmpeg`, zero `osascript`**.
-   - **Zero `scrcpy`, zero desktop `adb` preview, zero Xposed/LSPosed, zero persistent `AccessibilityService`**.
+2. **Headless proxy isolation**
+   - Keep `crates/phone-mcp-view` in root `workspace.exclude`. Stable tests and headless builds must remain independent of GPUI and FFmpeg.
+   - On macOS `otool -L target/release/phone-mcp-proxy` may list only LocalAuthentication and Foundation as frameworks. No AppKit, CoreGraphics, GPUI, FFmpeg or osascript. The Linux build checks `ldd` for GUI or media linkage.
+   - No scrcpy, desktop ADB preview, Xposed, LSPosed or persistent AccessibilityService.
 
-3. **Strict Android APK Permission Minimization**:
-   - `phone-bridge/dist/phone-bridge-root.apk` (**Prism**) MUST declare **literal 0 `<uses-permission>`** entries (`INTERNET=false`, `POST_NOTIFICATIONS=false`, `SYSTEM_ALERT_WINDOW=false`, zero `<queries>`), zero external URLs/CDNs (`setBlockNetworkLoads(true)` + `403` `shouldInterceptRequest`), and strip `shizuku`/`pairingCard` UI in root flavor.
-   - `phone-vd-host/dist/phone-vd-host-root.apk` MUST declare **strictly ONLY `android.permission.POST_NOTIFICATIONS`** (zero `INTERNET`, zero `SYSTEM_ALERT_WINDOW`, zero `CATEGORY_LAUNCHER`, zero `<queries>`).
-   - Both root APKs are v2/v3 signed via pure-Python zero-SDK `build.py` (no host Android SDK, NDK, Gradle, or JDK).
+3. **Android APK permissions and signing**
+   - Root Capture must declare zero `<uses-permission>` entries. Root Manager and Display may request only `android.permission.POST_NOTIFICATIONS`. All three root APKs forbid `INTERNET`, `SYSTEM_ALERT_WINDOW` and `<queries>`. Only Manager has a launcher icon.
+   - Only the signed root Manager receives pending operations. Its private receiver can wake the app without a payload. Keep notification actions immutable, one-shot and bound to the exact request. Require unlock and route sensitive approvals through the Manager UI. Display handles Bubbles.
+   - Keep Manager offline. Block external loads with `setBlockNetworkLoads(true)` and a 403 response in `shouldInterceptRequest`. Strip the Shizuku and pairing card UI from root builds.
+   - Only Capture owns NotificationListenerService and the share receiver. Notification access is an explicit owner grant. Capture reports its own battery exemption. A missing `capture_battery_exempt` means unknown. Manager must never request package visibility to infer it.
+   - Build both flavors of all three apps with independent per-app v2/v3 signing identities. Always install the trusted standalone DEX alongside the daemon. In root mode verify the installed APK digest at enrollment, pin its current signer per package and role, and verify the signer with the trusted DEX before distributing IPC secrets. Signer replacement requires the previous certificate digest and trusted new APK digest.
 
-4. **Strict Dual-Peer IPC Role Isolation (`PeerRole::Bridge` vs `PeerRole::VdHost`)**:
-   - Every `UiRpcCmd` MUST be explicitly allowlisted in `crates/phone-mcp-core/src/ipc.rs` (`UiRpcCmd::allowed_for`).
-   - Captured inbox management commands (`list_inbox`, `delete_event`, `clear_inbox`) MUST remain allowed **ONLY** on `PeerRole::Bridge` (and rejected with `IPC_CMD_FORBIDDEN` on `PeerRole::VdHost`; zero inbox symbols in `phone-vd-host` DEX).
-   - `register_surface_host`, `vd_human_input`, `vd_human_release`, `set_vd_human_lock`, `vd_resized` belong to `PeerRole::VdHost`.
-   - Both peers use Wire v1 monotonic-nonce AES-256-GCM over root-authenticated reverse UDS (`0600` + `SO_PEERCRED` + `/proc` + SELinux MLS xattr `ipc.secret`) in `--mode=root`, or per-peer secret loopback TCP in `--mode=shell`.
+4. **Android IPC**
+   - Explicitly allowlist every `UiRpcCmd` in `crates/phone-mcp-core/src/ipc.rs`. Only `PeerRole::Bridge` may list or delete inbox items or clear the inbox. Reject unauthorized commands with `IPC_CMD_FORBIDDEN`. Keep inbox symbols out of the Display DEX.
+   - Restrict Agent inventory, decisions, policies, QR enrollment, LAN and rotation IPC to the signed root Manager. Require an unlocked phone for changes, check the exact pending request digest or current Act fingerprint under the PKI lock and run issuance in the local authority child process. Keep private keys and public grants out of WebView payloads.
+   - `PeerRole::Capture` has no UI RPCs. Only it can submit notifications and Android shares. The daemon decides policy, storage and dismissal. Never dismiss on a storage failure. Preserve the Keystore-backed offline share queue.
+   - `register_surface_host`, `vd_human_input`, `vd_human_release`, `set_vd_human_lock` and `vd_resized` belong to `PeerRole::VdHost`.
+   - Use Wire v1 AES-256-GCM with monotonic nonces. Root uses reverse UDS, `0600`, `SO_PEERCRED`, `/proc` validation and SELinux MLS labels on `ipc.secret`. Shell uses independent loopback secrets for Bridge (18765), VdHost (18766) and Capture (18767). Require a fresh authenticated `PMS1` session on every shell connection. Read the Display and Capture pairing providers only from the device shell. The Manager uses its own clipboard flow. Never echo secrets.
 
-5. **Three-Layer Safety Gates & Private VirtualDisplays**:
-   - **Layer 1**: Immutable financial/password-manager/self-package hard deny-list (`crates/phone-mcp-core/src/safety.rs`).
-   - **Layer 2**: Per-display `FLAG_SECURE` + FBE CE unlock + Keyguard inspection, 600ms linked video-stream gate watcher (`FLAG_PAUSED_SENSITIVE`) refreshing the 1500ms input fast-path cache (instantly invalidated on pause, app change, destroy, or watcher error), plus `ScreenshotHardwareBuffer.containsSecureLayers()` fail-closed checks.
-   - **Layer 3**: `allow_lockscreen_vd` defaults to **`false`** (omits `VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED`; locked operations fail closed with `LOCKSCREEN_VD_DISABLED`). When explicitly enabled by the user, `ShellHelper` isolates VDs into an independent `VirtualDeviceManager` `DisplayGroup >= 1` / `PowerGroup >= 1` (`0x0001F5CA`, strictly verified `displayGroupId > 0` before waking or holding per-VD `Binder`-tokenized wakelocks) so physical Display 0 stays `STATE_OFF` and locked.
-   - All VirtualDisplays omit **`VIRTUAL_DISPLAY_FLAG_SECURE (0x4)`** (so Android protects secure surfaces) and **`VIRTUAL_DISPLAY_FLAG_PUBLIC (0x1)`** (preventing enumeration via `DisplayManager.getDisplays()`).
-   - Tier 3 clipboard fallback remains fail-closed on lockscreen (`DEVICE_LOCKED_CLIPBOARD_PROTECTED`).
+5. **Private virtual displays and three safety layers**
+   - Layer 1 keeps an immutable deny-list for financial apps, password managers and all project packages in `crates/phone-mcp-core/src/safety.rs`.
+   - Layer 2 checks `FLAG_SECURE` per display, FBE credential-encrypted storage and Keyguard. Fail closed on unknown windows, secure layers or failure of `ScreenshotHardwareBuffer.containsSecureLayers()`. The stream watcher checks every 600 ms, sends `FLAG_PAUSED_SENSITIVE` when blocked and refreshes the 1500 ms input cache. Invalidate the cache on pause, app change, destruction or watcher error.
+   - Layer 3 defaults `allow_lockscreen_vd` to false. Omit `VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED` and fail locked operations with `LOCKSCREEN_VD_DISABLED`. Even with explicit opt-in, isolate the VD in an independent VirtualDeviceManager display and power group (`0x0001F5CA`, both group IDs positive). Verify `displayGroupId > 0` before waking or acquiring a per-VD Binder-tokenized wakelock. Keep physical display 0 off and locked.
+   - Omit `VIRTUAL_DISPLAY_FLAG_SECURE (0x4)` and `VIRTUAL_DISPLAY_FLAG_PUBLIC (0x1)` for every VD. Keep Tier 3 clipboard fallback disabled while locked (`DEVICE_LOCKED_CLIPBOARD_PROTECTED`).
 
-6. **Read-Time MCP Pseudonymization & Zero FTS5 Oracle Leak**:
-   - Raw captured notification senders are redacted and encrypted at rest alongside `pseudonymize: bool` inside `EncryptedEventPayload` (zero SQLite schema migrations).
-   - `EventStore::list_inbox` (`PeerRole::Bridge` local offline Prism ONLY) returns real human speaker names.
-   - ALL `/mcp/readonly` endpoints (`query_notifications`, `list_conversations`, `get_conversation`) and the RAM `:memory:` `fts_events` index MUST strictly use `mcp_sender` (`User_<hex8>` when `pseudonymize=true`) so AI agents can never deanonymize speakers via FTS5 or `<3`-char `LIKE` queries.
+6. **Inbox privacy**
+   - Keep the redacted sender and `pseudonymize: bool` inside the encrypted `EncryptedEventPayload` without SQLite schema changes. Only the local Manager may use `EventStore::list_inbox` to see real sender names.
+   - Use only synthetic notifications in automated tests. Verify both timestamped and rolling snapshots, group and date filters, incremental updates, bounded DOM windows and scroll anchors. Keep global counts independent of filtered summaries. Confirm destructive retention updates on the unlocked Manager.
+   - For owner MCP access, `query_notifications`, `list_conversations`, `get_conversation`, the in-memory `fts_events` index and short `LIKE` searches must use the same `mcp_sender`, `mcp_title` and `mcp_conv_key` projection. Use `User_<hex8>` for pseudonymized senders. Never filter MCP results against private sender fields.
 
-7. **Modern Rust Systems Stack**:
-   - All 4 binaries (`phone-mcpd`, `phone-mcp-proxy`, `phone-mcp-ctl`, `phone-mcp-view`) install `mimalloc::MiMalloc` as `#[global_allocator]`.
-   - Use `parking_lot::{Mutex, RwLock}` for non-async locks (never hold a `parking_lot` guard across `.await`; use `tokio::sync::Mutex` only when a lock must span `.await`).
-   - Use `bon` builders for multi-field configs/handshakes, `crossbeam-channel` for sync/actor channels, and `rayon` for desktop parallel pixel operations (`phone-mcp-view`).
+7. **Rust conventions**
+   - Install `mimalloc::MiMalloc` as the global allocator in all four binaries.
+   - Use `parking_lot::{Mutex, RwLock}` for synchronous locks. Never hold a parking_lot guard across `.await`. Use `tokio::sync::Mutex` only for guards that must span `.await`.
+   - Use `bon` builders for multi-field configs and handshakes, `crossbeam-channel` for synchronous actor channels and `rayon` for parallel desktop pixel operations.
 
 ---
 
-## 3. Build, Test & Deploy Command Matrix
+## 3. Build and verification
 
-All Rust commands support `--offline` once dependencies are cached. Always verify **0 compiler warnings**.
+Run commands from the repository root. Require zero compiler warnings. With cached dependencies use `--offline` for Cargo or set `CARGO_NET_OFFLINE=true` for build scripts.
 
 ```bash
-# 1. Run headless workspace unit & integration tests (stable Rust; core + daemon + proxy + ctl)
-cargo test --workspace
+cargo test --workspace --locked
+# Private loopback only, requires rsvg-convert and zbarimg
+cargo test -p phone-mcp-ctl --locked --test qr -- --ignored
+cargo +nightly test --locked --manifest-path crates/phone-mcp-view/Cargo.toml --target-dir crates/phone-mcp-view/target
 
-# 2. Run standalone native viewer tests (Rust >= 1.100 / +nightly)
-cargo +nightly test \
-  --manifest-path crates/phone-mcp-view/Cargo.toml \
-  --target-dir crates/phone-mcp-view/target
-
-# 3. Cross-compile static aarch64-unknown-linux-musl phone-mcpd (mimalloc + aws-lc-sys + sqlite3, zero NDK)
+# Linux desktop and static ARM64 daemon
+./scripts/build-linux.sh --with-view
+# Two isolated local daemons, routed clients, UID checks and recovery
+cargo build --locked -p phone-mcp-daemon
+python3 scripts/test-gateway.py
+# Local Linux archives, staged systemd validation and tests using packaged binaries
+./scripts/package-linux.sh
+python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-linux-$(uname -m).tar.gz
+# On Arch x86_64
+./scripts/package-linux.sh --arch --with-view
+python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-3-x86_64.pkg.tar.zst
+desktop-file-validate packaging/linux/io.local.phonemcp.Gateway.desktop
+# Local temporary shell daemon with test certificates and the release CLI
+cargo test -p phone-mcp-daemon --locked --test renewal -- --ignored
 ./scripts/build-android.sh
 
-# 4. Build headless macOS host binaries (phone-mcp-proxy + phone-mcp-ctl; verify 0 AppKit)
-./scripts/build-mac.sh
-otool -L target/release/phone-mcp-proxy
-
-# 5. Build standalone native PQC viewer & install beside proxy (AMFI-safe unlink + copy)
-./scripts/build-view.sh
-
-# 6. Build zero-SDK Android APKs + standalone fallback DEX (ephemeral podman Temurin 21 + Python AXML/v2+v3 signer)
+# All APKs, standalone DEX, JVM and WebView logic
 python3 phone-vd-host/build.py
 python3 phone-bridge/build.py
+python3 scripts/check-apks.py
+./scripts/test-java.sh
+node phone-bridge/tests/check-agents.cjs phone-bridge/dist/phone-bridge-root.apk
+node phone-bridge/tests/check-environment.cjs
+node phone-bridge/tests/check-toggle.cjs
+# Set CHROME to the local Chromium executable if it isn't google-chrome-stable.
+node phone-bridge/tests/check-inbox.cjs phone-bridge/dist/phone-bridge-root.apk
 
-# 7. Deploy to connected device over USB/wireless ADB
-./target/release/phone-mcp-ctl deploy --mode root     # or: --mode shell
-./target/release/phone-mcp-ctl status --mode root
+# Isolated tests on an authorized Android device with ADB
+python3 scripts/test-adb-linux.py
+# Two Gateway routes and ADB recovery without creating virtual displays
+python3 scripts/test-adb-linux.py --gateway-only
+# Keep the phone unlocked for display ownership checks
+python3 scripts/test-adb-linux.py --agents
+
+# macOS build and framework check
+./scripts/build-mac.sh
+./scripts/build-view.sh
+otool -L target/release/phone-mcp-proxy
 ```
+
+Use `--viewer` from the signed-in desktop to test viewer startup. `--live-preview` opens Calculator on a temporary shell daemon. For the real Bubble and lockscreen workflow use [the managed desktop session](README.md#连接客户端). Keep APK installation, production restarts and enrollment separate from isolated tests. Follow [the deployment instructions](README.md#首次安装) for a fresh device.
 
 ---
 
-## 4. Hard-Won Platform Gotchas
+## 4. Platform constraints
 
-- **Apple Silicon AMFI Inode Cache (`SIGKILL 137`)**: Never overwrite an existing macOS arm64 binary in place with `cp`. Always unlink first (`rm -f "$OUT" && cp "$SRC" "$OUT"`), as enforced in `scripts/build-view.sh` and `scripts/build-mac.sh`.
-- **`gpui_platform` macOS Text Rendering**: `crates/phone-mcp-view/Cargo.toml` MUST keep `features = ["runtime_shaders", "font-kit"]` on `gpui_platform`. Omitting `"font-kit"` compiles `gpui_platform_macos` with `NoopTextSystem` (`total_fonts = 0`) and renders zero text across the entire window.
-- **`gpui::RenderImage` Pixel Layout & GPU Atlas Cleanup**: `RenderImage` expects **BGRA** pixels (not RGBA — always swap R/B via `rgba_to_bgra_in_place`), and every replaced/evicted/closed `RenderImage` MUST be released via `window.drop_image(old)` to avoid GPU texture atlas leaks.
-- **macOS `QuitMode::LastWindowClosed` Exit Codes**: On macOS, closing the last window triggers `[NSApp terminate:]` with exit code `0` without returning to `main()`. When `phone-mcp-view --auto-exit-when-empty` exits on an empty VD list, call `std::process::exit(EXIT_CODE_AUTO_EMPTY)` (`42`) directly so `phone-mcp-proxy --pause-on-preview-close` never fires a false emergency pause.
-- **`hyper 1.x` HTTP/2 Keepalive Timer**: Configuring `.keep_alive_interval(...)` on `hyper::client::conn::http2::Builder` panics at runtime unless `.timer(hyper_util::rt::TokioTimer::new())` is also configured.
-- **zh-CN macOS CoreText Font Names**: CoreText exposes localized family names (`"苹方-简"`, `"冬青黑体简体中文"`, `"黑体-简"`) and `/System/Library/Fonts/PingFang.ttc` moved to AssetsV2 on macOS 15+. Always match both English and localized names via `cx.text_system().all_font_names()` before falling back to disk loads.
-- **Android 17 SELinux & Video Stream UDS**: `u:r:shell:s0` cannot bind a filesystem `sock_file` under `/data/local/tmp/`. `ShellHelper` `vd-stream-start` MUST use a **Linux abstract-namespace Unix socket** (`new LocalServerSocket("pmcp_stream_" + pid + "_" + seq)` returning `"@pmcp_stream_..."`), which requires zero filesystem permissions, auto-cleans on `kill -9`, and retains `SO_PEERCRED` (`uid 0/2000`) + 32B constant-time token validation.
-- **Legacy Non-GKI Android Kernels & `io_uring`**: Devices on Linux 4.19 lack `io_uring` entirely, and newer Android SELinux policies restrict `io_uring_setup`. Keep tuned `tokio` (`epoll`) + `mimalloc` for maximum compatibility.
-- **VD Exit & Relaunch Race Guards**: `ShellHelper` tracks `sDestroyingVds` around deliberate teardown/handoff so `TaskStackListener.onTaskRemoved` never emits false `vd_app_exited` events; `phone-mcpd` tracks per-VD monotonic `app_epoch` so the non-blocking 350ms post-`KEYCODE_BACK` check turns into a no-op if the app was already relaunched.
-- **Prism WebView Hardening & UX**: Always escape untrusted captured fields via `escapeHtml()` before rendering; wrap WebView 157+ **HTML-in-Canvas** (`<canvas content="drawable">` + `drawElementImage`) in feature detection + `try/catch` + DOM fallback watchdog; keep `MainActivity` `OnBackInvokedCallback` unregistered at root Overview so Android 17 Predictive Back exits cleanly; keep `syncScrollLock()` synchronized across drawer and bottom sheets.
+### Desktop
+
+- The Gateway is an MCP server to clients and a pinned mTLS client to the phone. Linux `gateway` defaults to `--headless`. Use `--preview` for automatic preview. The desktop owner can open `phone-mcp-view --panel` and start a viewer explicitly on an Act route in either mode. Closing either window must leave the Gateway running. The single-profile stdio command uses `--preview silent` to suppress GPUI. Preview settings never change approval policy.
+- The stdio transports use session-based MCP. Handle a client's initial `server/discover` probe locally with a correlated MethodNotFound reply so it can fall back to `initialize`. Exercise both the probe and direct initialization in regression tests.
+- Keep Wayland and X11 enabled on Linux. Start window moves from the initiating pointer press. Run the viewer and approval prompts as the signed-in desktop user. For a separate client account, use [Gateway routes](README.md#常驻-gateway). Keep Python out of the runtime. The optional systemd user service uses default.target and requires an owner-supplied config. Resolve GUI variables from the owner user manager on demand, never from the connecting client.
+- GPUI expects BGRA pixels. Swap R/B via `rgba_to_bgra_in_place`. Call `window.drop_image(old)` on every replaced, evicted or closed `RenderImage` to avoid GPU atlas leaks.
+- Set `.timer(hyper_util::rt::TokioTimer::new())` when configuring HTTP/2 `.keep_alive_interval(...)` on a hyper 1.x client builder.
+- On Apple Silicon always unlink a binary before copying its replacement (`rm -f "$OUT" && cp "$SRC" "$OUT"`). Reusing a Mach-O inode can cause an AMFI `SIGKILL 137`. Preserve this in `scripts/build-view.sh` and `scripts/build-mac.sh`.
+- On macOS keep `features = ["runtime_shaders", "font-kit"]` for `gpui_platform`. Without font-kit, NoopTextSystem renders no text. Match English and localized names from `cx.text_system().all_font_names()`, including 苹方-简, 冬青黑体简体中文 and 黑体-简, before loading fonts from disk. PingFang.ttc moved to AssetsV2 on macOS 15+.
+- Under macOS `QuitMode::LastWindowClosed` the last close can exit with code 0 before `main()` returns. When `--auto-exit-when-empty` sees an empty VD list, call `std::process::exit(EXIT_CODE_AUTO_EMPTY)` directly with code 42 to avoid triggering `--pause-on-preview-close`.
+
+### Android
+
+- Under Android 17 SELinux the shell context cannot bind a filesystem socket under `/data/local/tmp/`. For `vd-stream-start` use `new LocalServerSocket("pmcp_stream_" + pid + "_" + seq)` and return an abstract `@pmcp_stream_...` address. Verify `SO_PEERCRED` (UID 0 or 2000) and compare the 32-byte token in constant time.
+- Retain Tokio with epoll and mimalloc. Linux 4.19 lacks io_uring and newer Android SELinux policies can restrict io_uring_setup.
+- During teardown or handoff, preserve `sDestroyingVds` to suppress spurious `vd_app_exited` events. Keep monotonic per-VD `app_epoch` checks so the 350 ms follow-up after `KEYCODE_BACK` cannot close a relaunched app.
+- When the main screen takes an app, stop streaming, remove the Bubble and wait for explicit reopen. Reject reopen while the phone still uses that app. Rebuild eligible displays on lockscreen policy changes, preserving the owner and respecting any concurrent pause.
+- Escape captured fields with `escapeHtml()`. Guard WebView 157+ HTML-in-Canvas (`<canvas content="drawable">` and `drawElementImage`) with feature detection, try/catch and a DOM fallback watchdog. Unregister `OnBackInvokedCallback` at the root Overview for Android 17 Predictive Back. Keep `syncScrollLock()` synchronized across the drawer and bottom sheets.
 
 ---
 
 ## 5. Hygiene, Versioning & Commit Rules
 
-- **Version Pin**: Keep workspace, `phone-mcp-view`, and APK versions pinned at **`0.1.0`** (`versionCode = 1`) until the first tagged release.
-- **Zero Sensitive/Personal Leaks**: Never commit private keys (`*.key`, `BEGIN PRIVATE KEY`), certificates, device serial numbers, personal home directory paths, real user chat names/messages, or build artifacts (`target/`, `dist/`).
-- **Clean Commits**: Use GPG-signed commits (`git commit -S`) after running the full test suite (`cargo test --workspace` + `phone-mcp-view` tests) and verifying APK permission invariants and `otool -L` proxy checks.
+- Preserve `.cache/*_release_key.pem` and matching certificate and public key files during cleanup. Deleting them changes APK signing identity. Never run a blanket `git clean -xdf` here.
+- Use `write_secret_file` for atomic private writes. Keep managed directories at `0700` and private files at `0600` on Unix. Leave caller-selected existing export directories unchanged.
+- Keep TLS exporters, key material, tokens, session IDs, response bodies and captured content out of debug output and logs. See [OWASP guidance on logging](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html#data-to-exclude).
+
+- Keep workspace, `phone-mcp-view`, and APK versions pinned at **`0.1.0`** (`versionCode = 1`) until the first tagged release.
+- Never commit private keys (`*.key`, `BEGIN PRIVATE KEY`), certificates, device serial numbers, personal home directory paths, real user chat names/messages, or build artifacts (`target/`, `dist/`).
+- Use GPG-signed commits (`git commit -S`) after running the full test suite (`cargo test --workspace` + `phone-mcp-view` tests) and verifying APK permission invariants and `otool -L` proxy checks.

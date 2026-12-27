@@ -4,18 +4,20 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyView, App, AppContext, Bounds, Context, ElementInputHandler, EntityInputHandler,
-    FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Render, RenderImage, ScrollDelta,
-    ScrollEvent, SharedString, UTF16Selection, Window, WindowAppearance, canvas, div, img, point,
-    prelude::*, px, rgb, rgba, size, svg,
+    FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent,
+    SharedString, UTF16Selection, Window, WindowAppearance, canvas, div, img, point, prelude::*,
+    px, rgb, rgba, size, svg,
 };
-use phone_mcp_core::types::VirtualDisplayInfo;
+use phone_mcp_core::types::{VdHandoff, VirtualDisplayInfo};
 
-use crate::client::{ConnState, ViewerBackendHandle, ViewerCommand, ViewerEvent};
+use crate::client::{
+    ConnState, ControlAction, StreamBlock, ViewerBackendHandle, ViewerCommand, ViewerEvent,
+};
 #[cfg(target_os = "macos")]
 use crate::decoder::SendablePixelBuffer;
 use crate::decoder::{DecodedFrame, map_window_point_to_vd, rgba_to_bgra_in_place};
@@ -76,10 +78,25 @@ impl UiLocale {
         }
     }
 
-    fn tip_close(self) -> &'static str {
+    fn end_display(self) -> &'static str {
         match self {
-            Self::Zh => "关闭副屏",
-            Self::En => "Close Display",
+            Self::Zh => "销毁副屏",
+            Self::En => "End display",
+        }
+    }
+
+    fn destroy_dialog(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Zh => (
+                "销毁这个副屏？",
+                "副屏中的应用任务将结束，手机上的气泡也会消失。未保存的内容可能丢失。MCP 连接会保留。",
+                "取消",
+            ),
+            Self::En => (
+                "End this virtual display?",
+                "This closes the app on this display and removes its Bubble. Unsaved changes may be lost. MCP stays connected.",
+                "Cancel",
+            ),
         }
     }
 
@@ -113,7 +130,16 @@ impl UiLocale {
         }
     }
 
-    fn paused_card(self) -> (&'static str, &'static str) {
+    fn paused_card(self, agent_scoped: bool) -> (&'static str, &'static str) {
+        if agent_scoped {
+            return match self {
+                Self::En => (
+                    "Remote Control Paused",
+                    "The phone owner can resume control in Prism.",
+                ),
+                Self::Zh => ("远程操控已熔断暂停", "手机主人可在棱镜中恢复操控"),
+            };
+        }
         match self {
             Self::Zh => (
                 "远程操控已熔断暂停",
@@ -126,15 +152,66 @@ impl UiLocale {
         }
     }
 
-    fn privacy_card(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Zh => (
-                "隐私保护盾已触发",
-                "检测到金融 / FLAG_SECURE 敏感页面，视频流与操控已阻断",
-            ),
-            Self::En => (
+    fn stream_card(self, reason: StreamBlock) -> (&'static str, &'static str) {
+        match (self, reason) {
+            (Self::En, StreamBlock::Checking) => ("Stream paused", "Checking display access…"),
+            (Self::Zh, StreamBlock::Checking) => ("投屏已暂停", "正在检查副屏访问权限…"),
+            (Self::En, StreamBlock::Locked) => {
+                ("Phone locked", "Unlock the phone to resume this display.")
+            }
+            (Self::Zh, StreamBlock::Locked) => ("手机已锁屏", "请解锁手机以恢复此副屏"),
+            (Self::En, StreamBlock::Sensitive) => (
                 "Privacy Shield Active",
-                "Sensitive or FLAG_SECURE window detected; stream and input paused",
+                "Protected content. Video and input are paused.",
+            ),
+            (Self::Zh, StreamBlock::Sensitive) => {
+                ("隐私保护盾已触发", "检测到受保护的内容，视频流与操控已暂停")
+            }
+            (Self::En, StreamBlock::Denied) => {
+                ("Display access denied", "Video and input are paused.")
+            }
+            (Self::Zh, StreamBlock::Denied) => ("副屏访问被拒绝", "视频流与操控已暂停"),
+        }
+    }
+
+    fn control_error(self, action: ControlAction) -> &'static str {
+        match (self, action) {
+            (Self::En, ControlAction::Lock) => "Could not change the display lock",
+            (Self::Zh, ControlAction::Lock) => "锁定切换失败",
+            (Self::En, ControlAction::Close) => "Could not end the display",
+            (Self::Zh, ControlAction::Close) => "销毁副屏失败",
+            (Self::En, ControlAction::Relaunch) => "Could not relaunch the app",
+            (Self::Zh, ControlAction::Relaunch) => "重新打开失败",
+            (Self::En, ControlAction::PhoneInUse) => "Leave the app on your phone first",
+            (Self::Zh, ControlAction::PhoneInUse) => "请先在手机主屏切走这个应用",
+            (Self::En, ControlAction::Reopen) => "Can't reopen now. Check your phone.",
+            (Self::Zh, ControlAction::Reopen) => "暂时无法重新打开，请检查手机状态",
+            (Self::En, ControlAction::Pause) => "Emergency stop failed",
+            (Self::Zh, ControlAction::Pause) => "熔断失败",
+            (Self::En, ControlAction::Resume) => "Could not resume remote control",
+            (Self::Zh, ControlAction::Resume) => "恢复失败",
+        }
+    }
+
+    fn handoff_card(self, pending: bool) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::En => (
+                "Moved to your phone",
+                "Remote control stopped. Switch away from the app on your phone to reopen it here.",
+                if pending {
+                    "Reopening…"
+                } else {
+                    "Reopen on virtual display"
+                },
+            ),
+            Self::Zh => (
+                "应用已转到手机",
+                "远程控制已停止。在手机主屏切走该应用后，可以在这里重新打开。",
+                if pending {
+                    "正在重新打开…"
+                } else {
+                    "在副屏重新打开"
+                },
             ),
         }
     }
@@ -345,7 +422,7 @@ fn decode_png_to_render_image(png_bytes: &[u8]) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(smallvec::smallvec![frame])))
 }
 
-fn base_vd_label(vd: &VirtualDisplayInfo) -> &str {
+fn base_vd_label(vd: &VirtualDisplayInfo, locale: UiLocale) -> &str {
     vd.app_label
         .as_deref()
         .map(str::trim)
@@ -359,15 +436,15 @@ fn base_vd_label(vd: &VirtualDisplayInfo) -> &str {
             let n = vd.name.trim();
             (!n.is_empty()).then_some(n)
         })
-        .unwrap_or("副屏")
+        .unwrap_or_else(|| locale.fallback_vd_name())
 }
 
 /// Returns clean tab titles without noisy `#id` suffixes unless two active tabs share the same label.
-fn build_tab_titles(displays: &[VirtualDisplayInfo]) -> HashMap<u32, String> {
+fn build_tab_titles(displays: &[VirtualDisplayInfo], locale: UiLocale) -> HashMap<u32, String> {
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for vd in displays {
         if vd.display_id.unwrap_or(0) > 0 {
-            *counts.entry(base_vd_label(vd)).or_insert(0) += 1;
+            *counts.entry(base_vd_label(vd, locale)).or_insert(0) += 1;
         }
     }
     let mut out = HashMap::new();
@@ -375,7 +452,7 @@ fn build_tab_titles(displays: &[VirtualDisplayInfo]) -> HashMap<u32, String> {
         let Some(vid) = vd.display_id.filter(|&id| id > 0) else {
             continue;
         };
-        let label = base_vd_label(vd);
+        let label = base_vd_label(vd, locale);
         let title = if counts.get(label).copied().unwrap_or(0) > 1 {
             format!("{label} #{vid}")
         } else {
@@ -424,6 +501,30 @@ impl RenderedFrame {
     }
 }
 
+/// Bind confirmation to the display and app that were visible when the user clicked.
+#[derive(Debug, PartialEq, Eq)]
+struct DestroyTarget {
+    display_id: u32,
+    name: String,
+    package: Option<String>,
+}
+
+impl DestroyTarget {
+    fn matches(&self, current: Option<&VirtualDisplayInfo>) -> bool {
+        current.is_some_and(|vd| {
+            vd.display_id == Some(self.display_id)
+                && vd.name == self.name
+                && vd.foreground_pkg == self.package
+        })
+    }
+
+    fn confirm(self, current: Option<&VirtualDisplayInfo>) -> Option<ViewerCommand> {
+        self.matches(current).then_some(ViewerCommand::DestroyVd {
+            display_id: self.display_id,
+        })
+    }
+}
+
 pub struct PhoneViewerApp {
     backend: ViewerBackendHandle,
     auto_exit_when_empty: bool,
@@ -432,13 +533,17 @@ pub struct PhoneViewerApp {
     locale: UiLocale,
     focus_handle: FocusHandle,
     conn_state: ConnState,
-    error_banner: Option<String>,
+    error_banner: Option<(ControlAction, Instant)>,
     displays: Vec<VirtualDisplayInfo>,
     selected_id: Option<u32>,
+    pending_destroy: Option<DestroyTarget>,
     seen_first_vd_state: bool,
     last_preview_open_seq: u64,
     act_paused: bool,
-    sensitive_paused: bool,
+    agent_scoped: bool,
+    phone_handoff: Option<VdHandoff>,
+    reopen_pending: Option<Instant>,
+    stream_block: Option<StreamBlock>,
     stream_width: u32,
     stream_height: u32,
     last_fitted_ratio: Option<f32>,
@@ -509,10 +614,14 @@ impl PhoneViewerApp {
             error_banner: None,
             displays: Vec::new(),
             selected_id: None,
+            pending_destroy: None,
             seen_first_vd_state: false,
             last_preview_open_seq: 0,
             act_paused: false,
-            sensitive_paused: false,
+            agent_scoped: true,
+            phone_handoff: None,
+            reopen_pending: None,
+            stream_block: None,
             stream_width: DEFAULT_VD_WIDTH,
             stream_height: DEFAULT_VD_HEIGHT,
             last_fitted_ratio: Some((DEFAULT_VD_WIDTH as f32) / (DEFAULT_VD_HEIGHT as f32)),
@@ -541,7 +650,13 @@ impl PhoneViewerApp {
         self.current_frame = next;
     }
 
-    fn maybe_fit_window_to_frame(&mut self, width: u32, height: u32, window: &mut Window, cx: &App) {
+    fn maybe_fit_window_to_frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        window: &mut Window,
+        cx: &App,
+    ) {
         if width == 0 || height == 0 {
             return;
         }
@@ -593,14 +708,39 @@ impl PhoneViewerApp {
     fn poll_backend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut changed = false;
 
+        if self
+            .error_banner
+            .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(4))
+        {
+            self.error_banner = None;
+            changed = true;
+        }
+        if self
+            .reopen_pending
+            .is_some_and(|at| at.elapsed() >= Duration::from_secs(15))
+        {
+            self.reopen_pending = None;
+            self.error_banner = Some((ControlAction::Reopen, Instant::now()));
+            changed = true;
+        }
         while let Ok(ev) = self.backend.event_rx.try_recv() {
             match ev {
                 ViewerEvent::ConnectionStatus(state) => {
                     self.conn_state = state;
+                    if state != ConnState::Connected {
+                        self.pending_destroy = None;
+                    }
                     changed = true;
                 }
-                ViewerEvent::ErrorBanner(msg) => {
-                    self.error_banner = Some(msg);
+                ViewerEvent::ReopenFailed(key, action) => {
+                    if self.phone_handoff == Some(key) {
+                        self.reopen_pending = None;
+                        self.error_banner = Some((action, Instant::now()));
+                        changed = true;
+                    }
+                }
+                ViewerEvent::ControlFailed(action) => {
+                    self.error_banner = Some((action, Instant::now()));
                     changed = true;
                 }
                 ViewerEvent::AppIcon {
@@ -612,12 +752,18 @@ impl PhoneViewerApp {
                         changed = true;
                     }
                 }
-                ViewerEvent::SensitivePaused(paused) => {
-                    self.sensitive_paused = paused;
-                    if paused {
-                        self.replace_frame(None, window);
+                ViewerEvent::StreamAccess {
+                    display_id,
+                    blocked,
+                } => {
+                    if self.selected_id == Some(display_id) && self.stream_block != blocked {
+                        self.stream_block = blocked;
+                        if blocked.is_some() {
+                            self.dragging = false;
+                            self.replace_frame(None, window);
+                        }
+                        changed = true;
                     }
-                    changed = true;
                 }
                 ViewerEvent::StreamDimensions {
                     display_id,
@@ -635,15 +781,24 @@ impl PhoneViewerApp {
                     changed = true;
                     self.error_banner = None;
                     self.act_paused = snap.act_paused;
+                    self.agent_scoped = snap.agent_scoped;
                     self.displays = snap
                         .active_displays
                         .into_iter()
                         .filter(|d| d.active && d.display_id.unwrap_or(0) > 0)
                         .collect();
 
-                    let focus_valid = snap.preview_focus_display_id.filter(|&fid| {
-                        self.displays.iter().any(|d| d.display_id == Some(fid))
+                    let handoff = snap.phone_handoff.filter(|key| {
+                        key.display_id > 0 && self.displays.is_empty() && !self.act_paused
                     });
+                    if self.phone_handoff != handoff {
+                        self.phone_handoff = handoff;
+                        self.reopen_pending = None;
+                    }
+
+                    let focus_valid = snap
+                        .preview_focus_display_id
+                        .filter(|&fid| self.displays.iter().any(|d| d.display_id == Some(fid)));
                     let phone_triggered = if !self.seen_first_vd_state {
                         self.seen_first_vd_state = true;
                         self.last_preview_open_seq = snap.preview_open_seq;
@@ -663,7 +818,12 @@ impl PhoneViewerApp {
                     }
 
                     if self.displays.is_empty() {
+                        self.dragging = false;
+                        self.last_click_pos = None;
+                        self.marked_text.clear();
+                        self.marked_selected_utf16 = 0..0;
                         self.selected_id = None;
+                        self.stream_block = None;
                         self.replace_frame(None, window);
                         if self.auto_exit_when_empty {
                             self.exit_code.store(EXIT_CODE_AUTO_EMPTY, Ordering::SeqCst);
@@ -675,13 +835,13 @@ impl PhoneViewerApp {
                         }
                     } else {
                         if phone_triggered {
-                            if let Some(fid) = focus_valid {
-                                if self.selected_id != Some(fid) {
-                                    self.selected_id = Some(fid);
-                                    self.sensitive_paused = false;
-                                    self.replace_frame(None, window);
-                                    self.backend.send(ViewerCommand::SelectDisplay(Some(fid)));
-                                }
+                            if let Some(fid) = focus_valid
+                                && self.selected_id != Some(fid)
+                            {
+                                self.selected_id = Some(fid);
+                                self.stream_block = None;
+                                self.replace_frame(None, window);
+                                self.backend.send(ViewerCommand::SelectDisplay(Some(fid)));
                             }
                             cx.activate(true);
                             window.activate_window();
@@ -693,6 +853,7 @@ impl PhoneViewerApp {
                         if !still_valid {
                             let target = focus_valid.or(self.displays[0].display_id);
                             self.selected_id = target;
+                            self.stream_block = None;
                             self.replace_frame(None, window);
                             self.backend.send(ViewerCommand::SelectDisplay(target));
                         }
@@ -700,61 +861,69 @@ impl PhoneViewerApp {
                             .selected_vd()
                             .and_then(|vd| vd.width.zip(vd.height))
                             .filter(|&(w, h)| w > 0 && h > 0)
+                            && self.current_frame.is_none()
                         {
-                            if self.current_frame.is_none() {
-                                self.stream_width = w;
-                                self.stream_height = h;
-                                self.maybe_fit_window_to_frame(w, h, window, cx);
-                            }
+                            self.stream_width = w;
+                            self.stream_height = h;
+                            self.maybe_fit_window_to_frame(w, h, window, cx);
                         }
+                    }
+                    if self
+                        .pending_destroy
+                        .as_ref()
+                        .is_some_and(|target| !target.matches(self.destroyable_vd()))
+                    {
+                        self.pending_destroy = None;
                     }
                 }
             }
         }
 
-        if let Some((frame_id, decoded)) = self.backend.frames.take() {
-            if self.selected_id == Some(frame_id) && !self.act_paused && !self.sensitive_paused {
-                match decoded {
-                    #[cfg(target_os = "macos")]
-                    DecodedFrame::MetalSurface {
-                        buffer,
-                        width,
-                        height,
-                    } => {
+        if let Some((frame_id, decoded)) = self.backend.frames.take()
+            && self.selected_id == Some(frame_id)
+            && !self.act_paused
+            && self.stream_block.is_none()
+        {
+            match decoded {
+                #[cfg(target_os = "macos")]
+                DecodedFrame::MetalSurface {
+                    buffer,
+                    width,
+                    height,
+                } => {
+                    self.stream_width = width;
+                    self.stream_height = height;
+                    self.maybe_fit_window_to_frame(width, height, window, cx);
+                    self.replace_frame(
+                        Some(RenderedFrame::Metal {
+                            buffer,
+                            width,
+                            height,
+                        }),
+                        window,
+                    );
+                    changed = true;
+                }
+                DecodedFrame::Bgra {
+                    pixels,
+                    width,
+                    height,
+                } => {
+                    if let Some(rgba_img) = image::RgbaImage::from_raw(width, height, pixels) {
+                        let frame = image::Frame::new(rgba_img);
+                        let render_img = Arc::new(RenderImage::new(smallvec::smallvec![frame]));
                         self.stream_width = width;
                         self.stream_height = height;
                         self.maybe_fit_window_to_frame(width, height, window, cx);
                         self.replace_frame(
-                            Some(RenderedFrame::Metal {
-                                buffer,
+                            Some(RenderedFrame::Bgra {
+                                image: render_img,
                                 width,
                                 height,
                             }),
                             window,
                         );
                         changed = true;
-                    }
-                    DecodedFrame::Bgra {
-                        pixels,
-                        width,
-                        height,
-                    } => {
-                        if let Some(rgba_img) = image::RgbaImage::from_raw(width, height, pixels) {
-                            let frame = image::Frame::new(rgba_img);
-                            let render_img = Arc::new(RenderImage::new(smallvec::smallvec![frame]));
-                            self.stream_width = width;
-                            self.stream_height = height;
-                            self.maybe_fit_window_to_frame(width, height, window, cx);
-                            self.replace_frame(
-                                Some(RenderedFrame::Bgra {
-                                    image: render_img,
-                                    width,
-                                    height,
-                                }),
-                                window,
-                            );
-                            changed = true;
-                        }
                     }
                 }
             }
@@ -770,6 +939,33 @@ impl PhoneViewerApp {
         self.displays.iter().find(|d| d.display_id == Some(id))
     }
 
+    fn destroyable_vd(&self) -> Option<&VirtualDisplayInfo> {
+        self.selected_vd().filter(|vd| {
+            self.conn_state == ConnState::Connected
+                && !self.act_paused
+                && !(self.agent_scoped && vd.human_locked)
+        })
+    }
+
+    fn request_destroy(&mut self, display_id: u32, cx: &mut Context<Self>) {
+        let Some(vd) = self
+            .destroyable_vd()
+            .filter(|v| v.display_id == Some(display_id))
+        else {
+            return;
+        };
+        self.pending_destroy = Some(DestroyTarget {
+            display_id,
+            name: vd.name.clone(),
+            package: vd.foreground_pkg.clone(),
+        });
+        self.dragging = false;
+        self.last_click_pos = None;
+        self.marked_text.clear();
+        self.marked_selected_utf16 = 0..0;
+        cx.notify();
+    }
+
     fn active_frame_dims(&self) -> (u32, u32) {
         if let Some(ref f) = self.current_frame {
             f.dimensions()
@@ -780,8 +976,9 @@ impl PhoneViewerApp {
 
     fn map_pointer(&self, pos: Point<Pixels>, clamp: bool) -> Option<(u32, f32, f32)> {
         let display_id = self.selected_id?;
-        if self.act_paused
-            || self.sensitive_paused
+        if self.pending_destroy.is_some()
+            || self.act_paused
+            || self.stream_block.is_some()
             || self.selected_vd().is_some_and(|v| v.app_exited)
         {
             return None;
@@ -808,6 +1005,9 @@ impl PhoneViewerApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_destroy.is_some() {
+            return;
+        }
         window.focus(&self.focus_handle, cx);
         self.last_click_pos = Some(event.position);
         match event.button {
@@ -823,13 +1023,14 @@ impl PhoneViewerApp {
                 }
             }
             MouseButton::Right => {
-                if let Some(display_id) = self.selected_id {
-                    if !self.act_paused && !self.sensitive_paused {
-                        self.backend.send(ViewerCommand::Key {
-                            display_id,
-                            keycode: KEYCODE_BACK,
-                        });
-                    }
+                if let Some(display_id) = self.selected_id
+                    && !self.act_paused
+                    && self.stream_block.is_none()
+                {
+                    self.backend.send(ViewerCommand::Key {
+                        display_id,
+                        keycode: KEYCODE_BACK,
+                    });
                 }
             }
             _ => {}
@@ -901,11 +1102,19 @@ impl PhoneViewerApp {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_destroy.is_some() {
+            if event.keystroke.key == "escape" {
+                self.pending_destroy = None;
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
         let Some(display_id) = self.selected_id else {
             return;
         };
         if self.act_paused
-            || self.sensitive_paused
+            || self.stream_block.is_some()
             || self.selected_vd().is_some_and(|v| v.app_exited)
         {
             return;
@@ -918,10 +1127,11 @@ impl PhoneViewerApp {
         let ks = &event.keystroke;
         // Support Cmd+V (macOS) / Ctrl+V (Linux/Windows) paste via zero-clipboard commit_text
         if (ks.modifiers.platform || ks.modifiers.control) && ks.key.eq_ignore_ascii_case("v") {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                if !text.is_empty() {
-                    self.backend.send(ViewerCommand::CommitText { display_id, text });
-                }
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                && !text.is_empty()
+            {
+                self.backend
+                    .send(ViewerCommand::CommitText { display_id, text });
             }
             return;
         }
@@ -954,8 +1164,9 @@ impl PhoneViewerApp {
 
     fn select_tab(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_id != Some(id) {
+            self.pending_destroy = None;
             self.selected_id = Some(id);
-            self.sensitive_paused = false;
+            self.stream_block = None;
             self.replace_frame(None, window);
             self.backend.send(ViewerCommand::SelectDisplay(Some(id)));
             cx.notify();
@@ -1019,15 +1230,16 @@ impl EntityInputHandler for PhoneViewerApp {
     ) {
         self.marked_text.clear();
         self.marked_selected_utf16 = 0..0;
-        if !text.is_empty() {
-            if let Some(display_id) = self.selected_id {
-                if !self.act_paused && !self.sensitive_paused {
-                    self.backend.send(ViewerCommand::CommitText {
-                        display_id,
-                        text: text.to_string(),
-                    });
-                }
-            }
+        if self.pending_destroy.is_none()
+            && !text.is_empty()
+            && let Some(display_id) = self.selected_id
+            && !self.act_paused
+            && self.stream_block.is_none()
+        {
+            self.backend.send(ViewerCommand::CommitText {
+                display_id,
+                text: text.to_string(),
+            });
         }
         cx.notify();
     }
@@ -1040,6 +1252,9 @@ impl EntityInputHandler for PhoneViewerApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_destroy.is_some() {
+            return;
+        }
         self.marked_text = new_text.to_string();
         let len = self.marked_text.encode_utf16().count();
         self.marked_selected_utf16 = new_selected_range.unwrap_or(len..len);
@@ -1072,18 +1287,165 @@ impl EntityInputHandler for PhoneViewerApp {
     }
 }
 
+impl PhoneViewerApp {
+    fn destroy_button(
+        &self,
+        display_id: u32,
+        recovery: bool,
+        theme: ThemePalette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        div()
+            .id(if recovery {
+                "end-recovery-display"
+            } else {
+                "end-display"
+            })
+            .size(px(if recovery { 44.0 } else { 28.0 }))
+            .flex_shrink_0()
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .when(recovery, |button| {
+                button
+                    .bg(rgb(theme.bg_tab_active))
+                    .border_1()
+                    .border_color(rgb(theme.border_control))
+            })
+            .hover(move |s| s.bg(rgb(theme.rose_bg_hover)))
+            .tooltip(make_tooltip(
+                self.locale.end_display(),
+                self.font_family.clone(),
+                theme.is_dark,
+            ))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.request_destroy(display_id, cx);
+            }))
+            .child(
+                svg()
+                    .path("icons/end-display.svg")
+                    .size(px(if recovery { 22.0 } else { 18.0 }))
+                    .text_color(rgb(theme.rose_fg)),
+            )
+    }
+
+    fn destroy_dialog(
+        &self,
+        label: String,
+        theme: ThemePalette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (heading, detail, cancel) = self.locale.destroy_dialog();
+        let button = |id: &'static str| {
+            div()
+                .id(id)
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(36.0))
+                .rounded(px(10.0))
+                .cursor_pointer()
+                .text_size(px(13.0))
+        };
+        let actions = div()
+            .flex()
+            .w_full()
+            .gap(px(10.0))
+            .child(
+                button("cancel-destroy")
+                    .bg(rgb(theme.bg_tab_active))
+                    .hover(move |s| s.bg(rgb(theme.bg_btn_hover)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.pending_destroy = None;
+                        cx.notify();
+                    }))
+                    .child(cancel),
+            )
+            .child(
+                button("confirm-destroy")
+                    .bg(rgb(0xB91C1C))
+                    .hover(|s| s.bg(rgb(0x991B1B)))
+                    .text_color(rgb(0xFFFFFF))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(target) = this.pending_destroy.take()
+                            && let Some(command) = target.confirm(this.destroyable_vd())
+                        {
+                            this.backend.send(command);
+                        }
+                        cx.notify();
+                    }))
+                    .child(self.locale.end_display()),
+            );
+
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x070D1AA6))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w(px(306.0))
+                    .p(px(18.0))
+                    .gap(px(12.0))
+                    .rounded(px(18.0))
+                    .bg(rgb(theme.bg_surface))
+                    .border_1()
+                    .border_color(rgb(theme.border_subtle))
+                    .child(div().text_size(px(16.0)).child(heading))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                svg()
+                                    .path("icons/end-display.svg")
+                                    .size(px(20.0))
+                                    .flex_shrink_0()
+                                    .text_color(rgb(theme.rose_fg)),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(14.0))
+                                    .text_ellipsis()
+                                    .child(label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(rgb(theme.text_muted))
+                            .child(detail),
+                    )
+                    .child(actions),
+            )
+    }
+}
+
 impl Render for PhoneViewerApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = ThemePalette::from_appearance(window.appearance());
         let locale = self.locale;
         let ff = self.font_family.clone();
         let selected_id = self.selected_id;
+        let destroyable_id = self.destroyable_vd().and_then(|v| v.display_id);
         let selected_locked = self.selected_vd().map(|v| v.human_locked).unwrap_or(false);
         let act_paused = self.act_paused;
-        let sensitive_paused = self.sensitive_paused;
 
         // Top toolbar: adaptive Day/Night Google Material 3 + Apple pure-icon toolbar
-        let tab_titles = build_tab_titles(&self.displays);
+        let tab_titles = build_tab_titles(&self.displays, locale);
         let mut tab_strip = div()
             .flex()
             .items_center()
@@ -1091,6 +1453,40 @@ impl Render for PhoneViewerApp {
             .flex_1()
             .min_w_0()
             .overflow_hidden();
+        // On Wayland the move request must use the serial of the initiating
+        // pointer press. Let the compositor take the grab before any motion.
+        #[cfg(target_os = "linux")]
+        {
+            let tip = match locale {
+                UiLocale::Zh => "拖动窗口",
+                UiLocale::En => "Drag to move",
+            };
+            let grip = div()
+                .id("move-window")
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .w(px(18.0))
+                .h_full()
+                .gap(px(3.0))
+                .tooltip(make_tooltip(tip, ff.clone(), theme.is_dark))
+                .children((0..3).map(|_| {
+                    div().flex().gap(px(3.0)).children(
+                        (0..2)
+                            .map(|_| div().size(px(3.0)).rounded_full().bg(rgb(theme.text_muted))),
+                    )
+                }));
+            tab_strip = tab_strip
+                .h_full()
+                .cursor(gpui::CursorStyle::OpenHand)
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    cx.stop_propagation();
+                    window.start_window_move();
+                })
+                .child(grip);
+        }
         if self.displays.is_empty() {
             tab_strip = tab_strip.child(
                 div()
@@ -1170,6 +1566,11 @@ impl Render for PhoneViewerApp {
                         this.select_tab(vid, window, cx);
                     }));
 
+                #[cfg(target_os = "linux")]
+                {
+                    tab_el =
+                        tab_el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+                }
                 if is_sel {
                     tab_el = tab_el.child(
                         div()
@@ -1277,149 +1678,132 @@ impl Render for PhoneViewerApp {
                                     .text_color(rgb(theme.icon_primary)),
                             ),
                     )
-                    .child(
-                        div()
-                            .id("btn-lock")
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .border_1()
-                            .bg(if selected_locked {
-                                rgb(theme.amber_bg)
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .border_color(if selected_locked {
-                                rgb(theme.amber_border)
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .hover(move |s| {
-                                if selected_locked {
-                                    s.bg(rgb(theme.amber_bg_hover))
+                    .when(!self.agent_scoped, |row| {
+                        row.child(
+                            div()
+                                .id("btn-lock")
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .border_1()
+                                .bg(if selected_locked {
+                                    rgb(theme.amber_bg)
                                 } else {
-                                    s.bg(rgb(theme.bg_btn_hover))
-                                }
-                            })
-                            .tooltip(make_tooltip(
-                                locale.tip_lock(selected_locked),
-                                ff.clone(),
-                                theme.is_dark,
-                            ))
-                            .on_click(cx.listener(|this, _, _, _| {
-                                if let Some(id) = this.selected_id {
-                                    let currently_locked =
-                                        this.selected_vd().map(|v| v.human_locked).unwrap_or(false);
-                                    this.backend.send(ViewerCommand::SetLock {
-                                        display_id: id,
-                                        locked: !currently_locked,
-                                    });
-                                }
-                            }))
-                            .child(
-                                svg()
-                                    .path(if selected_locked {
-                                        "icons/unlock.svg"
-                                    } else {
-                                        "icons/lock.svg"
-                                    })
-                                    .w(px(15.0))
-                                    .h(px(15.0))
-                                    .text_color(if selected_locked {
-                                        rgb(theme.amber_fg)
-                                    } else {
-                                        rgb(theme.icon_primary)
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("btn-close-vd")
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(rgb(theme.rose_bg_hover)))
-                            .tooltip(make_tooltip(locale.tip_close(), ff.clone(), theme.is_dark))
-                            .on_click(cx.listener(|this, _, _, _| {
-                                if let Some(id) = this.selected_id {
-                                    this.backend.send(ViewerCommand::DestroyVd { display_id: id });
-                                }
-                            }))
-                            .child(
-                                svg()
-                                    .path("icons/close.svg")
-                                    .w(px(15.0))
-                                    .h(px(15.0))
-                                    .text_color(rgb(theme.icon_primary)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("btn-pause-resume")
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .border_1()
-                            .bg(if act_paused {
-                                rgb(theme.play_bg)
-                            } else {
-                                rgb(theme.stop_bg)
-                            })
-                            .border_color(if act_paused {
-                                rgb(theme.play_border)
-                            } else {
-                                rgb(theme.stop_border)
-                            })
-                            .hover(move |s| {
-                                if act_paused {
-                                    s.bg(rgb(theme.play_bg_hover))
+                                    rgba(0x00000000)
+                                })
+                                .border_color(if selected_locked {
+                                    rgb(theme.amber_border)
                                 } else {
-                                    s.bg(rgb(theme.stop_bg_hover))
-                                }
-                            })
-                            .tooltip(make_tooltip(
-                                locale.tip_pause_resume(act_paused),
-                                ff.clone(),
-                                theme.is_dark,
-                            ))
-                            .on_click(cx.listener(|this, _, _, _| {
-                                if this.act_paused {
-                                    this.backend.send(ViewerCommand::EmergencyResume);
+                                    rgba(0x00000000)
+                                })
+                                .hover(move |s| {
+                                    if selected_locked {
+                                        s.bg(rgb(theme.amber_bg_hover))
+                                    } else {
+                                        s.bg(rgb(theme.bg_btn_hover))
+                                    }
+                                })
+                                .tooltip(make_tooltip(
+                                    locale.tip_lock(selected_locked),
+                                    ff.clone(),
+                                    theme.is_dark,
+                                ))
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    if let Some(id) = this.selected_id {
+                                        let currently_locked = this
+                                            .selected_vd()
+                                            .map(|v| v.human_locked)
+                                            .unwrap_or(false);
+                                        this.backend.send(ViewerCommand::SetLock {
+                                            display_id: id,
+                                            locked: !currently_locked,
+                                        });
+                                    }
+                                }))
+                                .child(
+                                    svg()
+                                        .path(if selected_locked {
+                                            "icons/unlock.svg"
+                                        } else {
+                                            "icons/lock.svg"
+                                        })
+                                        .w(px(15.0))
+                                        .h(px(15.0))
+                                        .text_color(if selected_locked {
+                                            rgb(theme.amber_fg)
+                                        } else {
+                                            rgb(theme.icon_primary)
+                                        }),
+                                ),
+                        )
+                    })
+                    .when_some(destroyable_id, |row, id| {
+                        row.child(self.destroy_button(id, false, theme, cx))
+                    })
+                    .when(!self.agent_scoped, |row| {
+                        row.child(
+                            div()
+                                .id("btn-pause-resume")
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .border_1()
+                                .bg(if act_paused {
+                                    rgb(theme.play_bg)
                                 } else {
-                                    this.backend.send(ViewerCommand::EmergencyPause);
-                                }
-                            }))
-                            .child(
-                                svg()
-                                    .path(if act_paused {
-                                        "icons/play.svg"
+                                    rgb(theme.stop_bg)
+                                })
+                                .border_color(if act_paused {
+                                    rgb(theme.play_border)
+                                } else {
+                                    rgb(theme.stop_border)
+                                })
+                                .hover(move |s| {
+                                    if act_paused {
+                                        s.bg(rgb(theme.play_bg_hover))
                                     } else {
-                                        "icons/stop.svg"
-                                    })
-                                    .w(px(14.5))
-                                    .h(px(14.5))
-                                    .text_color(if act_paused {
-                                        rgb(theme.play_fg)
+                                        s.bg(rgb(theme.stop_bg_hover))
+                                    }
+                                })
+                                .tooltip(make_tooltip(
+                                    locale.tip_pause_resume(act_paused),
+                                    ff.clone(),
+                                    theme.is_dark,
+                                ))
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    if this.act_paused {
+                                        this.backend.send(ViewerCommand::EmergencyResume);
                                     } else {
-                                        rgb(theme.stop_fg)
-                                    }),
-                            ),
-                    ),
+                                        this.backend.send(ViewerCommand::EmergencyPause);
+                                    }
+                                }))
+                                .child(
+                                    svg()
+                                        .path(if act_paused {
+                                            "icons/play.svg"
+                                        } else {
+                                            "icons/stop.svg"
+                                        })
+                                        .w(px(14.5))
+                                        .h(px(14.5))
+                                        .text_color(if act_paused {
+                                            rgb(theme.play_fg)
+                                        } else {
+                                            rgb(theme.stop_fg)
+                                        }),
+                                ),
+                        )
+                    }),
             );
 
         // Video viewport + Bounds capture + Native OS IME ElementInputHandler
@@ -1455,17 +1839,22 @@ impl Render for PhoneViewerApp {
             .items_center()
             .justify_center()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_viewport_mouse_down))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_viewport_mouse_down))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(Self::on_viewport_mouse_down),
+            )
             .on_mouse_move(cx.listener(Self::on_viewport_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_viewport_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_viewport_mouse_up))
             .on_scroll(cx.listener(Self::on_viewport_scroll))
-            .child(ime_and_bounds_layer);
+            .when(self.pending_destroy.is_none(), |vp| {
+                vp.child(ime_and_bounds_layer)
+            });
 
         let selected_app_exited = self.selected_vd().is_some_and(|v| v.app_exited);
         let selected_label = self
             .selected_vd()
-            .map(base_vd_label)
+            .map(|vd| base_vd_label(vd, locale))
             .unwrap_or_else(|| locale.fallback_vd_name())
             .to_string();
         let selected_icon = self
@@ -1473,12 +1862,12 @@ impl Render for PhoneViewerApp {
             .and_then(|v| v.icon_sha256.as_deref())
             .and_then(|sha| self.icon_cache.get(sha).cloned());
 
-        if act_paused || sensitive_paused {
-            let (headline, detail) = if act_paused {
-                locale.paused_card()
-            } else {
-                locale.privacy_card()
-            };
+        let card = if act_paused {
+            Some(locale.paused_card(self.agent_scoped))
+        } else {
+            self.stream_block.map(|block| locale.stream_card(block))
+        };
+        if let Some((headline, detail)) = card {
             viewport = viewport.child(
                 div()
                     .flex()
@@ -1532,6 +1921,82 @@ impl Render for PhoneViewerApp {
                             .text_size(px(12.0))
                             .text_color(rgb(theme.text_muted))
                             .child(detail),
+                    ),
+            );
+        } else if let Some(key) = self.phone_handoff {
+            let pending = self.reopen_pending.is_some();
+            let (title, detail, button) = locale.handoff_card(pending);
+            let ready = !pending && self.conn_state == ConnState::Connected;
+            viewport = viewport.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .w(px(286.0))
+                    .px(px(22.0))
+                    .py(px(24.0))
+                    .gap(px(12.0))
+                    .rounded(px(20.0))
+                    .bg(rgb(theme.bg_surface))
+                    .border_1()
+                    .border_color(rgb(theme.border_subtle))
+                    .child(
+                        svg()
+                            .path("icons/phone.svg")
+                            .size(px(32.0))
+                            .text_color(rgb(theme.accent_dot)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .text_color(rgb(theme.text_primary))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_center()
+                            .text_size(px(13.0))
+                            .text_color(rgb(theme.text_muted))
+                            .child(detail),
+                    )
+                    .child(
+                        div()
+                            .id("reopen-phone-handoff")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.0))
+                            .px(px(16.0))
+                            .py(px(10.0))
+                            .mt(px(4.0))
+                            .rounded_full()
+                            .text_size(px(13.0))
+                            .bg(rgb(theme.accent_primary))
+                            .text_color(rgb(0xFFFFFF))
+                            .when(!ready, |btn| btn.opacity(0.5))
+                            .when(ready, |btn| {
+                                btn.cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(theme.accent_primary_hover)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if this.phone_handoff == Some(key)
+                                            && this.reopen_pending.is_none()
+                                        {
+                                            this.reopen_pending = Some(Instant::now());
+                                            this.error_banner = None;
+                                            this.backend.send(ViewerCommand::ReopenHandoff(key));
+                                            cx.notify();
+                                        }
+                                    }))
+                            })
+                            .child(
+                                svg()
+                                    .path("icons/refresh.svg")
+                                    .size(px(16.0))
+                                    .text_color(rgb(0xFFFFFF)),
+                            )
+                            .child(button),
                     ),
             );
         } else if selected_app_exited {
@@ -1617,9 +2082,8 @@ impl Render for PhoneViewerApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     if let Some(id) = this.selected_id {
-                                        this.backend.send(ViewerCommand::RelaunchVd {
-                                            display_id: id,
-                                        });
+                                        this.backend
+                                            .send(ViewerCommand::RelaunchVd { display_id: id });
                                     }
                                 }))
                                 .child(
@@ -1630,41 +2094,9 @@ impl Render for PhoneViewerApp {
                                         .text_color(rgb(0xFFFFFF)),
                                 ),
                         )
-                        .child(
-                            div()
-                                .id("btn-recovery-close")
-                                .w(px(44.0))
-                                .h(px(44.0))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .bg(rgb(theme.bg_tab_active))
-                                .border_1()
-                                .border_color(rgb(theme.border_control))
-                                .hover(move |s| s.bg(rgb(theme.rose_bg_hover)))
-                                .tooltip(make_tooltip(
-                                    locale.tip_close(),
-                                    ff.clone(),
-                                    theme.is_dark,
-                                ))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(id) = this.selected_id {
-                                        this.backend.send(ViewerCommand::DestroyVd {
-                                            display_id: id,
-                                        });
-                                    }
-                                }))
-                                .child(
-                                    svg()
-                                        .path("icons/close.svg")
-                                        .w(px(19.0))
-                                        .h(px(19.0))
-                                        .text_color(rgb(theme.rose_fg)),
-                                ),
-                        ),
+                        .when_some(destroyable_id, |row, id| {
+                            row.child(self.destroy_button(id, true, theme, cx))
+                        }),
                 );
 
             viewport = viewport.child(card);
@@ -1697,7 +2129,7 @@ impl Render for PhoneViewerApp {
         }
 
         // Transient error banner if any control action failed
-        if let Some(ref err) = self.error_banner {
+        if let Some((action, _)) = self.error_banner {
             viewport = viewport.child(
                 div()
                     .absolute()
@@ -1708,12 +2140,13 @@ impl Render for PhoneViewerApp {
                     .bg(rgba(0xB91C1CE8))
                     .text_xs()
                     .text_color(rgb(0xFFFFFF))
-                    .child(SharedString::from(err.clone())),
+                    .child(SharedString::from(locale.control_error(action))),
             );
         }
 
         div()
             .id("phone-mcp-view-root")
+            .relative()
             .font_family(self.font_family.clone())
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
@@ -1724,6 +2157,13 @@ impl Render for PhoneViewerApp {
             .text_color(rgb(theme.text_primary))
             .child(toolbar)
             .child(viewport)
+            .when_some(self.pending_destroy.as_ref(), |root, target| {
+                let label = tab_titles
+                    .get(&target.display_id)
+                    .cloned()
+                    .unwrap_or_default();
+                root.child(self.destroy_dialog(label, theme, cx))
+            })
     }
 }
 
@@ -1731,6 +2171,47 @@ impl Render for PhoneViewerApp {
 mod tests {
     use super::*;
     use image::{ImageBuffer, Rgba};
+
+    #[test]
+    fn destroy_confirmation_cannot_follow_a_new_display_or_app() {
+        let mut vd: VirtualDisplayInfo = serde_json::from_value(serde_json::json!({
+            "active": true, "display_id": 84, "name": "work",
+            "foreground_pkg": "example.calc", "idle_timeout_secs": 600
+        }))
+        .unwrap();
+        let pending = || DestroyTarget {
+            display_id: 84,
+            name: "work".into(),
+            package: Some("example.calc".into()),
+        };
+        assert!(matches!(
+            pending().confirm(Some(&vd)),
+            Some(ViewerCommand::DestroyVd { display_id: 84 })
+        ));
+        assert!(pending().confirm(None).is_none());
+        vd.display_id = Some(85);
+        assert!(pending().confirm(Some(&vd)).is_none());
+        vd.display_id = Some(84);
+        vd.foreground_pkg = Some("example.other".into());
+        assert!(pending().confirm(Some(&vd)).is_none());
+    }
+
+    #[test]
+    fn stream_rejections_use_localized_and_distinct_reasons() {
+        let lock = StreamBlock::from_forbidden("BLOCKED_SENSITIVE_CONTEXT LOCKSCREEN_VD_DISABLED");
+        assert_eq!(lock, StreamBlock::Locked);
+        assert_eq!(UiLocale::En.stream_card(lock).0, "Phone locked");
+        assert_eq!(UiLocale::Zh.stream_card(lock).0, "手机已锁屏");
+        assert_eq!(
+            StreamBlock::from_forbidden("FLAG_SECURE"),
+            StreamBlock::Sensitive
+        );
+        assert_eq!(
+            StreamBlock::from_forbidden("unrecognized"),
+            StreamBlock::Denied
+        );
+        assert!(UiLocale::En.control_error(ControlAction::Pause).is_ascii());
+    }
 
     #[test]
     fn fits_portrait_landscape_and_clamped_window_aspect_ratios_exactly() {
@@ -1777,11 +2258,14 @@ mod tests {
             app_exited: false,
         };
 
-        let unique = build_tab_titles(&[mk(84, "哔哩哔哩"), mk(85, "设置")]);
+        let unique = build_tab_titles(&[mk(84, "哔哩哔哩"), mk(85, "设置")], UiLocale::Zh);
         assert_eq!(unique.get(&84).map(String::as_str), Some("哔哩哔哩"));
         assert_eq!(unique.get(&85).map(String::as_str), Some("设置"));
 
-        let dupes = build_tab_titles(&[mk(84, "设置"), mk(85, "设置"), mk(86, "微信")]);
+        let dupes = build_tab_titles(
+            &[mk(84, "设置"), mk(85, "设置"), mk(86, "微信")],
+            UiLocale::Zh,
+        );
         assert_eq!(dupes.get(&84).map(String::as_str), Some("设置 #84"));
         assert_eq!(dupes.get(&85).map(String::as_str), Some("设置 #85"));
         assert_eq!(dupes.get(&86).map(String::as_str), Some("微信"));

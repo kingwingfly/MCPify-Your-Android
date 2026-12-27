@@ -17,7 +17,7 @@ use phone_mcp_core::pqc::{
     build_client_tls_config, export_client_keying_material, generate_act_nonce, parse_sha384_hex,
     sha384,
 };
-use phone_mcp_core::types::VirtualDisplayInfo;
+use phone_mcp_core::types::{VdHandoff, VirtualDisplayInfo};
 use rustls::pki_types::ServerName;
 use serde::Deserialize;
 use tokio::net::TcpStream;
@@ -50,6 +50,10 @@ pub struct VdEventsSnapshot {
     pub active_displays: Vec<VirtualDisplayInfo>,
     #[serde(default)]
     pub act_paused: bool,
+    #[serde(default)]
+    pub agent_scoped: bool,
+    #[serde(default)]
+    pub phone_handoff: Option<VdHandoff>,
     #[serde(default)]
     #[allow(dead_code)]
     pub allow_lockscreen_vd: bool,
@@ -88,8 +92,43 @@ pub enum ViewerEvent {
         width: u32,
         height: u32,
     },
-    SensitivePaused(bool),
-    ErrorBanner(String),
+    StreamAccess {
+        display_id: u32,
+        blocked: Option<StreamBlock>,
+    },
+    ControlFailed(ControlAction),
+    ReopenFailed(VdHandoff, ControlAction),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlAction {
+    Lock,
+    Close,
+    Relaunch,
+    PhoneInUse,
+    Reopen,
+    Pause,
+    Resume,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamBlock {
+    Checking,
+    Locked,
+    Sensitive,
+    Denied,
+}
+
+impl StreamBlock {
+    pub fn from_forbidden(body: &str) -> Self {
+        if body.contains("LOCKSCREEN_VD_DISABLED") {
+            Self::Locked
+        } else if body.contains("BLOCKED_SENSITIVE_CONTEXT") || body.contains("FLAG_SECURE") {
+            Self::Sensitive
+        } else {
+            Self::Denied
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +165,7 @@ pub enum ViewerCommand {
     RelaunchVd {
         display_id: u32,
     },
+    ReopenHandoff(VdHandoff),
     EmergencyPause,
     EmergencyResume,
     Shutdown,
@@ -394,7 +434,7 @@ impl PqcViewerClient {
         let signer = Arc::new(ActRequestSigner::from_pem(key_str)?);
         let pin = parse_sha384_hex(&cfg.server_cert_sha384)
             .context("invalid server_cert_sha384 / --ca-pin")?;
-        let tls_cfg = build_client_tls_config(&ca_pem, &act_cert_pem, &act_key_pem, Some(pin))?;
+        let tls_cfg = build_client_tls_config(&ca_pem, &act_cert_pem, &act_key_pem, pin)?;
         Ok(Self {
             cfg,
             connector: TlsConnector::from(tls_cfg),
@@ -517,29 +557,27 @@ impl PqcViewerClient {
                 req_builder = req_builder.header(k, v);
             }
 
-            if sign_act {
-                if let Some(ref b_hash) = body_hash {
-                    let ts = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs() as i64;
-                    let nonce = generate_act_nonce()?;
-                    let transcript = build_act_transcript(
-                        method.as_str(),
-                        path_str,
-                        query_str,
-                        "",
-                        ts,
-                        &nonce,
-                        &exporter_key,
-                        b_hash,
-                    );
-                    let sig_b64 = self.signer.sign_transcript(&transcript)?;
-                    req_builder = req_builder
-                        .header(HEADER_ACT_TS, ts.to_string())
-                        .header(HEADER_ACT_NONCE, nonce)
-                        .header(HEADER_ACT_SIG, sig_b64);
-                }
+            if sign_act && let Some(ref b_hash) = body_hash {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64;
+                let nonce = generate_act_nonce()?;
+                let transcript = build_act_transcript(
+                    method.as_str(),
+                    path_str,
+                    query_str,
+                    "",
+                    ts,
+                    &nonce,
+                    &exporter_key,
+                    b_hash,
+                );
+                let sig_b64 = self.signer.sign_transcript(&transcript)?;
+                req_builder = req_builder
+                    .header(HEADER_ACT_TS, ts.to_string())
+                    .header(HEADER_ACT_NONCE, nonce)
+                    .header(HEADER_ACT_SIG, sig_b64);
             }
 
             let req = req_builder.body(Full::new(body_bytes.clone()))?;
@@ -567,11 +605,15 @@ impl PqcViewerClient {
 
             match send_res {
                 Ok(resp) => return Ok(resp),
-                Err(e) if attempt == 0 => {
+                Err(e) if attempt == 0 && matches!(method, Method::GET | Method::HEAD) => {
                     warn!(error = %e, "viewer PQC request failed; reconnecting once");
                     *self.conn.lock().await = None;
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    *self.conn.lock().await = None;
+                    return Err(e)
+                        .context("request outcome unknown; check device state before retrying");
+                }
             }
         }
         unreachable!()
@@ -724,11 +766,10 @@ fn spawn_decoder_thread(frames: Arc<FrameMailbox>) -> cb::Sender<DecoderTaskMsg>
                         }
                     }
                     DecoderTaskMsg::DimensionChange => {
-                        if let Some(ref mut d) = decoder {
-                            if let Err(e) = d.reset_for_dimension_change() {
+                        if let Some(ref mut d) = decoder
+                            && let Err(e) = d.reset_for_dimension_change() {
                                 warn!(error = %e, "failed to reset VideoDecoder on dimension change");
                             }
-                        }
                     }
                     DecoderTaskMsg::Packet {
                         display_id,
@@ -990,7 +1031,6 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                 let stream_frames = frames_bg.clone();
                 tokio::spawn(async move {
                     let mut backoff = Duration::from_millis(200);
-                    let mut sensitive_paused_sent = false;
                     loop {
                         if *stream_shutdown.borrow() {
                             break;
@@ -1000,10 +1040,6 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                         let Some(display_id) = target_id.filter(|&id| id > 0 && !is_paused) else {
                             let _ = stream_dec_tx.try_send(DecoderTaskMsg::Reset);
                             stream_frames.clear();
-                            if sensitive_paused_sent {
-                                sensitive_paused_sent = false;
-                                let _ = stream_ev_tx.send(ViewerEvent::SensitivePaused(false));
-                            }
                             tokio::select! {
                                 _ = stream_sel_rx.changed() => {}
                                 _ = stream_paused_rx.changed() => {}
@@ -1032,14 +1068,10 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                         {
                             Ok(resp) if resp.status() == StatusCode::OK => {
                                 info!(display_id, path = %path, "connected to PMV1 PQC video stream");
-                                if sensitive_paused_sent {
-                                    sensitive_paused_sent = false;
-                                    let _ = stream_ev_tx.send(ViewerEvent::SensitivePaused(false));
-                                }
                                 let mut body = resp.into_body();
                                 let mut reader = Pmv1StreamReader::default();
 
-                                loop {
+                                'stream: loop {
                                     tokio::select! {
                                         _ = stream_sel_rx.changed() => {
                                             if *stream_sel_rx.borrow() != Some(display_id) {
@@ -1065,6 +1097,10 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                                                                 for ev in events {
                                                                     match ev {
                                                                         Pmv1Event::Header(hdr) => {
+                                                                            let _ = stream_ev_tx.send(ViewerEvent::StreamAccess {
+                                                                                display_id,
+                                                                                blocked: None,
+                                                                            });
                                                                             let _ = stream_ev_tx.send(ViewerEvent::StreamDimensions {
                                                                                 display_id,
                                                                                 width: hdr.width,
@@ -1077,11 +1113,15 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                                                                         }
                                                                         Pmv1Event::Packet { header, payload } => {
                                                                             if header.flags & PMV1_FLAG_PAUSED_SENSITIVE != 0 {
-                                                                                if !sensitive_paused_sent {
-                                                                                    sensitive_paused_sent = true;
-                                                                                    let _ = stream_ev_tx.send(ViewerEvent::SensitivePaused(true));
-                                                                                }
-                                                                                continue;
+                                                                                // PMV1 deliberately has a single stop flag. Only the
+                                                                                // next authenticated request identifies the reason.
+                                                                                stream_frames.clear();
+                                                                                let _ = stream_dec_tx.send(DecoderTaskMsg::Reset);
+                                                                                let _ = stream_ev_tx.send(ViewerEvent::StreamAccess {
+                                                                                    display_id,
+                                                                                    blocked: Some(StreamBlock::Checking),
+                                                                                });
+                                                                                break 'stream;
                                                                             }
                                                                             if header.flags & PMV1_FLAG_DIMENSION_CHANGE != 0 {
                                                                                 if let Ok((nw, nh)) = parse_dimension_change_payload(&payload) {
@@ -1093,10 +1133,6 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                                                                                     let _ = stream_dec_tx.send(DecoderTaskMsg::DimensionChange);
                                                                                 }
                                                                                 continue;
-                                                                            }
-                                                                            if sensitive_paused_sent {
-                                                                                sensitive_paused_sent = false;
-                                                                                let _ = stream_ev_tx.send(ViewerEvent::SensitivePaused(false));
                                                                             }
                                                                             let _ = stream_dec_tx.send(DecoderTaskMsg::Packet {
                                                                                 display_id,
@@ -1136,30 +1172,15 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                                     .await
                                     .map(|c| String::from_utf8_lossy(&c.to_bytes()).into_owned())
                                     .unwrap_or_default();
-                                if status == StatusCode::FORBIDDEN
-                                    && (body.contains("BLOCKED_SENSITIVE_CONTEXT")
-                                        || body.contains("FLAG_SECURE"))
-                                {
-                                    if !sensitive_paused_sent {
-                                        sensitive_paused_sent = true;
-                                        let _ = stream_ev_tx.send(ViewerEvent::SensitivePaused(true));
-                                    }
-                                } else if status == StatusCode::FORBIDDEN
-                                    && body.contains("LOCKSCREEN_VD_DISABLED")
-                                {
-                                    let _ = stream_ev_tx.send(ViewerEvent::ErrorBanner(
-                                        "手机处于锁屏状态，请先解锁或在「棱镜」开启允许锁屏后台副屏"
-                                            .into(),
-                                    ));
+                                if status == StatusCode::FORBIDDEN {
+                                    stream_frames.clear();
+                                    let _ = stream_dec_tx.send(DecoderTaskMsg::Reset);
+                                    let _ = stream_ev_tx.send(ViewerEvent::StreamAccess {
+                                        display_id,
+                                        blocked: Some(StreamBlock::from_forbidden(&body)),
+                                    });
                                 } else {
-                                    warn!(display_id, status = %status, body = %body.trim(), "video stream request rejected");
-                                    if status == StatusCode::FORBIDDEN {
-                                        let _ = stream_ev_tx.send(ViewerEvent::ErrorBanner(format!(
-                                            "视频流被拒绝 (HTTP {}): {}",
-                                            status.as_u16(),
-                                            body.trim()
-                                        )));
-                                    }
+                                    warn!(display_id, %status, "video stream request rejected");
                                 }
                             }
                             Err(e) => {
@@ -1322,9 +1343,8 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                                     "locked": locked
                                 });
                                 if let Err(e) = c.post_json(&path, body, false).await {
-                                    let _ = ev_tx.send(ViewerEvent::ErrorBanner(format!(
-                                        "锁定切换失败: {e}"
-                                    )));
+                                    warn!(error = %e, "viewer control failed (Lock)");
+                                    let _ = ev_tx.send(ViewerEvent::ControlFailed(ControlAction::Lock));
                                 }
                             });
                         }
@@ -1335,9 +1355,8 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                                 let path = format!("/internal/vd/{display_id}/input");
                                 let body = serde_json::json!({ "action": "destroy" });
                                 if let Err(e) = c.post_json(&path, body, false).await {
-                                    let _ = ev_tx.send(ViewerEvent::ErrorBanner(format!(
-                                        "关闭副屏失败: {e}"
-                                    )));
+                                    warn!(error = %e, "viewer control failed (Close)");
+                                    let _ = ev_tx.send(ViewerEvent::ControlFailed(ControlAction::Close));
                                 }
                             });
                         }
@@ -1348,9 +1367,25 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                                 let path = format!("/internal/vd/{display_id}/input");
                                 let body = serde_json::json!({ "action": "relaunch" });
                                 if let Err(e) = c.post_json(&path, body, false).await {
-                                    let _ = ev_tx.send(ViewerEvent::ErrorBanner(format!(
-                                        "重新打开失败: {e}"
-                                    )));
+                                    warn!(error = %e, "viewer control failed (Relaunch)");
+                                    let _ = ev_tx.send(ViewerEvent::ControlFailed(ControlAction::Relaunch));
+                                }
+                            });
+                        }
+                        ViewerCommand::ReopenHandoff(key) => {
+                            let c = client.clone();
+                            let ev_tx = event_tx.clone();
+                            tokio::spawn(async move {
+                                // Only a user click initiates this signed, non-retried POST.
+                                // A fresh SSE snapshot selects the replacement on success.
+                                let body = serde_json::json!(key);
+                                if let Err(e) = c.post_json("/internal/vd/reopen", body, true).await {
+                                    let action = if e.to_string().contains("FOREGROUND_CONFLICT") {
+                                        ControlAction::PhoneInUse
+                                    } else {
+                                        ControlAction::Reopen
+                                    };
+                                    let _ = ev_tx.send(ViewerEvent::ReopenFailed(key, action));
                                 }
                             });
                         }
@@ -1361,9 +1396,8 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                                 if let Err(e) =
                                     c.post_json("/internal/vd/pause", serde_json::json!({}), true).await
                                 {
-                                    let _ = ev_tx.send(ViewerEvent::ErrorBanner(format!(
-                                        "熔断失败: {e}"
-                                    )));
+                                    warn!(error = %e, "viewer control failed (Pause)");
+                                    let _ = ev_tx.send(ViewerEvent::ControlFailed(ControlAction::Pause));
                                 }
                             });
                         }
@@ -1375,9 +1409,8 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                                     .post_json("/internal/vd/resume", serde_json::json!({}), true)
                                     .await
                                 {
-                                    let _ = ev_tx.send(ViewerEvent::ErrorBanner(format!(
-                                        "恢复失败: {e}"
-                                    )));
+                                    warn!(error = %e, "viewer control failed (Resume)");
+                                    let _ = ev_tx.send(ViewerEvent::ControlFailed(ControlAction::Resume));
                                 }
                             });
                         }
@@ -1500,6 +1533,11 @@ mod tests {
         let legacy: VdEventsSnapshot =
             serde_json::from_str(r#"{"active_displays":[],"act_paused":false}"#).unwrap();
         assert_eq!(legacy.preview_open_seq, 0);
+        assert_eq!(legacy.phone_handoff, None);
+        let transferred: VdEventsSnapshot = serde_json::from_str(
+            r#"{"active_displays":[],"phone_handoff":{"display_id":12,"closed_at_ms":123}}"#,
+        ).unwrap();
+        assert_eq!(transferred.phone_handoff.unwrap().display_id, 12);
         assert_eq!(legacy.preview_focus_display_id, None);
     }
 

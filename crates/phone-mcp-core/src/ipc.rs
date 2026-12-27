@@ -55,11 +55,21 @@ pub struct NotifSubMsg {
 #[serde(rename_all = "snake_case")]
 pub enum UiRpcCmd {
     GetStatus,
+    SetAgentPolicy,
+    RotateServer,
+    PairAgent,
+    StartLan,
+    StopLan,
+    SetRetention,
+    ListAgents,
+    DecideOperation,
+    DecideAgent,
     SetKillSwitch,
     ListRules,
     UpsertRule,
     DeleteRule,
     SubmitInboxNote,
+    ClearQueuedShares,
     DestroyVd,
     VdInput,
     SetVdHumanLock,
@@ -78,6 +88,7 @@ impl UiRpcCmd {
     /// - `PeerRole::Bridge` (`io.local.phonebridge`): config/kill-switch/rules/inbox-management/destroy/desktop-preview/relaunch + status.
     pub const fn allowed_for(self, role: PeerRole) -> bool {
         match role {
+            PeerRole::Capture => false, // receives only typed capture decisions and queue control
             PeerRole::VdHost => matches!(
                 self,
                 Self::VdInput
@@ -91,11 +102,21 @@ impl UiRpcCmd {
             PeerRole::Bridge => matches!(
                 self,
                 Self::GetStatus
+                    | Self::SetAgentPolicy
+                    | Self::RotateServer
+                    | Self::PairAgent
+                    | Self::StartLan
+                    | Self::StopLan
+                    | Self::SetRetention
+                    | Self::ListAgents
+                    | Self::DecideOperation
+                    | Self::DecideAgent
                     | Self::SetKillSwitch
                     | Self::ListRules
                     | Self::UpsertRule
                     | Self::DeleteRule
                     | Self::SubmitInboxNote
+                    | Self::ClearQueuedShares
                     | Self::DestroyVd
                     | Self::OpenDesktopPreview
                     | Self::RelaunchVdApp
@@ -109,6 +130,20 @@ impl UiRpcCmd {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListInboxPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_group: Option<bool>,
+
+    /// Manager-only conversation previews, one per local thread.
+    #[serde(default)]
+    pub group_by_thread: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,6 +161,12 @@ pub struct ListInboxPayload {
 impl Default for ListInboxPayload {
     fn default() -> Self {
         Self {
+            after_id: None,
+            since_ms: None,
+            until_ms: None,
+            is_group: None,
+            group_by_thread: false,
+            thread_id: None,
             package: None,
             source: None,
             query: None,
@@ -138,6 +179,8 @@ impl Default for ListInboxPayload {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeleteEventPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -206,6 +249,14 @@ pub enum IpcMessage {
         flavor: String,
         bridge_uid: u32,
     },
+    CaptureChanged {},
+    CaptureStatus {
+        listener_connected: bool,
+        battery_opt_ignored: bool,
+        queued_shares: i32,
+    },
+    ClearShareQueue { req_id: String },
+    ShareQueueCleared { req_id: String, ok: bool },
     NotifPosted {
         req_id: String,
         key: String,
@@ -257,6 +308,9 @@ pub enum IpcMessage {
         data: Option<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    ApprovalChanged {
+        operations: Vec<serde_json::Value>,
     },
     VdStateEvent {
         #[serde(default)]
@@ -450,6 +504,11 @@ mod tests {
         assert!(!UiRpcCmd::SetVdHumanLock.allowed_for(PeerRole::Bridge));
         assert!(UiRpcCmd::VdHumanRelease.allowed_for(PeerRole::VdHost));
         assert!(!UiRpcCmd::VdHumanRelease.allowed_for(PeerRole::Bridge));
+        for cmd in [UiRpcCmd::ListAgents,UiRpcCmd::DecideOperation,UiRpcCmd::SetRetention,UiRpcCmd::StartLan,UiRpcCmd::StopLan,UiRpcCmd::PairAgent,UiRpcCmd::RotateServer,UiRpcCmd::SetAgentPolicy, UiRpcCmd::DecideAgent] {
+            assert!(cmd.allowed_for(PeerRole::Bridge));
+            assert!(!cmd.allowed_for(PeerRole::VdHost));
+            assert!(!cmd.allowed_for(PeerRole::Capture));
+        }
         assert!(UiRpcCmd::SetKillSwitch.allowed_for(PeerRole::Bridge));
         assert!(!UiRpcCmd::SetKillSwitch.allowed_for(PeerRole::VdHost));
         assert!(UiRpcCmd::DestroyVd.allowed_for(PeerRole::Bridge));

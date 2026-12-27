@@ -140,22 +140,32 @@ fn default_78() -> u8 {
 #[derive(Clone)]
 pub struct ReadonlyMcpServer {
     state: DaemonState,
-    #[allow(dead_code)]
     tool_router: ToolRouter<Self>,
 }
 
 impl ReadonlyMcpServer {
     pub fn new(state: DaemonState) -> Self {
-        Self {
-            state,
-            tool_router: Self::tool_router(),
+        let mut tool_router = Self::tool_router();
+        if state.is_agent() {
+            for tool in tool_router.list_all() {
+                if !matches!(tool.name.as_ref(), "get_screen_tree" | "get_screen_image") {
+                    tool_router.remove_route(&tool.name);
+                }
+            }
         }
+        Self { state, tool_router }
     }
 
     async fn check_preflight_gate_on_display(
         &self,
         display_id: u32,
     ) -> Result<gate::DeviceWindowState, McpError> {
+        if !self.state.can_access_display(display_id) {
+            return Err(McpError::invalid_request(
+                "INVALID_DISPLAY_ID: select your own virtual display",
+                None,
+            ));
+        }
         let active_vd = self.state.is_active_vd(display_id).then_some(display_id);
         let allow_lockscreen_vd = self.state.effective_vd_allow_lockscreen(display_id);
         if display_id > 0 {
@@ -169,6 +179,7 @@ impl ReadonlyMcpServer {
         }
         gate::check_display_context(display_id, active_vd, allow_lockscreen_vd)
             .await
+            .and_then(|window| { self.state.check_window_apps(&window)?; Ok(window) })
             .map_err(|e| McpError::invalid_request(e.to_string(), None))
     }
 
@@ -459,6 +470,9 @@ impl ReadonlyMcpServer {
                 }
             })?;
 
+        if !dump.package.is_empty() {
+            self.state.check_app(&dump.package).map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        }
         let fg_pkg = if !dump.package.is_empty() {
             dump.package
         } else {
@@ -522,7 +536,14 @@ impl ReadonlyMcpServer {
         let cached_for_sid = p
             .snapshot_id
             .as_deref()
-            .and_then(|sid| self.state.snapshots.get(sid));
+            .and_then(|sid| self.state.snapshots.get(sid))
+            .filter(|s| self.state.can_access_display(s.display_id));
+        if p.snapshot_id.is_some() && cached_for_sid.is_none() {
+            return Err(McpError::invalid_params(
+                "SNAPSHOT_EXPIRED_OR_NOT_FOUND",
+                None,
+            ));
+        }
         let display_id = match (p.display_id, cached_for_sid.as_ref()) {
             (Some(d), Some(snap)) if d != snap.display_id => {
                 return Err(McpError::invalid_params(
@@ -545,15 +566,28 @@ impl ReadonlyMcpServer {
         };
 
         let mut resolved_snapshot_id = p.snapshot_id.clone();
+        let mut expected_size = cached_for_sid.as_ref().map(|s| (s.display_w, s.display_h));
+        if cached_for_sid
+            .as_ref()
+            .is_some_and(|s| s.foreground_pkg != win_state.foreground_pkg)
+        {
+            return Err(McpError::invalid_params(
+                "SNAPSHOT_FOREGROUND_CHANGED",
+                None,
+            ));
+        }
         let som_elements = if p.som_overlay {
             let cached = match cached_for_sid {
                 Some(snap) => Some(snap),
-                None if p.snapshot_id.is_none() => {
-                    self.state.snapshots.latest_for_display(display_id)
-                }
+                None if p.snapshot_id.is_none() => self
+                    .state
+                    .snapshots
+                    .latest_for_display(display_id)
+                    .filter(|s| s.foreground_pkg == win_state.foreground_pkg),
                 None => None,
             };
             if let Some(snap) = cached {
+                expected_size = Some((snap.display_w, snap.display_h));
                 resolved_snapshot_id = Some(snap.snapshot_id);
                 Some(snap.elements)
             } else {
@@ -572,7 +606,10 @@ impl ReadonlyMcpServer {
                             McpError::internal_error(format!("SoM tree dump failed: {msg}"), None)
                         }
                     })?;
-                let fg_pkg = if !dump.package.is_empty() {
+                if !dump.package.is_empty() {
+            self.state.check_app(&dump.package).map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        }
+        let fg_pkg = if !dump.package.is_empty() {
                     dump.package
                 } else {
                     win_state.foreground_pkg.clone()
@@ -595,6 +632,7 @@ impl ReadonlyMcpServer {
                     disp_h,
                     dump.elements.clone(),
                 ));
+                expected_size = Some((disp_w, disp_h));
                 resolved_snapshot_id = Some(sid);
                 Some(dump.elements)
             }
@@ -603,7 +641,21 @@ impl ReadonlyMcpServer {
         };
 
         // Re-check per-display gate right before capture
-        let _ = self.check_preflight_gate_on_display(display_id).await?;
+        let latest = self.check_preflight_gate_on_display(display_id).await?;
+        if latest.foreground_pkg != win_state.foreground_pkg
+            || latest.foreground_activity != win_state.foreground_activity
+            || resolved_snapshot_id.as_deref().is_some_and(|sid| {
+                self.state
+                    .snapshots
+                    .get(sid)
+                    .is_none_or(|snap| snap.foreground_pkg != latest.foreground_pkg)
+            })
+        {
+            return Err(McpError::invalid_request(
+                "SNAPSHOT_FOREGROUND_CHANGED",
+                None,
+            ));
+        }
         let raw_png = self
             .state
             .android
@@ -629,6 +681,12 @@ impl ReadonlyMcpServer {
         .map_err(|e| McpError::internal_error(format!("image worker join error: {e}"), None))?
         .map_err(|e| McpError::internal_error(format!("image processing failed: {e}"), None))?;
 
+        if expected_size.is_some_and(|dims| dims != (processed.orig_w, processed.orig_h)) {
+            return Err(McpError::invalid_params(
+                "SNAPSHOT_DISPLAY_SIZE_CHANGED",
+                None,
+            ));
+        }
         let meta = serde_json::json!({
             "display_id": display_id,
             "foreground_pkg": win_state.foreground_pkg,
@@ -652,9 +710,13 @@ impl ReadonlyMcpServer {
     }
 }
 
-#[tool_handler]
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for ReadonlyMcpServer {
     fn get_info(&self) -> McpServerConfig {
+        if self.state.is_agent() {
+            return McpServerConfig::new(ServerCapabilities::builder().enable_tools().enable_resources().build())
+                .with_instructions("Use only your own virtual displays. Create one on the Act endpoint and pass its display_id for all screen operations. Phone-wide actions are reserved for the owner.");
+        }
         McpServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
@@ -671,6 +733,12 @@ impl ServerHandler for ReadonlyMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
+        if self.state.is_agent() {
+            return Ok(ListResourcesResult::with_all_items(vec![
+                Resource::new("phone://status", "My virtual displays")
+                    .with_mime_type("application/json"),
+            ]));
+        }
         let resources = vec![
             Resource::new("phone://status", "Device & Daemon Status")
                 .with_description("Battery, screen/lock state, foreground package, display & VirtualDisplay metrics, and buffer statistics.")
@@ -690,6 +758,9 @@ impl ServerHandler for ReadonlyMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, McpError> {
+        if self.state.is_agent() {
+            return Ok(ListResourceTemplatesResult::with_all_items(Vec::new()));
+        }
         let templates = vec![
             ResourceTemplate::new(
                 "phone://conversations/{conv_key}",
@@ -707,7 +778,16 @@ impl ServerHandler for ReadonlyMcpServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
         let uri = request.uri.as_str();
+        if self.state.is_agent() && uri != "phone://status" {
+            return Err(McpError::resource_not_found("unknown resource", None));
+        }
         let json = match uri {
+            "phone://status" if self.state.is_agent() => serde_json::json!({
+                "virtual_displays": self.state.sync_vd_list().await,
+                "act_paused": self.state.kill_switch().act_paused,
+                "approval": self.state.agent_policy().ok().map(|policy|policy.approval),
+            })
+            .to_string(),
             "phone://status" => self.read_status_resource().await?,
             "phone://clipboard" => self.read_clipboard_resource().await?,
             "phone://rules" => {
@@ -775,5 +855,49 @@ fn hex_val(b: u8) -> Result<u8, ()> {
         b'a'..=b'f' => Ok(b - b'a' + 10),
         b'A'..=b'F' => Ok(b - b'A' + 10),
         _ => Err(()),
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod review {
+    use super::*;
+    use phone_mcp_core::config::{DaemonConfig, ModePaths};
+    use phone_mcp_core::types::RuntimeMode;
+    use zeroize::Zeroizing;
+
+    #[tokio::test]
+    async fn review_expired_vd_snapshot_rejected_before_display_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ModePaths::for_mode(RuntimeMode::Shell, Some(dir.path()));
+        paths.ensure_dirs().unwrap();
+        let state = DaemonState::new(
+            RuntimeMode::Shell,
+            paths,
+            DaemonConfig::default(),
+            Zeroizing::new([0x55; 32]),
+            vec![],
+        )
+        .unwrap();
+        state.snapshots.insert(make_snapshot(
+            "snap_fixture".into(),
+            now_epoch_ms(),
+            9,
+            "test.example".into(),
+            1080,
+            2340,
+            vec![],
+        ));
+        state.snapshots.clear_display(9);
+        let args: GetScreenImageParams =
+            serde_json::from_value(serde_json::json!({"snapshot_id":"snap_fixture"})).unwrap();
+        let err = ReadonlyMcpServer::new(state)
+            .get_screen_image(Parameters(args))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("SNAPSHOT_EXPIRED_OR_NOT_FOUND"),
+            "{}",
+            err.message
+        );
     }
 }

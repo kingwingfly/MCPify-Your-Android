@@ -12,6 +12,7 @@ import java.util.Set;
 public final class HardDenyList {
     private static final Set<String> EXACT_PACKAGES = Collections.unmodifiableSet(new HashSet<String>(Arrays.asList(
             "io.local.phonebridge",
+            "io.local.phonecapture",
             "io.local.vdhost",
             "com.chinamworld.bocmbci",
             "com.icbc",

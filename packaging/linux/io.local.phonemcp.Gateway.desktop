@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Prism Gateway
+Name[zh_CN]=棱镜网关
+Comment=Manage local MCP connections and virtual displays
+Comment[zh_CN]=管理本机 MCP 连接和手机副屏
+TryExec=/usr/bin/phone-mcp-view
+Exec=/usr/bin/phone-mcp-view --panel
+Icon=io.local.phonemcp.Gateway
+StartupWMClass=io.local.phonemcp.Gateway
+Categories=Utility;
+Terminal=false

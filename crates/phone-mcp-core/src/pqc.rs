@@ -174,45 +174,34 @@ pub fn aes256_gcm_open(
     Ok(plain.to_vec())
 }
 
-/// Atomically writes sensitive file with `0600` permissions (and parent dir `0700`).
-pub fn write_secret_file(path: &Path, content: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create dir {}", parent.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
-    }
-    let tmp = path.with_extension("tmp.new");
+/// Only set permissions on newly created directories. A caller may choose an
+/// existing shared directory for output, e.g. an encrypted backup capsule.
+pub fn create_private_dir_all(dir: &Path) -> Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp)
-            .with_context(|| format!("failed to open temp secret file {}", tmp.display()))?;
-        f.write_all(content)?;
-        f.sync_all()?;
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&tmp, content)?;
-    }
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("failed to rename {} -> {}", tmp.display(), path.display()))?;
+    builder.create(dir).with_context(|| format!("create directory {}", dir.display()))
+}
+
+/// Publish a complete file atomically. Each writer has its own same-directory
+/// temporary file (0600 on Unix), removed on error by NamedTempFile.
+pub fn write_secret_file(path: &Path, content: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    create_private_dir_all(parent)?;
+    let mut output = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("create private file in {}", parent.display()))?;
+    output.write_all(content)?;
+    output.as_file().sync_all()?;
+    output.persist(path).with_context(|| format!("publish {}", path.display()))?;
     Ok(())
 }
 
-/// Builds a CNSA 2.0-aligned `CryptoProvider` pinning ONLY:
-/// - Key exchange: `SECP384R1MLKEM1024` (RFC 10024, avoids 256-bit curves per Dec 2026 NSA PP-26-4956)
-/// - Cipher suite: `TLS13_AES_256_GCM_SHA384`
-/// - Signatures: AWS-LC-RS verifier (RFC 9881 `ML-DSA-87` enabled by default)
+/// Use only the project's hybrid key exchange and TLS 1.3 cipher suite.
 pub fn cnsa2_crypto_provider() -> Arc<CryptoProvider> {
     let mut provider = rustls_aws_lc::default_provider();
     provider.kx_groups = vec![rustls_aws_lc::kx_group::SECP384R1MLKEM1024];
@@ -226,7 +215,7 @@ pub struct CaMetadata {
     pub validity_days: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CaBundle {
     pub ca_cert_pem: String,
     pub ca_key_pem: Zeroizing<String>,
@@ -380,6 +369,90 @@ pub fn issue_client_cert(
     ca_meta: &CaMetadata,
     validity_days: u32,
 ) -> Result<(String, Zeroizing<String>, String)> {
+    let key = KeyPair::generate_for(&PKCS_ML_DSA_87)?;
+    let (cert, pin) = sign_client_key(label, role, &key, ca_key_pem, ca_meta, validity_days)?;
+    Ok((cert, Zeroizing::new(key.serialize_pem()), pin))
+}
+
+/// Public enrollment request. A client key is generated and retained on its own host.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientCsr {
+    pub label: String,
+    pub role: ClientRole,
+    public_key_b64: String,
+    pop_sig_b64: String,
+}
+
+fn client_csr_transcript(label: &str, role: ClientRole, public_key: &[u8]) -> Vec<u8> {
+    let mut msg = b"phone-mcp-client-csr-v1\0".to_vec();
+    msg.extend_from_slice(&csr_pop_transcript(label, &[role.to_string()], public_key));
+    msg
+}
+
+pub fn generate_client_csr(
+    label: &str,
+    role: ClientRole,
+) -> Result<(Zeroizing<String>, ClientCsr)> {
+    let key = KeyPair::generate_for(&PKCS_ML_DSA_87)?;
+    let public = key.public_key_raw();
+    let proof = key.sign(&client_csr_transcript(label, role, public))?;
+    Ok((
+        Zeroizing::new(key.serialize_pem()),
+        ClientCsr {
+            label: label.to_owned(),
+            role,
+            public_key_b64: B64.encode(public),
+            pop_sig_b64: B64.encode(proof),
+        },
+    ))
+}
+
+impl ClientCsr {
+    /// Compare with a certificate whose exact SHA-384 pin was already checked.
+    pub fn matches_leaf_key(&self, pem: &[u8]) -> Result<bool> {
+        let certs = load_certs_pem(pem)?;
+        let (_, cert) = x509_parser::parse_x509_certificate(certs[0].as_ref())?;
+        Ok(cert.public_key().subject_public_key.data.as_ref() == B64.decode(&self.public_key_b64)?)
+    }
+}
+
+/// Both identity and privilege must be selected by the CA operator.
+pub fn approve_client_csr(
+    csr: &ClientCsr,
+    label: &str,
+    role: ClientRole,
+    ca_key_pem: &str,
+    ca_meta: &CaMetadata,
+    validity_days: u32,
+) -> Result<(String, String)> {
+    if csr.role != role || csr.label != label {
+        bail!("request does not match the approved client identity and role");
+    }
+    let public = B64.decode(&csr.public_key_b64)?;
+    let proof = B64.decode(&csr.pop_sig_b64)?;
+    let transcript = client_csr_transcript(label, role, &public);
+    UnparsedPublicKey::new(&ML_DSA_87, &public)
+        .verify(&transcript, &proof)
+        .map_err(|_| anyhow!("invalid client CSR proof of possession"))?;
+    sign_client_key(
+        label,
+        role,
+        &MlDsa87PublicKey(public),
+        ca_key_pem,
+        ca_meta,
+        validity_days,
+    )
+}
+
+fn sign_client_key(
+    label: &str,
+    role: ClientRole,
+    key: &impl PublicKeyData,
+    ca_key_pem: &str,
+    ca_meta: &CaMetadata,
+    validity_days: u32,
+) -> Result<(String, String)> {
     let issuer = load_ca_issuer(ca_key_pem, ca_meta)?;
     let san = format!("{label}.phone-mcp.internal");
     let mut params = CertificateParams::new(vec![san])?;
@@ -394,10 +467,9 @@ pub fn issue_client_cert(
     params.not_before = now - Duration::minutes(5);
     params.not_after = now + Duration::days(i64::from(validity_days));
 
-    let key = KeyPair::generate_for(&PKCS_ML_DSA_87)?;
-    let cert = params.signed_by(&key, &issuer)?;
+    let cert = params.signed_by(key, &issuer)?;
     let fp_hex = sha384_hex(cert.der().as_ref());
-    Ok((cert.pem(), Zeroizing::new(key.serialize_pem()), fp_hex))
+    Ok((cert.pem(), fp_hex))
 }
 
 pub fn load_certs_pem(pem_bytes: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
@@ -498,7 +570,7 @@ pub fn build_client_tls_config(
     ca_cert_pem: &[u8],
     client_cert_pem: &[u8],
     client_key_pem: &[u8],
-    pinned_server_sha384: Option<[u8; 48]>,
+    pinned_server_sha384: [u8; 48],
 ) -> Result<Arc<ClientConfig>> {
     let provider = cnsa2_crypto_provider();
     let ca_certs = load_certs_pem(ca_cert_pem)?;
@@ -510,25 +582,19 @@ pub fn build_client_tls_config(
     let client_certs = load_certs_pem(client_cert_pem)?;
     let client_key = load_private_key_pem(client_key_pem)?;
 
-    let mut cfg = if let Some(expected_sha384) = pinned_server_sha384 {
-        let inner = WebPkiServerVerifier::builder_with_provider(root_store, provider.clone())
-            .build()
-            .context("failed to build WebPkiServerVerifier")?;
-        let verifier = Arc::new(PinnedServerCertVerifier {
-            inner,
-            expected_sha384,
-        });
-        ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_client_auth_cert(client_certs, client_key)?
-    } else {
-        ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .with_root_certificates(root_store)
-            .with_client_auth_cert(client_certs, client_key)?
-    };
+    // The pin supplements webpki's chain, validity and server-name checks.
+    let inner = WebPkiServerVerifier::builder_with_provider(root_store, provider.clone())
+        .build()
+        .context("failed to build WebPkiServerVerifier")?;
+    let verifier = Arc::new(PinnedServerCertVerifier {
+        inner,
+        expected_sha384: pinned_server_sha384,
+    });
+    let mut cfg = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_client_auth_cert(client_certs, client_key)?;
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(Arc::new(cfg))
 }
@@ -577,6 +643,7 @@ pub fn extract_server_session_auth(
         .map_err(|e| anyhow!("server export_keying_material failed: {e}"))?;
 
     Ok(TlsSessionAuth {
+        agent_id: entry.scope().map(str::to_owned),
         cert_sha384: fp,
         cert_sha384_hex: hex_encode(&fp),
         client_cert_der: leaf.as_ref().to_vec(),
@@ -819,6 +886,29 @@ mod tests {
     use crate::config::AllowedClients;
     use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+    #[cfg(unix)]
+    #[test]
+    fn private_writes_preserve_existing_directory_and_replace_files_atomically() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("exports");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o750)).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let output = shared.join("backup.json");
+        write_secret_file(&output, b"old").unwrap();
+        write_secret_file(&output, b"new").unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"new");
+        assert_eq!((mode(&shared), mode(&output)), (0o750, 0o600));
+
+        let pki = dir.path().join("pki");
+        write_secret_file(&pki.join("client.key"), b"test").unwrap();
+        assert_eq!(mode(&pki), 0o700);
+        assert!(write_secret_file(&pki, b"invalid destination").is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
     #[test]
     fn mlkem1024_master_key_backup_roundtrip() {
         let kp = generate_mlkem1024_backup_keypair().unwrap();
@@ -860,7 +950,7 @@ mod tests {
             ca.ca_cert_pem.as_bytes(),
             cli_cert_pem.as_bytes(),
             cli_key_pem.as_bytes(),
-            Some(srv_pin),
+            srv_pin,
         )
         .unwrap();
 

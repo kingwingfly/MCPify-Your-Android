@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Two private loopback daemons, concurrent MCP clients and simulated link loss. No ADB."""
+import argparse
+from contextlib import ExitStack
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import tempfile
+import time
+import tomllib
+
+from mcp_test import BIN, ROOT, INIT, call, panel, process, require
+
+DAEMON = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug/phone-mcpd"
+
+
+def run(*args, data=None, expect=True):
+    result = subprocess.run(args, input=data, capture_output=True, timeout=15)
+    require((result.returncode == 0) == expect, f"unexpected {Path(args[0]).name} result")
+    return result.stdout
+
+
+def prepare(root, name, agents, binaries):
+    home = root / name
+    daemon = [DAEMON, "--mode", "shell", "--data-dir", home]
+    run(*daemon, "authority", "init")
+    with socket.socket() as reserve:
+        reserve.bind(("127.0.0.1", 0))
+        port = reserve.getsockname()[1]
+        (home / "config.toml").write_text(f'listen_addr = "127.0.0.1:{port}"\n')
+        for agent in agents:
+            profile = root / agent
+            pki = profile / "pki"
+            ctl = [binaries / "phone-mcp-ctl", "--pki-dir", pki, "agent"]
+            run(*ctl, "request", "--name", agent)
+            request = (pki / "request.json").read_bytes()
+            grant = run(*daemon, "authority", "approve", "--name", agent, "--sha384",
+                        hashlib.sha384(request).hexdigest(), data=request)
+            bundle = profile / "grant.json"
+            bundle.write_bytes(grant)
+            run(*ctl, "install", "--grant", bundle, "--sha384", hashlib.sha384(grant).hexdigest())
+    return daemon, port
+
+
+def start(stack, phone):
+    args, port = phone
+    proc = stack.enter_context(process(*args, "serve"))
+    for _ in range(80):
+        require(proc.poll() is None, "loopback daemon exited")
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return proc
+        except OSError:
+            time.sleep(.05)
+    raise RuntimeError("loopback daemon startup timed out")
+
+
+def check_limits(uid, name, sibling):
+    """Limit one connection and one route without disrupting a different phone."""
+    address = f"\0io.local.phonemcp.v2.{uid}.{uid}.{name}-observer.readonly"
+
+    def connect():
+        peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        peer.settimeout(4)
+        peer.connect(address)
+        return peer
+
+    with connect() as oversized:
+        # Without even a newline, a single sender must be bounded.
+        oversized.sendall(b"x" * (4 * 1024 * 1024 + 1))
+        require(not oversized.recv(1), "oversized request retained a session")
+    with ExitStack() as held:
+        # One initialized observer already holds the first of eight slots.
+        for _ in range(7):
+            held.enter_context(connect())
+        with connect() as excess:
+            require(not excess.recv(1), "per-route connection limit missing")
+        require("result" in call(sibling, "tools/list", {}, 30), "busy route blocked another phone")
+    print("Oversized input, per-route connection limit and sibling availability passed")
+
+
+def test(root, binaries=BIN):
+    uid = os.geteuid()
+    require(uid != 0, "run as a non-root desktop account")
+    name = "test-" + secrets.token_hex(5)
+    proxy = binaries / "phone-mcp-proxy"
+    one = prepare(root, "one", ["alpha", "observer"], binaries)
+    two = prepare(root, "two", ["beta", "other"], binaries)
+    cfg = root / "gateway.toml"
+    cfg.touch(mode=0o600)
+    uid2 = uid + 1
+    routes = "".join(f'''[[route]]
+name = "{name}-{agent}"
+profile = "{agent}/proxy.toml"
+client_uid = {uid2 if agent == "other" else uid}
+transport = "direct"
+''' + ('access = "act"\n' if agent == "alpha" else '')
+        for agent in ("alpha", "observer", "beta", "other"))
+    cfg.write_text(routes)
+    gateway = [proxy, "gateway", "--config", cfg]
+    run(*gateway, "--check")
+    exports = json.loads(run(*gateway, "--print-for", str(uid)))["mcpServers"]
+    require(len(exports) == 4 and not any("other" in key for key in exports), "wrong config scope")
+    require("proxy.toml" not in json.dumps(exports) and "serial" not in json.dumps(exports),
+            "owner-only details leaked")
+    require(not list(root.glob("*/desktop-client.uid")), "check published a binding")
+    for bad in [routes.replace("beta/proxy.toml", "alpha/proxy.toml"),
+                routes.replace(name + "-other", name + "-beta"),
+                routes.replace('"direct"', '"public"'),
+                routes.replace("transport =", "unused =")]:
+        cfg.write_text(bad)
+        run(*gateway, "--check", expect=False)
+    cfg.write_text(routes)
+    print("Offline profile validation, duplicate identities and per-UID exports passed")
+    with ExitStack() as stack:
+        main = start(stack, one)
+        service = stack.enter_context(process(*gateway, "--headless"))
+        for _ in range(100):
+            require(service.poll() is None, "Gateway exited during startup")
+            if (root / "other/desktop-client.uid").exists():
+                break
+            time.sleep(.03)
+        else:
+            raise RuntimeError("Gateway not ready")
+        run(*gateway, "--headless", expect=False)
+        run(proxy, "connect", "--route", name + "-observer", "--endpoint", "act", expect=False)
+        # Deliberately bypass the connector to exercise server-side SO_PEERCRED.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as rogue:
+            rogue.settimeout(3)
+            rogue.connect(f"\0io.local.phonemcp.v2.{uid}.{uid2}.{name}-other.readonly")
+            require(not rogue.recv(1), "different kernel UID was accepted")
+
+        def client(route, role="readonly"):
+            spec = exports[f"phone-{name}-{route}-{role}"]
+            conn = stack.enter_context(process(spec["command"], *spec["args"]))
+            probe = {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                               "io.modelcontextprotocol/clientInfo": INIT["clientInfo"],
+                               "io.modelcontextprotocol/clientCapabilities": {}}}
+            response = call(conn, "server/discover", probe, 0)
+            require(response["error"]["code"] == -32601, "client could not negotiate session mode")
+            require("result" in call(conn, "initialize", INIT, 1), "initialize failed")
+            call(conn, "notifications/initialized", {})
+            require("result" in call(conn, "tools/list", {}, 2), "discovery failed")
+            return conn
+
+        alpha = client("alpha")
+        act = client("alpha", "act")
+        observer = client("observer")
+        # The other phone was absent when the Gateway started.
+        start(stack, two)
+        beta = client("beta")
+        alpha_name = name + "-alpha"
+        for _ in range(100):
+            state = panel(cfg)
+            a = next(r for r in state["routes"] if r["name"] == alpha_name)
+            if "Online" in a["connection"]:
+                break
+            time.sleep(.05)
+        else:
+            raise RuntimeError("panel could not read scoped phone status")
+        require((a["readers"], a["controllers"], a["authorized"]) == (1, 1, 0), "wrong session counts")
+        require(not any(term in json.dumps(state) for term in ["pki/", "token", "proxy.toml", "session_id",
+                                                                "127.0.0.1", "sha384", "request.json"]), "unsafe panel data")
+        require(panel(cfg, "open_viewer", name + "-observer")["outcome"] == "ReadOnly", "readonly viewer allowed")
+        require(panel(cfg, "pause", "unknown")["outcome"] == "UnknownRoute", "unknown route accepted")
+        check_limits(uid, name, beta)
+        require("error" in call(alpha, "resources/read", {"uri": "phone://clipboard"}, 3),
+                "delegated client got owner resources")
+        require("result" in call(act, "tools/list", {}, 3), "Act discovery interrupted")
+        print("Concurrent roles, rejected foreign UID and cold second phone passed")
+        main.terminate()
+        main.wait(timeout=6)
+        require("error" in call(alpha, "tools/list", {}, 4), "stopped phone still reachable")
+        require("result" in call(beta, "tools/list", {}, 4), "phone failure crossed routes")
+        start(stack, one)
+        # The connector, Gateway and original MCP session remain in place.
+        for client_proc in (alpha, observer, act):
+            require("result" in call(client_proc, "tools/list", {}, 5), "MCP session not recovered")
+        observer.stdin.close()
+        require(observer.wait(timeout=5) == 0, "EOF stranded the connector")
+        require("result" in call(beta, "tools/list", {}, 6), "sibling was closed")
+        require(panel(cfg, "disconnect", alpha_name)["outcome"] == "Ok", "disconnect failed")
+        require(alpha.wait(timeout=5) == 0 and act.wait(timeout=5) == 0, "active endpoints not disconnected")
+        alpha = client("alpha")
+        require(panel(cfg, "pause", alpha_name)["outcome"] == "Ok", "pause failed")
+        require(alpha.wait(timeout=5) == 0, "paused client connected")
+        require("result" in call(beta, "tools/list", {}, 7), "pause crossed routes")
+        require((root / "alpha/desktop-paused").exists(), "pause not persisted")
+        require(panel(cfg, "resume", alpha_name)["outcome"] == "Ok", "resume failed")
+        alpha = client("alpha")
+        require(panel(cfg, "pause_all")["outcome"] == "Ok", "emergency stop failed")
+        require(all(r["paused"] for r in panel(cfg)["routes"]), "missed an active route")
+        print("Owner panel, scoped phone status, disconnect, resume and emergency stop passed")
+        service.terminate()
+        require(service.wait(timeout=5) == 0, "Gateway shutdown failed")
+        for conn in (alpha, beta, act):
+            require(conn.wait(timeout=5) == 0, "connector survived Gateway shutdown")
+        print("Loss isolation, restart recovery, individual EOF and clean shutdown passed")
+        service = stack.enter_context(process(*gateway, "--headless"))
+        for _ in range(100):
+            require(service.poll() is None, "Gateway restart failed")
+            try:
+                routes_after_restart = panel(cfg)["routes"]
+                break
+            except ConnectionRefusedError:
+                time.sleep(.03)
+        else:
+            raise RuntimeError("restarted panel unavailable")
+        require(len(routes_after_restart) == 4 and all(r["paused"] for r in routes_after_restart),
+                "pause did not survive restart")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as blocked:
+            blocked.settimeout(3)
+            blocked.connect(f"\0io.local.phonemcp.v2.{uid}.{uid}.{alpha_name}.act")
+            require(not blocked.recv(1), "paused route admitted a client")
+        require(panel(cfg, "resume", alpha_name)["outcome"] == "Ok", "resume after restart failed")
+        client("alpha")
+        require(sum(r["paused"] for r in panel(cfg)["routes"]) == 3, "resume crossed routes")
+        print("Restart preserved access gates until explicitly resumed")
+    cfg.write_text(routes.replace(f"client_uid = {uid2}", f"client_uid = {uid}"))
+    run(*gateway, "--check", expect=False)
+    print("Persistent UID binding passed")
+
+
+def check_headless(root, binaries):
+    """Use disposable credentials without a display server or a desktop authorization agent."""
+    home = root / "headless"
+    roles = {"limited": "allowed_apps", "owner-check": "phone", "old": "desktop", "off": "read_only"}
+    phone = prepare(root, home.name, roles, binaries)
+    phone[0][2] = "root"  # Disposable local data directory. No privileged OS operations.
+    cfg = home / "gateway.toml"
+    cfg.touch(mode=0o600)
+    prefix = "ssh-" + secrets.token_hex(4)
+    routes = []
+    clients = tomllib.loads((home / "pki/allowed_clients.toml").read_text())["clients"]
+    for name, mode in roles.items():
+        identity = next(c for c in clients if c["label"] == name and c["role"] == "act")
+        policy = json.dumps(dict(approval=mode, packages=["org.example.calculator"])).encode()
+        run(*phone[0], "authority", "policy", "--name", name, "--sha384", identity["sha384"],
+            "--set-approval", data=policy)
+        routes.append(f'[[route]]\nname="{prefix}-{name}"\nprofile="../{name}/proxy.toml"\n'
+                      'transport="direct"\naccess="act"\n')
+    cfg.write_text("".join(routes))
+    proxy = binaries / "phone-mcp-proxy"
+    with ExitStack() as stack:
+        start(stack, phone)
+        gateway = stack.enter_context(process("env", "-u", "DISPLAY", "-u", "WAYLAND_DISPLAY", "-u", "PRISM_USER_SERVICE",
+                                               proxy, "gateway", "--config", cfg, "--headless"))
+        for _ in range(80):
+            require(gateway.poll() is None, "headless Gateway exited")
+            if (root / "off/desktop-client.uid").exists():
+                break
+            time.sleep(.04)
+
+        def client(name, role="act", allowed=True):
+            p = stack.enter_context(process(proxy, "connect", "--route", prefix + "-" + name,
+                                             "--endpoint", role))
+            reply = call(p, "initialize", INIT, 1)
+            require(("result" in reply) == allowed, "unexpected Act access")
+            if allowed:
+                call(p, "notifications/initialized", {})
+                require("result" in call(p, "tools/list", {}, 2), "discovery failed in SSH")
+            return p
+
+        params = dict(name="manage_virtual_display", arguments=dict(op="list"))
+        client("off", allowed=False)
+        client("off", "readonly")
+        limited = client("limited")
+        require("result" in call(limited, "tools/call", params, 3), "limited app access blocked")
+        old = client("old")
+        require("DESKTOP_UNAVAILABLE" in json.dumps(call(old, "tools/call", params, 3)),
+                "legacy pairing lost desktop protection")
+        waiting = client("owner-check")
+        waiting.stdin.write(json.dumps(dict(jsonrpc="2.0", method="tools/call", id=3,
+                                            params=params)).encode() + b"\n")
+        time.sleep(.4)
+        other = client("owner-check")
+        reply = call(other, "tools/call", params, 4, timeout=5)
+        require("PHONE_APPROVAL_PENDING" in json.dumps(reply), "unanswered request did not wait on the phone")
+        require("result" in call(limited, "tools/call", params, 4), "phone prompt blocked unrelated route")
+        panel(cfg, "pause", prefix + "-owner-check")
+        require(waiting.wait(timeout=4) == 0, "pending access not cancelled")
+        print("No desktop: delegated control, phone approval, read-only and legacy limits passed")
+
+
+
+def check_package(archive, root):
+    """Verify our own release archive in a disposable install root without a running user bus."""
+    stage = root / "stage"
+    stage.mkdir()
+    run("bsdtar", "-xf", archive, "-C", stage, "usr")
+    unit = "phone-mcp-gateway.service"
+    unit_dir = stage / "usr/lib/systemd/user"
+    files = {
+        "usr/bin/phone-mcp-ctl": BIN / "phone-mcp-ctl",
+        "usr/bin/phone-mcp-proxy": BIN / "phone-mcp-proxy",
+        f"usr/lib/systemd/user/{unit}": ROOT / "packaging/linux" / unit,
+        "usr/share/polkit-1/actions/io.local.phonemcp.policy": ROOT / "scripts/io.local.phonemcp.policy",
+        "usr/share/doc/phone-mcp-gateway/gateway.example.toml": ROOT / "packaging/linux/gateway.example.toml",
+    }
+    if (stage / "usr/bin/phone-mcp-view").exists():
+        files["usr/bin/phone-mcp-view"] = BIN / "phone-mcp-view"
+        app = "io.local.phonemcp.Gateway"
+        assets = ROOT / "packaging/linux"
+        files[f"usr/share/applications/{app}.desktop"] = assets / f"{app}.desktop"
+        files[f"usr/share/icons/hicolor/scalable/apps/{app}.svg"] = assets / f"{app}.svg"
+    payload = {str(p.relative_to(stage)) for p in stage.rglob("*") if not p.is_dir()}
+    require(payload == files.keys(), "unexpected package contents")
+    for path, source in files.items():
+        dest = stage / path
+        mode = 0o755 if path.startswith("usr/bin/") else 0o644
+        require(not dest.is_symlink() and dest.stat().st_mode & 0o777 == mode, f"bad mode on {path}")
+        require(dest.read_bytes() == source.read_bytes(), f"stale package file {path}")
+    # systemd-analyze --user needs the executable at its final location.
+    # Change only its path in the verification copy.
+    service = (unit_dir / unit).read_text()
+    require("ExecStart=/usr/bin/phone-mcp-proxy gateway " in service, "invalid Gateway command")
+    (root / unit).write_text(service.replace("/usr/bin/", f"{stage}/usr/bin/"))
+    run("env", f"XDG_RUNTIME_DIR={root}", "systemd-analyze", "--user", "--generators=no",
+        "--man=no", "verify", root / unit)
+    require("graphical-session.target" not in service, "SSH login still depends on GNOME")
+    target = "default.target"
+    (unit_dir / target).write_bytes((Path("/usr/lib/systemd/user") / target).read_bytes())
+    command = ["systemctl", f"--root={stage}", "--global", "--no-reload"]
+    link = stage / "etc/systemd/user" / f"{target}.wants" / unit
+    run(*command, "enable", unit)
+    require(link.readlink() == Path("/usr/lib/systemd/user") / unit, "wrong login target")
+    run(*command, "disable", unit)
+    require(not link.is_symlink(), "disable did not remove the link")
+    print("Package contents, service validation and isolated enable/disable passed")
+    return stage / "usr/bin"
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--package", type=Path, help="test a trusted local build from scripts/package-linux.sh")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="prism-gateway-") as tmp:
+        root = Path(tmp)
+        binaries = check_package(args.package, root) if args.package else BIN
+        test(root, binaries)
+        check_headless(root, binaries)

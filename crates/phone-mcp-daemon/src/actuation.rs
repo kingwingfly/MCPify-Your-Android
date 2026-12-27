@@ -81,57 +81,56 @@ fn outbound_send_regex() -> &'static Regex {
     })
 }
 
-/// Returns `Some(reason)` if a `tap` requires mandatory L2 MCP Elicitation before execution:
+pub struct TapRisk {
+    pub reason: String,
+    // Only a match from the fixed keyword list may reach the Manager.
+    pub keyword: Option<String>,
+}
+
+/// Returns the risk if a `tap` requires mandatory L2 MCP Elicitation before execution:
 /// - Trigger 1 (ANY app): money / destructive / privilege keywords (`high_risk_tap_regex`).
 /// - Trigger 2 (outbound apps): send/post/comment keywords (`outbound_send_regex`) inside
 ///   `OUTBOUND_TAP_PACKAGES`, OR blind raw `(x, y)` tap without `eid` inside `SENSITIVE_RAW_TAP_PACKAGES`.
 pub fn tap_requires_elicitation(
     target_elem: Option<&UiElement>,
     foreground_pkg: &str,
-) -> Option<String> {
-    if let Some(el) = target_elem {
+) -> Option<TapRisk> {
+    let Some(el) = target_elem else {
+        return SENSITIVE_RAW_TAP_PACKAGES
+            .contains(&foreground_pkg)
+            .then(|| TapRisk {
+                reason: format!("raw coordinate tap inside sensitive app '{foreground_pkg}'"),
+                keyword: None,
+            });
+    };
+    for (kind, re) in [
+        ("high-risk", high_risk_tap_regex()),
+        ("outbound", outbound_send_regex()),
+    ] {
+        if kind == "outbound" && !OUTBOUND_TAP_PACKAGES.contains(&foreground_pkg) {
+            continue;
+        }
         for (field, val) in [
             ("text", el.text.as_deref()),
             ("desc", el.desc.as_deref()),
             ("res_id", el.res_id.as_deref()),
         ] {
             if let Some(s) = val
-                && let Some(m) = high_risk_tap_regex().find(s)
+                && let Some(m) = re.find(s)
             {
-                return Some(format!(
-                    "target element eid={} {field}='{}' matches high-risk keyword '{}'",
-                    el.eid,
-                    s.chars().take(48).collect::<String>(),
-                    m.as_str()
-                ));
-            }
-        }
-        if OUTBOUND_TAP_PACKAGES.contains(&foreground_pkg) {
-            for (field, val) in [
-                ("text", el.text.as_deref()),
-                ("desc", el.desc.as_deref()),
-                ("res_id", el.res_id.as_deref()),
-            ] {
-                if let Some(s) = val
-                    && let Some(m) = outbound_send_regex().find(s)
-                {
-                    return Some(format!(
-                        "target element eid={} {field}='{}' matches outbound keyword '{}' in '{foreground_pkg}'",
+                return Some(TapRisk {
+                    reason: format!(
+                        "target element eid={} {field}='{}' matches {kind} keyword '{}'",
                         el.eid,
                         s.chars().take(48).collect::<String>(),
                         m.as_str()
-                    ));
-                }
+                    ),
+                    keyword: Some(m.as_str().to_owned()),
+                });
             }
         }
-        None
-    } else if SENSITIVE_RAW_TAP_PACKAGES.contains(&foreground_pkg) {
-        Some(format!(
-            "raw coordinate tap (without eid) inside sensitive messaging/commerce app '{foreground_pkg}'"
-        ))
-    } else {
-        None
     }
+    None
 }
 
 /// Returns `Some(reason)` if `input_text` requires mandatory L2 MCP Elicitation before execution:
@@ -225,6 +224,9 @@ pub async fn preflight_act_on_display(
     if ks.act_paused {
         bail!("ACT_PAUSED_BY_USER: actuation is paused via kill-switch");
     }
+    if !state.can_access_display(display_id) {
+        bail!("INVALID_DISPLAY_ID: select a virtual display owned by this agent");
+    }
     let active_vd = state.is_active_vd(display_id).then_some(display_id);
     if display_id > 0 {
         if active_vd.is_none() {
@@ -234,6 +236,7 @@ pub async fn preflight_act_on_display(
         state.touch_vd(display_id);
     }
     let win_state = gate::probe_display_window_state(display_id).await?;
+    state.check_window_apps(&win_state)?;
     let ks_now = state.kill_switch();
     let effective_lockscreen = state.effective_vd_allow_lockscreen(display_id);
     check_act_gate_with_state_for_display(
@@ -256,11 +259,20 @@ pub fn resolve_snapshot_for_action(
     snapshot_id: Option<&str>,
     explicit_display_id: Option<u32>,
 ) -> Result<(CachedSnapshot, u32)> {
+    if explicit_display_id.is_some_and(|id| !state.can_access_display(id)) {
+        bail!("INVALID_DISPLAY_ID");
+    }
     match snapshot_id {
         Some(sid) => {
-            let snap = state.snapshots.get(sid).ok_or_else(|| {
-                anyhow::anyhow!("SNAPSHOT_EXPIRED_OR_NOT_FOUND: snapshot_id '{sid}' not in cache")
-            })?;
+            let snap = state
+                .snapshots
+                .get(sid)
+                .filter(|s| state.can_access_display(s.display_id))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "SNAPSHOT_EXPIRED_OR_NOT_FOUND: snapshot_id '{sid}' not in cache"
+                    )
+                })?;
             if let Some(d) = explicit_display_id
                 && d != snap.display_id
             {
@@ -277,7 +289,11 @@ pub fn resolve_snapshot_for_action(
                 if let Some(snap) = state.snapshots.latest_for_display(d) {
                     return Ok((snap, d));
                 }
-                if let Some(other) = state.snapshots.latest() {
+                if let Some(other) = state
+                    .snapshots
+                    .latest()
+                    .filter(|s| state.can_access_display(s.display_id))
+                {
                     bail!(
                         "DISPLAY_ID_MISMATCH: no cached snapshot for display {d} (latest snapshot '{}' is for display {})",
                         other.snapshot_id,
@@ -286,9 +302,13 @@ pub fn resolve_snapshot_for_action(
                 }
                 bail!("SNAPSHOT_EXPIRED_OR_NOT_FOUND: call get_screen_tree first");
             }
-            let snap = state.snapshots.latest().ok_or_else(|| {
-                anyhow::anyhow!("SNAPSHOT_EXPIRED_OR_NOT_FOUND: call get_screen_tree first")
-            })?;
+            let snap = state
+                .snapshots
+                .latest()
+                .filter(|s| state.can_access_display(s.display_id))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("SNAPSHOT_EXPIRED_OR_NOT_FOUND: call get_screen_tree first")
+                })?;
             let did = snap.display_id;
             Ok((snap, did))
         }
@@ -582,27 +602,41 @@ mod tests {
 
     #[test]
     fn classifies_streamlined_l2_taps_outbound_and_input_text() {
+        let risk = tap_requires_elicitation(
+            Some(&sample_el(1, Some("Delete synthetic text"), None, None)),
+            "org.example.test",
+        )
+        .unwrap();
+        assert_eq!(risk.keyword.as_deref(), Some("Delete"));
         // Trigger 1 (ANY app): money / destructive / privilege keywords
-        assert!(tap_requires_elicitation(
-            Some(&sample_el(2, Some("确认支付 ¥99"), None, None)),
-            "com.taobao.taobao"
-        )
-        .is_some());
-        assert!(tap_requires_elicitation(
-            Some(&sample_el(3, None, Some("Delete message"), None)),
-            "com.example.mail"
-        )
-        .is_some());
-        assert!(tap_requires_elicitation(
-            Some(&sample_el(4, Some("Uninstall"), None, None)),
-            "com.android.settings"
-        )
-        .is_some());
-        assert!(tap_requires_elicitation(
-            Some(&sample_el(5, Some("Grant permission"), None, None)),
-            "com.android.permissioncontroller"
-        )
-        .is_some());
+        assert!(
+            tap_requires_elicitation(
+                Some(&sample_el(2, Some("确认支付 ¥99"), None, None)),
+                "com.taobao.taobao"
+            )
+            .is_some()
+        );
+        assert!(
+            tap_requires_elicitation(
+                Some(&sample_el(3, None, Some("Delete message"), None)),
+                "com.example.mail"
+            )
+            .is_some()
+        );
+        assert!(
+            tap_requires_elicitation(
+                Some(&sample_el(4, Some("Uninstall"), None, None)),
+                "com.android.settings"
+            )
+            .is_some()
+        );
+        assert!(
+            tap_requires_elicitation(
+                Some(&sample_el(5, Some("Grant permission"), None, None)),
+                "com.android.permissioncontroller"
+            )
+            .is_some()
+        );
 
         // Overly broad non-destructive words ("Confirm", "Submit") no longer trigger L2 globally
         assert!(tap_requires_elicitation(
