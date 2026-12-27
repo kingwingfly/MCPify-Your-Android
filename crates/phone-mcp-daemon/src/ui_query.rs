@@ -174,6 +174,7 @@ pub(crate) async fn begin_capture(
     state: &DaemonState,
     display_id: u32,
 ) -> Result<CaptureContext, McpError> {
+    let _layout = state.read_layout(display_id).await;
     let before = instance(state, display_id)?;
     if display_id > 0 {
         state.touch_vd(display_id);
@@ -590,7 +591,7 @@ async fn poll<F: Future<Output = Result<CachedSnapshot, McpError>>>(
             let json = serde_json::to_string(&observation)
                 .map_err(|_| McpError::internal_error("invalid observation", None))?;
             if let Some(snapshot) = snapshot {
-                state.snapshots.insert(snapshot);
+                state.publish_snapshot(snapshot)?;
             }
             return Ok(json);
         }

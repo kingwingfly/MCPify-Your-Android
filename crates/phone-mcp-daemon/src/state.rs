@@ -2,6 +2,7 @@ mod access;
 pub(crate) mod approval;
 mod capture;
 mod lockscreen;
+mod reflow;
 mod retention;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -131,6 +132,7 @@ pub(crate) struct InputState {
     pub turn: Arc<AsyncMutex<u64>>,
     pub revision: u64,
     pub layout_id: Option<String>,
+    pub layout: Arc<tokio::sync::RwLock<()>>,
     desktop_until_ms: i64,
 }
 
@@ -251,6 +253,7 @@ pub struct DaemonState {
     capture: Arc<SyncMutex<capture::CaptureLink>>,
     pub vdhost: Arc<RwLock<BridgeConnInfo>>,
     pub vds: Arc<RwLock<HashMap<u32, ManagedVdEntry>>>,
+    pub(crate) primary_turn: Arc<AsyncMutex<u64>>,
     vd_tombstones: Arc<RwLock<VecDeque<VdTombstone>>>,
     icon_cache: Arc<RwLock<HashMap<String, CachedAppIcon>>>,
     vd_seq: Arc<AtomicU64>,
@@ -401,6 +404,7 @@ impl DaemonState {
             capture: Arc::default(),
             vdhost: Arc::new(RwLock::new(BridgeConnInfo::default())),
             vds: Arc::new(RwLock::new(HashMap::new())),
+            primary_turn: Arc::default(),
             vd_tombstones: Arc::new(RwLock::new(VecDeque::with_capacity(MAX_VD_TOMBSTONES))),
             icon_cache: Arc::new(RwLock::new(HashMap::new())),
             vd_seq: Arc::new(AtomicU64::new(1)),
@@ -727,6 +731,7 @@ impl DaemonState {
                     && vd.worker_gen == before.worker_gen
                     && vd.app_epoch == before.app_epoch
                     && vd.foreground_pkg == before.foreground_pkg
+                    && vd.input.layout_id == before.input.layout_id
             })
             || stream.is_some_and(|id| {
                 !streams
@@ -1036,13 +1041,41 @@ impl DaemonState {
         }
     }
 
+    // Interrupt the old intent before waiting for its turn. The gesture
+    // owner alone sends CANCEL. Its guard stays held until Android replies,
+    // so a delayed CANCEL cannot terminate the next human touch.
+    async fn interrupt_input(
+        &self,
+        expected: &ManagedVdEntry,
+    ) -> Result<tokio::sync::OwnedMutexGuard<u64>> {
+        let turn = expected.input.turn.clone();
+        if let Ok(guard) = turn.clone().try_lock_owned() {
+            return Ok(guard);
+        }
+        {
+            let mut displays = self.vds.write();
+            let current = displays
+                .get_mut(&expected.display_id)
+                .context("INVALID_DISPLAY_ID")?;
+            if !Arc::ptr_eq(&current.input.turn, &turn)
+                || current.app_epoch != expected.app_epoch
+                || current.input.layout_id != expected.input.layout_id
+                || !self.can_see(&current.owner)
+            {
+                bail!("DISPLAY_CHANGED");
+            }
+            current.input.revision = current.input.revision.wrapping_add(1);
+        }
+        Ok(turn.lock_owned().await)
+    }
+
     /// Serialize with the Android dispatch itself, never with a remote approval.
     /// A stale request must not be delivered to a replacement display.
     pub(crate) async fn human_turn(
         &self,
         expected: &ManagedVdEntry,
     ) -> Result<tokio::sync::OwnedMutexGuard<u64>> {
-        let guard = expected.input.turn.clone().lock_owned().await;
+        let guard = self.interrupt_input(expected).await?;
         let current = self
             .active_vd(expected.display_id)
             .context("INVALID_DISPLAY_ID")?;
@@ -1154,12 +1187,23 @@ impl DaemonState {
     /// - Locked VD -> `VD_HUMAN_LOCKED`
     /// - Active 5s yield window -> `HUMAN_ACTIVE_YIELD` with `retry_after_ms` and `get_screen_tree` refresh guidance.
     pub fn check_vd_human_control(&self, display_id: u32) -> Result<()> {
-        if display_id == 0 {
-            return Ok(());
-        }
-        let Some(vd) = self.active_vd(display_id) else {
-            return Ok(());
+        self.input_view(display_id, |_| ()).map(drop)
+    }
+
+    /// Read the target metadata and human control under the same lock. A
+    /// gesture checks this for each sample, without copying icons or peers.
+    pub(crate) fn input_view<T>(
+        &self,
+        display_id: u32,
+        project: impl FnOnce(&ManagedVdEntry) -> T,
+    ) -> Result<Option<T>> {
+        let entries = self.vds.read();
+        let Some(vd) = entries.get(&display_id) else {
+            return Ok(None);
         };
+        if vd.worker_gen != self.android.worker_generation() || !self.can_see(&vd.owner) {
+            return Ok(None);
+        }
         if vd.human_locked {
             bail!(
                 "VD_HUMAN_LOCKED: virtual display {display_id} ('{}') is locked by the user for manual takeover; wait until unlocked in the bubble toolbar",
@@ -1174,7 +1218,7 @@ impl DaemonState {
                 vd.name
             );
         }
-        Ok(())
+        Ok(Some(project(vd)))
     }
 
     /// Wake the `PeerRole::VdHost` IPC supervisor out of its reconnect backoff immediately.
@@ -1614,6 +1658,7 @@ impl DaemonState {
 
     pub fn inactive_vd_info(&self) -> VirtualDisplayInfo {
         VirtualDisplayInfo {
+            layout_id: None,
             active: false,
             display_id: None,
             name: String::new(),
@@ -1642,6 +1687,7 @@ impl DaemonState {
             .saturating_sub(now_epoch_ms())
             .max(0) as u64;
         VirtualDisplayInfo {
+            layout_id: entry.input.layout_id.clone(),
             active: true,
             display_id: Some(entry.display_id),
             name: entry.name.clone(),
@@ -1995,6 +2041,7 @@ impl DaemonState {
                                 guard.get_mut(&did).filter(|e| e.worker_gen == cur_gen)
                             {
                                 if entry.update_layout(w, h, dpi) {
+                                    self.clear_vd_gate_cache(Some(did));
                                     self.snapshots.clear_display(did);
                                     changed = true;
                                 }
@@ -2098,7 +2145,7 @@ impl DaemonState {
         // Lock order is lifecycle then input. Drain an already submitted
         // operation before removal and reject queued clients after removal.
         let turn = if let Some(vd) = self.active_vd(target_id) {
-            let guard = vd.input.turn.lock_owned().await;
+            let guard = self.interrupt_input(&vd).await?;
             if self.is_agent() && reason == VdCloseReason::ExplicitDestroy {
                 self.check_vd_human_control(target_id)?;
             }
@@ -2353,6 +2400,7 @@ impl DaemonState {
         };
         if changed {
             self.snapshots.clear_display(display_id);
+            self.clear_vd_gate_cache(Some(display_id));
         }
         changed
     }

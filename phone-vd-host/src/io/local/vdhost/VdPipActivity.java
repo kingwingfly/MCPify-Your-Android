@@ -437,7 +437,7 @@ public final class VdPipActivity extends Activity implements TextureView.Surface
 
                         long tok = VdSurfaceProvider.nextAttachToken();
                         // width=0, height=0, dpi=0: preserve VD logical resolution (NO resize on PiP!)
-                        int[] actual = VdSurfaceProvider.attachSurface(targetId, 0, 0, 0, tok, mLiveSurface);
+                        int[] actual = VdSurfaceProvider.attachSurface(targetId, tok, mLiveSurface);
                         if (actual != null) {
                             mAttachToken = tok;
                             mLastAttachedSurface = mLiveSurface;
@@ -485,7 +485,7 @@ public final class VdPipActivity extends Activity implements TextureView.Surface
                         if (!VdSurfaceProvider.isBinderReady()) return;
 
                         long tok = VdSurfaceProvider.nextAttachToken();
-                        int[] actual = VdSurfaceProvider.attachSurface(newDisplayId, 0, 0, 0, tok, mLiveSurface);
+                        int[] actual = VdSurfaceProvider.attachSurface(newDisplayId, tok, mLiveSurface);
                         if (actual != null) {
                             mAttachToken = tok;
                             mLastAttachedSurface = mLiveSurface;

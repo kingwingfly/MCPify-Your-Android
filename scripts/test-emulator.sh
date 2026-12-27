@@ -39,6 +39,7 @@ if [[ $# == 0 ]]; then
   )
   python3 phone-vd-host/build.py
   python3 phone-bridge/build.py
+  python3 scripts/emulator_input.py
 fi
 python3 scripts/check-apks.py
 exec python3 -u scripts/test-emulator.py

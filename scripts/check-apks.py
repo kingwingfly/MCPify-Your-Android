@@ -99,6 +99,42 @@ def check_icons(archive, manifest, pkg, values):
     return tuple(hashlib.sha256(archive.read(pngs[i])).digest() for i in range(6))
 
 
+def check_manager_theme(pkg, manifest, ui):
+    """Check starting windows before Activity or WebView code can run."""
+    theme = next(a["theme"] for tag, a in manifest
+                 if tag == "activity" and a["name"] == ".MainActivity")
+    assert theme == 0x7f030000
+    assert next(a["theme"] for tag, a in manifest if tag == "application") == theme
+    assert ui.count("__INITIAL_THEME__") == 1 and 'data-theme="__INITIAL_THEME__"' in ui
+    colors, styles = {}, {}
+    for kind, header, data in chunks(pkg):
+        if kind != 0x201 or data[8] not in (3, 4):
+            continue
+        mode = data[20 + 29]  # ResTable_config.uiMode
+        assert u32(data, 12) == 1
+        pos = u32(data, 16) + u32(data, header)
+        if data[8] == 4:
+            assert data[pos + 11] == 0x1c
+            colors[mode] = u32(data, pos + 12)
+        else:
+            assert struct.unpack_from("<HH", data, pos) == (16, 1)
+            attrs = {}
+            for i in range(u32(data, pos + 12)):
+                key, size, _, value_type, value = struct.unpack_from("<IHBBI", data, pos + 16 + i * 12)
+                assert size == 8
+                attrs[key] = (value_type, value)
+            styles[mode] = (u32(data, pos + 8), attrs)
+    assert colors == {0: 0xfff6f9ff, 0x20: 0xff0e1422}
+    assert styles.keys() == colors.keys()
+    for mode, (parent, attrs) in styles.items():
+        assert parent == (0x0103022e if mode else 0x01030241)
+        for key in (0x01010054, 0x01010451, 0x01010452, 0x0101062c):
+            assert attrs[key] == (1, 0x7f040000), "window, bars and splash must share the background"
+        for key in (0x010104e0, 0x0101056c):
+            assert attrs[key] == (0x12, 0 if mode else 0xffffffff)
+        assert attrs[0x0101058c] == (0x12, 0), "disable Force Dark for both Manager palettes"
+
+
 def check_resources(package, archive, manifest):
     """Follow the actual manifest reference through the compiled resource table."""
     app_id, english, chinese = APPS[package]
@@ -121,6 +157,7 @@ def check_resources(package, archive, manifest):
     assert names == {"": english, "en": english, "zh": chinese}, names
     if package == "phone-bridge":
         ui = archive.read("assets/ui.html").decode()
+        check_manager_theme(pkg, manifest, ui)
         for _, en, zh in APPS.values():
             assert en in ui and zh in ui
         image = (ROOT / "artwork/manager.svg").read_bytes()

@@ -2207,6 +2207,7 @@ mod tests {
     #[test]
     fn tab_titles_omit_id_unless_duplicate_labels_exist() {
         let mk = |id: u32, label: &str| VirtualDisplayInfo {
+            layout_id: None,
             active: true,
             name: format!("vd_{id}"),
             display_id: Some(id),

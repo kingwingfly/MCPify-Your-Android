@@ -1,0 +1,208 @@
+"""Build and exercise a permission-free input fixture exclusively on a fresh test AVD."""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+from emulator_sdk import CACHE
+from emulator_timer import timer_service
+from mcp_test import BIN, INIT, ROOT, call, process, require
+
+PACKAGE = "io.local.prisminputprobe"
+APK = CACHE / "input-probe.apk"
+
+
+def build_probe():
+    # Reuse the APK encoder and stubs. The app and signing key are separate
+    # from all release components and never enter a dist directory.
+    sys.path.insert(0, str(ROOT / "phone-vd-host"))
+    import build as apk
+
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w") as inputs:
+        inputs.add(ROOT / "android-common/stubs", arcname="common")
+        inputs.add(apk.STUBS_DIR, arcname="stubs")
+        inputs.add(apk.HOST_DIR / "tests/stubs", arcname="stubs")
+        inputs.add(apk.HOST_DIR / "tests/InputProbe.java", arcname="InputProbe.java")
+        inputs.add(apk.R8_JAR, arcname="r8.jar")
+    script = """
+        cd /tmp
+        tar xf -
+        mkdir api app out
+        javac --release 11 -d api $(find common stubs -name '*.java') >&2
+        javac --release 11 -cp api -d app InputProbe.java >&2
+        java -cp r8.jar com.android.tools.r8.D8 --release --min-api 31 --output out $(find app -name '*.class') >&2
+        cat out/classes.dex
+    """
+    dex = subprocess.run(["podman", "run", "--rm", "-i", "--network=none", apk.PODMAN_IMAGE,
+                          "sh", "-ec", script], input=archive.getvalue(), stdout=subprocess.PIPE, check=True).stdout
+    require(dex.startswith(b"dex"), "Invalid input fixture")
+    manifest = apk.AxmlBuilder(apk.MANIFEST_ATTR_RES_IDS)
+    ns = apk.ANDROID_NS
+    string, number, flag = apk.TYPE_STRING, apk.TYPE_INT_DEC, apk.TYPE_INT_BOOLEAN
+    manifest.start_ns("android", ns)
+    manifest.start_tag("manifest", [(None, "package", string, PACKAGE),
+                                    (ns, "versionCode", number, 1), (ns, "versionName", string, "0.1.0")])
+    manifest.start_tag("uses-sdk", [(ns, "minSdkVersion", number, 31), (ns, "targetSdkVersion", number, 37)])
+    manifest.end_tag("uses-sdk")
+    manifest.start_tag("application", [(ns, "allowBackup", flag, False)])
+    manifest.start_tag("activity", [(ns, "name", string, ".InputProbe"),
+                                    (ns, "theme", apk.TYPE_REFERENCE, apk.THEME_MATERIAL_NO_ACTION_BAR),
+                                    (ns, "exported", flag, True), (ns, "allowEmbedded", flag, True),
+                                    (ns, "resizeableActivity", flag, True), (ns, "excludeFromRecents", flag, True)])
+    manifest.start_tag("intent-filter", [])
+    for tag, name in [("action", "android.intent.action.MAIN"), ("category", "android.intent.category.LAUNCHER")]:
+        manifest.start_tag(tag, [(ns, "name", string, name)])
+        manifest.end_tag(tag)
+    for tag in ("intent-filter", "activity", "application", "manifest"):
+        manifest.end_tag(tag)
+    manifest.end_ns("android", ns)
+    sections = apk.build_aligned_zip([("AndroidManifest.xml", manifest.build(), False), ("classes.dex", dex, False)])
+    with tempfile.TemporaryDirectory() as temp:
+        apk.SHARED_CACHE = Path(temp)
+        APK.write_bytes(apk.sign_apk_v2_v3(*sections))
+
+
+def events(guest):
+    # Only the synthetic app emits these fixed markers in this fresh guest.
+    output = guest.shell("logcat -d -s System.out:I | grep -F 'PRISM_PROBE ' || true")
+    return re.findall(r"PRISM_PROBE ([a-zA-Z0-9 ]+)", output)
+
+
+def ime_status(guest):
+    # The current IME input editor, not the history of previously served apps.
+    marker = guest.shell("""dumpsys input_method | awk '
+      /^  mInputEditorInfo:/ {editor=1;next}
+      /^  m[A-Z]/ {editor=0}
+      editor && /packageName=io[.]local[.]prisminputprobe([ ,]|$)/ {probe=1}
+      /^  mStartedInputConnection=/ && !/mStartedInputConnection=null/ {connected=1}
+      END { print (connected && probe) ? "yes" : "no" }'""")
+    require(marker in ("yes", "no"), "No IME status")
+    return marker == "yes"
+
+
+def check_input(guest, home):
+    guest.verify()
+    require(b"Success" in guest.adb("install", APK), "Probe installation failed")
+    try:
+        with tempfile.TemporaryDirectory(dir=home) as temp, timer_service(guest, Path(temp)) as cfg:
+            with contextlib.ExitStack() as stack:
+                def connect():
+                    client = stack.enter_context(process(BIN / "phone-mcp-proxy", "stdio", "--config", cfg,
+                                                         "--endpoint", "act", "--preview", "silent", "--no-biometric"))
+                    require("result" in call(client, "initialize", INIT, 1), "Input test handshake failed")
+                    call(client, "notifications/initialized", {})
+                    return client
+
+                client = connect()
+                ids = iter(range(2, 20))
+
+                def invoke(name, /, expected=None, **args):
+                    reply = call(client, "tools/call", {"name": name, "arguments": args}, next(ids), timeout=30)
+                    result = reply.get("result", {})
+                    failed = "error" in reply or result.get("isError")
+                    if expected:
+                        require(failed and expected in json.dumps(reply), f"Expected {expected}")
+                        return
+                    if failed or not result.get("content"):
+                        known = ("GESTURE_INTERRUPTED", "RATE_LIMIT_EXCEEDED", "429", "INPUT_BUSY",
+                                 "DISPLAY_CHANGED", "VD_APP_EXITED", "TOCTOU_PACKAGE_MISMATCH",
+                                 "INVALID_DISPLAY_ID", "BLOCKED_SENSITIVE_CONTEXT")
+                        code = next((v for v in known if v in json.dumps(reply)), "unknown")
+                        raise RuntimeError(f"Input probe {name} failed ({code})")
+                    return json.loads(result["content"][0]["text"])
+
+                created = invoke("manage_virtual_display", op="create", name="input-test",
+                                 package=PACKAGE, width=720, height=1280, dpi=300)
+                did = created["virtual_display"]["display_id"]
+                require(did > 0 and created["launch"]["ready"], "Test display unavailable")
+                args = {"display_id": did, "expected_package": PACKAGE}
+                time.sleep(.7)
+                invoke("tap", x=210, y=200, **args)
+                time.sleep(.8)
+                require("editorTapped" in events(guest), "Private display missed editor")
+                vd_ime = ime_status(guest)
+
+                path = dict(x1=130, y1=780, x2=130, y2=810, hold_ms=320, duration_ms=1650,
+                            via=[dict(x=600, y=790, at_ms=650), dict(x=130, y=795, at_ms=955),
+                                 dict(x=590, y=805, at_ms=1290)])
+                bad = {**path, "op": "swipe", "via": [{"x": 720, "y": 610}]}
+                invoke("batch", **args, steps=[dict(op="tap", x=150, y=660), bad], expected="out of bounds")
+                result = invoke("swipe", **args, **path)
+                require(result["executed"] and result["resolved_xy"] == [130, 810], "Wrong gesture endpoint")
+                time.sleep(.35)
+                trace = [e for e in events(guest) if not e.startswith("editor")]
+                require(len(trace) == 2 and trace[0] == "down" and trace[1].startswith("up "),
+                        "Partial batch or extra pointer events")
+                _, moves, turns, same, elapsed, first, x = trace[1].split()
+                require(int(moves) >= 20 and int(turns) == 3 and same == "true" and int(x) == 130
+                        and 1600 <= int(elapsed) <= 2000 and int(first) >= 300,
+                        f"Gesture continuity failed (moves={moves}, turns={turns}, same={same}, "
+                        f"duration={elapsed}, hold={first}, end={x})")
+
+                other = connect()
+                # End the MCP transport with a pointer down. Never replay it.
+                request = {"name": "swipe", "arguments": {
+                    **args, **path, "duration_ms": 4200, "via": [{"x": 610, "y": 710}]}}
+                other.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": request}).encode() + b"\n")
+                for _ in range(30):
+                    if events(guest).count("down") == 2:
+                        break
+                    time.sleep(.1)
+                else:
+                    raise RuntimeError("Second gesture did not start")
+                other.kill()
+                other.wait(timeout=5)
+                time.sleep(1)
+                trace = [e for e in events(guest) if not e.startswith("editor")]
+                require(len(trace) == 4 and trace[2] == "down" and trace[3].startswith("cancel "),
+                        "Missing cancellation on disconnect")
+                # One MCP double tap must be recognized by Android's own
+                # GestureDetector, with a distinct pointer lifetime per tap.
+                # Both connections share one Act budget. Reserve headroom
+                # for invalid and valid plans, a standalone tap and teardown.
+                time.sleep(8)
+                twice = dict(x=250, y=600, count=2)
+                invoke("batch", **args, steps=[dict(op="tap", x=150, y=660),
+                       dict(op="tap", **twice, long_press_ms=250)], expected="long_press_ms")
+                intervals = []
+                for batch in (False, True):
+                    if batch:
+                        result = invoke("batch", **args, steps=[dict(op="tap", **twice)])
+                        require(result["completed"] == 1, "Double tap did not complete in batch")
+                    else:
+                        result = invoke("tap", **args, **twice)
+                        require(result["executed"] and result["action"] == "double_tap",
+                                "Double tap was downgraded to a single tap")
+                    time.sleep(.4)
+                    markers = [e for e in events(guest) if not e.startswith("editor")]
+                    taps = markers[len(trace):]
+                    require([e.split()[0] for e in taps] == ["down", "up", "double", "down", "up"],
+                            "Android did not recognize exactly one double tap")
+                    require(all(taps[i].endswith(" 250") and " true " in taps[i] for i in (1, 4)),
+                            "Double tap changed location or pointer identity")
+                    intervals.append(int(taps[2].split()[1]))
+                    trace = markers
+                invoke("manage_virtual_display", op="destroy", display_id=did)
+        guest.verify()
+        guest.shell(f"am force-stop {PACKAGE}; am start -W --display 0 -n {PACKAGE}/.InputProbe >/dev/null; "
+                    "sleep 1; input tap 210 200; sleep 1")
+        require(events(guest).count("editorTapped") == 2, "Physical display missed editor")
+        return {"virtual_ime_bound": vd_ime, "primary_ime_bound": ime_status(guest),
+                "double_tap_ms": intervals, "moves": int(moves), "reversals": int(turns), "elapsed_ms": int(elapsed)}
+    finally:
+        guest.verify()
+        require(b"Success" in guest.adb("uninstall", PACKAGE), "Probe removal failed")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    build_probe()

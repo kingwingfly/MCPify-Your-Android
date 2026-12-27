@@ -45,4 +45,5 @@ public class View {
     public void setLayoutParams(ViewGroup.LayoutParams params) {}
     public ViewGroup.LayoutParams getLayoutParams() { return null; }
     public WindowInsetsController getWindowInsetsController() { return null; }
+    protected void onSizeChanged(int w, int h, int oldW, int oldH) {}
 }

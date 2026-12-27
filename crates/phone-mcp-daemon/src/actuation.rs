@@ -235,25 +235,25 @@ pub(crate) struct VdTarget {
 }
 
 pub(crate) fn vd_target(state: &DaemonState, id: u32) -> Result<VdTarget> {
-    let Some(vd) = state.active_vd(id) else {
+    let Some(target) = state.input_view(id, |vd| VdTarget {
+        owner: vd.owner.clone(),
+        created_seq: vd.created_seq,
+        worker_gen: vd.worker_gen,
+        app_epoch: vd.app_epoch,
+        input_revision: vd.input.revision,
+        layout_id: vd.input.layout_id.clone(),
+        app_exited: vd.app_exited,
+        width: vd.width,
+        height: vd.height,
+        dpi: vd.dpi,
+    })?
+    else {
         if state.is_agent() && state.recent_vd_tombstone(id).is_none() {
             bail!("INVALID_DISPLAY_ID: select a virtual display owned by this agent");
         }
         bail!("{}", state.format_inactive_vd_error(id));
     };
-    state.check_vd_human_control(id)?;
-    Ok(VdTarget {
-        owner: vd.owner,
-        created_seq: vd.created_seq,
-        worker_gen: vd.worker_gen,
-        app_epoch: vd.app_epoch,
-        input_revision: vd.input.revision,
-        layout_id: vd.input.layout_id,
-        app_exited: vd.app_exited,
-        width: vd.width,
-        height: vd.height,
-        dpi: vd.dpi,
-    })
+    Ok(target)
 }
 
 impl VdTarget {
@@ -278,26 +278,23 @@ pub(crate) struct InputIntent {
 impl InputIntent {
     pub(crate) fn observe(state: &DaemonState, id: u32) -> Result<Self> {
         let before = (id > 0).then(|| vd_target(state, id)).transpose()?;
-        let writes = if id == 0 {
-            0
-        } else {
-            *Self::try_turn(state, id)?
-        };
+        let writes = *Self::try_turn(state, id)?;
         Ok(Self { id, before, writes })
     }
 
     fn try_turn(state: &DaemonState, id: u32) -> Result<tokio::sync::OwnedMutexGuard<u64>> {
-        state
-            .active_vd(id)
-            .ok_or_else(|| anyhow::anyhow!("DISPLAY_CHANGED"))?
-            .input
-            .turn
-            .try_lock_owned()
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "INPUT_BUSY: another input is in progress. Refresh the screen before continuing"
-                )
-            })
+        let turn = if id == 0 {
+            state.primary_turn.clone()
+        } else {
+            state
+                .input_view(id, |vd| vd.input.turn.clone())?
+                .ok_or_else(|| anyhow::anyhow!("DISPLAY_CHANGED"))?
+        };
+        turn.try_lock_owned().map_err(|_| {
+            anyhow::anyhow!(
+                "INPUT_BUSY: another input is in progress. Refresh the screen before continuing"
+            )
+        })
     }
 
     pub(crate) fn coordinates(&self, supplied: Option<&str>) -> Result<()> {
@@ -309,21 +306,25 @@ impl InputIntent {
         Ok(())
     }
 
-    fn checked_turn(
-        &self,
-        state: &DaemonState,
-    ) -> Result<Option<tokio::sync::OwnedMutexGuard<u64>>> {
+    pub(crate) fn check_held(&self, state: &DaemonState) -> Result<()> {
         if state.kill_switch().act_paused {
             bail!("ACT_PAUSED_BY_USER");
         }
-        let Some(before) = &self.before else {
-            return Ok(None);
-        };
+        if let Some(before) = &self.before
+            && vd_target(state, self.id)? != *before
+        {
+            bail!("DISPLAY_CHANGED");
+        }
+        Ok(())
+    }
+
+    fn checked_turn(&self, state: &DaemonState) -> Result<tokio::sync::OwnedMutexGuard<u64>> {
         let turn = Self::try_turn(state, self.id)?;
-        if *turn != self.writes || vd_target(state, self.id)? != *before {
+        self.check_held(state)?;
+        if *turn != self.writes {
             bail!("DISPLAY_CHANGED: input not sent. Read the current screen before continuing");
         }
-        Ok(Some(turn))
+        Ok(turn)
     }
 
     pub(crate) fn verify(&self, state: &DaemonState) -> Result<()> {
@@ -335,12 +336,10 @@ impl InputIntent {
     pub(crate) fn commit(
         &mut self,
         state: &DaemonState,
-    ) -> Result<Option<tokio::sync::OwnedMutexGuard<u64>>> {
+    ) -> Result<tokio::sync::OwnedMutexGuard<u64>> {
         let mut turn = self.checked_turn(state)?;
-        if let Some(counter) = &mut turn {
-            self.writes = self.writes.wrapping_add(1);
-            **counter = self.writes;
-        }
+        self.writes = self.writes.wrapping_add(1);
+        *turn = self.writes;
         Ok(turn)
     }
 }
@@ -731,9 +730,8 @@ where
         let turn = intent.commit(state)?;
         state
             .android
-            .input_swipe(display_id, x1, y1, x2, y2, dur)
+            .input_swipe(turn, display_id, (x1, y1), (x2, y2), dur)
             .await?;
-        drop(turn);
         tokio::time::sleep(Duration::from_millis(u64::from(settle_ms))).await;
     }
 
@@ -746,7 +744,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::gate::VisibleWindow;
     use crate::screen_tree::make_snapshot;
@@ -1047,7 +1045,7 @@ mod tests {
         assert!(validate_launch_target(false, "com.android.settings", None).is_ok());
     }
 
-    fn test_display() -> (tempfile::TempDir, DaemonState, crate::state::ManagedVdEntry) {
+    pub(crate) fn test_display() -> (tempfile::TempDir, DaemonState, crate::state::ManagedVdEntry) {
         let dir = tempdir().unwrap();
         let paths = ModePaths::for_mode(RuntimeMode::Shell, Some(dir.path()));
         paths.ensure_dirs().unwrap();

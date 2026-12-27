@@ -190,6 +190,7 @@ async fn check_internal_vd_gate(
     display_id: u32,
     stream: Option<u64>,
 ) -> Result<()> {
+    let _layout = state.read_layout(display_id).await;
     let permit = state.act_permit()?;
     if state.kill_switch().act_paused {
         bail!("ACT_PAUSED_BY_USER: actuation is paused via kill-switch");

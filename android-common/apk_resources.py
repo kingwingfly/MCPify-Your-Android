@@ -12,6 +12,8 @@ APP_NAMES = {
 }
 TYPE_STRING = 0x03
 APP_NAME_ID = 0x7F020000
+MANAGER_THEME_ID = 0x7F030000
+MANAGER_BACKGROUND_ID = 0x7F040000
 
 
 def encode_string_pool_utf16(strings: list[str]) -> bytes:
@@ -37,7 +39,7 @@ def encode_string_pool_utf16(strings: list[str]) -> bytes:
     ) + offsets_bytes + bytes(str_blob)
 
 
-def _build_res_table_config(density: int, sdk_version: int, language: str) -> bytes:
+def _build_res_table_config(density: int, sdk_version: int, language: str, night: bool) -> bytes:
     """Build 64-byte AOSP ResTable_config (verified byte-for-byte against aapt2)."""
     cfg = bytearray(64)
     struct.pack_into("<I", cfg, 0, 64)
@@ -45,15 +47,17 @@ def _build_res_table_config(density: int, sdk_version: int, language: str) -> by
         struct.pack_into("2s", cfg, 8, language.encode("ascii"))
     struct.pack_into("<H", cfg, 14, density)
     struct.pack_into("<H", cfg, 24, sdk_version)
+    if night:
+        cfg[29] = 0x20  # uiMode, UI_MODE_NIGHT_YES (values-night)
     return bytes(cfg)
 
 
-def _build_res_table_type(type_id: int, entries: list, *, density=0, sdk_version=0, language="") -> bytes:
+def _build_res_table_type(type_id: int, entries: list, *, density=0, sdk_version=0, language="", night=False) -> bytes:
     """
-    entries: list of (key_idx, global_str_idx) or None for NO_ENTRY.
+    entries: string references (key_idx, global_str_idx), encoded entries or None for NO_ENTRY.
     Header = 20B + 64B ResTable_config = 84B.
     """
-    cfg = _build_res_table_config(density, sdk_version, language)
+    cfg = _build_res_table_config(density, sdk_version, language, night)
     hdr_size = 20 + len(cfg)  # 84
     ecnt = len(entries)
     entries_start = hdr_size + ecnt * 4
@@ -63,6 +67,9 @@ def _build_res_table_type(type_id: int, entries: list, *, density=0, sdk_version
     for item in entries:
         if item is None:
             offsets.append(0xFFFFFFFF)
+        elif isinstance(item, bytes):
+            offsets.append(len(entry_blob))
+            entry_blob += item
         else:
             key_idx, gstr_idx = item
             offsets.append(len(entry_blob))
@@ -78,6 +85,26 @@ def _build_res_table_type(type_id: int, entries: list, *, density=0, sdk_version
 def _type_spec(type_id: int, flags: list[int]) -> bytes:
     body = struct.pack(f"<{len(flags)}I", *flags)
     return struct.pack("<HHIBBHI", 0x0202, 16, 16 + len(body), type_id, 0, 0, len(flags)) + body
+
+
+def _manager_theme(key: int, night: bool) -> bytes:
+    """Android resolves the starting window before the app process can read preferences."""
+    # Public framework IDs, Theme.Material[.Light].NoActionBar and sorted attributes.
+    parent = 0x0103022E if night else 0x01030241
+    light_icons_flag = 0 if night else 0xFFFFFFFF
+    attrs = [
+        (0x01010054, 0x01, MANAGER_BACKGROUND_ID),  # windowBackground
+        (0x01010451, 0x01, MANAGER_BACKGROUND_ID),  # statusBarColor
+        (0x01010452, 0x01, MANAGER_BACKGROUND_ID),  # navigationBarColor
+        (0x010104E0, 0x12, light_icons_flag),       # windowLightStatusBar
+        (0x0101056C, 0x12, light_icons_flag),       # windowLightNavigationBar
+        (0x0101058C, 0x12, 0),                      # forceDarkAllowed: Manager supplies both palettes
+        (0x0101062C, 0x01, MANAGER_BACKGROUND_ID),  # windowSplashScreenBackground
+    ]
+    # ResTable_map_entry (FLAG_COMPLEX) followed by ResTable_map values.
+    return struct.pack("<HHIII", 16, 1, key, parent, len(attrs)) + b"".join(
+        struct.pack("<IHBBI", attr, 8, 0, kind, value) for attr, kind, value in attrs
+    )
 
 
 def build_arsc(package: str) -> bytes:
@@ -104,6 +131,20 @@ def build_arsc(package: str) -> bytes:
     # should match the first language before Android considers Chinese.
     for language, index in [("", value), ("en", value), ("zh", value + 1)]:
         chunks += _build_res_table_type(string_type, [(key, index)], language=language)
+
+    if package == "io.local.phonebridge":
+        types.extend(["style", "color"])
+        style_key = len(keys)
+        keys.extend(["PrismManager", "manager_background"])
+        style_type = MANAGER_THEME_ID >> 16 & 0xFF
+        color_type = MANAGER_BACKGROUND_ID >> 16 & 0xFF
+        chunks += _type_spec(style_type, [0x1000])  # CONFIG_UI_MODE
+        for night in (False, True):
+            chunks += _build_res_table_type(style_type, [_manager_theme(style_key, night)], night=night)
+        chunks += _type_spec(color_type, [0x1000])
+        for night, argb in [(False, 0xFFF6F9FF), (True, 0xFF0E1422)]:
+            color = struct.pack("<HHIHBBI", 8, 0, style_key + 1, 8, 0, 0x1C, argb)
+            chunks += _build_res_table_type(color_type, [color], night=night)
 
     type_pool = encode_string_pool_utf16(types)
     body = type_pool + encode_string_pool_utf16(keys) + chunks

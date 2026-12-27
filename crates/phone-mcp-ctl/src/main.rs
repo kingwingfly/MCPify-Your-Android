@@ -1933,6 +1933,7 @@ mod tests {
             virtual_display: None,
             virtual_displays: vec![
                 phone_mcp_core::types::VirtualDisplayInfo {
+                    layout_id: None,
                     active: true,
                     name: "default".into(),
                     display_id: Some(6),
@@ -1949,6 +1950,7 @@ mod tests {
                     app_exited: false,
                 },
                 phone_mcp_core::types::VirtualDisplayInfo {
+                    layout_id: None,
                     active: true,
                     name: "reader".into(),
                     display_id: Some(7),

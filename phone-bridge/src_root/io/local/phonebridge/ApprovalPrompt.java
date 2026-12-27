@@ -75,6 +75,7 @@ final class ApprovalPrompt {
             case "input":
             case "input_text": return zh ? "输入文字" : "Enter text";
             case "tap": return zh ? "点按" : "Tap";
+            case "double_tap": return zh ? "双击" : "Double tap";
             case "long_press": return zh ? "长按" : "Long press";
             case "swipe": return zh ? "滑动" : "Swipe";
             case "read_scroll_feed": return zh ? "滚动阅读" : "Scroll and read";
@@ -125,7 +126,7 @@ final class ApprovalPrompt {
                     pin == null || !pin.matches("[0-9a-f]{96}") ||
                     name == null || name.isEmpty() || seconds < 1 || seconds > 56 ||
                     !("session".equals(kind) || "viewer".equals(kind) ||
-                      "tap".equals(kind) || "input".equals(kind))) continue;
+                      "tap".equals(kind) || "double_tap".equals(kind) || "swipe".equals(kind) || "input".equals(kind))) continue;
             result.put(request, new ApprovalPrompt(request, pin, name, seconds, op, Boolean.TRUE.equals(row.get("allow_once"))));
         }
         return result;

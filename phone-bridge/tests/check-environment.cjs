@@ -16,6 +16,7 @@ function section(from, to) {
 
 const elements = {}
 const document = {
+  documentElement: { dataset: { theme: 'dark' } },
   getElementById(id) {
     return elements[id] ??= { classList: { add() {}, remove() {} } }
   },

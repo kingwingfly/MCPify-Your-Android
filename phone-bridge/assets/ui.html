@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="light">
+<html lang="zh-CN" data-theme="__INITIAL_THEME__">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
@@ -2187,11 +2187,11 @@
   const pendingRpcs = {};
   let rpcCounter = 1;
   let currentView = 'overview';
-  let systemDark = false;
+  let systemDark = document.documentElement.dataset.theme === 'dark';
   let systemLang = 'zh';
   let themeMode = 'system'; // system | light | dark
   let langMode = 'system';  // system | zh | en
-  let resolvedDark = false;
+  let resolvedDark = systemDark;
   let resolvedLang = 'zh';
   let lastMeta = { ipc_connected: false, local_uds: true, app_ver: '0.1.0', queued_shares: 0 };
   let currentKill = { capture_paused: false, act_paused: false, allow_lockscreen_vd: false, vd_bubble_enabled: true };
@@ -5074,6 +5074,8 @@
     const actions = {
       viewer:localText('手动控制投屏','Manual display control'),
       tap:localText('单次确认 · 点按','One-time tap'),
+      double_tap:localText('单次确认 · 双击','One-time double tap'),
+      swipe:localText('单次确认 · 连续手势','One-time gesture'),
       input:localText('单次确认 · 输入','One-time input')
     };
     const date = new Intl.DateTimeFormat(resolvedLang === 'zh' ? 'zh-CN' : 'en', {
@@ -5112,11 +5114,16 @@
       detail = tool + ' · ' + localText('仅控制自己的副屏，敏感操作需另行确认。','Control own displays only. Sensitive actions need separate approval.');
     } else if (op.kind === 'viewer') {
       detail = localText('允许电脑直接操作投屏，包括点击、输入和结束副屏。','Allow direct viewer control, including taps, text entry and closing displays.');
-    } else if (op.kind === 'tap') {
-      const gesture = op.long_press_ms ? localText('长按','Long press') + ' ' + Number(op.long_press_ms) + ' ms'
+    } else if (op.kind === 'tap' || op.kind === 'double_tap') {
+      const gesture = op.kind === 'double_tap' ? localText('双击','Double tap')
+        : op.long_press_ms ? localText('长按','Long press') + ' ' + Number(op.long_press_ms) + ' ms'
         : localText('点按','Tap');
       detail = packageDisplay + ' · ' + gesture + ' (' + Number(op.x) + ', ' + Number(op.y) + ') · '
         + (op.keyword ? escapeHtml(op.keyword) : localText('未识别按钮','Unidentified target'));
+    } else if (op.kind === 'swipe') {
+      detail = packageDisplay + ' · ' + localText('连续手势','Gesture') + ' · '
+        + Number(op.points) + localText(' 个路径点',' points') + ' · ' + Number(op.duration_ms) + ' ms'
+        + (op.hold_ms ? localText('，起点按住 ', ', hold for ') + Number(op.hold_ms) + ' ms' : '');
     } else if (op.kind === 'input') {
       detail = packageDisplay + ' · ' + (op.clear_first ? localText('清空后','Clear first, then ') : '')
         + (op.submit ? localText('输入并提交','Enter and submit') : localText('输入文字','Enter text'))

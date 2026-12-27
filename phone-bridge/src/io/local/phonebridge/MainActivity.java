@@ -47,14 +47,15 @@ import java.util.concurrent.Executors;
 public final class MainActivity extends Activity {
     private static final String TAG = "LocalBridgeUi";
     private static final String BASE_ORIGIN = "https://bridge.local/";
-    private static final String PREFS_NAME = "prism_ui_prefs";
-    private static final String KEY_THEME_MODE = "theme_mode";
     private static final String KEY_PINNED_THREADS = "pinned_threads";
     private static final String KEY_LANG_MODE = "lang_mode";
     private static final int SUNNY_BG = 0xFFF6F9FF;
     private static final int STARRY_BG = 0xFF0E1422;
 
     private WebView mWebView;
+    private final Runnable revealPage = () -> {
+        if (mWebView != null) mWebView.setVisibility(View.VISIBLE);
+    };
     private String pendingInvitation;
     private boolean pendingReview;
 
@@ -105,7 +106,7 @@ public final class MainActivity extends Activity {
 
     private SharedPreferences uiPrefs() {
         try {
-            return getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            return getSharedPreferences(BridgeApp.UI_PREFS, MODE_PRIVATE);
         } catch (Throwable t) {
             return null;
         }
@@ -128,7 +129,7 @@ public final class MainActivity extends Activity {
     private String getSavedThemeMode() {
         try {
             SharedPreferences sp = uiPrefs();
-            return sp != null ? sanitizeThemeMode(sp.getString(KEY_THEME_MODE, "system")) : "system";
+            return sp != null ? sanitizeThemeMode(sp.getString(BridgeApp.THEME_MODE, "system")) : "system";
         } catch (Throwable t) {
             return "system";
         }
@@ -284,6 +285,7 @@ public final class MainActivity extends Activity {
         updateBackInterceptorUiThread(false);
         mRpcExec.shutdownNow();
         if (mWebView != null) {
+            mWebView.removeCallbacks(revealPage);
             mWebView.destroy();
             mWebView = null;
         }
@@ -292,9 +294,15 @@ public final class MainActivity extends Activity {
 
     private void setupWebView() {
         try {
-            String html = readAssetUtf8("ui.html");
+            boolean light = resolveInitialIsLight();
+            // Resolve the root palette before WebView parses any CSS. The
+            // regular metadata refresh may arrive after the first paint.
+            String html = readAssetUtf8("ui.html").replace("__INITIAL_THEME__", light ? "light" : "dark");
             WebView wv = new WebView(this);
-            wv.setBackgroundColor(resolveInitialIsLight() ? SUNNY_BG : STARRY_BG);
+            // Keep the themed decor visible while Chromium prepares its first frame.
+            // INVISIBLE retains layout so the renderer knows its real viewport.
+            wv.setVisibility(View.INVISIBLE);
+            wv.setBackgroundColor(light ? SUNNY_BG : STARRY_BG);
             // Match the platform viewport scrollbar to the nested lists in ui.html.
             wv.setScrollbarFadingEnabled(true);
             wv.setScrollBarDefaultDelayBeforeFade(650);
@@ -314,7 +322,19 @@ public final class MainActivity extends Activity {
             wv.setWebViewClient(new WebViewClient() {
                 @Override
                 public void onPageFinished(WebView view, String url) {
+                    if (view != mWebView) return;
                     deliverInvitation(view);
+                    // A finished load can still draw an earlier frame. Wait for the
+                    // local document's visual state, independently of any daemon RPC.
+                    view.postDelayed(revealPage, 1500L); // Broken renderer callback fallback.
+                    view.postVisualStateCallback(0L, new WebView.VisualStateCallback() {
+                        @Override
+                        public void onComplete(long requestId) {
+                            if (view != mWebView) return;
+                            view.removeCallbacks(revealPage);
+                            revealPage.run();
+                        }
+                    });
                 }
 
                 @Override
@@ -341,9 +361,9 @@ public final class MainActivity extends Activity {
             });
 
             wv.addJavascriptInterface(new UiJsBridge(), "LocalBridge");
-            wv.loadDataWithBaseURL(BASE_ORIGIN, html, "text/html", "UTF-8", null);
             mWebView = wv;
             setContentView(wv);
+            wv.loadDataWithBaseURL(BASE_ORIGIN, html, "text/html", "UTF-8", null);
         } catch (Throwable t) {
             Log.e(TAG, "Failed initializing offline WebView", t);
         }
@@ -430,13 +450,15 @@ public final class MainActivity extends Activity {
                 SharedPreferences sp = uiPrefs();
                 if (sp != null) {
                     SharedPreferences.Editor ed = sp.edit();
-                    if (themeMode != null && !themeMode.isEmpty()) {
-                        ed.putString(KEY_THEME_MODE, sanitizeThemeMode(themeMode));
-                    }
+                    String theme = themeMode == null || themeMode.isEmpty()
+                            ? null : sanitizeThemeMode(themeMode);
+                    boolean changed = theme != null && !theme.equals(getSavedThemeMode());
+                    if (changed) ed.putString(BridgeApp.THEME_MODE, theme);
                     if (langMode != null && !langMode.isEmpty()) {
                         ed.putString(KEY_LANG_MODE, sanitizeLangMode(langMode));
                     }
                     ed.apply();
+                    if (changed) BridgeApp.syncLaunchTheme(MainActivity.this, theme);
                 }
             } catch (Throwable t) {
                 Log.w(TAG, "saveUiPrefs failed: " + t.getMessage());

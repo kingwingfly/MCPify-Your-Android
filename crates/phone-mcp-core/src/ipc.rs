@@ -74,6 +74,7 @@ pub enum UiRpcCmd {
     ClearQueuedShares,
     DestroyVd,
     VdInput,
+    VdResize,
     SetVdHumanLock,
     VdHumanRelease,
     OpenDesktopPreview,
@@ -85,7 +86,7 @@ pub enum UiRpcCmd {
 
 impl UiRpcCmd {
     /// Strict fail-closed per-peer IPC command allowlist:
-    /// - `PeerRole::VdHost` (`io.local.vdhost`): VD input/lock/release/destroy/desktop-preview/relaunch + read status only
+    /// - `PeerRole::VdHost` (`io.local.vdhost`): VD input/resize/lock/release/destroy/desktop-preview/relaunch + read status only
     ///   (Bubble & PiP render at 60 FPS via zero-copy GPU `SurfaceView` over 1-hop Binder; NEVER allowed inbox access!).
     /// - `PeerRole::Bridge` (`io.local.phonebridge`): config/kill-switch/rules/inbox-management/destroy/desktop-preview/relaunch + status.
     pub const fn allowed_for(self, role: PeerRole) -> bool {
@@ -94,6 +95,7 @@ impl UiRpcCmd {
             PeerRole::VdHost => matches!(
                 self,
                 Self::VdInput
+                    | Self::VdResize
                     | Self::SetVdHumanLock
                     | Self::VdHumanRelease
                     | Self::DestroyVd
@@ -227,7 +229,19 @@ pub struct DestroyVdPayload {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VdInputPayload {
     pub display_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_id: Option<String>,
     pub event: VdInputEvent,
+}
+
+/// Only a still-attached Bubble can request a change to its display.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VdResizePayload {
+    pub display_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub attach_token: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -514,6 +528,9 @@ mod tests {
         assert!(bridge.decode_frame(&frame3[4..]).is_err());
 
         // Phase 3C/3D VdStateEvent (Daemon -> Peer), strict PeerRole allowlists & typed UiRpc payloads
+        assert!(UiRpcCmd::VdResize.allowed_for(PeerRole::VdHost));
+        assert!(!UiRpcCmd::VdResize.allowed_for(PeerRole::Bridge));
+        assert!(!UiRpcCmd::VdResize.allowed_for(PeerRole::Capture));
         assert!(UiRpcCmd::VdInput.allowed_for(PeerRole::VdHost));
         assert!(!UiRpcCmd::VdInput.allowed_for(PeerRole::Bridge));
         assert!(UiRpcCmd::SetVdHumanLock.allowed_for(PeerRole::VdHost));
@@ -612,6 +629,7 @@ mod tests {
         icons.insert("deadbeef".to_string(), "iVBORw0KGgo=".to_string());
         let vd_evt = IpcMessage::VdStateEvent {
             active_displays: vec![VirtualDisplayInfo {
+                layout_id: None,
                 active: true,
                 name: "default".into(),
                 display_id: Some(6),
@@ -640,6 +658,7 @@ mod tests {
         assert_eq!(bridge.decode_frame(&frame4[4..]).unwrap(), vd_evt);
 
         let input_req = VdInputPayload {
+            layout_id: None,
             display_id: 6,
             event: VdInputEvent::Touch {
                 action: crate::types::VdTouchAction::Move,

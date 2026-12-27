@@ -94,6 +94,7 @@ fn find_target(
             .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
         if (snap.display_id, snap.display_w, snap.display_h)
             != (live.display_id, live.display_w, live.display_h)
+            || snap.layout_id != live.layout_id
             || live
                 .elements
                 .iter()
@@ -272,8 +273,9 @@ impl ActionScreen {
                     if options.wait_ms.unwrap_or(0) > 0 {
                         feedback["timed_out"] = (!matched).into();
                     }
-                    value["feedback"] = feedback;
-                    state.snapshots.insert(after);
+                    if state.publish_snapshot(after).is_ok() {
+                        value["feedback"] = feedback;
+                    }
                     break;
                 }
             }

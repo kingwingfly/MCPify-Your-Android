@@ -11,11 +11,13 @@ const html = process.argv[2]
   ? execFileSync('unzip', ['-p', process.argv[2], 'assets/ui.html'], {encoding:'utf8'})
   : readFileSync('phone-bridge/assets/ui.html', 'utf8')
 
-async function exercise(width) {
+async function exercise(width, theme) {
   function check(ok, name) {
     if (!ok) throw new Error(name)
   }
   check(innerWidth === width, 'expected mobile viewport width ' + width)
+  check(window.initialBackground === (theme === 'dark' ? 'rgb(14, 20, 34)' : 'rgb(246, 249, 255)'),
+    'initial canvas matches native background before bridge metadata')
   const $ = selector => document.querySelector(selector)
   const all = selector => document.querySelectorAll(selector)
   const scrollLocked = () => getComputedStyle(document.documentElement).overflowY === 'hidden'
@@ -473,14 +475,19 @@ async function exercise(width) {
     activity.clientHeight > 0 && activity.scrollHeight > activity.clientHeight &&
     $('#heroAgents').textContent === '32', 'overview activity scrolls within bounds, controls stay still')
   const activityWidth = activity.clientWidth
+  let lastScroll = performance.now()
+  const recordScroll = () => { lastScroll = performance.now() }
+  activity.addEventListener('scroll', recordScroll)
   activity.dispatchEvent(new Event('scroll'))
   check(activity.classList.contains('scrolling') && !$('#accessScrim .access-body.scrolling'),
     'only the scrolling list reveals a scrollbar')
   // Chromium may deliver a pending layout scroll after the synthetic event.
   // The idle timer starts over on that last event.
-  for (let i = 0; i < 20 && activity.classList.contains('scrolling'); i++) {
+  const deadline = performance.now() + 2000
+  while (performance.now() - lastScroll < 750 && performance.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 50))
   }
+  activity.removeEventListener('scroll', recordScroll)
   check(!activity.classList.contains('scrolling') && activity.clientWidth === activityWidth,
     'idle scrollbar hides without resizing the list')
   activity.scrollTop = 120
@@ -732,6 +739,12 @@ async function exercise(width) {
   await decideOperation($('#operationList .btn-primary'),true)
   check(decision.allow && decision.request === queue[0].request && decision.sha384 === queue[0].sha384 &&
     !$('#operationList .approval-request'), 'approval bound to exact request and leaf')
+  queue[0].operation = {kind:'swipe',display_id:1,package:'<img src=x>',points:5,duration_ms:1650,hold_ms:320}
+  renderOperations(queue)
+  const gestureText = $('#operationList .rule-summary').textContent
+  check(!$('#operationList img') && gestureText.includes('1650 ms') && gestureText.includes('320 ms') &&
+    gestureText.includes('5 ') && !$('#operationList .btn-primary').textContent.includes('10'),
+    'continuous gesture shows point count, duration and hold for one-time approval')
   queue[0].operation = {kind:'tap',display_id:1,package:'<img src=x>',x:10,y:20}
   renderOperations(queue)
   check(!$('#operationList img') && !$('#operationList .btn-primary').textContent.includes('10'),
@@ -812,17 +825,20 @@ function checkViewport(dir, width, height) {
   // Chromium may clamp the outer window to 500px. Give the actual document
   // its own viewport so narrow layouts and the sticky offsets are exercised.
   const file = join(dir, 'test.html')
-  const script = `<script>(${exercise.toString()})(${width}).then(
+  const theme = width === 360 ? 'light' : 'dark'
+  const script = `<script>(${exercise.toString()})(${width}, "${theme}").then(
     () => parent.document.body.dataset.result = 'pass',
     err => parent.document.body.dataset.result = err.message
   )</script>`
-  const page = html.replace('</body>', () => script + '</body>')
+  const page = html.replace('__INITIAL_THEME__', theme)
+    .replace('</head>', '<script>window.initialBackground=getComputedStyle(document.documentElement).backgroundColor</script></head>')
+    .replace('</body>', () => script + '</body>')
   const src = page.replaceAll('&', '&amp;').replaceAll('"', '&quot;')
   writeFileSync(file, `<!doctype html><meta charset="utf-8"><body>
     <iframe width="${width}" height="${height}" srcdoc="${src}"></iframe></body>`)
   const dom = execFileSync(process.env.CHROME || 'google-chrome-stable', [
     '--headless', '--no-first-run', '--disable-background-networking', '--disable-component-update',
-    '--disable-gpu', '--window-size=640,1000', '--virtual-time-budget=1200',
+    '--disable-gpu', '--window-size=640,1000', '--virtual-time-budget=2500',
     '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(file).href
   ], {encoding:'utf8', timeout:25000, stdio:['ignore', 'pipe', 'pipe']})
   const result = dom.match(/<body[^>]*data-result="([^"]+)"/)?.[1]

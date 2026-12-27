@@ -32,7 +32,7 @@ BRIDGE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BRIDGE_DIR.parent
 sys.path.insert(0, str(REPO_ROOT / "android-common"))
 from apk_icons import ARTWORK, LAUNCHER_ID, ROUND_ID, build_icons
-from apk_resources import APP_NAME_ID, build_arsc, encode_string_pool_utf16
+from apk_resources import APP_NAME_ID, MANAGER_THEME_ID, build_arsc, encode_string_pool_utf16
 
 SHARED_CACHE = REPO_ROOT / ".cache"
 BUILD_DIR = BRIDGE_DIR / "build"
@@ -53,7 +53,6 @@ ANDROID_NS = "http://schemas.android.com/apk/res/android"
 
 # Framework style IDs (immutable AOSP public.xml)
 THEME_TRANSLUCENT_NO_TITLE_BAR = 0x01030010
-THEME_MATERIAL_LIGHT_NO_ACTION_BAR = 0x01030241
 
 # Ordered attribute resource IDs matching RES_XML_RESOURCE_MAP_TYPE for AndroidManifest.xml
 MANIFEST_ATTR_RES_IDS = [
@@ -298,6 +297,7 @@ def build_manifest(include_internet: bool) -> bytes:
         ax.end_tag("uses-permission")
 
     ax.start_tag("application", [
+        (ANDROID_NS, "theme", TYPE_REFERENCE, MANAGER_THEME_ID),
         (ANDROID_NS, "name", TYPE_STRING, ".BridgeApp"),
         (ANDROID_NS, "label", TYPE_REFERENCE, APP_NAME_ID),
         (ANDROID_NS, "icon", TYPE_REFERENCE, LAUNCHER_ID),
@@ -306,11 +306,11 @@ def build_manifest(include_internet: bool) -> bytes:
         (ANDROID_NS, "usesCleartextTraffic", TYPE_INT_BOOLEAN, False),
     ])
 
-    # 1. Offline WebView Control UI Activity (adaptive Material 3 Day/Night from frame 0)
+    # 1. Offline WebView Activity with a day/night starting window.
     ax.start_tag("activity", [
         (ANDROID_NS, "name", TYPE_STRING, ".MainActivity"),
         (ANDROID_NS, "label", TYPE_REFERENCE, APP_NAME_ID),
-        (ANDROID_NS, "theme", TYPE_REFERENCE, THEME_MATERIAL_LIGHT_NO_ACTION_BAR),
+        (ANDROID_NS, "theme", TYPE_REFERENCE, MANAGER_THEME_ID),
         (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, True),
         (ANDROID_NS, "launchMode", TYPE_INT_DEC, 1),  # singleTop
         (ANDROID_NS, "configChanges", TYPE_INT_HEX, 0x0F84),  # uiMode|locale|orientation|screenLayout|screenSize|smallestScreenSize

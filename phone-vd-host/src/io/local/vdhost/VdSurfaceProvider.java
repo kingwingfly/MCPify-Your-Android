@@ -147,11 +147,10 @@ public final class VdSurfaceProvider extends ContentProvider {
 
     /**
      * Attaches a live SurfaceView Surface to VirtualDisplay `displayId`.
-     * - width > 0 && height > 0: dynamically resizes VD 1:1 to (width, height, dpi) before attaching (Bubble).
-     * - width <= 0 || height <= 0: preserves current VD logical resolution without resizing (PiP).
+     * Only the daemon may resize a display. Keep the three reserved fields zero.
      * Returns int[]{actualWidth, actualHeight, actualDpi} on success, or null on failure.
      */
-    public static int[] attachSurface(int displayId, int width, int height, int dpi, long token, Surface surface) {
+    public static int[] attachSurface(int displayId, long token, Surface surface) {
         if (displayId <= 0 || token <= 0L || surface == null || !surface.isValid()) {
             return null;
         }
@@ -163,9 +162,9 @@ public final class VdSurfaceProvider extends ContentProvider {
         try {
             data.writeInterfaceToken(INTERFACE_DESC);
             data.writeInt(displayId);
-            data.writeInt(width);
-            data.writeInt(height);
-            data.writeInt(dpi);
+            data.writeInt(0);
+            data.writeInt(0);
+            data.writeInt(0);
             data.writeLong(token);
             data.writeInt(1);
             surface.writeToParcel(data, 0);

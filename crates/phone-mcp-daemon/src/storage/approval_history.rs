@@ -26,6 +26,8 @@ pub(crate) enum Action {
     Session { tool: String },
     Viewer,
     Tap,
+    DoubleTap,
+    Swipe,
     Input,
 }
 

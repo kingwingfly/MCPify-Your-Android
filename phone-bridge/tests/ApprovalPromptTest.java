@@ -58,7 +58,7 @@ public final class ApprovalPromptTest {
     public static void main(String[] args) {
         final String once = ApprovalReceiver.ALLOW_ONCE;
         verify(Map.of("kind", "session"), ApprovalReceiver.ALLOW);
-        for (String kind : List.of("tap", "input", "viewer")) {
+        for (String kind : List.of("tap", "swipe", "input", "viewer")) {
             verify(Map.of("kind", kind, "text", "test-data"), null);
         }
         for (String pkg : List.of("com.tencent.mm", QQ, "com.alibaba.android.rimet", "com.ss.android.lark",
@@ -91,6 +91,11 @@ public final class ApprovalPromptTest {
         Map<String, Object> press = tap(QQ, "Send");
         press.put("long_press_ms", 100);
         verify(press, null);
+        Map<String, Object> twice = tap(QQ, "Send");
+        twice.put("kind", "double_tap");
+        ApprovalPrompt reviewed = verify(twice, null);
+        check(reviewed.title(false).equals("Double tap · Review in Prism Manager"));
+        check(reviewed.title(true).contains("双击"));
         for (Object display : List.of(-1, 0, "3")) {
             Map<String, Object> tap = tap(QQ, "Send");
             tap.put("display_id", display);

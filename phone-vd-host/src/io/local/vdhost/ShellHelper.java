@@ -364,6 +364,11 @@ public final class ShellHelper {
                     boolean allowLockscreen = MiniJson.getBool(req, "allow_lockscreen", false);
                     return runVdCreate(w, h, dpi, name, allowLockscreen);
                 }
+                if ("vd-resize".equals(c)) {
+                    return runVdResize(MiniJson.getInt(req, "display_id", -1),
+                            MiniJson.getLong(req, "attach_token", 0L),
+                            MiniJson.getInt(req, "width", 0), MiniJson.getInt(req, "height", 0));
+                }
                 if ("vd-info".equals(c) || "vd-list".equals(c)) {
                     return runVdList();
                 }
@@ -707,12 +712,12 @@ public final class ShellHelper {
             int actualW = 0;
             int actualH = 0;
             int actualDpi = 0;
-            String resizedEventJson = null;
             Surface oldAttached = null;
             ImageReader oldReader = null;
             boolean releaseIncoming = false;
 
-            if (displayId <= 0 || attachToken <= 0L || surface == null || !surface.isValid()) {
+            if (displayId <= 0 || attachToken <= 0L || surface == null || !surface.isValid()
+                    || reqW != 0 || reqH != 0 || reqDpi != 0) {
                 releaseIncoming = (surface != null);
             } else {
                 synchronized (VD_LOCK) {
@@ -721,23 +726,6 @@ public final class ShellHelper {
                         releaseIncoming = true;
                     } else {
                         try {
-                            if (reqW > 0 && reqH > 0) {
-                                int newW = Math.max(VD_MIN_DIM, Math.min(VD_MAX_WIDTH, reqW));
-                                int newH = Math.max(VD_MIN_DIM, Math.min(VD_MAX_DIM, reqH));
-                                int newDpi = (reqDpi > 0)
-                                        ? Math.max(VD_MIN_DPI, Math.min(VD_MAX_DPI, reqDpi))
-                                        : entry.dpi;
-                                if (newW != entry.width || newH != entry.height || newDpi != entry.dpi) {
-                                    entry.vd.resize(newW, newH, newDpi);
-                                    entry.width = newW;
-                                    entry.height = newH;
-                                    entry.dpi = newDpi;
-                                    resizedEventJson = "{\"event\":\"vd_resized\",\"display_id\":" + displayId
-                                            + ",\"width\":" + newW
-                                            + ",\"height\":" + newH
-                                            + ",\"dpi\":" + newDpi + "}";
-                                }
-                            }
                             entry.vd.setSurface(surface);
                             oldAttached = entry.attachedSurface;
                             oldReader = entry.reader;
@@ -777,9 +765,6 @@ public final class ShellHelper {
             }
             if (oldReader != null) {
                 try { oldReader.close(); } catch (Throwable ignored) {}
-            }
-            if (resizedEventJson != null) {
-                emitEvent(resizedEventJson);
             }
 
             if (reply != null) {
@@ -1699,7 +1684,8 @@ public final class ShellHelper {
                     sTouchDownTimeMs.put(Integer.valueOf(displayId), Long.valueOf(now));
                 } else {
                     Long stored = sTouchDownTimeMs.get(Integer.valueOf(displayId));
-                    downTime = stored != null ? stored.longValue() : now;
+                    if (stored == null) return false;
+                    downTime = stored.longValue();
                     if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                         sTouchDownTimeMs.remove(Integer.valueOf(displayId));
                     }
@@ -2503,6 +2489,54 @@ public final class ShellHelper {
                 return errJson("vd_create_failed: " + cause.getClass().getSimpleName() + ": " + cause.getMessage());
             }
         }
+    }
+
+    // Called only on the daemon's command FIFO. Surface callbacks can replace
+    // an attachment while a resize waits behind input, including a switch to PiP.
+    @SuppressWarnings("deprecation")
+    private static String runVdResize(int id, long token, int w, int h) {
+        if (id <= 0 || token <= 0 || w < VD_MIN_DIM || w > VD_MAX_WIDTH
+                || h < VD_MIN_DIM || h > VD_MAX_DIM || ((w | h) & 1) != 0) {
+            return errJson("invalid_viewport");
+        }
+        VirtualDisplay vd;
+        synchronized (VD_LOCK) {
+            VdEntry entry = sVds.get(Integer.valueOf(id));
+            if (entry == null || entry.closed || entry.destroying || entry.currentAttachToken != token
+                    || entry.attachedSurface == null || !entry.attachedSurface.isValid()) {
+                return errJson("stale_surface");
+            }
+            if (entry.width == w && entry.height == h) return "{\"ok\":true}";
+            synchronized (INPUT_LOCK) {
+                // A manual drag may span several independent daemon requests.
+                if (sTouchDownTimeMs.containsKey(Integer.valueOf(id))
+                        && !injectTouchInternal(id, MotionEvent.ACTION_CANCEL, 0f, 0f)) {
+                    return errJson("cancel_failed");
+                }
+            }
+            vd = entry.vd;
+            vd.resize(w, h, entry.dpi);
+            entry.width = w;
+            entry.height = h;
+            if (entry.activeStream != null && !entry.activeStream.stopRequested) {
+                entry.activeStream.targetWidth = w;
+                entry.activeStream.targetHeight = h;
+                entry.activeStream.pendingReconfig = true;
+            }
+        }
+        // DisplayManager publishes the new logical size asynchronously. Wait
+        // outside VD_LOCK so SurfaceFlinger can finish a pending attachment.
+        // Once resize succeeded the daemon must always retire old coordinates.
+        try {
+            Display display = vd.getDisplay();
+            android.util.DisplayMetrics metrics = new android.util.DisplayMetrics();
+            for (int i = 0; i < 20; i++) {
+                display.getRealMetrics(metrics);
+                if (metrics.widthPixels == w && metrics.heightPixels == h) break;
+                Thread.sleep(10);
+            }
+        } catch (Exception ignored) {}
+        return "{\"ok\":true}";
     }
 
     private static String runVdList() {

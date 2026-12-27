@@ -13,6 +13,7 @@ import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from pathlib import Path
 
+from emulator_input import check_input
 from emulator_sdk import CACHE, SHIZUKU, emulator, prepare
 from emulator_timer import CLOCK, benchmark
 from mcp_test import BIN, INIT, ROOT, call, process, require
@@ -84,22 +85,35 @@ def ctl(guest, *args, profile=None, shell=True, expect=True):
     return (result.stdout + result.stderr).decode()
 
 
+def captures(guest, *options):
+    # A surface change can cause a short frame or a failed exec-out.
+    # Only repeat the read, after verifying the guest again.
+    for delay in (0, .15, .35):
+        if delay:
+            time.sleep(delay)
+            guest.verify()
+        try:
+            frame = guest.adb("exec-out", "screencap", *options)
+        except RuntimeError:
+            if delay == .35:
+                raise
+            continue
+        yield frame
+
+
 def snapshot(guest, report, name):
     guest.verify()
-    image = guest.adb("exec-out", "screencap", "-p")
-    require(image.startswith(b"\x89PNG"), "Screenshot failed")
-    (report / f"{name}.png").write_bytes(image)
+    for image in captures(guest, "-p"):
+        if image.startswith(b"\x89PNG") and image.endswith(b"IEND\xaeB\x60\x82"):
+            (report / f"{name}.png").write_bytes(image)
+            return
+    raise RuntimeError("Screenshot failed")
 
 
 def screen(guest, width=900):
     # The pinned AOSP image emits a 16-byte header followed by RGBA8888.
-    # During a surface change screencap can return a short frame or the old
-    # orientation. Only retry the capture, never the gesture preceding it.
     height = 900 if width == 1860 else 1860
-    for delay in (0, .15, .35):
-        if delay:
-            time.sleep(delay)
-        raw = guest.adb("exec-out", "screencap")
+    for raw in captures(guest):
         if (len(raw) == 16 + width * height * 4
                 and struct.unpack_from("<III", raw) == (width, height, 1)):
             break
@@ -295,33 +309,51 @@ def bubble(guest, report, did):
     wait(lambda: selected(308, 491), "Could not return to Clock", 10)
 
 
-def bubble_control(guest, report, agent, did):
+def bubble_control(guest, report, agent, reader, did):
     def display():
         item = agent.display("list")["virtual_displays"][0]
-        require(item["display_id"] == did and (item["width"], item["height"]) == (720, 1280),
-                "Surface change resized or replaced the display")
+        require(item["display_id"] == did and item["dpi"] == 300 and item.get("layout_id"),
+                "Reflow lost the Clock display, density or layout identity")
         return item
+
+    def viewport(landscape):
+        windows = guest.shell("dumpsys window windows").split("Window #")
+        bubble = next(w for w in windows if "VdBubbleActivity" in w.split("\n")[0])
+        frame = re.search(r" frame=\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bubble)
+        require(frame, "Missing Bubble window geometry")
+        x, y, right, bottom = map(int, frame.groups())
+        size = [(right - x) & ~1, (bottom - y) & ~1]
+        item = display()
+        require((size[0] > size[1]) == landscape and size == [item["width"], item["height"]],
+                "Guest failed to fill the Bubble viewport")
+        meta = check_image(reader, "get_screen_image", display_id=did, max_long_edge=480, size=size)
+        require(item["layout_id"] == meta.get("layout_id"), "MCP image uses a stale layout")
+        return meta["layout_id"]
 
     args = dict(display_id=did, expected_package=CLOCK, x=235, y=75)
     agent.tool("tap", **args, expected_error="HUMAN_ACTIVE_YIELD")
+    portrait = viewport(False)
     guest.shell("wm set-ignore-orientation-request true; wm fixed-to-user-rotation enabled; "
                 "wm user-rotation lock 1; sleep 1.5")
     try:
         snapshot(guest, report, "landscape")
-        before = display()["human_yield_remaining_ms"]
-        guest.shell("input tap 489 427; sleep .35")
-        require(display()["human_yield_remaining_ms"] <= before, "Letterbox captured a tap")
-        guest.shell("input tap 970 131; sleep .6")
-        require(display()["human_yield_remaining_ms"] > 0, "Landscape touch missed the display")
-        guest.shell("input tap 883 130; sleep .6")
-        def clock_selected():
+        wide = viewport(True)
+        require(wide != portrait, "Rotation did not change layout identity")
+
+        def selected(x, other):
             pixel = screen(guest, 1860)
-            return (any(min(pixel(882, y)) > 230 for y in range(150, 166))
-                    and all(min(pixel(970, y)) <= 230 for y in range(150, 166)))
-        wait(clock_selected, "Landscape touch mapping failed", 6)
+            return (any(min(pixel(x, y)) > 230 for y in range(172, 183))
+                    and all(min(pixel(other, y)) <= 230 for y in range(172, 183)))
+
+        guest.shell("input tap 1090 133; sleep .6")
+        wait(lambda: selected(1090, 710), "Landscape Timer touch missed the display", 6)
+        require(display()["human_yield_remaining_ms"] > 0, "Landscape touch did not yield control")
+        guest.shell("input tap 710 132; sleep .6")
+        wait(lambda: selected(710, 1090), "Landscape Clock touch missed the display", 6)
     finally:
         guest.shell("wm user-rotation lock 0; sleep 1.5")
-    display()
+    restored = viewport(False)
+    require(restored not in (portrait, wide), "Returning to portrait reused a stale layout")
     guest.shell("input tap 310 295; input tap 310 295; sleep .35; input tap 559 334; sleep .5")
     require(display()["human_locked"], "Manual lock did not engage")
     agent.tool("tap", **args, expected_error="VD_HUMAN_LOCKED")
@@ -334,7 +366,9 @@ def bubble_control(guest, report, agent, did):
     snapshot(guest, report, "pip")
     require("mode=pinned" in guest.shell("dumpsys activity activities"), "Missing picture in picture")
     time.sleep(unlocked["human_yield_remaining_ms"] / 1000 + .25)
-    agent.tool("tap", **args)
+    require(unlocked["layout_id"] == restored, "PiP resized the guest to thumbnail dimensions")
+    agent.tool("tap", **args, layout_id=portrait, expected_error="LAYOUT_CHANGED")
+    agent.tool("tap", **args, layout_id=restored)
     guest.shell("input swipe 715 1360 450 1700 600; sleep 1")
     return display()
 
@@ -355,7 +389,7 @@ def lock_test(guest, agent):
     require(not agent.display("list")["virtual_displays"], "Locked creation left a display")
 
 
-def check_image(client, method, **args):
+def check_image(client, method, *, size=(720, 1280), **args):
     reply = client.send("tools/call", {"name": method, "arguments": args})
     blocks = reply.get("result", {}).get("content", [])
     if "error" in reply or reply.get("result", {}).get("isError"):
@@ -370,8 +404,9 @@ def check_image(client, method, **args):
     if method == "tap":
         require(result["executed"] and result["feedback"]["available"], "Post-action image unavailable")
         result = result["feedback"]
-    require(result["orig_size"] == [720, 1280] and result["foreground_pkg"] == CLOCK,
+    require(result["orig_size"] == list(size) and result["foreground_pkg"] == CLOCK,
             "Captured the wrong display")
+    return result
 
 
 def check_batch(agent, did):
@@ -448,7 +483,7 @@ def sessions(guest, home, report, passed):
         check_batch(alpha, did)
         passed("Foreground wait, private JPEG, action feedback and batch stop before step three")
         bubble(guest, report, did)
-        clock = bubble_control(guest, report, alpha, did)
+        clock = bubble_control(guest, report, alpha, reader, did)
         # A tap in the Bubble temporarily gives the human control. Never
         # resend a destroy request. Wait out the advertised yield interval.
         require(clock["display_id"] == did and not clock["human_locked"], "Unexpected human lock")
@@ -457,7 +492,7 @@ def sessions(guest, home, report, passed):
         # The handoff test makes several Act calls, including rejected ones.
         # Let two credits refill (30/min) even if the user has already released.
         time.sleep(max(remaining / 1000, 4) + .25)
-        passed("Clock, Timer, Bubble rotation, touch mapping, manual takeover and PiP")
+        passed("Clock, Timer, live Bubble reflow, stale coordinates, manual takeover and PiP")
         did = check_handoff(guest, alpha, beta, reader, did)
         passed("Phone takeover, refusal while active, explicit reopen and stale handoff rejection")
         require(not beta.display("list")["virtual_displays"], "Foreign display visible")
@@ -515,6 +550,8 @@ def main():
                 passed("Fresh Android 16 AOSP, SELinux enforcing, shell UID 2000")
                 summary["timer"] = benchmark(guest, home)
                 passed("Owner timer set to 1 minute, started and cancelled twice, stale snapshot blocked")
+                summary["input"] = check_input(guest, home)
+                passed("Continuous path, double tap, invalid batch, client disconnect and IME comparison")
                 install(guest, home)
                 passed("Deploy, local CA and two enrolled agents")
                 manager(guest, report, first_boot=True)

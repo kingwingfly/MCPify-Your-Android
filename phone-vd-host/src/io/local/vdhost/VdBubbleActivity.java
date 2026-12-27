@@ -101,6 +101,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     private volatile boolean mVisible = false;
     private volatile int mDisplayId = -1;
     private volatile String mLabel = VdBubbleManager.displayName(-1);
+    private volatile String mLayoutId;
     private volatile int mVdWidth = 720;
     private volatile int mVdHeight = 1560;
     private volatile boolean mHumanLocked = false;
@@ -153,6 +154,8 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     private VectorIconDrawable mLockBadgeIcon;
     private TextView mLockBadgeText;
     private OnBackInvokedCallback mBackCallback;
+
+    private final Runnable mViewportChanged = this::requestViewport;
 
     private final Runnable mAutoHideBar = new Runnable() {
         @Override
@@ -260,6 +263,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         detectSystemAppearanceAndLocale(newConfig);
         configureAdaptiveWindow();
         applyThemeAndLocale();
+        scheduleViewport();
     }
 
     private void detectSystemAppearanceAndLocale(Configuration overrideCfg) {
@@ -289,6 +293,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         parseIntent(intent);
         if (oldId > 0 && oldId != mDisplayId) {
             sInstances.remove(Integer.valueOf(oldId), this);
+            mLayoutId = null;
             hideMainIme(true);
             detachSurfaceSync(oldId);
             sendHumanReleaseAsync(oldId);
@@ -338,6 +343,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     @Override
     protected void onPause() {
         mVisible = false;
+        mMain.removeCallbacks(mViewportChanged);
         cancelPendingEditableProbe();
         mMain.removeCallbacks(mAutoHideBar);
         hideMainIme(true);
@@ -350,6 +356,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     @Override
     protected void onStop() {
         mVisible = false;
+        mMain.removeCallbacks(mViewportChanged);
         cancelPendingEditableProbe();
         hideMainIme(true);
         if (mDisplayId > 0) {
@@ -362,6 +369,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     @Override
     protected void onDestroy() {
         mVisible = false;
+        mMain.removeCallbacks(mViewportChanged);
         cancelPendingEditableProbe();
         unregisterSystemBackInterceptor();
         VdSurfaceProvider.removeReadyListener(mBinderReadyListener);
@@ -448,7 +456,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
                         }
                         long tok = VdSurfaceProvider.nextAttachToken();
                         int[] actual = VdSurfaceProvider.attachSurface(
-                                targetId, 0, 0, 0, tok, mLiveSurface);
+                                targetId, tok, mLiveSurface);
                         if (actual != null) {
                             mAttachToken = tok;
                             mLastAttachedSurface = mLiveSurface;
@@ -457,6 +465,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
                             runOnUiThread(() -> {
                                 if (mDisplayId == targetId && !isDestroyed()) {
                                     setDisplaySize(actual[0], actual[1]);
+                                    scheduleViewport();
                                 }
                             });
                             Log.i(TAG, "Attached SurfaceView vd=#" + targetId + " size=" + actual[0] + "x" + actual[1] + " dpi=" + actual[2]);
@@ -535,10 +544,15 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         mRootView.addView(mImeProxyView, new FrameLayout.LayoutParams(1, 1, Gravity.TOP));
 
         // 1. Edge-to-edge native 60 FPS GPU SurfaceView container (pads bottom dynamically above Display 0 IME)
-        mSurfaceContainer = new FrameLayout(this);
+        mSurfaceContainer = new FrameLayout(this) {
+            @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
+                super.onSizeChanged(w, h, oldW, oldH);
+                scheduleViewport();
+            }
+        };
         mSurfaceContainer.setBackgroundColor(mIsDark ? DARK_BG : LIGHT_BG);
-        // The buffer belongs to the virtual display. Measure only its on-screen
-        // rectangle when the bubble rotates or the phone IME opens.
+        // Fit the last confirmed frame until the new layout arrives, and
+        // during temporary IME occlusion. Never resize from this inner view.
         mSurfaceView = new SurfaceView(this) {
             @Override protected void onMeasure(int widthSpec, int heightSpec) {
                 int w = MeasureSpec.getSize(widthSpec);
@@ -575,6 +589,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
                         }
                     }
                 } catch (Throwable ignored) {}
+                if (mImeVisible && !imeVisible) scheduleViewport();
                 mImeVisible = imeVisible;
                 if (mSurfaceContainer != null) {
                     mSurfaceContainer.setPadding(0, 0, 0, imeBottom);
@@ -808,8 +823,37 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         refreshLockUi();
     }
 
+    private void scheduleViewport() {
+        mMain.removeCallbacks(mViewportChanged);
+        if (mVisible) mMain.postDelayed(mViewportChanged, 180L);
+    }
+
+    private void requestViewport() {
+        final int did = mDisplayId;
+        if (!mVisible || mImeVisible || did <= 0 || isDestroyed()) return;
+        final int w = mSurfaceContainer.getWidth();
+        final int h = mSurfaceContainer.getHeight();
+        if (w < 240 || h < 240 || ((w & ~1) == mVdWidth && (h & ~1) == mVdHeight)) return;
+        final long token;
+        synchronized (mSurfaceLock) {
+            if (mAttachToken <= 0L || mLiveSurface == null || !mLiveSurface.isValid()) return;
+            token = mAttachToken;
+        }
+        // Order the request with local touch messages. Do not hold the Surface
+        // lock across IPC. The daemon publishes the accepted layout to all peers.
+        submitInput(() -> {
+            synchronized (mSurfaceLock) {
+                if (!mVisible || mImeVisible || did != mDisplayId || token != mAttachToken) return;
+            }
+            String payload = "{\"display_id\":" + did + ",\"attach_token\":" + token
+                    + ",\"width\":" + w + ",\"height\":" + h + "}";
+            VdHostApp.ensureIpc(this).sendUiRpcFireAndForget("vd_resize", payload);
+        });
+    }
+
     private void setDisplaySize(int width, int height) {
         if (width <= 0 || height <= 0 || (width == mVdWidth && height == mVdHeight)) return;
+        mSwallowGesture = true;
         mVdWidth = width;
         mVdHeight = height;
         mSurfaceView.getHolder().setFixedSize(width, height);
@@ -819,6 +863,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     private void applySummary(VdBubbleManager.VdSummary d) {
         if (d == null) return;
         mLabel = d.displayLabel();
+        mLayoutId = d.layoutId;
         setDisplaySize(d.width, d.height);
         mHumanLocked = d.humanLocked;
         mAppExited = d.appExited;
@@ -1091,7 +1136,10 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         final int did = mDisplayId;
         if (did <= 0) return;
         final VdIpcServer peer = VdHostApp.ensureIpc(this);
-        final String payload = "{\"display_id\":" + did + ",\"event\":" + event + "}";
+        final String layout = mLayoutId;
+        final String payload = "{\"display_id\":" + did
+                + (layout == null ? "" : ",\"layout_id\":" + MiniJson.quote(layout))
+                + ",\"event\":" + event + "}";
         submitInput(() -> peer.sendUiRpcFireAndForget("vd_input", payload));
     }
 

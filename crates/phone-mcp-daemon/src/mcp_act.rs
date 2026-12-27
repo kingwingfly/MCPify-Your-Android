@@ -165,7 +165,12 @@ pub struct TapParams {
     /// Raw Y pixel coordinate (used if `eid` is omitted).
     #[serde(default)]
     pub y: Option<u32>,
-    /// Optional long-press duration in ms.
+    /// Set count=2 for one double tap at the same point. Defaults to 1.
+    /// Never use two separate tap calls for a double tap.
+    #[serde(default = "single_tap")]
+    #[schemars(range(min = 1, max = 2))]
+    pub count: u8,
+    /// Optional long-press duration in ms. Only valid with count=1.
     #[serde(default)]
     pub long_press_ms: Option<u32>,
     /// Optional TOCTOU expected foreground package guard.
@@ -189,7 +194,15 @@ pub struct SwipeParams {
     pub y1: u32,
     pub x2: u32,
     pub y2: u32,
-    /// Swipe duration in ms (default 300).
+    /// Up to 32 intermediate touch points in pixel coordinates, in order. Keep
+    /// one finger down for the whole path. Set at_ms on all points or on none.
+    #[serde(default)]
+    #[schemars(length(max = 32))]
+    pub via: Vec<gesture::Waypoint>,
+    /// Hold at (x1,y1) before moving, included in duration_ms.
+    #[serde(default)]
+    pub hold_ms: u32,
+    /// Total duration in ms (default 300, 120..4500 for a path or a hold).
     #[serde(default = "default_300")]
     pub duration_ms: u32,
     /// Optional TOCTOU expected foreground package guard.
@@ -345,6 +358,29 @@ impl ActMcpServer {
             .get::<ActCommit>()
             .cloned()
             .ok_or_else(|| McpError::invalid_request("missing Act permit", None))
+    }
+
+    async fn run_gesture(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        gesture: gesture::Gesture,
+        intent: InputIntent,
+        window: &gate::DeviceWindowState,
+    ) -> Result<(), McpError> {
+        let access = ctx
+            .extensions
+            .get::<ConnectionPermit>()
+            .cloned()
+            .ok_or_else(|| McpError::invalid_request("missing connection authorization", None))?;
+        gesture
+            .run(
+                &self.state,
+                intent,
+                window,
+                access,
+                Self::commit_permit(ctx)?,
+            )
+            .await
     }
 
     fn check_access(&self, ctx: &RequestContext<RoleServer>) -> Result<(), McpError> {
@@ -876,7 +912,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "tap",
-        description = "Tap a unique live selector, an element by (eid, snapshot_id) or raw (x, y) coordinates on primary display 0 or the active managed VirtualDisplay. Protected by kill-switch, per-display Layer 2 gate, TOCTOU foreground check, and mandatory MCP Elicitation on money/destructive/privilege keywords (any app), outbound send/post/comment buttons (messaging/social/commerce apps), or blind raw (x, y) taps without eid in sensitive messaging/commerce apps.",
+        description = "Use count=2 for one double tap. Do not repeat an interrupted gesture. Tap a unique live selector, an element by (eid, snapshot_id) or raw (x, y) coordinates on primary display 0 or the active managed VirtualDisplay. Protected by kill-switch, per-display Layer 2 gate, TOCTOU foreground check, and mandatory MCP Elicitation on money/destructive/privilege keywords (any app), outbound send/post/comment buttons (messaging/social/commerce apps), or blind raw (x, y) taps without eid in sensitive messaging/commerce apps.",
         annotations(
             title = "Tap Screen Element",
             read_only_hint = false,
@@ -890,7 +926,7 @@ impl ActMcpServer {
         Parameters(p): Parameters<TapParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        validate_long_press_ms(p.long_press_ms)?;
+        p.validate_gesture()?;
         if p.selector.is_some() && (p.eid.is_some() || p.snapshot_id.is_some())
             || (p.eid.is_some() || p.selector.is_some()) && (p.x.is_some() || p.y.is_some())
             || p.snapshot_id.is_some() && p.eid.is_none()
@@ -966,12 +1002,20 @@ impl ActMcpServer {
         };
 
         if let Some(risk) = tap_requires_elicitation(resolved_el, &win_state.foreground_pkg) {
+            let action = if p.count == 2 { "DOUBLE TAP" } else { "TAP" };
             let prompt = format!(
-                "Confirm high-risk TAP on display {display_id} in '{}' at ({rx}, {ry}): {}",
+                "Confirm high-risk {action} on display {display_id} in '{}' at ({rx}, {ry}): {}",
                 win_state.foreground_pkg, risk.reason
             );
-            self.confirm_risk(
-                &ctx,
+            let operation = if p.count == 2 {
+                Operation::DoubleTap {
+                    package: win_state.foreground_pkg.clone(),
+                    display_id,
+                    x: rx,
+                    y: ry,
+                    keyword: risk.keyword,
+                }
+            } else {
                 Operation::Tap {
                     package: win_state.foreground_pkg.clone(),
                     display_id,
@@ -979,10 +1023,9 @@ impl ActMcpServer {
                     y: ry,
                     keyword: risk.keyword,
                     long_press_ms: p.long_press_ms,
-                },
-                prompt,
-            )
-            .await?;
+                }
+            };
+            self.confirm_risk(&ctx, operation, prompt).await?;
             intent.verify(&self.state).map_err(input_error)?;
             observation
                 .recheck(&self.state, p.selector.as_ref())
@@ -1008,22 +1051,33 @@ impl ActMcpServer {
         }
 
         self.check_access(&ctx)?;
-        let turn = intent.commit(&self.state).map_err(input_error)?;
-        self.state
-            .android
-            .input_tap(display_id, rx, ry, p.long_press_ms)
-            .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let action = if p.count == 2 {
+            self.run_gesture(
+                &ctx,
+                gesture::Gesture::DoubleTap { x: rx, y: ry },
+                intent,
+                &win_state,
+            )
+            .await?;
+            "double_tap"
+        } else {
+            let turn = intent.commit(&self.state).map_err(input_error)?;
+            self.state
+                .android
+                .input_tap(turn, display_id, rx, ry, p.long_press_ms)
+                .await
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            if p.long_press_ms.is_some() {
+                "long_press"
+            } else {
+                "tap"
+            }
+        };
 
-        drop(turn);
         let resp = McpActExecResponse {
             executed: true,
             display_id,
-            action: if p.long_press_ms.is_some() {
-                "long_press".into()
-            } else {
-                "tap".into()
-            },
+            action: action.into(),
             foreground_pkg: win_state.foreground_pkg,
             resolved_xy: Some([rx as i32, ry as i32]),
             detail: resolved_el.map(|e| format!("eid={}", e.eid)),
@@ -1035,7 +1089,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "swipe",
-        description = "Perform a guarded touch swipe gesture with subtle duration/endpoint humanization on primary display 0 or the active managed VirtualDisplay.",
+        description = "Swipe or drag on one display. For continuous scrubbing use via points in one call, not separate swipes. duration_ms includes hold_ms. Paths use exact endpoints and constant speed unless each waypoint has at_ms. On interruption inspect the result and do not replay.",
         annotations(
             title = "Swipe Gesture",
             read_only_hint = false,
@@ -1047,7 +1101,9 @@ impl ActMcpServer {
     async fn swipe(
         &self,
         Parameters(p): Parameters<SwipeParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
+        let plan = p.plan()?;
         let display_id = p.display_id.unwrap_or(0);
         let mut intent = InputIntent::observe(&self.state, display_id).map_err(input_error)?;
         intent
@@ -1071,25 +1127,59 @@ impl ActMcpServer {
         )
         .await?;
         let (disp_w, disp_h) = resolve_display_dimensions(&self.state, display_id).await;
-        validate_raw_tap_bounds(display_id, p.x1, p.y1, disp_w, disp_h)?;
-        validate_raw_tap_bounds(display_id, p.x2, p.y2, disp_w, disp_h)?;
-        let (x1, y1, x2, y2, dur) =
-            actuation::humanize_swipe(p.x1, p.y1, p.x2, p.y2, p.duration_ms, disp_w, disp_h);
-        let turn = intent.commit(&self.state).map_err(input_error)?;
-        self.state
-            .android
-            .input_swipe(display_id, x1, y1, x2, y2, dur)
-            .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-
-        drop(turn);
+        p.check_bounds(display_id, disp_w, disp_h)?;
+        let (end, detail) = if let Some(plan) = plan {
+            // Explicit paths can begin with a long press, or end at their
+            // origin. Apply the raw-coordinate gate once to the entire path.
+            if tap_requires_elicitation(None, &win_state.foreground_pkg).is_some() {
+                let op = Operation::Swipe {
+                    package: win_state.foreground_pkg.clone(),
+                    display_id,
+                    duration_ms: p.duration_ms,
+                    points: p.via.len() + 2,
+                    hold_ms: p.hold_ms,
+                };
+                let prompt = format!(
+                    "Confirm a continuous gesture in '{}' on display {display_id} ({} points, {} ms, starting hold {} ms)",
+                    win_state.foreground_pkg,
+                    p.via.len() + 2,
+                    p.duration_ms,
+                    p.hold_ms
+                );
+                self.confirm_risk(&ctx, op, prompt).await?;
+                intent.verify(&self.state).map_err(input_error)?;
+            }
+            self.run_gesture(&ctx, gesture::Gesture::Swipe(plan), intent, &win_state)
+                .await?;
+            (
+                [p.x2 as i32, p.y2 as i32],
+                format!(
+                    "continuous gesture, {} points, {} ms",
+                    p.via.len() + 2,
+                    p.duration_ms
+                ),
+            )
+        } else {
+            let (x1, y1, x2, y2, dur) =
+                actuation::humanize_swipe(p.x1, p.y1, p.x2, p.y2, p.duration_ms, disp_w, disp_h);
+            let turn = intent.commit(&self.state).map_err(input_error)?;
+            self.state
+                .android
+                .input_swipe(turn, display_id, (x1, y1), (x2, y2), dur)
+                .await
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            (
+                [x2 as i32, y2 as i32],
+                format!("({x1},{y1})->({x2},{y2}) {dur}ms"),
+            )
+        };
         let resp = McpActExecResponse {
             executed: true,
             display_id,
             action: "swipe".into(),
             foreground_pkg: win_state.foreground_pkg,
-            resolved_xy: Some([x2 as i32, y2 as i32]),
-            detail: Some(format!("({x1},{y1})->({x2},{y2}) {dur}ms")),
+            resolved_xy: Some(end),
+            detail: Some(detail),
         };
         observation
             .finish(&self.state, resp, p.feedback.as_ref())
@@ -1343,15 +1433,16 @@ impl ActMcpServer {
             });
         #[cfg(not(test))]
         let recorded = false;
-        if !recorded {
+        if recorded {
+            drop(turn);
+        } else {
             self.state
                 .android
-                .input_keyevent(display_id, p.key.keycode())
+                .input_keyevent(turn, display_id, p.key.keycode())
                 .await
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         }
 
-        drop(turn);
         let resp = McpActExecResponse {
             executed: true,
             display_id,
@@ -1505,6 +1596,9 @@ impl ActMcpServer {
     }
 }
 
+#[path = "mcp_gesture.rs"]
+mod gesture;
+
 #[path = "mcp_flow.rs"]
 mod flow;
 
@@ -1545,7 +1639,14 @@ impl ServerHandler for ActMcpServer {
             request.name.as_ref(),
             "tap" | "input_text" | "press_key" | "swipe"
         );
-        let editing = request.name == "input_text";
+        let multi_stage = matches!(request.name.as_ref(), "input_text" | "swipe")
+            || (request.name == "tap"
+                && request
+                    .arguments
+                    .as_ref()
+                    .and_then(|v| v.get("count"))
+                    .and_then(|n| n.as_u64())
+                    == Some(2));
         let progress = (request.name == "batch").then(flow::Progress::default);
         if let Some(cursor) = &progress {
             context.extensions.insert(cursor.clone());
@@ -1564,10 +1665,13 @@ impl ServerHandler for ActMcpServer {
             result = async {
                 // Capture the intended instance before the initial session prompt as well.
                 let before = if matches!(request.name.as_ref(), "tap" | "swipe" | "input_text" | "press_key" | "batch" | "launch_app" | "read_scroll_feed") {
-                    request.arguments.as_ref().and_then(|args| args.get("display_id"))
+                    let target = request.arguments.as_ref().and_then(|args| args.get("display_id"))
                         .and_then(|v| v.as_u64()).and_then(|id| u32::try_from(id).ok())
-                        .filter(|id| *id > 0)
-                        .map(|id| InputIntent::observe(&self.state, id)).transpose().map_err(input_error)?
+                        .filter(|id| *id > 0);
+                    if let Some(id) = target {
+                        let _layout = self.state.read_layout(id).await;
+                        Some(InputIntent::observe(&self.state, id).map_err(input_error)?)
+                    } else { None }
                 } else { None };
                 access.authorize_tool(&self.state, session.as_ref().map(|h|h.as_bytes()), &request.name)
                     .await.map_err(|e|McpError::invalid_request(e.to_string(),None))?;
@@ -1582,7 +1686,7 @@ impl ServerHandler for ActMcpServer {
                 }
                 Ok(result)
             } => result,
-        }.map_err(|error| if single { flow::with_recovery(error,editing) } else { error })
+        }.map_err(|error| if single { flow::with_recovery(error,multi_stage) } else { error })
     }
 
     #[allow(deprecated)]
@@ -1622,6 +1726,24 @@ impl ServerHandler for ActMcpServer {
                     state.push_vd_state_to_single_act_peer(peer_id, peer, displays, act_paused);
                 }
             });
+        }
+    }
+}
+
+fn single_tap() -> u8 {
+    1
+}
+
+impl TapParams {
+    fn validate_gesture(&self) -> Result<(), McpError> {
+        match self.count {
+            1 => validate_long_press_ms(self.long_press_ms),
+            2 if self.long_press_ms.is_none() => Ok(()),
+            2 => Err(McpError::invalid_params(
+                "Double tap cannot include long_press_ms",
+                None,
+            )),
+            _ => Err(McpError::invalid_params("tap count must be 1 or 2", None)),
         }
     }
 }

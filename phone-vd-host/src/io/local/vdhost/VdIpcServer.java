@@ -50,7 +50,7 @@ import javax.crypto.spec.SecretKeySpec;
  * - noroot flavor: loopback-only 127.0.0.1:18766, rate-limited, self-generates 0600 files/ipc.secret.
  *
  * Strictly enforces PeerRole::VdHost UiRpcCmd allowlist:
- *   vd_input, set_vd_human_lock, vd_human_release, destroy_vd, get_status,
+ *   vd_input, vd_resize, set_vd_human_lock, vd_human_release, destroy_vd, get_status,
  *   open_desktop_preview, relaunch_vd_app.
  */
 public final class VdIpcServer {
@@ -68,6 +68,7 @@ public final class VdIpcServer {
 
     private static final Set<String> ALLOWED_VDHOST_CMDS = Collections.unmodifiableSet(new HashSet<String>(Arrays.asList(
             "vd_input",
+            "vd_resize",
             "set_vd_human_lock",
             "vd_human_release",
             "destroy_vd",

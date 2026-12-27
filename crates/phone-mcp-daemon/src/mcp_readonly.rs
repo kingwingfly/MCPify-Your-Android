@@ -496,7 +496,7 @@ impl ReadonlyMcpServer {
             source: source.to_owned(),
             elements: snapshot.elements.clone(),
         };
-        self.state.snapshots.insert(snapshot);
+        self.state.publish_snapshot(snapshot)?;
         let json = serde_json::to_string(&dto)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
@@ -642,7 +642,7 @@ impl ReadonlyMcpServer {
             ));
         }
         if let Some(snapshot) = pending_snapshot {
-            self.state.snapshots.insert(snapshot);
+            self.state.publish_snapshot(snapshot)?;
         } else if let Some(sid) = resolved_snapshot_id.as_deref() {
             ui_query::lookup_snapshot(&self.state, sid, Some(display_id))?;
         }

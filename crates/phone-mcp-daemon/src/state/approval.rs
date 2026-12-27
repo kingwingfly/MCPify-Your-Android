@@ -58,6 +58,20 @@ pub(crate) enum Operation {
         keyword: Option<String>,
         long_press_ms: Option<u32>,
     },
+    DoubleTap {
+        package: String,
+        display_id: u32,
+        x: u32,
+        y: u32,
+        keyword: Option<String>,
+    },
+    Swipe {
+        package: String,
+        display_id: u32,
+        duration_ms: u32,
+        points: usize,
+        hold_ms: u32,
+    },
     Input {
         package: String,
         display_id: u32,
@@ -305,6 +319,8 @@ impl DaemonState {
             Operation::Session { tool } => Action::Session { tool: tool.clone() },
             Operation::Viewer => Action::Viewer,
             Operation::Tap { .. } => Action::Tap,
+            Operation::DoubleTap { .. } => Action::DoubleTap,
+            Operation::Swipe { .. } => Action::Swipe,
             Operation::Input { .. } => Action::Input,
         };
         {
@@ -591,6 +607,16 @@ mod tests {
             .allow_once()
         };
         assert!(tap("com.tencent.mm", "Send", None));
+        assert!(
+            !Operation::DoubleTap {
+                package: "com.tencent.mm".into(),
+                display_id: 7,
+                x: 1,
+                y: 1,
+                keyword: Some("Send".into())
+            }
+            .allow_once()
+        );
         assert!(!tap("com.tencent.mm", "支付", None));
         assert!(!tap("com.tencent.mm", "send", Some(800)));
         assert!(!tap("com.taobao.taobao", "reply", None));

@@ -496,6 +496,46 @@ fn sh_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+// Submit synchronously while the caller still owns the turn. If a client
+// disconnects, the child can outlive its request. Keep the display locked
+// until the OS command exits so a resize cannot split a swipe or long press.
+async fn dispatch_input(
+    turn: tokio::sync::OwnedMutexGuard<u64>,
+    args: Vec<String>,
+    timeout: Duration,
+) -> Result<()> {
+    let child = Command::new("/system/bin/input")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("exec /system/bin/input")?;
+    wait_for_input(turn, child, timeout)
+        .await
+        .context("input task failed")?
+}
+
+fn wait_for_input(
+    turn: tokio::sync::OwnedMutexGuard<u64>,
+    mut child: Child,
+    timeout: Duration,
+) -> JoinHandle<Result<()>> {
+    tokio::spawn(async move {
+        let _turn = turn;
+        let Ok(status) = tokio::time::timeout(timeout, child.wait()).await else {
+            let _ = child.kill().await;
+            bail!("input command timeout");
+        };
+        let status = status?;
+        if !status.success() {
+            bail!("input command failed ({status})");
+        }
+        Ok(())
+    })
+}
+
 pub fn build_input_args(display_id: u32, subargs: &[&str]) -> Vec<String> {
     let mut args = Vec::with_capacity(subargs.len() + 2);
     if display_id > 0 {
@@ -971,6 +1011,14 @@ impl AndroidBridge {
     }
 
     async fn send_worker_line(&self, line: &str) -> Result<String> {
+        self.send_worker_line_checked(line, || Ok(())).await
+    }
+
+    async fn send_worker_line_checked(
+        &self,
+        line: &str,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<String> {
         let cmd_name = extract_worker_cmd_name(line);
         let mut guard = self.worker.lock().await;
         for attempt in 0..2 {
@@ -987,6 +1035,9 @@ impl AndroidBridge {
             if guard.is_none() {
                 *guard = Some(self.spawn_worker().await?);
             }
+            // The FIFO may have been busy with a different display. Recheck
+            // before writing any bytes. A rejected check keeps the worker alive.
+            check()?;
             let proc = guard.as_mut().unwrap();
             let res: Result<String> = async {
                 let (tx, rx) = oneshot::channel();
@@ -1108,6 +1159,25 @@ impl AndroidBridge {
         Ok(resp)
     }
 
+    pub(crate) async fn vd_resize(
+        &self,
+        p: phone_mcp_core::ipc::VdResizePayload,
+        check: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let req = serde_json::json!({
+            "cmd": "vd-resize", "display_id": p.display_id, "attach_token": p.attach_token,
+            "width": p.width, "height": p.height,
+        })
+        .to_string();
+        let line = self.send_worker_line_checked(&req, check).await?;
+        let resp: ShellSimpleOkResponse =
+            serde_json::from_str(line.trim()).context("parse ShellHelper vd-resize response")?;
+        if !resp.ok {
+            bail!("VD_RESIZE_REJECTED");
+        }
+        Ok(())
+    }
+
     /// Query all active VirtualDisplays from the currently running `ShellHelper` worker.
     /// Does not spawn a new worker if none is running.
     pub async fn vd_list_if_running(&self) -> Result<Option<ShellVdInfoResponse>> {
@@ -1206,8 +1276,20 @@ impl AndroidBridge {
         x: f32,
         y: f32,
     ) -> Result<()> {
+        self.inject_touch_checked(display_id, action, x, y, || Ok(()))
+            .await
+    }
+
+    pub(crate) async fn inject_touch_checked(
+        &self,
+        display_id: u32,
+        action: VdTouchAction,
+        x: f32,
+        y: f32,
+        check: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
         if !x.is_finite() || !y.is_finite() {
-            bail!("inject_touch received non-finite coordinates ({x}, {y})");
+            bail!("inject_touch received non-finite coordinates");
         }
         let action_str = match action {
             VdTouchAction::Down => "down",
@@ -1223,9 +1305,9 @@ impl AndroidBridge {
             "y": y,
         })
         .to_string();
-        let line = self.send_worker_line(&req).await?;
-        let resp: ShellSimpleOkResponse = serde_json::from_str(line.trim())
-            .with_context(|| format!("parse ShellHelper inject-touch JSON: {}", line.trim()))?;
+        let line = self.send_worker_line_checked(&req, check).await?;
+        let resp: ShellSimpleOkResponse =
+            serde_json::from_str(line.trim()).context("parse ShellHelper inject-touch response")?;
         if !resp.ok {
             bail!(
                 "ShellHelper inject-touch failed: {}",
@@ -1589,99 +1671,54 @@ impl AndroidBridge {
 
     pub async fn input_tap(
         &self,
+        turn: tokio::sync::OwnedMutexGuard<u64>,
         display_id: u32,
         x: u32,
         y: u32,
         long_press_ms: Option<u32>,
     ) -> Result<()> {
-        let out = match long_press_ms {
-            Some(dur) if dur > 0 => {
-                let d_ms = dur.clamp(50, 10_000);
-                let d = d_ms.to_string();
-                let xs = x.to_string();
-                let ys = y.to_string();
-                let args = build_input_args(display_id, &["swipe", &xs, &ys, &xs, &ys, &d]);
-                tokio::time::timeout(
-                    Duration::from_millis(u64::from(d_ms) + 5_000),
-                    Command::new("/system/bin/input").args(&args).output(),
-                )
-                .await
-                .context("input long-press timeout")?
-                .context("exec /system/bin/input swipe (long press)")?
-            }
-            _ => {
-                let xs = x.to_string();
-                let ys = y.to_string();
-                let args = build_input_args(display_id, &["tap", &xs, &ys]);
-                tokio::time::timeout(
-                    Duration::from_secs(5),
-                    Command::new("/system/bin/input").args(&args).output(),
-                )
-                .await
-                .context("input tap timeout")?
-                .context("exec /system/bin/input tap")?
-            }
-        };
-        if !out.status.success() {
-            bail!(
-                "input tap on display {display_id} failed ({}): {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+        let x = x.to_string();
+        let y = y.to_string();
+        if let Some(ms) = long_press_ms.filter(|ms| *ms > 0) {
+            let ms = ms.clamp(50, 10_000);
+            let args = build_input_args(display_id, &["swipe", &x, &y, &x, &y, &ms.to_string()]);
+            dispatch_input(turn, args, Duration::from_millis(u64::from(ms) + 5_000)).await
+        } else {
+            let args = build_input_args(display_id, &["tap", &x, &y]);
+            dispatch_input(turn, args, Duration::from_secs(5)).await
         }
-        Ok(())
     }
 
     pub async fn input_swipe(
         &self,
+        turn: tokio::sync::OwnedMutexGuard<u64>,
         display_id: u32,
-        x1: u32,
-        y1: u32,
-        x2: u32,
-        y2: u32,
+        start: (u32, u32),
+        end: (u32, u32),
         duration_ms: u32,
     ) -> Result<()> {
-        let d = duration_ms.clamp(50, 5_000).to_string();
-        let x1s = x1.to_string();
-        let y1s = y1.to_string();
-        let x2s = x2.to_string();
-        let y2s = y2.to_string();
-        let args = build_input_args(display_id, &["swipe", &x1s, &y1s, &x2s, &y2s, &d]);
-        let out = tokio::time::timeout(
-            Duration::from_secs(8),
-            Command::new("/system/bin/input").args(&args).output(),
-        )
-        .await
-        .context("input swipe timeout")?
-        .context("exec /system/bin/input swipe")?;
-        if !out.status.success() {
-            bail!(
-                "input swipe on display {display_id} failed ({}): {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(())
+        let args = build_input_args(
+            display_id,
+            &[
+                "swipe",
+                &start.0.to_string(),
+                &start.1.to_string(),
+                &end.0.to_string(),
+                &end.1.to_string(),
+                &duration_ms.clamp(50, 5_000).to_string(),
+            ],
+        );
+        dispatch_input(turn, args, Duration::from_secs(8)).await
     }
 
-    pub async fn input_keyevent(&self, display_id: u32, keycode: u32) -> Result<()> {
-        let kc = keycode.to_string();
-        let args = build_input_args(display_id, &["keyevent", &kc]);
-        let out = tokio::time::timeout(
-            Duration::from_secs(5),
-            Command::new("/system/bin/input").args(&args).output(),
-        )
-        .await
-        .context("input keyevent timeout")?
-        .context("exec /system/bin/input keyevent")?;
-        if !out.status.success() {
-            bail!(
-                "input keyevent {keycode} on display {display_id} failed ({}): {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(())
+    pub async fn input_keyevent(
+        &self,
+        turn: tokio::sync::OwnedMutexGuard<u64>,
+        display_id: u32,
+        keycode: u32,
+    ) -> Result<()> {
+        let args = build_input_args(display_id, &["keyevent", &keycode.to_string()]);
+        dispatch_input(turn, args, Duration::from_secs(5)).await
     }
 
     /// Resolve a package's default LAUNCHER component via `/system/bin/cmd package resolve-activity --brief`.
@@ -2010,6 +2047,32 @@ mod tests {
             resolve_fallback_dex_from_candidates(std::slice::from_ref(&dex_path), Some(cur_uid))
                 .unwrap(),
             dex_path
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_client_keeps_input_turn_until_child_exits() {
+        let turn = Arc::new(Mutex::new(0));
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pipe = child.stdin.take().unwrap();
+        drop(wait_for_input(
+            turn.clone().lock_owned().await,
+            child,
+            Duration::from_secs(5),
+        ));
+        tokio::task::yield_now().await;
+        assert!(turn.try_lock().is_err());
+        drop(pipe);
+        drop(
+            tokio::time::timeout(Duration::from_secs(2), turn.lock())
+                .await
+                .unwrap(),
         );
     }
 

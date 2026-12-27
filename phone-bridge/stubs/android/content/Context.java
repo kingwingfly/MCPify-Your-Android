@@ -7,6 +7,7 @@ public class Context {
     public static final int MODE_PRIVATE = 0;
     public static final int RECEIVER_NOT_EXPORTED = 4;
     public static final String NOTIFICATION_SERVICE = "notification";
+    public static final String UI_MODE_SERVICE = "uimode";
     public static final String SHORTCUT_SERVICE = "shortcut";
     public static final String POWER_SERVICE = "power";
     public static final String CLIPBOARD_SERVICE = "clipboard";

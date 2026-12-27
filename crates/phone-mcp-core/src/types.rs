@@ -189,6 +189,8 @@ pub struct VdHandoff {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VirtualDisplayInfo {
     pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_id: Option<String>,
     #[serde(default)]
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -602,6 +604,7 @@ mod tests {
         );
 
         let vd1 = VirtualDisplayInfo {
+            layout_id: None,
             active: true,
             name: "default".into(),
             display_id: Some(4),
@@ -618,6 +621,7 @@ mod tests {
             app_exited: false,
         };
         let vd2 = VirtualDisplayInfo {
+            layout_id: None,
             active: true,
             name: "reader".into(),
             display_id: Some(5),

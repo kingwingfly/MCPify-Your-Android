@@ -31,6 +31,8 @@ public final class MotionEvent extends InputEvent {
             int deviceId, int edgeFlags, int source, int flags) { return null; }
     public void setSource(int source) {}
     public int getActionMasked() { return 0; }
+    public long getDownTime() { return 0; }
+    public long getEventTime() { return 0; }
     public float getX() { return 0f; }
     public float getY() { return 0f; }
     public void recycle() {}

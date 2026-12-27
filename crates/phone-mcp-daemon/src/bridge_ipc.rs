@@ -923,6 +923,14 @@ async fn handle_ui_rpc(
                     "vd_bubble_enabled": ks.vd_bubble_enabled,
                 }))
             }
+            UiRpcCmd::VdResize => {
+                let p = serde_json::from_value(payload).context("invalid vd_resize payload")?;
+                let phone = state.clone();
+                // Once dispatched the worker reply and geometry publication must
+                // stay together, even if the requesting Activity disconnects.
+                tokio::spawn(async move { phone.resize_bubble(p).await }).await??;
+                Ok(serde_json::json!({}))
+            }
             UiRpcCmd::VdInput => {
                 let p: VdInputPayload =
                     serde_json::from_value(payload).context("invalid vd_input payload")?;
@@ -945,6 +953,9 @@ async fn handle_ui_rpc(
                 }
 
                 let expected = state.active_vd(p.display_id).context("INVALID_DISPLAY_ID")?;
+                if p.layout_id != expected.input.layout_id {
+                    bail!("LAYOUT_CHANGED");
+                }
                 let turn = state.human_turn(&expected).await?;
                 // Refresh 5s HUMAN_ACTIVE_YIELD window & invalidate this VD's SnapshotCache BEFORE injection
                 let newly_yielding = state.record_human_input(p.display_id)?;
@@ -1359,6 +1370,7 @@ mod tests {
 
         // 2b. Bridge peer MUST fail-closed with IPC_CMD_FORBIDDEN on VdHost-only commands!
         for (idx, (cmd, payload)) in [
+            (UiRpcCmd::VdResize, serde_json::json!({})),
             (
                 UiRpcCmd::VdInput,
                 serde_json::json!({ "display_id": 3, "event": { "kind": "key", "keycode": 4 } }),
@@ -1894,6 +1906,7 @@ mod tests {
                 req_id: "in1".into(),
                 cmd: UiRpcCmd::VdInput,
                 payload: serde_json::to_value(VdInputPayload {
+                    layout_id: None,
                     display_id: 3,
                     event: VdInputEvent::Touch {
                         action: VdTouchAction::Down,
@@ -1931,6 +1944,7 @@ mod tests {
                 req_id: "in2".into(),
                 cmd: UiRpcCmd::VdInput,
                 payload: serde_json::to_value(VdInputPayload {
+                    layout_id: None,
                     display_id: 3,
                     event: VdInputEvent::Touch {
                         action: VdTouchAction::Move,
@@ -1957,6 +1971,7 @@ mod tests {
                 req_id: "in3".into(),
                 cmd: UiRpcCmd::VdInput,
                 payload: serde_json::to_value(VdInputPayload {
+                    layout_id: None,
                     display_id: 3,
                     event: VdInputEvent::Key { keycode: 4 },
                 })
@@ -1974,6 +1989,7 @@ mod tests {
                 req_id: "in4".into(),
                 cmd: UiRpcCmd::VdInput,
                 payload: serde_json::to_value(VdInputPayload {
+                    layout_id: None,
                     display_id: 3,
                     event: VdInputEvent::TextPaste {
                         text: "测试中文输入".into(),
@@ -3010,6 +3026,7 @@ mod regressions {
             UiRpcCmd::SetKillSwitch,
             UiRpcCmd::UpsertRule,
             UiRpcCmd::VdInput,
+            UiRpcCmd::VdResize,
             UiRpcCmd::DestroyVd,
         ] {
             let response = handle_peer_message(

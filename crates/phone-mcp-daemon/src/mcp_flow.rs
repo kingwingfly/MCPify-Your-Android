@@ -4,7 +4,7 @@ use super::{
     ActMcpServer, AndroidKey, CallToolResult, ConnectionPermit, DaemonState, ErrorCode,
     InputTextParams, McpError, Parameters, PressKeyParams, RequestContext, RoleServer, SwipeParams,
     TapParams, VdCloseReason, input_text_requires_elicitation, validate_input_text_args,
-    validate_long_press_ms, validate_raw_tap_bounds,
+    validate_raw_tap_bounds,
 };
 use crate::act_auth::ActBudget;
 use crate::actuation::{
@@ -98,7 +98,7 @@ impl BatchParams {
             }
             let (display, expected, feedback) = match &mut step.action {
                 Action::Tap(p) => {
-                    validate_long_press_ms(p.long_press_ms)?;
+                    p.validate_gesture()?;
                     let targeted = p.eid.is_some() || p.selector.is_some();
                     if targeted && p.layout_id.is_some()
                         || p.eid.is_some() != p.snapshot_id.is_some()
@@ -134,6 +134,7 @@ impl BatchParams {
                     (&mut p.display_id, &mut p.expected_package, &p.feedback)
                 }
                 Action::Swipe(p) => {
+                    p.plan()?;
                     if p.duration_ms > 4500 {
                         return Err(invalid("swipe duration_ms exceeds 4500"));
                     }
@@ -246,8 +247,7 @@ impl Action {
                 target
                     .validate_layout(p.layout_id.as_deref())
                     .map_err(super::input_error)?;
-                check(p.x1, p.y1)?;
-                check(p.x2, p.y2)
+                p.check_bounds(id, target.width, target.height)
             }
             _ => Ok(()),
         }
@@ -258,13 +258,16 @@ impl Action {
         server: &ActMcpServer,
         ctx: &RequestContext<RoleServer>,
     ) -> Result<(), Stop> {
-        // A multi-stage edit may already have changed the field when a later
-        // check stops submission. Do not suggest replaying even its first part.
-        let editing = matches!(self, Self::InputText(_));
+        // A stopped gesture or edit may already have changed the app.
+        // Do not suggest replaying even its first part.
+        let multi_stage = matches!(
+            self,
+            Self::InputText(_) | Self::Swipe(_) | Self::Tap(TapParams { count: 2, .. })
+        );
         let result = match self {
             Self::Tap(p) => server.tap(Parameters(p), ctx.clone()).await,
             Self::InputText(p) => server.input_text(Parameters(p), ctx.clone()).await,
-            Self::Swipe(p) => server.swipe(Parameters(p)).await,
+            Self::Swipe(p) => server.swipe(Parameters(p), ctx.clone()).await,
             Self::PressKey(p) => server.press_key(Parameters(p)).await,
         };
         match result {
@@ -273,7 +276,7 @@ impl Action {
                 reason: "STEP_FAILED",
                 uncertain: true,
             }),
-            Err(error) => Err(Stop::action_error(error, editing)),
+            Err(error) => Err(Stop::action_error(error, multi_stage)),
         }
     }
 }
@@ -289,6 +292,7 @@ fn reason(message: &str) -> &'static str {
         "AGENT_POLICY_UNAVAILABLE",
         "AGENT_READ_ONLY",
         "CLIENT_DISCONNECTED",
+        "OPERATION_CANCELLED",
         "BLOCKED_SENSITIVE_CONTEXT",
         "LOCKSCREEN_VD_DISABLED",
         "VD_HANDED_OFF_TO_USER",
@@ -317,6 +321,7 @@ fn reason(message: &str) -> &'static str {
         "EID_NOT_FOUND",
         "NO_FOCUSED_EDITOR",
         "EDITOR_TREE_UNAVAILABLE",
+        "GESTURE_INTERRUPTED",
         "INVALID_EDIT_TARGET",
         "EDITOR_BUSY",
         "EDITOR_CHANGED",
@@ -343,8 +348,8 @@ fn reason(message: &str) -> &'static str {
         .unwrap_or("STEP_FAILED")
 }
 
-pub(super) fn with_recovery(mut error: McpError, editing: bool) -> McpError {
-    let stop = Stop::action_error(error.clone(), editing);
+pub(super) fn with_recovery(mut error: McpError, multi_stage: bool) -> McpError {
+    let stop = Stop::action_error(error.clone(), multi_stage);
     if error.data.is_none() && stop.reason != "STEP_FAILED" {
         let (_, next) = stop.guidance();
         error.data = Some(
@@ -360,7 +365,7 @@ struct Stop {
 }
 
 impl Stop {
-    fn action_error(error: McpError, editing: bool) -> Self {
+    fn action_error(error: McpError, multi_stage: bool) -> Self {
         let reason = reason(&error.message);
         // Even an internal tree-read failure is known to precede the first
         // write. Conversely an editor can fail *after* writing the text.
@@ -387,7 +392,8 @@ impl Stop {
             || reason.starts_with("PHONE_APPROVAL_");
         Self {
             reason,
-            uncertain: !before_write && (editing || error.code == ErrorCode::INTERNAL_ERROR),
+            uncertain: reason == "GESTURE_INTERRUPTED"
+                || (!before_write && (multi_stage || error.code == ErrorCode::INTERNAL_ERROR)),
         }
     }
 
@@ -633,6 +639,8 @@ mod tests {
             ("VD_HUMAN_LOCKED", "wait_for_user_then_refresh", false),
             ("EDITOR_TREE_UNAVAILABLE", "ask_user_to_enter_text", false),
             ("EDITOR_SUBMIT_FAILED", "inspect_result_do_not_replay", true),
+            ("GESTURE_INTERRUPTED", "inspect_result_do_not_replay", true),
+            ("OPERATION_CANCELLED", "inspect_result_do_not_replay", true),
             ("SCREEN_TREE_UNAVAILABLE", "get_screen_image", false),
         ] {
             let error = with_recovery(McpError::invalid_request(code, None), true);
@@ -668,6 +676,10 @@ mod tests {
         for variant in variants {
             let fields = &variant["properties"];
             assert!(fields.get("feedback").is_none() && fields.get("display_id").is_none());
+            if fields["op"]["const"] == "swipe" {
+                assert_eq!(fields["via"]["maxItems"], 32);
+                assert!(fields.get("hold_ms").is_some());
+            }
             if fields["op"]["const"] == "press_key" {
                 assert_eq!(fields["key"]["enum"], json!(["back", "enter", "delete"]));
             }
@@ -715,6 +727,9 @@ mod tests {
             json!({"op":"press_key","key":"back","expected_package":"other"}),
             json!({"op":"tap","x":1,"y":2,"selector":{"text":"duplicate"}}),
             json!({"op":"tap","eid":7}),
+            json!({"op":"tap","x":1,"y":2,"count":0}),
+            json!({"op":"tap","x":1,"y":2,"count":3}),
+            json!({"op":"tap","x":1,"y":2,"count":2,"long_press_ms":250}),
             json!({"op":"tap","selector":{}}),
             json!({"op":"input_text","text":"a","feedback":{}}),
             json!({"op":"press_key","key":"home"}),

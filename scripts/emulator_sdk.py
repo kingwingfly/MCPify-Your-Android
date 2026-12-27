@@ -69,6 +69,10 @@ def free_console():
     raise RuntimeError("No available emulator ports")
 
 
+class GuestCommandError(RuntimeError):
+    """ADB failed to complete a command against our guest."""
+
+
 class Guest:
     def __init__(self, name, port, proc):
         self.name, self.proc = name, proc
@@ -79,7 +83,8 @@ class Guest:
         result = subprocess.run(["adb", "-s", self.serial, *args], timeout=timeout, check=False, capture_output=True)
         # Never include phone responses, clip contents or credential material in errors.
         action = args[-1].split()[0] if args[0] == "shell" else args[0]
-        require(result.returncode == 0, f"Guest {action} failed ({result.returncode})")
+        if result.returncode:
+            raise GuestCommandError(f"Guest {action} failed ({result.returncode})")
         return result.stdout
 
     def shell(self, command):
@@ -87,10 +92,20 @@ class Guest:
 
     def verify(self):
         # The port alone does not identify a VM. Bind each run to its random AVD name.
-        require(self.adb("emu", "avd", "name").decode().splitlines()[0].strip() == self.name,
-                "Unexpected emulator identity")
-        require(self.shell("getprop ro.boot.qemu; getprop ro.build.version.sdk; id -u; getenforce")
-                .splitlines() == ["1", "36", "2000", "Enforcing"], "Unexpected Android guest or UID")
+        # ADB can transiently fail to open a shell after a console query.
+        # Repeat only these read-only probes, never a mismatch or any write.
+        for attempt in range(3):
+            try:
+                name = self.adb("emu", "avd", "name").decode().partition("\n")[0].strip()
+                require(name == self.name, "Unexpected emulator identity")
+                props = self.shell("getprop ro.boot.qemu; getprop ro.build.version.sdk; id -u; getenforce")
+                require(props.splitlines() == ["1", "36", "2000", "Enforcing"],
+                        "Unexpected Android guest or UID")
+                return
+            except GuestCommandError:
+                if attempt == 2:
+                    raise
+                time.sleep(.5)
 
     def shutdown(self):
         # Complete a real Android shutdown. A host SIGTERM can discard dirty
@@ -118,7 +133,7 @@ avd.ini.displayname={name}
 abi.type=x86_64
 hw.cpu.arch=x86_64
 hw.cpu.ncore=3
-hw.ramSize=2048
+hw.ramSize=3072
 hw.lcd.width=900
 hw.lcd.height=1860
 hw.lcd.density=360
