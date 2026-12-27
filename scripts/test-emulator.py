@@ -11,9 +11,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from emulator_sdk import CACHE, SHIZUKU, emulator, prepare
+from emulator_timer import CLOCK, benchmark
 from mcp_test import BIN, INIT, ROOT, call, process, require
 
-CLOCK = "com.android.deskclock"
 DATA = "/data/local/tmp/phone_mcpd"
 
 
@@ -40,7 +40,8 @@ class Agent:
         require("result" in self.send("initialize", INIT), "MCP initialization failed")
         call(self.proc, "notifications/initialized", {})
         names = {t["name"] for t in self.send("tools/list", {})["result"]["tools"]}
-        require(len(names) == (7 if role == "act" else 2), "Unexpected tool inventory")
+        added = {"batch", "handoff"} if role == "act" else {"wait_for"}
+        require(len(names) == (9 if role == "act" else 3) and added <= names, "Unexpected tool inventory")
         require(not names.intersection({"query_notifications", "manage_capture_rules", "consume_inbox"}),
                 "Scoped client discovered private tools")
 
@@ -173,13 +174,32 @@ def manager(guest, report, *, first_boot):
                 '"${dir%/*}/lib/x86_64/libshizuku.so" > /data/local/tmp/shizuku-test.log 2>&1')
     wait(lambda: "uid=2000" in guest.shell("logcat -d -s PrismShizuku:I | grep bindApplication || true"),
          "Manager did not attach to Shizuku")
+
+    def press_starter(ready):
+        # Binder attachment precedes the WebView redraw. The grant action is
+        # tonal and the enabled Start button is blue. Ignore disabled buttons.
+        target = (49, 87, 203) if ready else (231, 237, 255)
+
+        def visible():
+            pixel = screen(guest)
+            rows = [y for y in range(555, 1100, 5) if all(
+                abs(channel - expected) < 8
+                for x in (145, 755) for channel, expected in zip(pixel(x, y), target)
+            )]
+            if not 12 <= len(rows) <= 25 or rows[-1] - rows[0] > 125:
+                return False
+            guest.shell(f"input tap 450 {rows[len(rows) // 2]}")
+            return True
+
+        wait(visible, "Manager did not render the enabled Shizuku button")
+
     if first_boot:
-        guest.shell("sleep .7; input tap 450 777")
+        press_starter(False)
         wait(lambda: "moe.shizuku.privileged.api/" in guest.shell("dumpsys window | grep mCurrentFocus || true"),
              "Expected Shizuku grant dialog", 10)
         snapshot(guest, report, "permission")
         guest.shell("input tap 440 962")
-    guest.shell("sleep 2; input tap 430 775")
+    press_starter(True)
     wait(lambda: connected(guest, 0 if first_boot else 2), "Shizuku launch or authenticated IPC failed", 50)
     snapshot(guest, report, "online" if first_boot else "restarted")
 
@@ -260,6 +280,66 @@ def lock_test(guest, agent):
     require(not agent.display("list")["virtual_displays"], "Locked creation left a display")
 
 
+def check_image(client, method, **args):
+    reply = client.send("tools/call", {"name": method, "arguments": args})
+    blocks = reply.get("result", {}).get("content", [])
+    if "error" in reply or reply.get("result", {}).get("isError"):
+        codes = ("BLOCKED_SENSITIVE_CONTEXT", "FLAG_SECURE", "secure_layer_check_unavailable",
+                 "DISPLAY_CHANGED", "SHELL_HELPER_TIMEOUT", "SNAPSHOT_FOREGROUND_CHANGED",
+                 "image processing failed", "screencap failed", "429")
+        cause = next((code for code in codes if code in json.dumps(reply)), "unexpected response")
+        raise RuntimeError(f"{method} capture failed ({cause})")
+    require(len(blocks) == 2 and blocks[1]["type"] == "image" and blocks[1]["data"].startswith("/9j/"),
+            f"{method} did not return a JPEG")
+    result = json.loads(blocks[0]["text"])
+    if method == "tap":
+        require(result["executed"] and result["feedback"]["available"], "Post-action image unavailable")
+        result = result["feedback"]
+    require(result["orig_size"] == [720, 1280] and result["foreground_pkg"] == CLOCK,
+            "Captured the wrong display")
+
+
+def check_batch(agent, did):
+    # Clock and Timer tabs of the fixed test image. Bubble checks the final Clock tab.
+    timer = {"op": "tap", "x": 410, "y": 75}
+    clock = {"op": "tap", "x": 235, "y": 75}
+    args = {"display_id": did, "expected_package": CLOCK}
+    result = json.loads(agent.tool("batch", **args, steps=[{**timer, "settle_ms": 500}, clock]))
+    require(result["completed"] == 2 and result["stopped_at"] is None, "Batch did not finish")
+    missing = {"op": "tap", "selector": {"desc": "Not present on this display"}}
+    reply = agent.send("tools/call", {"name": "batch", "arguments": {**args, "steps": [clock, missing, timer]}})
+    outcome = reply.get("result", {})
+    require(outcome.get("isError"), "Failed batch did not stop")
+    progress = outcome.get("structuredContent") or json.loads(outcome["content"][0]["text"])
+    require(progress["completed"] == 1 and progress["stopped_at"] == 2 and not progress["uncertain"]
+            and progress["reason"] in ("SCREEN_TREE_UNAVAILABLE", "SELECTOR_NOT_FOUND"),
+            "Incorrect batch progress")
+
+
+def check_handoff(guest, agent, other, reader, did):
+    # Simulate the owner opening Clock from the launcher's icon. Only the
+    # guest shell interacts with the main display, never a delegated agent.
+    guest.verify()
+    guest.shell(f"input keyevent KEYCODE_HOME; am start -W --display 0 -a android.intent.action.MAIN "
+                f"-c android.intent.category.LAUNCHER -f 0x10200000 -n {CLOCK}/.DeskClock >/dev/null")
+    wait(lambda: not has_bubble(guest, did), "Taking Clock did not remove its Bubble")
+    other.tool("handoff", op="status", display_id=did, expected_error="INVALID_DISPLAY_ID")
+    status = json.loads(agent.tool("handoff", op="status", display_id=did))
+    require(status["status"] == "on_phone" and status["can_reopen"], "No recoverable Clock handoff")
+    key = {"op": "reopen", "display_id": did, "closed_at_ms": status["closed_at_ms"]}
+    agent.tool("handoff", **key, expected_error="FOREGROUND_CONFLICT")
+    require(CLOCK in guest.shell("dumpsys window | grep mCurrentFocus || true"), "Agent moved user's app")
+    guest.shell("input keyevent KEYCODE_HOME; sleep 1")
+    new = json.loads(agent.tool("handoff", **key))
+    fresh = new["display_id"]
+    require(new["status"] == "reopened" and fresh > 0 and fresh != did, "Reopen reused the retired display")
+    wait(lambda: has_bubble(guest, fresh), "Reopen did not restore the Bubble")
+    visible = json.loads(reader.tool("wait_for", condition="foreground", package=CLOCK, display_id=fresh))
+    require(visible["matched"], "Clock missing on reopened display")
+    agent.tool("handoff", **key, expected_error="HANDOFF_EXPIRED")
+    return fresh
+
+
 def sessions(guest, home, report, passed):
     with forward(guest) as port, contextlib.ExitStack() as stack:
         alpha = Agent(stack, home, port, "alpha")
@@ -271,7 +351,22 @@ def sessions(guest, home, report, passed):
         args = {"name": "shared", "width": 720, "height": 1280, "dpi": 300}
         did = alpha.display("create", package=CLOCK, **args)["virtual_display"]["display_id"]
         require(did > 0, "Invalid Clock display")
-        wait(lambda: CLOCK in reader.tool("get_screen_tree", display_id=did), "Clock not visible")
+        visible = json.loads(reader.tool("wait_for", condition="foreground", package=CLOCK, display_id=did))
+        require(visible["matched"], "Clock not visible")
+        check_image(reader, "get_screen_image", display_id=did, max_long_edge=480)
+        tree = reader.send("tools/call", {"name": "get_screen_tree", "arguments": {"display_id": did}})
+        if "SCREEN_TREE_UNAVAILABLE" in json.dumps(tree):
+            reader.tool("wait_for", display_id=did, condition="gone", selector={"text": "Clock"},
+                        expected_error="SCREEN_TREE_UNAVAILABLE")
+            passed("Private display without a tree never implies a missing control")
+        else:
+            require(json.loads(tree["result"]["content"][0]["text"])["elements"], "Empty tree reported as valid")
+            passed("Private display exposes real controls")
+        check_image(alpha, "tap", display_id=did, expected_package=CLOCK, x=235, y=75, feedback={"image": True})
+        # A batch consumes one rate-limit credit per step, even when stopped early.
+        time.sleep(6)
+        check_batch(alpha, did)
+        passed("Foreground wait, private JPEG, action feedback and batch stop before step three")
         bubble(guest, report, did)
         # A tap in the Bubble temporarily gives the human control. Never
         # resend a destroy request. Wait out the advertised yield interval.
@@ -281,8 +376,12 @@ def sessions(guest, home, report, passed):
         require(0 <= remaining <= 5000, "Unexpected human control window")
         time.sleep(remaining / 1000 + .25)
         passed("Clock, Timer and interactive Bubble")
+        did = check_handoff(guest, alpha, beta, reader, did)
+        passed("Phone takeover, refusal while active, explicit reopen and stale handoff rejection")
         require(not beta.display("list")["virtual_displays"], "Foreign display visible")
         observer.tool("get_screen_tree", expected_error="INVALID_DISPLAY_ID", display_id=did)
+        observer.tool("wait_for", expected_error="INVALID_DISPLAY_ID", display_id=did,
+                      condition="foreground", package=CLOCK)
         second = beta.display("create", **args)["virtual_display"]["display_id"]
         require(second > 0 and did != second, "Shared name collided")
         for agent, own in ((alpha, did), (beta, second)):
@@ -330,6 +429,8 @@ def main():
             name = "prism_" + secrets.token_hex(8)
             with emulator(sdk, home, name) as guest:
                 passed("Fresh Android 16 AOSP, SELinux enforcing, shell UID 2000")
+                summary["timer"] = benchmark(guest, home)
+                passed("Owner timer set to 1 minute, started and cancelled twice, stale snapshot blocked")
                 install(guest, home)
                 passed("Deploy, local CA and two enrolled agents")
                 manager(guest, report, first_boot=True)
