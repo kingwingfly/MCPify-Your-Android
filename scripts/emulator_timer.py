@@ -138,6 +138,8 @@ def run_timer(guest, cfg, encoder, compact):
                 return None
             if "error" in reply or reply.get("result", {}).get("isError"):
                 known = ("SELECTOR_NOT_FOUND", "SELECTOR_AMBIGUOUS", "TOCTOU_SNAPSHOT_STALE", "429",
+                         "SCREEN_TREE_INCOMPLETE", "DISPLAY_CHANGED", "SNAPSHOT_EXPIRED_OR_NOT_FOUND",
+                         "TOCTOU_PACKAGE_MISMATCH", "BLOCKED_SENSITIVE_CONTEXT", "ELEMENT_DISABLED",
                          "ELICITATION_UNAVAILABLE", "SCREEN_TREE_UNAVAILABLE", "SNAPSHOT_FOREGROUND_CHANGED")
                 cause = next((code for code in known if code in json.dumps(reply)), "unexpected response")
                 path = "targeted" if compact else "full tree"
@@ -152,13 +154,20 @@ def run_timer(guest, cfg, encoder, compact):
             require(len(hits) == 1, "unexpected timer control state")
             return hits[0]["eid"]
 
+        def wait_for_action_row():
+            # On this image the startup snackbar shifts Delete by a full button
+            # height. Wait for it to leave before targeting or approving the tap.
+            settled = invoke("wait_for", package=CLOCK, condition="gone",
+                             selector={"res_id": "snackbar_text"}, timeout_ms=7000)
+            require(settled["matched"], "timer action row did not settle")
+
         # Use equivalent app states and fully fresh MCP connections on both paths.
         ready = invoke("wait_for", measure=False, selector={"desc": "Timer"}, package=CLOCK)
         require(ready["matched"], "Clock did not open")
         minute = {"res_id": "timer_setup_time", "text": "00h 01m 00s"}
         start = time.monotonic()
-        initial = invoke("get_screen_tree") if not compact else None
-        tree = initial
+        tree = invoke("get_screen_tree") if not compact else None
+        running_tree = None
         for index, q in enumerate(({"desc": "Timer"}, {"text": "1"}, {"text": "0"}, {"text": "0"},
                                    {"desc": "Start"}, {"desc": "Delete"})):
             if compact:
@@ -170,10 +179,9 @@ def run_timer(guest, cfg, encoder, compact):
                 if index == 3:
                     one(step["feedback"], minute)
                 elif index == 4:
-                    # Let the action row settle before either path observes it.
-                    time.sleep(2)
                     running = invoke("wait_for", selector={"desc": "Stop"}, package=CLOCK)
                     require(running["matched"], "timer did not start")
+                    wait_for_action_row()
                 elif index == 5:
                     ready = invoke("wait_for", selector={"res_id": "timer_setup_time"}, package=CLOCK)
                     require(ready["matched"], "timer was not cancelled")
@@ -182,18 +190,24 @@ def run_timer(guest, cfg, encoder, compact):
             else:
                 step = invoke("tap", expected_package=CLOCK, snapshot_id=tree["snapshot_id"], eid=one(tree, q))
                 require(step["executed"], "timer control failed")
-                time.sleep(2 if index == 4 else .6 if index in (0, 5) else .15)
+                time.sleep(.6 if index in (0, 4, 5) else .15)
                 tree = invoke("get_screen_tree")
                 if index == 3:
                     one(tree, minute)
                 elif index == 4:
                     one(tree, {"desc": "Stop"})
+                    wait_for_action_row()
+                    tree = invoke("get_screen_tree")
+                    running_tree = tree
                 elif index == 5:
                     one(tree, {"res_id": "timer_setup_time"})
         elapsed = time.monotonic() - start
         require(approved, "missing prompt for deleting the test timer")
-        if initial:
-            invoke("tap", measure=False, snapshot_id=initial["snapshot_id"], eid=one(initial, {"desc": "Timer"}),
+        if running_tree is not None:
+            # The pre-delete snapshot is still cached, but Stop is now gone.
+            # The much older initial tree may already have been evicted.
+            invoke("tap", measure=False, snapshot_id=running_tree["snapshot_id"],
+                   eid=one(running_tree, {"desc": "Stop"}),
                    expected_package=CLOCK, error="TOCTOU_SNAPSHOT_STALE")
         return metrics.result(elapsed)
 

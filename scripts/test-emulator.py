@@ -2,11 +2,13 @@
 import contextlib
 import json
 import os
+import re
 import secrets
 import signal
 import subprocess
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -195,10 +197,27 @@ def manager(guest, report, *, first_boot):
 
     if first_boot:
         press_starter(False)
-        wait(lambda: "moe.shizuku.privileged.api/" in guest.shell("dumpsys window | grep mCurrentFocus || true"),
-             "Expected Shizuku grant dialog", 10)
-        snapshot(guest, report, "permission")
-        guest.shell("input tap 440 962")
+        # The system reports focus before Shizuku has drawn its dialog.
+        # Locate the real grant button on this disposable guest.
+        def grant_ready():
+            package = "moe.shizuku.privileged.api"
+            if package + "/" not in guest.shell("dumpsys window | grep mCurrentFocus || true"):
+                return False
+            xml = guest.shell("p=/data/local/tmp/prism-grant-$$.xml; "
+                              "uiautomator dump $p >/dev/null 2>&1 && cat $p; unlink $p 2>/dev/null || true")
+            if not xml:
+                return False
+            nodes = [node for node in ET.fromstring(xml).iter("node")
+                     if node.get("package") == package and node.get("enabled") == "true"
+                     and node.get("text", "").lower() == "allow all the time"]
+            if len(nodes) != 1:
+                return False
+            left, top, right, bottom = map(int, re.findall(r"\d+", nodes[0].get("bounds")))
+            snapshot(guest, report, "permission")
+            guest.shell(f"input tap {(left + right) // 2} {(top + bottom) // 2}")
+            return True
+
+        wait(grant_ready, "Expected Shizuku grant button", 20)
     press_starter(True)
     wait(lambda: connected(guest, 0 if first_boot else 2), "Shizuku launch or authenticated IPC failed", 50)
     snapshot(guest, report, "online" if first_boot else "restarted")
