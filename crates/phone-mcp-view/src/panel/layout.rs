@@ -7,6 +7,14 @@ use gpui::{
 use phone_mcp_core::config::AgentApproval;
 use phone_mcp_core::desktop::{Connection, Event, Outcome, Request, RouteInfo};
 use std::time::{SystemTime, UNIX_EPOCH};
+#[path = "input.rs"]
+mod input;
+#[path = "manage.rs"]
+mod manage;
+#[path = "pages.rs"]
+mod pages;
+pub(super) use manage::Manager;
+use manage::{Action, Page};
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -171,6 +179,12 @@ impl Panel {
     }
 
     fn sidebar(&self, routes: &[RouteInfo], t: Palette, cx: &Context<Self>) -> Div {
+        let pending: Vec<_> = self
+            .manager
+            .saved
+            .iter()
+            .filter(|draft| !routes.iter().any(|r| r.name == draft.name))
+            .collect();
         let brand = row()
             .gap(px(11.))
             .h(px(75.))
@@ -183,62 +197,74 @@ impl Panel {
             );
         let list = col()
             .id("routes")
+            .min_h_0()
             .flex_1()
             .overflow_y_scroll()
             .gap(px(6.))
-            .children(routes.iter().enumerate().map(|(ix, route)| {
-                let name = route.name.clone();
-                let selected = self.selected.as_ref() == Some(&name);
-                let (_, status, _) = self.state(route, t);
-                row()
-                    .id(("route", ix))
-                    .flex_shrink_0()
-                    .gap(px(11.))
-                    .h(px(64.))
-                    .px(px(12.))
-                    .rounded(px(12.))
-                    .cursor_pointer()
-                    .when(selected, |s| s.bg(rgb(t.soft)))
-                    .when(!selected, |s| s.hover(move |s| s.bg(rgb(t.hover))))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected = Some(name.clone());
-                        this.notice = None;
-                        cx.notify();
-                    }))
-                    .child(icon(
-                        "icons/phone.svg",
-                        22.,
-                        if selected { t.accent } else { t.muted },
-                    ))
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.))
-                            .child(
-                                bold(
-                                    route.name.clone(),
-                                    15.,
-                                    if selected { t.accent } else { t.text },
-                                )
-                                .truncate(),
-                            )
-                            .child(label(
-                                format!(
-                                    "UID {}  ·  {}",
-                                    route.client_uid,
-                                    if route.adb {
-                                        "ADB"
-                                    } else {
-                                        self.tr("直连", "Direct")
-                                    }
-                                ),
-                                13.,
-                                t.muted,
-                            )),
+            .children(
+                routes
+                    .iter()
+                    .map(|r| (&r.name, r.client_uid, r.adb, self.state(r, t).1))
+                    .chain(
+                        pending
+                            .iter()
+                            .map(|r| (&r.name, r.client_uid, r.adb, t.muted)),
                     )
-                    .child(dot(status))
-            }));
+                    .enumerate()
+                    .map(|(ix, (name, uid, adb, status))| {
+                        let title = name.clone();
+                        let name = name.clone();
+                        let selected = self.selected.as_ref() == Some(&name);
+                        row()
+                            .id(("route", ix))
+                            .flex_shrink_0()
+                            .gap(px(11.))
+                            .h(px(64.))
+                            .px(px(12.))
+                            .rounded(px(12.))
+                            .when(self.manager.home(), |s| s.cursor_pointer())
+                            .when(selected, |s| s.bg(rgb(t.soft)))
+                            .when(!selected, |s| s.hover(move |s| s.bg(rgb(t.hover))))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.manager.home() || this.manager.busy {
+                                    return;
+                                }
+                                this.selected = Some(name.clone());
+                                this.notice = None;
+                                this.manager.problem = None;
+                                cx.notify();
+                            }))
+                            .child(icon(
+                                "icons/phone.svg",
+                                22.,
+                                if selected { t.accent } else { t.muted },
+                            ))
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2.))
+                                    .child(
+                                        bold(title, 15., if selected { t.accent } else { t.text })
+                                            .truncate(),
+                                    )
+                                    .child(label(
+                                        format!(
+                                            "UID {}  ·  {}",
+                                            uid,
+                                            if adb {
+                                                "ADB"
+                                            } else {
+                                                self.tr("直连", "Direct")
+                                            }
+                                        ),
+                                        13.,
+                                        t.muted,
+                                    )),
+                            )
+                            .child(dot(status))
+                    }),
+            );
         col()
             .w(px(231.))
             .h_full()
@@ -249,6 +275,14 @@ impl Panel {
             .border_r_1()
             .border_color(rgb(t.border))
             .child(brand)
+            .child(self.action(
+                Action::Add,
+                self.tr("添加设备", "Add device"),
+                "panel/add.svg",
+                Style::Accent,
+                t,
+                cx,
+            ))
             .child(
                 row()
                     .px(px(12.))
@@ -256,7 +290,11 @@ impl Panel {
                     .mb(px(13.))
                     .justify_between()
                     .child(bold(self.tr("接入列表", "Connections"), 14., t.muted))
-                    .child(bold(routes.len().to_string(), 14., t.muted)),
+                    .child(bold(
+                        (routes.len() + pending.len()).to_string(),
+                        14.,
+                        t.muted,
+                    )),
             )
             .child(list)
             .child(
@@ -817,7 +855,28 @@ impl Render for Panel {
             .pl(px(30.))
             .pr(px(20.))
             .child(title)
-            .when_some(chosen, |s, r| {
+            .when(
+                self.manager.home() && self.selected_config().is_some(),
+                |s| {
+                    s.child(self.action(
+                        Action::Export,
+                        self.tr("MCP 配置", "MCP config"),
+                        "panel/code.svg",
+                        Style::Plain,
+                        t,
+                        cx,
+                    ))
+                    .child(self.action(
+                        Action::Edit,
+                        self.tr("编辑", "Edit"),
+                        "panel/edit.svg",
+                        Style::Plain,
+                        t,
+                        cx,
+                    ))
+                },
+            )
+            .when_some(chosen.filter(|_| self.manager.home()), |s, r| {
                 s.child(self.button(
                     if r.checking {
                         self.tr("正在检查", "Checking")
@@ -845,47 +904,77 @@ impl Render for Panel {
                     .child(icon("panel/close.svg", 18., t.muted)),
             );
         let mut body = col().min_w_0().flex_1().h_full().child(toolbar);
-        if let Some(route) = chosen {
-            body = body.child(self.details(route, t, cx));
+        if !self.manager.home() {
+            body = body.child(self.setup_page(t, cx));
         } else {
-            body = body.child(
-                col()
-                    .gap(px(14.))
-                    .items_center()
-                    .justify_center()
-                    .flex_1()
-                    .px(px(45.))
-                    .child(img(GATEWAY).size(px(72.)).flex_shrink_0())
-                    .child(bold(
-                        if self.loading {
-                            self.tr("正在连接网关", "Connecting to Gateway")
-                        } else {
-                            self.tr("等待本机网关", "Waiting for Gateway")
-                        },
-                        24.,
-                        t.text,
-                    ))
-                    .when(!self.loading, |s| {
-                        s.child(label(
-                            self.tr(
-                                "请在运行 Gateway 的桌面账号下打开面板。",
-                                "Open this panel as the desktop user running Gateway.",
-                            ),
-                            15.,
-                            t.muted,
-                        ))
+            if self.manager.restart
+                || (self.data.is_none() && !self.loading && !self.manager.saved.is_empty())
+            {
+                body = body.child(self.apply_banner(t, cx));
+            }
+            if self.manager.problem.is_some() {
+                body = body.child(
+                    row()
+                        .px(px(26.))
+                        .gap(px(12.))
+                        .justify_between()
                         .child(
-                            label(
-                                "systemctl --user status phone-mcp-gateway.service",
-                                14.,
-                                t.accent,
-                            )
-                            .bg(rgb(t.rail))
-                            .p(px(13.))
-                            .rounded(px(10.)),
+                            label(self.manager.problem.unwrap_or_default(), 14., t.red)
+                                .min_w_0()
+                                .flex_1(),
                         )
-                    }),
-            );
+                        .child(self.action(
+                            Action::Reload,
+                            self.tr("重新载入", "Reload"),
+                            "icons/refresh.svg",
+                            Style::Plain,
+                            t,
+                            cx,
+                        )),
+                );
+            }
+            if let Some(route) = chosen {
+                body = body.child(self.details(route, t, cx));
+            } else if let Some(route) = self.selected_config() {
+                body = body.child(self.saved_details(route, t));
+            } else {
+                body = body.child(
+                    col()
+                        .gap(px(14.))
+                        .items_center()
+                        .justify_center()
+                        .flex_1()
+                        .px(px(45.))
+                        .child(img(GATEWAY).size(px(72.)).flex_shrink_0())
+                        .child(bold(
+                            if self.loading || self.manager.busy {
+                                self.tr("正在连接网关", "Connecting to Gateway")
+                            } else {
+                                self.tr("连接第一台手机", "Connect your first phone")
+                            },
+                            24.,
+                            t.text,
+                        ))
+                        .when(!self.loading && !self.manager.busy, |s| {
+                            s.child(label(
+                                self.tr(
+                                    "通过 USB 或二维码配对，也可以使用已有的配对配置。",
+                                    "Pair over USB, scan a QR code or add an existing profile.",
+                                ),
+                                15.,
+                                t.muted,
+                            ))
+                            .child(self.action(
+                                Action::Add,
+                                self.tr("添加设备", "Add device"),
+                                "panel/add.svg",
+                                Style::Accent,
+                                t,
+                                cx,
+                            ))
+                        }),
+                );
+            }
         }
         div()
             .flex()

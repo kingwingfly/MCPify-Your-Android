@@ -38,6 +38,19 @@ const ALL_ICONS: &[(&str, &[u8])] = &[
         GATEWAY,
         include_bytes!("../../../packaging/linux/io.local.phonemcp.Gateway.svg"),
     ),
+    ("panel/add.svg", glyph!("M12 4v16M4 12h16")),
+    (
+        "panel/code.svg",
+        glyph!("M7 6l-5 6 5 6m10-12 5 6-5 6M14 4l-4 16"),
+    ),
+    ("panel/edit.svg", glyph!("M14 6l4 4M4 16L17 3l4 4L8 20H4z")),
+    ("panel/check.svg", glyph!("M4 12l5 5L20 6")),
+    ("panel/next.svg", glyph!("M4 12h16m-7-7 7 7-7 7")),
+    ("panel/copy.svg", glyph!("M9 8h11v13H9zM15 8V3H4v13h5")),
+    (
+        "panel/qr.svg",
+        glyph!("M3 3h6v6H3zM15 3h6v6h-6zM3 15h6v6H3zM13 13h3v4h5m-8 4h4m4 0v-1m0-7v1"),
+    ),
     ("panel/pause.svg", glyph!("M5.5 5h4v14h-4zM14.5 5h4v14h-4z")),
     (
         "panel/usb.svg",

@@ -4256,10 +4256,12 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "unicode-segmentation",
  "zeroize",
 ]
 

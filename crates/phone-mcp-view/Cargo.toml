@@ -43,6 +43,9 @@ objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSData", "NSLoca
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+tempfile = "3"
+tokio = { version = "1", features = ["process"] }
+unicode-segmentation = "1"
 
 [profile.release]
 lto = "thin"

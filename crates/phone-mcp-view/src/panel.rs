@@ -1,7 +1,8 @@
-//! Local desktop management window. It talks only to the Gateway owned by
-//! this account; it never opens a phone profile, key, or network connection.
+//! Local desktop management window. Monitoring is isolated from setup.
+//! Only the owner-side helpers handle phone profiles and keys.
 mod backend;
 mod layout;
+mod setup;
 
 use crate::{assets::ViewerAssets, ui::UiLocale};
 use anyhow::Result;
@@ -18,6 +19,7 @@ use std::{
 
 struct Panel {
     link: backend::Link,
+    manager: layout::Manager,
     accounts: HashMap<u32, String>,
     locale: UiLocale,
     font: SharedString,
@@ -40,6 +42,7 @@ impl Panel {
 
     fn new(
         link: backend::Link,
+        setup: setup::Setup,
         font: SharedString,
         locale: UiLocale,
         window: &mut Window,
@@ -55,11 +58,11 @@ impl Panel {
                         .timer(Duration::from_millis(120))
                         .await;
                     if !cx
-                        .update(|_, cx| {
+                        .update(|window, cx| {
                             let Some(panel) = weak.upgrade() else {
                                 return false;
                             };
-                            panel.update(cx, |this, cx| this.poll(cx));
+                            panel.update(cx, |this, cx| this.poll(window, cx));
                             true
                         })
                         .unwrap_or(false)
@@ -69,8 +72,15 @@ impl Panel {
                 }
             })
             .detach();
+        cx.on_release(|this, cx| {
+            if let Some(image) = this.manager.qr.take() {
+                cx.drop_image(image, None);
+            }
+        })
+        .detach();
         Self {
             link,
+            manager: layout::Manager::new(setup, cx),
             accounts: std::fs::read_to_string("/etc/passwd")
                 .unwrap_or_default()
                 .lines()
@@ -96,7 +106,8 @@ impl Panel {
         }
     }
 
-    fn poll(&mut self, cx: &mut Context<Self>) {
+    fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.poll_setup(window, cx);
         if self
             .notice
             .is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(6))
@@ -115,6 +126,11 @@ impl Panel {
                 self.notice = (result != Outcome::Ok).then_some((result, Instant::now()));
             }
             if let Some(snapshot) = &reply
+                && !self
+                    .manager
+                    .saved
+                    .iter()
+                    .any(|r| Some(&r.name) == self.selected.as_ref())
                 && !snapshot
                     .routes
                     .iter()
@@ -145,14 +161,15 @@ pub fn run(config: Option<PathBuf>) -> Result<()> {
         Some(p) => p,
         None => backend::config_path()?,
     };
-    let link = std::cell::RefCell::new(Some(backend::start(cfg)?));
+    let setup = setup::Setup::start(cfg.clone())?;
+    let link = std::cell::RefCell::new(Some((backend::start(cfg)?, setup)));
     gpui_platform::application()
         .with_assets(ViewerAssets)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
             let locale = crate::detect_system_locale();
             let font = crate::resolve_cjk_font_family(cx);
-            let link = link.borrow_mut().take().expect("panel already started");
+            let (link, setup) = link.borrow_mut().take().expect("panel already started");
             let bounds = Bounds::centered(None, size(px(1010.), px(718.)), cx);
             let opening = cx.open_window(
                 WindowOptions {
@@ -166,7 +183,7 @@ pub fn run(config: Option<PathBuf>) -> Result<()> {
                     window_min_size: Some(size(px(875.), px(540.))),
                     ..Default::default()
                 },
-                move |window, cx| cx.new(|cx| Panel::new(link, font, locale, window, cx)),
+                move |window, cx| cx.new(|cx| Panel::new(link, setup, font, locale, window, cx)),
             );
             cx.spawn(async move |cx| {
                 if let Err(e) = opening.await {

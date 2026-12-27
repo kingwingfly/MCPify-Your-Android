@@ -1,0 +1,592 @@
+use super::{Panel, input::Field};
+use crate::panel::setup::{self, Job, Setup, Update};
+use gpui::{App, ClipboardItem, Context, Entity, RenderImage, Window};
+use phone_mcp_core::desktop::{RouteDraft, SetupOutcome, SetupReply, SetupRequest};
+use serde::Deserialize;
+use std::{collections::BTreeMap, net::Ipv4Addr, sync::Arc};
+use tokio::sync::oneshot;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Method {
+    Usb,
+    Scan,
+    Existing,
+}
+
+pub(super) enum Page {
+    Home,
+    Edit,
+    Approve,
+    Fingerprint,
+    Review(RouteDraft),
+    Remove,
+    Export(Formats),
+    Restart,
+}
+
+pub(super) struct Editor {
+    pub original: Option<String>,
+    pub method: Method,
+    pub name: Entity<Field>,
+    pub path: Entity<Field>,
+    pub user: Entity<Field>,
+    pub ip: Entity<Field>,
+    pub prefix: Entity<Field>,
+    pub act: bool,
+    pub adb: bool,
+    pub renew: bool,
+}
+
+impl Editor {
+    fn new(route: Option<&RouteDraft>, cx: &mut App) -> Self {
+        let owner = unsafe { libc::geteuid() };
+        Self {
+            original: route.map(|r| r.name.clone()),
+            method: if route.is_some() {
+                Method::Existing
+            } else {
+                Method::Usb
+            },
+            name: Field::create(route.map_or("", |r| r.name.as_str()), "office", cx),
+            path: Field::create(
+                route.map_or("", |r| r.profile.as_str()),
+                "agents/<name>/proxy.toml",
+                cx,
+            ),
+            user: Field::create(
+                &route.map_or(owner, |r| r.client_uid).to_string(),
+                "UID",
+                cx,
+            ),
+            ip: Field::create("", "192.168.1.23", cx),
+            prefix: Field::create("", "0123456789abcdef", cx),
+            act: route.is_some_and(|r| r.act),
+            adb: route.is_none_or(|r| r.adb),
+            renew: route.is_some_and(|r| r.auto_renew),
+        }
+    }
+}
+
+pub(super) struct Formats {
+    pub json: String,
+    pub toml: String,
+}
+
+// An export contains only connect commands, never a profile or a credential.
+// Reject unexpected helper output before showing it or touching the clipboard.
+fn formats(route: &str, raw: &str) -> Option<Formats> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Config {
+        #[serde(rename = "mcpServers")]
+        servers: BTreeMap<String, Server>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Server {
+        command: String,
+        args: Vec<String>,
+    }
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let cfg: Config = serde_json::from_value(value.clone()).ok()?;
+    if !setup::valid_name(route) || !cfg.servers.contains_key(&format!("phone-{route}-readonly")) {
+        return None;
+    }
+    let owner = unsafe { libc::geteuid() }.to_string();
+    let mut toml = String::new();
+    for (key, server) in cfg.servers {
+        let role = key.strip_prefix(&format!("phone-{route}-"))?;
+        if !matches!(role, "readonly" | "act")
+            || server.args
+                != [
+                    "connect",
+                    "--owner-uid",
+                    &owner,
+                    "--route",
+                    route,
+                    "--endpoint",
+                    role,
+                ]
+            || !server.command.ends_with("/phone-mcp-proxy")
+            || !server.command.starts_with('/')
+            || server.command.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let cmd = serde_json::to_string(&server.command).ok()?;
+        let args = serde_json::to_string(&server.args).ok()?;
+        toml.push_str(&format!(
+            "[mcp_servers.{key}]\ncommand = {cmd}\nargs = {args}\n\n"
+        ));
+    }
+    Some(Formats {
+        json: serde_json::to_string_pretty(&value).ok()?,
+        toml,
+    })
+}
+
+pub(in crate::panel) struct Manager {
+    pub(in crate::panel) saved: Vec<RouteDraft>,
+    pub(in crate::panel) qr: Option<Arc<RenderImage>>,
+    pub(super) page: Page,
+    pub(super) form: Editor,
+    pub digest: String,
+    pub endpoint: String,
+    pub problem: Option<&'static str>,
+    pub restart: bool,
+    pub busy: bool,
+    pub copied: bool,
+    pub toml: bool,
+    pub setup: Setup,
+    pending: Option<SetupRequest>,
+    confirm: Option<oneshot::Sender<String>>,
+}
+
+impl Manager {
+    pub(in crate::panel) fn new(setup: Setup, cx: &mut App) -> Self {
+        Self {
+            saved: Vec::new(),
+            page: Page::Home,
+            qr: None,
+            form: Editor::new(None, cx),
+            digest: String::new(),
+            endpoint: String::new(),
+            busy: true,
+            problem: None,
+            restart: false,
+            setup,
+            copied: false,
+            toml: true,
+            pending: Some(SetupRequest::List),
+            confirm: None,
+        }
+    }
+
+    pub fn can_cancel(&self) -> bool {
+        !self.busy || self.confirm.is_some()
+    }
+
+    pub fn home(&self) -> bool {
+        matches!(self.page, Page::Home)
+    }
+
+    fn clear_qr(&mut self, w: &mut Window) {
+        if let Some(img) = self.qr.take() {
+            let _ = w.drop_image(img);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Action {
+    Add,
+    Edit,
+    How(Method),
+    Access(bool),
+    Adb(bool),
+    Renew(bool),
+    Next,
+    Collect,
+    Confirm,
+    Save,
+    Back,
+    Remove,
+    Delete,
+    Export,
+    Copy,
+    Toml(bool),
+    Restart,
+    Apply,
+    Reload,
+}
+
+impl Panel {
+    pub(super) fn selected_config(&self) -> Option<&RouteDraft> {
+        self.manager
+            .saved
+            .iter()
+            .find(|r| Some(&r.name) == self.selected.as_ref())
+    }
+
+    fn setup_error(&self, outcome: SetupOutcome) -> &'static str {
+        match outcome {
+            SetupOutcome::InvalidConfig => self.tr(
+                "无法读取 gateway.toml，请检查文件格式和权限。",
+                "Check the format and permissions of gateway.toml.",
+            ),
+            SetupOutcome::InvalidRoute => self.tr(
+                "请检查接入名称、用户编号和连接方式。",
+                "Check the route name, UID and transport.",
+            ),
+            SetupOutcome::Duplicate => self.tr(
+                "名称或配对身份已在使用。",
+                "A route already uses this name or identity.",
+            ),
+            SetupOutcome::UnknownRoute => self.tr(
+                "配置已变化，请重新载入。",
+                "This route changed. Reload the configuration.",
+            ),
+            SetupOutcome::ProfileRejected => self.tr(
+                "请检查 proxy.toml、接入账号绑定和连接方式。",
+                "Check proxy.toml, its UID binding and the transport.",
+            ),
+            SetupOutcome::StorageFailure => self.tr(
+                "无法保存，请检查配置目录权限。",
+                "Could not save. Check permissions on the configuration directory.",
+            ),
+            _ => self.tr(
+                "无法确认结果，请检查本地 Gateway 工具并重新载入。",
+                "Result unknown. Check the local Gateway tools and reload.",
+            ),
+        }
+    }
+
+    fn on_config(&mut self, reply: Option<SetupReply>) {
+        self.manager.busy = false;
+        let request = self.manager.pending.take();
+        let outcome = reply
+            .as_ref()
+            .map_or(SetupOutcome::Unavailable, |r| r.outcome);
+        let Some(reply) = reply.filter(|r| r.outcome == SetupOutcome::Ok) else {
+            self.manager.problem = Some(self.setup_error(outcome));
+            return;
+        };
+        self.manager.saved = reply.routes;
+        match request {
+            Some(SetupRequest::SaveRoute { route, .. }) => {
+                self.selected = Some(route.name);
+                self.manager.page = Page::Home;
+                self.manager.restart = true;
+            }
+            Some(SetupRequest::RemoveRoute { .. }) => {
+                self.selected = self.manager.saved.first().map(|r| r.name.clone());
+                self.manager.page = Page::Home;
+                self.manager.restart = true;
+            }
+            Some(SetupRequest::Export { route }) => {
+                if let Some(config) = reply.export.and_then(|raw| formats(&route, &raw)) {
+                    self.manager.page = Page::Export(config);
+                    self.manager.copied = false;
+                } else {
+                    self.manager.problem =
+                        Some(self.tr("配置格式不受支持。", "Unsupported configuration format."));
+                }
+            }
+            _ => {
+                if self.selected_config().is_none() {
+                    self.selected = self.manager.saved.first().map(|r| r.name.clone());
+                }
+            }
+        }
+    }
+
+    fn paired(&mut self, adb: bool, cx: &mut Context<Self>) {
+        let name = self.manager.form.name.read(cx).value.clone();
+        self.manager.form.path = Field::create(&setup::profile(&name), "proxy.toml", cx);
+        self.manager.form.method = Method::Existing;
+        self.manager.form.adb = adb;
+        self.manager.page = Page::Edit;
+        self.manager.digest.clear();
+        self.manager.endpoint.clear();
+        self.manager.busy = false;
+    }
+
+    pub(in crate::panel) fn poll_setup(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        while let Ok(reply) = self.manager.setup.updates.try_recv() {
+            match reply {
+                Update::Config(reply) => self.on_config(reply),
+                Update::Restarted(ok) => {
+                    self.manager.busy = false;
+                    self.manager.restart = !ok;
+                    self.manager.page = Page::Home;
+                    if !ok {
+                        self.manager.problem = Some(self.tr(
+                            "无法重启用户服务，请检查安装与服务状态。",
+                            "Restart failed. Check the installed user service.",
+                        ));
+                    }
+                }
+                Update::Usb { collect, result } => {
+                    self.manager.busy = false;
+                    if let Some(digest) = result {
+                        if collect {
+                            self.paired(true, cx);
+                        } else {
+                            self.manager.digest = digest;
+                            self.manager.page = Page::Approve;
+                        }
+                    } else if collect {
+                        self.manager.problem = Some(self.tr(
+                            "未取回授权。检查手机上的审批结果和 USB 连接。",
+                            "Grant unavailable. Check approval on the phone and the USB connection.",
+                        ));
+                    } else {
+                        self.manager.problem = Some(self.tr(
+                            "提交未确认。请检查 ADB 连接和手机上的待审批列表。",
+                            "Submission unconfirmed. Check ADB and pending requests on the phone.",
+                        ));
+                    }
+                }
+                Update::Invitation {
+                    endpoint,
+                    digest,
+                    svg,
+                } => {
+                    if self.manager.confirm.is_none() {
+                        continue;
+                    }
+                    if let Ok(img) = cx.svg_renderer().render_single_frame(&svg, 0.5) {
+                        self.manager.qr = Some(img);
+                        self.manager.endpoint = endpoint.to_string();
+                        self.manager.digest = digest;
+                        self.manager.page = Page::Approve;
+                    } else {
+                        self.manager.confirm.take();
+                        self.manager.problem =
+                            Some(self.tr("无法生成二维码。", "Could not render the QR code."));
+                    }
+                }
+                Update::Confirm => {
+                    if self.manager.confirm.is_none() {
+                        continue;
+                    }
+                    self.manager.clear_qr(w);
+                    self.manager.form.prefix = Field::create("", "0123456789abcdef", cx);
+                    self.manager.page = Page::Fingerprint;
+                    self.manager.busy = false;
+                }
+                Update::Paired(ok) => {
+                    self.manager.busy = false;
+                    self.manager.clear_qr(w);
+                    let waiting = self.manager.confirm.take().is_some();
+                    if ok {
+                        self.paired(false, cx);
+                    } else if waiting || matches!(self.manager.page, Page::Fingerprint) {
+                        self.manager.page = Page::Edit;
+                        self.manager.problem = Some(self.tr(
+                            "配对未完成。请检查私网地址、手机审批和证书指纹。",
+                            "Pairing incomplete. Check the local IP, phone approval and fingerprint.",
+                        ));
+                    }
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    fn submit(&mut self, job: Job) {
+        if let Job::Configure(request) = &job {
+            self.manager.pending = Some(request.clone());
+        }
+        if self.manager.setup.jobs.try_send(job).is_ok() {
+            self.manager.busy = true;
+        } else {
+            self.manager.pending = None;
+            self.manager.confirm = None;
+            self.manager.problem = Some(self.setup_error(SetupOutcome::Unavailable));
+        }
+    }
+
+    fn continue_setup(&mut self, cx: &mut Context<Self>) {
+        let form = &self.manager.form;
+        let name = form.name.read(cx).value.clone();
+        if !setup::valid_name(&name) {
+            self.manager.problem = Some(self.tr(
+                "请用小写字母开头，可含数字和内部连字符，最多 32 个字符。",
+                "Start with a lowercase letter. Use up to 32 lowercase letters, digits and internal hyphens.",
+            ));
+            return;
+        }
+        if form.original.as_ref() != Some(&name)
+            && self.manager.saved.iter().any(|route| route.name == name)
+        {
+            self.manager.problem = Some(self.setup_error(SetupOutcome::Duplicate));
+            return;
+        }
+        match form.method {
+            Method::Usb => self.submit(Job::Usb {
+                name,
+                collect: false,
+            }),
+            Method::Scan => {
+                let Some(ip) = form
+                    .ip
+                    .read(cx)
+                    .value
+                    .trim()
+                    .parse::<Ipv4Addr>()
+                    .ok()
+                    .filter(|ip| ip.is_private())
+                else {
+                    self.manager.problem = Some(self.tr(
+                        "请输入本机的局域网 IPv4 地址。",
+                        "Enter this computer’s private IPv4 address.",
+                    ));
+                    return;
+                };
+                let (tx, confirmation) = oneshot::channel();
+                self.manager.confirm = Some(tx);
+                self.submit(Job::Pair {
+                    name,
+                    ip,
+                    confirmation,
+                });
+            }
+            Method::Existing => {
+                let Some(client_uid) = form
+                    .user
+                    .read(cx)
+                    .value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|u| *u != 0)
+                else {
+                    self.manager.problem =
+                        Some(self.tr("请输入非零的 Linux UID。", "Enter a nonzero Linux UID."));
+                    return;
+                };
+                let path = form.path.read(cx).value.trim().to_owned();
+                self.manager.page = Page::Review(RouteDraft {
+                    profile: if path.is_empty() {
+                        setup::profile(&name)
+                    } else {
+                        path
+                    },
+                    name,
+                    client_uid,
+                    act: form.act,
+                    adb: form.adb,
+                    auto_renew: form.renew,
+                });
+            }
+        }
+    }
+
+    pub(super) fn manage(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
+        use Action::*;
+        if self.manager.busy && !(action == Back && self.manager.can_cancel()) {
+            return;
+        }
+        self.manager.problem = None;
+        match action {
+            Add | Edit => {
+                let config = if action == Edit {
+                    self.selected_config()
+                } else {
+                    None
+                };
+                self.manager.form = Editor::new(config, cx);
+                self.manager.page = Page::Edit;
+            }
+            Reload => self.submit(Job::Configure(SetupRequest::List)),
+            How(m) => self.manager.form.method = m,
+            Access(on) => self.manager.form.act = on,
+            Adb(on) => self.manager.form.adb = on,
+            Renew(on) => self.manager.form.renew = on,
+            Next => self.continue_setup(cx),
+            Collect => {
+                let name = self.manager.form.name.read(cx).value.clone();
+                if !setup::valid_name(&name) {
+                    self.manager.problem = Some(self.tr(
+                        "请输入提交申请时的 Agent 名称。",
+                        "Enter the agent name used for the original request.",
+                    ));
+                } else {
+                    self.submit(Job::Usb {
+                        name,
+                        collect: true,
+                    });
+                }
+            }
+            Confirm => {
+                let value = self.manager.form.prefix.read(cx).value.clone();
+                if !setup::valid_prefix(&value) {
+                    self.manager.problem = Some(self.tr(
+                        "请输入指纹的前 16 个十六进制字符。",
+                        "Enter the first 16 hexadecimal digits.",
+                    ));
+                } else if let Some(tx) = self.manager.confirm.take() {
+                    self.manager.busy = tx.send(value).is_ok();
+                }
+            }
+            Save => {
+                if let Page::Review(route) = &self.manager.page {
+                    self.submit(Job::Configure(SetupRequest::SaveRoute {
+                        original: self.manager.form.original.clone(),
+                        route: route.clone(),
+                    }));
+                }
+            }
+            Remove => self.manager.page = Page::Remove,
+            Delete => {
+                if let Some(route) = &self.manager.form.original {
+                    self.submit(Job::Configure(SetupRequest::RemoveRoute {
+                        route: route.clone(),
+                    }));
+                }
+            }
+            Export => {
+                if let Some(route) = &self.selected {
+                    self.submit(Job::Configure(SetupRequest::Export {
+                        route: route.clone(),
+                    }));
+                }
+            }
+            Toml(on) => {
+                self.manager.toml = on;
+                self.manager.copied = false;
+            }
+            Copy => {
+                if let Page::Export(data) = &self.manager.page {
+                    let config = if self.manager.toml {
+                        &data.toml
+                    } else {
+                        &data.json
+                    };
+                    cx.write_to_clipboard(ClipboardItem::new_string(config.clone()));
+                    self.manager.copied = true;
+                }
+            }
+            Restart => self.manager.page = Page::Restart,
+            Apply => self.submit(Job::Restart),
+            Back => {
+                self.manager.confirm.take();
+                self.manager.clear_qr(w);
+                self.manager.page = match self.manager.page {
+                    Page::Review(_) | Page::Remove | Page::Approve | Page::Fingerprint => {
+                        Page::Edit
+                    }
+                    _ => Page::Home,
+                };
+            }
+        }
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_is_limited_to_the_selected_route_and_explicit_endpoints() {
+        let owner = unsafe { libc::geteuid() }.to_string();
+        let mut config = serde_json::json!({"mcpServers":{"phone-demo-readonly":{
+            "command":"/opt/Prism Suite/phone-mcp-proxy",
+            "args":["connect","--owner-uid",owner,"--route","demo","--endpoint","readonly"]
+        }}});
+        let valid = formats("demo", &config.to_string()).unwrap();
+        assert!(valid.toml.contains("[mcp_servers.phone-demo-readonly]"));
+        assert!(valid.toml.contains("/opt/Prism Suite/phone-mcp-proxy"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&valid.json).unwrap(),
+            config
+        );
+        assert!(formats("other", &config.to_string()).is_none());
+        config["mcpServers"]["phone-demo-readonly"]["args"][6] = "act".into();
+        assert!(formats("demo", &config.to_string()).is_none());
+        config["mcpServers"]["phone-demo-readonly"]["args"][6] = "readonly".into();
+        config["mcpServers"]["phone-demo-readonly"]["env"] = serde_json::json!({});
+        assert!(formats("demo", &config.to_string()).is_none());
+    }
+}

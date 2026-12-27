@@ -1,0 +1,709 @@
+use super::manage::Method;
+use super::*;
+use gpui::{Entity, img};
+use phone_mcp_core::desktop::RouteDraft;
+
+fn field(name: &'static str, value: &Entity<input::Field>, t: Palette) -> Div {
+    col()
+        .gap(px(7.))
+        .flex_1()
+        .min_w_0()
+        .child(bold(name, 14., t.text))
+        .child(value.clone())
+}
+
+impl Panel {
+    pub(super) fn action(
+        &self,
+        action: Action,
+        title: &'static str,
+        glyph: &'static str,
+        style: Style,
+        t: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (fg, bg, border, hover) = match style {
+            Style::Plain => (t.text, t.surface, t.border, t.hover),
+            Style::Accent => (0xffffff, 0x5b50dc, 0x5b50dc, 0x4a3ec7),
+            Style::Stop => (t.red, t.peach, t.peach, t.hover),
+        };
+        let disabled = (self.manager.busy
+            && (action != Action::Back || !self.manager.can_cancel()))
+            || (action == Action::Add && !self.manager.home());
+        row()
+            .id(glyph)
+            .gap(px(7.))
+            .px(px(13.))
+            .h(px(38.))
+            .rounded(px(10.))
+            .justify_center()
+            .flex_shrink_0()
+            .border_1()
+            .border_color(rgb(border))
+            .bg(rgb(bg))
+            .when(disabled, |s| s.opacity(0.5))
+            .when(!disabled, |s| {
+                s.cursor_pointer()
+                    .hover(move |s| s.bg(rgb(hover)))
+                    .on_click(cx.listener(move |this, _, w, cx| this.manage(action, w, cx)))
+            })
+            .child(icon(glyph, 16., fg))
+            .child(bold(title, 14., fg))
+    }
+
+    fn choices<const N: usize>(
+        &self,
+        key: &'static str,
+        opts: [(&'static str, Action, bool); N],
+        t: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        row()
+            .rounded(px(11.))
+            .p(px(4.))
+            .bg(rgb(t.rail))
+            .gap(px(4.))
+            .children(
+                opts.into_iter()
+                    .enumerate()
+                    .map(|(i, (title, action, selected))| {
+                        row()
+                            .id((key, i))
+                            .flex_1()
+                            .rounded(px(8.))
+                            .justify_center()
+                            .h(px(34.))
+                            .cursor_pointer()
+                            .when(selected, |s| s.bg(rgb(t.soft)))
+                            .when(!selected, |s| s.hover(move |s| s.bg(rgb(t.hover))))
+                            .on_click(cx.listener(move |this, _, w, cx| this.manage(action, w, cx)))
+                            .child(bold(title, 14., if selected { t.accent } else { t.muted }))
+                    }),
+            )
+    }
+
+    fn route_card(&self, route: &RouteDraft, t: Palette) -> Div {
+        let rows = [
+            (self.tr("接入名称", "Route"), route.name.clone()),
+            (
+                self.tr("客户端账号", "Client account"),
+                self.account(route.client_uid),
+            ),
+            (
+                self.tr("连接方式", "Transport"),
+                if route.adb {
+                    "USB · ADB"
+                } else {
+                    self.tr("直连", "Direct")
+                }
+                .into(),
+            ),
+            (
+                self.tr("访问权限", "Access"),
+                if route.act {
+                    self.tr("读取和操作", "Read & control")
+                } else {
+                    self.tr("只读", "Read only")
+                }
+                .into(),
+            ),
+            (
+                self.tr("自动续期", "Auto-renewal"),
+                if route.auto_renew {
+                    self.tr("开启", "On")
+                } else {
+                    self.tr("关闭", "Off")
+                }
+                .into(),
+            ),
+        ];
+        col()
+            .p(px(20.))
+            .bg(rgb(t.rail))
+            .rounded(px(15.))
+            .gap(px(13.))
+            .children(rows.into_iter().map(|(k, v)| {
+                row()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(label(k, 15., t.muted))
+                    .child(bold(v, 15., t.text).min_w_0().truncate())
+            }))
+            .child(
+                col()
+                    .pt(px(12.))
+                    .border_t_1()
+                    .border_color(rgb(t.border))
+                    .child(label(self.tr("配对配置", "Profile"), 14., t.muted))
+                    .child(
+                        div()
+                            .id("profile-path")
+                            .w_full()
+                            .overflow_x_scroll()
+                            .child(label(route.profile.clone(), 15., t.text).whitespace_nowrap()),
+                    ),
+            )
+    }
+
+    pub(super) fn saved_details(&self, route: &RouteDraft, t: Palette) -> impl IntoElement + use<> {
+        div()
+            .id("saved-details")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(
+                col()
+                    .p(px(30.))
+                    .gap(px(20.))
+                    .child(
+                        row()
+                            .gap(px(14.))
+                            .child(bold(route.name.clone(), 27., t.text).min_w_0().truncate())
+                            .child(pill(self.tr("已保存", "Saved"), t.accent, t.soft)),
+                    )
+                    .child(self.route_card(route, t)),
+            )
+    }
+
+    pub(super) fn apply_banner(&self, t: Palette, cx: &Context<Self>) -> Div {
+        let offline = self.data.is_none();
+        row()
+            .gap(px(14.))
+            .justify_between()
+            .mx(px(28.))
+            .my(px(8.))
+            .bg(rgb(t.rail))
+            .rounded(px(13.))
+            .p(px(14.))
+            .child(icon("panel/shield.svg", 22., t.accent))
+            .child(
+                label(
+                    if !self.manager.setup.default_config {
+                        self.tr(
+                            "自定义配置已保存。请用此文件手动启动或重启 Gateway。",
+                            "Custom configuration. Start or restart Gateway manually with this file.",
+                        )
+                    } else if offline {
+                        self.tr("启动网关后客户端才可连接。", "Start Gateway to accept clients.")
+                    } else {
+                        self.tr(
+                            "配置已保存。当前连接仍使用旧设置，重启后生效。",
+                            "Saved. Active routes use the previous settings until restart.",
+                        )
+                    },
+                    14.,
+                    t.text,
+                )
+                .flex_1()
+                .min_w_0(),
+            )
+            .when(self.manager.setup.default_config, |s| {
+                s.child(self.action(
+                    Action::Restart,
+                    if offline {
+                        self.tr("启动网关", "Start Gateway")
+                    } else {
+                        self.tr("重启网关", "Restart Gateway")
+                    },
+                    "icons/refresh.svg",
+                    Style::Plain,
+                    t,
+                    cx,
+                ))
+            })
+    }
+
+    fn editor(&self, t: Palette, cx: &Context<Self>) -> Div {
+        let f = &self.manager.form;
+        let mut form = col().gap(px(19.));
+        if f.original.is_none() {
+            form = form.child(self.choices(
+                "method",
+                [
+                    (
+                        self.tr("USB 配对", "USB pairing"),
+                        Action::How(Method::Usb),
+                        f.method == Method::Usb,
+                    ),
+                    (
+                        self.tr("二维码", "QR code"),
+                        Action::How(Method::Scan),
+                        f.method == Method::Scan,
+                    ),
+                    (
+                        self.tr("已有配置", "Existing profile"),
+                        Action::How(Method::Existing),
+                        f.method == Method::Existing,
+                    ),
+                ],
+                t,
+                cx,
+            ));
+        }
+        let name = field(
+            if f.method == Method::Existing {
+                self.tr("接入名称", "Route name")
+            } else {
+                self.tr("Agent 名称", "Agent name")
+            },
+            &f.name,
+            t,
+        );
+        if f.method == Method::Existing {
+            let access = self.choices(
+                "access",
+                [
+                    (self.tr("只读", "Read only"), Action::Access(false), !f.act),
+                    (
+                        self.tr("读取和操作", "Read & control"),
+                        Action::Access(true),
+                        f.act,
+                    ),
+                ],
+                t,
+                cx,
+            );
+            let transport = self.choices(
+                "transport",
+                [
+                    ("USB · ADB", Action::Adb(true), f.adb),
+                    (self.tr("直连", "Direct"), Action::Adb(false), !f.adb),
+                ],
+                t,
+                cx,
+            );
+            let renewal = self.choices(
+                "renewal",
+                [
+                    (self.tr("关闭", "Off"), Action::Renew(false), !f.renew),
+                    (self.tr("开启", "On"), Action::Renew(true), f.renew),
+                ],
+                t,
+                cx,
+            );
+            form.child(row().gap(px(16.)).child(name).child(field(self.tr("客户端 UID", "Client UID"), &f.user, t)))
+                .child(col().gap(px(6.)).child(field(self.tr("配对配置路径", "Profile path"), &f.path, t)).child(label(
+                    self.tr(
+                        "相对路径从 gateway.toml 所在目录开始。留空使用 agents/名称/proxy.toml。",
+                        "Relative to gateway.toml. Leave blank to use agents/<name>/proxy.toml.",
+                    ),
+                    14.,
+                    t.muted,
+                )))
+                .child(
+                    row()
+                        .gap(px(16.))
+                        .child(col().flex_1().gap(px(7.)).child(bold(self.tr("连接方式", "Transport"), 14., t.text)).child(transport))
+                        .child(col().flex_1().gap(px(7.)).child(bold(self.tr("访问权限", "Access"), 14., t.text)).child(access)),
+                )
+                .child(
+                    row()
+                        .gap(px(16.))
+                        .justify_between()
+                        .child(col().flex_1().gap(px(4.)).child(bold(self.tr("自动续期", "Auto-renewal"), 15., t.text)).child(label(
+                            self.tr("须先在手机上授权此 Agent 自动续期。", "Requires renewal permission in Prism Manager."),
+                            14.,
+                            t.muted,
+                        )))
+                        .child(div().w(px(165.)).child(renewal)),
+                )
+        } else {
+            let usb = f.method == Method::Usb;
+            form.child(
+                row()
+                    .gap(px(16.))
+                    .child(name)
+                    .when(!usb, |s| s.child(field(self.tr("本机局域网 IPv4", "Local IPv4 address"), &f.ip, t))),
+            )
+            .child(
+                col()
+                    .gap(px(14.))
+                    .bg(rgb(t.rail))
+                    .p(px(21.))
+                    .rounded(px(14.))
+                    .child(
+                        row()
+                            .gap(px(10.))
+                            .child(icon(if usb { "panel/usb.svg" } else { "panel/qr.svg" }, 22., t.accent))
+                            .child(bold(
+                                if usb {
+                                    self.tr("通过 USB 申请配对", "Pair over USB")
+                                } else {
+                                    self.tr("在可信局域网上配对", "Pair on a trusted network")
+                                },
+                                18.,
+                                t.text,
+                            )),
+                    )
+                    .child(label(
+                        if usb {
+                            self.tr(
+                                "连接一台已授权 ADB 的手机，解锁并打开 Prism Manager。此方式需要 root 服务。",
+                                "Connect one ADB-authorized phone. Unlock it and open Prism Manager. Requires the root service.",
+                            )
+                        } else {
+                            self.tr(
+                                "手机和电脑须连接同一个局域网。生成的二维码仅限本次配对，3 分钟内有效。",
+                                "Connect both devices to the same network. The one-time code is valid for 3 minutes.",
+                            )
+                        },
+                        15.,
+                        t.text,
+                    ))
+                    .child(bold(
+                        if usb {
+                            self.tr(
+                                "在手机上批准后即可取回授权。局域网监听保持关闭。",
+                                "Approve on the phone, then collect access here. No LAN access required.",
+                            )
+                        } else {
+                            self.tr(
+                                "在手机上批准会开启局域网监听。请勿分享二维码。",
+                                "Approval turns on LAN access on the phone. Keep the code private.",
+                            )
+                        },
+                        14.,
+                        if usb { t.green } else { t.amber },
+                    )),
+            )
+        }
+    }
+
+    fn pairing(&self, t: Palette) -> Div {
+        let m = &self.manager;
+        let mut instructions = col().flex_1().gap(px(12.)).min_w_0();
+        if m.qr.is_some() {
+            instructions = instructions
+                .child(label(
+                    self.tr(
+                        "用可信的本地工具扫码，选择 Prism Manager。请勿转发或截图。",
+                        "Scan locally and open Prism Manager. Keep the code private.",
+                    ),
+                    15.,
+                    t.text,
+                ))
+                .child(bold(m.endpoint.clone(), 16., t.accent));
+        } else {
+            instructions = instructions.child(label(
+                self.tr(
+                    "在解锁的 Prism Manager 打开「远程访问 → Agent → 待审批」。",
+                    "On the unlocked phone, open Prism Manager → Remote access → Agents → Pending.",
+                ),
+                16.,
+                t.text,
+            ));
+        }
+        instructions = instructions
+            .child(label(
+                if m.qr.is_some() {
+                    self.tr(
+                        "核对 Agent 名称、地址和完整申请指纹，再在手机上批准。",
+                        "Check the agent, address and full request fingerprint before approving.",
+                    )
+                } else {
+                    self.tr(
+                        "核对 Agent 名称和完整申请指纹，再在手机上批准。",
+                        "Check the agent name and full request fingerprint before approving.",
+                    )
+                },
+                15.,
+                t.text,
+            ))
+            .child(
+                col()
+                    .gap(px(8.))
+                    .rounded(px(13.))
+                    .bg(rgb(t.rail))
+                    .p(px(15.))
+                    .child(bold(
+                        self.tr("申请指纹 · SHA-384", "Request · SHA-384"),
+                        14.,
+                        t.muted,
+                    ))
+                    .children(m.digest.as_bytes().chunks(24).map(|line| {
+                        let grouped = line
+                            .chunks(6)
+                            .map(|chunk| String::from_utf8_lossy(chunk))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        bold(grouped, 15., t.text).font_family("monospace")
+                    })),
+            );
+        row()
+            .gap(px(20.))
+            .when_some(m.qr.clone(), |s, qr| {
+                s.child(
+                    div()
+                        .bg(rgb(0xffffff))
+                        .rounded(px(13.))
+                        .p(px(6.))
+                        .child(img(qr).size(px(256.))),
+                )
+            })
+            .child(instructions)
+    }
+
+    pub(super) fn setup_page(&self, t: Palette, cx: &Context<Self>) -> Div {
+        let m = &self.manager;
+        let (title, main) = match &m.page {
+            Page::Edit if m.busy => (
+                self.tr("正在申请配对", "Requesting pairing"),
+                label(self.tr("请等待手机响应。", "Waiting for the phone."), 16., t.muted),
+            ),
+            Page::Edit => (
+                if m.form.original.is_some() {
+                    self.tr("编辑接入", "Edit route")
+                } else {
+                    self.tr("添加设备", "Add device")
+                },
+                self.editor(t, cx),
+            ),
+            Page::Approve => (self.tr("在手机上批准", "Approve on the phone"), self.pairing(t)),
+            Page::Fingerprint => (
+                self.tr("确认手机身份", "Verify this phone"),
+                col()
+                    .gap(px(20.))
+                    .child(label(
+                        self.tr(
+                            "在手机的 Prism Manager → 设置 → 手机服务 → 手机服务证书中找到指纹。请独立核对手机，并输入前 16 个十六进制字符。",
+                            "Open Prism Manager → Settings → Phone service → Server certificate. Enter the first 16 hexadecimal digits of the fingerprint shown on the phone.",
+                        ),
+                        16.,
+                        t.text,
+                    ))
+                    .child(row().child(field(self.tr("手机服务证书指纹", "Server fingerprint"), &m.form.prefix, t))),
+            ),
+            Page::Review(route) => (
+                self.tr("确认接入配置", "Review access"),
+                col().gap(px(16.)).child(self.route_card(route, t)).child(label(
+                    self.tr(
+                        "此 UID 下的所有进程都能接入。应用范围和操作审批由手机主人在 Prism Manager 中管理。",
+                        "All processes under this UID can connect. The owner manages app permissions and approvals in Prism Manager.",
+                    ),
+                    15.,
+                    t.muted,
+                )),
+            ),
+            Page::Remove => (
+                self.tr("移除接入", "Remove route"),
+                col().gap(px(14.)).child(bold(m.form.original.clone().unwrap_or_default(), 19., t.text)).child(label(
+                    self.tr(
+                        "仅移除此电脑上的接入配置，重启 Gateway 后生效。配对文件将保留。如需撤销授权，请在手机的 Prism Manager 中操作。",
+                        "Removes this route after Gateway restarts. Pairing files remain on this computer. Revoke the agent in Prism Manager to end phone access.",
+                    ),
+                    16.,
+                    t.text,
+                )),
+            ),
+            Page::Restart => (
+                self.tr("应用配置", "Apply settings"),
+                label(
+                    self.tr(
+                        "即将启动或重启桌面账号的 Gateway 服务。所有已连接的 MCP 客户端将暂时断开。",
+                        "This starts or restarts the Gateway user service. All connected MCP clients will be disconnected.",
+                    ),
+                    16.,
+                    t.text,
+                ),
+            ),
+            Page::Export(data) => {
+                let text = if m.toml { &data.toml } else { &data.json };
+                (
+                    self.tr("MCP 客户端配置", "MCP client config"),
+                    col()
+                        .gap(px(14.))
+                        .child(self.choices(
+                            "export",
+                            [("Codex · TOML", Action::Toml(true), m.toml), ("MCP · JSON", Action::Toml(false), !m.toml)],
+                            t,
+                            cx,
+                        ))
+                        .child(label(
+                            if m.toml {
+                                self.tr(
+                                    "合并到客户端账号的 Codex config.toml 中，随后重新连接。",
+                                    "Add these entries to Codex config.toml for the client account and reconnect.",
+                                )
+                            } else {
+                                self.tr(
+                                    "将 mcpServers 条目合并到客户端配置，随后重新连接。",
+                                    "Merge the mcpServers entries into the client configuration, then reconnect.",
+                                )
+                            },
+                            15.,
+                            t.muted,
+                        ))
+                        .child(
+                            div()
+                                .id("client-code")
+                                .overflow_x_scroll()
+                                .rounded(px(13.))
+                                .bg(rgb(t.rail))
+                                .p(px(16.))
+                                .child(label(text.clone(), 14., t.text).font_family("monospace").whitespace_nowrap()),
+                        ),
+                )
+            }
+            Page::Home => unreachable!(),
+        };
+        let next = match &m.page {
+            Page::Edit => Some(match m.form.method {
+                Method::Existing => (
+                    Action::Next,
+                    self.tr("检查配置", "Review"),
+                    "panel/next.svg",
+                ),
+                Method::Usb => (
+                    Action::Next,
+                    self.tr("提交配对申请", "Request pairing"),
+                    "panel/usb.svg",
+                ),
+                Method::Scan => (
+                    Action::Next,
+                    self.tr("生成二维码", "Create QR code"),
+                    "panel/qr.svg",
+                ),
+            }),
+            Page::Approve if m.qr.is_none() => Some((
+                Action::Collect,
+                self.tr("取回授权", "Collect grant"),
+                "panel/shield.svg",
+            )),
+            Page::Fingerprint => Some((
+                Action::Confirm,
+                self.tr("确认指纹", "Verify"),
+                "panel/shield.svg",
+            )),
+            Page::Review(_) => Some((
+                Action::Save,
+                self.tr("保存配置", "Save route"),
+                "panel/check.svg",
+            )),
+            Page::Remove => Some((
+                Action::Delete,
+                self.tr("确认移除", "Remove route"),
+                "icons/end-display.svg",
+            )),
+            Page::Restart => Some((
+                Action::Apply,
+                self.tr("确认应用", "Apply now"),
+                "icons/refresh.svg",
+            )),
+            Page::Export(_) => Some((
+                Action::Copy,
+                if m.copied {
+                    self.tr("已复制", "Copied")
+                } else {
+                    self.tr("复制配置", "Copy config")
+                },
+                "panel/copy.svg",
+            )),
+            _ => None,
+        };
+        let is_edit = matches!(m.page, Page::Edit);
+        let scroll = match m.page {
+            Page::Review(_) => "review",
+            Page::Approve => "approve",
+            Page::Export(_) => "export",
+            Page::Edit => "edit",
+            _ => "setup",
+        };
+        col()
+            .flex_1()
+            .min_h_0()
+            .px(px(30.))
+            .pt(px(14.))
+            .gap(px(20.))
+            .child(
+                row()
+                    .justify_between()
+                    .child(bold(title, 27., t.text))
+                    .when(
+                        matches!(m.page, Page::Approve | Page::Fingerprint | Page::Export(_)),
+                        |s| {
+                            s.child(
+                                bold(
+                                    if matches!(m.page, Page::Export(_)) {
+                                        self.selected.clone().unwrap_or_default()
+                                    } else {
+                                        m.form.name.read(cx).value.clone()
+                                    },
+                                    15.,
+                                    t.accent,
+                                )
+                                .min_w_0()
+                                .truncate(),
+                            )
+                        },
+                    ),
+            )
+            .child(
+                div()
+                    .id(scroll)
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(main),
+            )
+            .when_some(m.problem, |s, p| s.child(label(p, 14., t.red)))
+            .child(
+                row()
+                    .gap(px(12.))
+                    .pt(px(16.))
+                    .pb(px(22.))
+                    .border_t_1()
+                    .border_color(rgb(t.border))
+                    .when(is_edit && m.form.method == Method::Usb && !m.busy, |s| {
+                        s.child(self.action(
+                            Action::Collect,
+                            self.tr("取回已有授权", "Collect existing grant"),
+                            "panel/shield.svg",
+                            Style::Plain,
+                            t,
+                            cx,
+                        ))
+                    })
+                    .when(is_edit && m.form.original.is_some(), |s| {
+                        s.child(self.action(
+                            Action::Remove,
+                            self.tr("移除", "Remove"),
+                            "icons/end-display.svg",
+                            Style::Stop,
+                            t,
+                            cx,
+                        ))
+                    })
+                    .child(div().flex_1())
+                    .child(self.action(
+                        Action::Back,
+                        if is_edit || matches!(m.page, Page::Approve | Page::Fingerprint) {
+                            self.tr("取消", "Cancel")
+                        } else {
+                            self.tr("返回", "Back")
+                        },
+                        "icons/back.svg",
+                        Style::Plain,
+                        t,
+                        cx,
+                    ))
+                    .when_some(next, |s, (action, name, glyph)| {
+                        s.child(self.action(
+                            action,
+                            if m.busy {
+                                self.tr("处理中", "Working…")
+                            } else {
+                                name
+                            },
+                            glyph,
+                            if action == Action::Delete {
+                                Style::Stop
+                            } else {
+                                Style::Accent
+                            },
+                            t,
+                            cx,
+                        ))
+                    }),
+            )
+    }
+}
