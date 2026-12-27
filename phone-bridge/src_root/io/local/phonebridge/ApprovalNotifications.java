@@ -63,7 +63,7 @@ final class ApprovalNotifications {
                 awaitSnapshot();
                 Map<String, ApprovalPrompt> snapshot = current;
                 if (snapshot != null && !ApprovalReceiver.WAKE.equals(action) && request != null && enabled()) {
-                    String reply = ApprovalPrompt.decision(snapshot, request, ApprovalReceiver.ALLOW.equals(action));
+                    String reply = ApprovalPrompt.decision(snapshot, request, action);
                     if (reply != null) ipc.callUiRpc("decide_operation", reply);
                 }
                 refresh();
@@ -123,20 +123,25 @@ final class ApprovalNotifications {
         Intent open = new Intent(context, MainActivity.class).setAction("android.intent.action.MAIN")
                 .putExtra("io.local.phonebridge.REVIEW", true);
         PendingIntent review = PendingIntent.getActivity(context, 0, open, PendingIntent.FLAG_IMMUTABLE);
-        String title = prompt.session ? (zh ? "请求操作副屏" : "Display control requested")
-                : (zh ? "请在棱镜管理中确认" : "Review in Prism Manager");
-        String label = prompt.session ? (zh ? "允许 10 分钟" : "Allow 10 min") : (zh ? "查看" : "Review");
-        return new Notification.Builder(context, CHANNEL)
+        Notification.Builder notification = new Notification.Builder(context, CHANNEL)
                 .setSmallIcon(ICON)
-                .setContentTitle(title)
+                .setContentTitle(prompt.title(zh))
                 .setContentText(prompt.name + " · " + prompt.pin.substring(0, 12))
                 .setContentIntent(review)
                 .setOnlyAlertOnce(true)
                 .setAllowSystemGeneratedContextualActions(false)
                 .setVisibility(Notification.VISIBILITY_SECRET)
                 .setTimeoutAfter(prompt.seconds * 1000L)
-                .addAction(action(zh ? "拒绝" : "Deny", button(prompt, ApprovalReceiver.DENY, id)))
-                .addAction(action(label, prompt.session ? button(prompt, ApprovalReceiver.ALLOW, id) : review))
-                .build();
+                .addAction(action(zh ? "拒绝" : "Deny", button(prompt, ApprovalReceiver.DENY, id)));
+        if (prompt.kind != ApprovalPrompt.Kind.SESSION) {
+            notification.addAction(action(zh ? "查看" : "Review", review));
+        }
+        String allow = prompt.allowAction();
+        if (allow != null) {
+            String label = prompt.kind == ApprovalPrompt.Kind.SESSION
+                    ? (zh ? "允许 10 分钟" : "Allow 10 min") : (zh ? "允许一次" : "Allow once");
+            notification.addAction(action(label, button(prompt, allow, id)));
+        }
+        return notification.build();
     }
 }

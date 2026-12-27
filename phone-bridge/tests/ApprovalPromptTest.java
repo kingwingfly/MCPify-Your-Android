@@ -1,38 +1,114 @@
 package io.local.phonebridge;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 public final class ApprovalPromptTest {
-    static void check(boolean ok) {
-        if (!ok) throw new AssertionError("unexpected notification decision");
+    static final String ID = "cd".repeat(32);
+    static final String PIN = "34".repeat(48);
+    private static final String QQ = "com.tencent.mobileqq";
+
+    private static void check(boolean ok) {
+        if (!ok) throw new AssertionError("Unexpected notification decision");
+    }
+
+    static Map<String, Object> row(Map<String, Object> operation) {
+        return Map.of("request", ID, "sha384", PIN, "name", "demo", "seconds", 45, "operation", operation);
+    }
+
+    private static ApprovalPrompt verify(Map<String, Object> operation, String expectedAction) {
+        Map<String, Object> entry = MiniJson.parseObject(MiniJson.stringify(row(operation)));
+        Map<String, ApprovalPrompt> queue = ApprovalPrompt.parse(List.of(entry));
+        check(queue.size() == 1);
+        ApprovalPrompt prompt = queue.get(ID);
+        check(Objects.equals(prompt.allowAction(), expectedAction));
+        check(ApprovalPrompt.decision(queue, ID, null) == null);
+        for (String action : List.of(ApprovalReceiver.ALLOW, ApprovalReceiver.ALLOW_ONCE,
+                ApprovalReceiver.DENY, ApprovalReceiver.WAKE, "unknown")) {
+            check(ApprovalPrompt.decision(queue, "ab".repeat(32), action) == null);
+            check(ApprovalPrompt.decision(Map.of(), ID, action) == null);
+            String reply = ApprovalPrompt.decision(queue, ID, action);
+            boolean allow = action.equals(expectedAction);
+            if (allow || ApprovalReceiver.DENY.equals(action)) {
+                check(MiniJson.parseObject(reply).equals(Map.of("request", ID, "sha384", PIN, "allow", allow)));
+            } else {
+                check(reply == null);
+            }
+        }
+        return prompt;
+    }
+
+    private static Map<String, Object> tap(String pkg, String keyword) {
+        Map<String, Object> op = new HashMap<>(Map.of("kind", "tap", "package", pkg, "display_id", 3,
+                "x", 100, "y", 200, "text", "test-data"));
+        op.put("keyword", keyword);
+        op.put("long_press_ms", null);
+        return op;
+    }
+
+    private static Map<String, Object> input(String pkg, boolean clear) {
+        return new HashMap<>(Map.of("kind", "input", "package", pkg, "display_id", 3,
+                "submit", true, "clear_first", clear, "characters", 8));
     }
 
     public static void main(String[] args) {
-        String old = "ab".repeat(32);
-        String id = "cd".repeat(32);
-        String pin = "34".repeat(48);
-        for (String kind : List.of("tap", "input", "viewer", "session")) {
-            Map<String, Object> row = Map.of("request", id, "sha384", pin, "name", "demo",
-                    "seconds", 45, "operation", Map.of("kind", kind, "text", "test-data"));
-            Map<String, ApprovalPrompt> queue = ApprovalPrompt.parse(List.of(row));
-            check(queue.size() == 1);
-            check(ApprovalPrompt.decision(queue, old, true) == null);
-            check(ApprovalPrompt.decision(Map.of(), id, true) == null);
-            for (boolean allow : new boolean[]{true, false}) {
-                String reply = ApprovalPrompt.decision(queue, id, allow);
-                if (allow && !"session".equals(kind)) {
-                    check(reply == null);
-                } else {
-                    check(MiniJson.parseObject(reply).equals(Map.of("request", id, "sha384", pin, "allow", allow)));
-                }
-            }
-            for (String field : List.of("request", "sha384", "seconds", "operation")) {
-                Map<String, Object> bad = new java.util.HashMap<>(row);
-                bad.put(field, "seconds".equals(field) ? 0 : "unknown");
-                check(ApprovalPrompt.parse(List.of(bad)).isEmpty());
-            }
+        final String once = ApprovalReceiver.ALLOW_ONCE;
+        verify(Map.of("kind", "session"), ApprovalReceiver.ALLOW);
+        for (String kind : List.of("tap", "input", "viewer")) {
+            verify(Map.of("kind", kind, "text", "test-data"), null);
         }
-        System.out.println("Approval buttons, stale requests and sensitive review checks passed");
+        for (String pkg : List.of("com.tencent.mm", QQ, "com.alibaba.android.rimet", "com.ss.android.lark",
+                "org.telegram.messenger", "com.android.mms", "com.google.android.apps.messaging")) {
+            for (String word : List.of("发送", "回复", "Send", "REPLY")) {
+                verify(tap(pkg, word), once);
+            }
+            verify(input(pkg, false), once);
+            verify(input(pkg, true), once);
+        }
+        check(verify(tap(QQ, "send"), once).title(true).equals("QQ · 发送消息"));
+        check(verify(tap("com.tencent.mm", "回复"), once).title(false).equals("WeChat · Reply to message"));
+        check(verify(input(QQ, false), once).title(false).equals("QQ · Type and submit"));
+        check(verify(input(QQ, true), once).title(true).equals("QQ · 替换文字并提交"));
+
+        for (String pkg : List.of("com.taobao.taobao", QQ + ".other", "com.sina.weibo", "")) {
+            verify(tap(pkg, "发送"), null);
+            verify(input(pkg, true), null);
+        }
+        verify(tap(QQ, null), null);
+        for (String word : List.of("Pay", "Transfer", "删除", "Grant", "Allow", "购买", "评论", "Post",
+                "Publish", "发送文件", "Send money", "Reply all", "")) {
+            verify(tap(QQ, word), null);
+        }
+        Map<String, Object> press = tap(QQ, "Send");
+        press.put("long_press_ms", 100);
+        verify(press, null);
+        for (Object display : List.of(-1, 0, "3")) {
+            Map<String, Object> tap = tap(QQ, "Send");
+            tap.put("display_id", display);
+            verify(tap, null);
+        }
+        for (String key : List.of("submit", "package", "display_id", "clear_first", "characters")) {
+            Map<String, Object> op = input(QQ, true);
+            op.remove(key);
+            verify(op, null);
+        }
+        for (Object submit : List.of(false, "true", 1)) {
+            Map<String, Object> op = input(QQ, true);
+            op.put("submit", submit);
+            verify(op, null);
+        }
+        for (int count : List.of(-1, 0, 4097)) {
+            Map<String, Object> op = input(QQ, true);
+            op.put("characters", count);
+            verify(op, null);
+        }
+        for (String field : List.of("request", "sha384", "seconds", "operation")) {
+            Map<String, Object> bad = new HashMap<>(row(tap(QQ, "send")));
+            bad.put(field, "seconds".equals(field) ? 0 : "unknown");
+            check(ApprovalPrompt.parse(List.of(bad)).isEmpty());
+        }
+        System.out.println("Approval action scope, localized summaries and stale requests passed");
     }
 }

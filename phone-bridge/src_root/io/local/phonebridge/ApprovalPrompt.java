@@ -6,18 +6,82 @@ import java.util.Map;
 
 /** Local projection of an authenticated pending operation. Never copy its payload to Android. */
 final class ApprovalPrompt {
+    enum Kind { SESSION, REVIEW, SEND, REPLY, SUBMIT, REPLACE_AND_SUBMIT }
+
     final String request;
     final String pin;
     final String name;
-    final boolean session;
+    final Kind kind;
     final int seconds;
+    private final String chatPackage;
 
-    private ApprovalPrompt(String request, String pin, String name, boolean session, int seconds) {
+    private ApprovalPrompt(String request, String pin, String name, int seconds, Map<String, Object> op) {
         this.request = request;
         this.pin = pin;
         this.name = name;
-        this.session = session;
         this.seconds = seconds;
+        this.chatPackage = MiniJson.getString(op, "package");
+        this.kind = classify(op);
+    }
+
+    // A strict subset of the daemon's outbound packages. Commerce apps also
+    // support submit, and generic taps in a chat app can grant access or pay.
+    private String chatApp(boolean zh) {
+        if (chatPackage == null) return null;
+        switch (chatPackage) {
+            case "com.tencent.mm": return zh ? "微信" : "WeChat";
+            case "com.tencent.mobileqq": return "QQ";
+            case "com.alibaba.android.rimet": return zh ? "钉钉" : "DingTalk";
+            case "com.ss.android.lark": return zh ? "飞书" : "Lark";
+            case "org.telegram.messenger": return "Telegram";
+            case "com.android.mms": return zh ? "短信" : "Messaging";
+            case "com.google.android.apps.messaging": return zh ? "Google 信息" : "Google Messages";
+            default: return null;
+        }
+    }
+
+    private Kind classify(Map<String, Object> op) {
+        String type = MiniJson.getString(op, "kind");
+        if ("session".equals(type)) return Kind.SESSION;
+        if (chatApp(false) == null || MiniJson.getInt(op, "display_id", 0) <= 0) return Kind.REVIEW;
+        if ("tap".equals(type) && op.get("long_press_ms") == null) {
+            // Only the daemon's matched keyword is available. A blind coordinate
+            // tap has no keyword, even when the agent claims it means "send".
+            String keyword = MiniJson.getString(op, "keyword");
+            if ("发送".equals(keyword) || "send".equalsIgnoreCase(keyword)) return Kind.SEND;
+            if ("回复".equals(keyword) || "reply".equalsIgnoreCase(keyword)) return Kind.REPLY;
+        } else if ("input".equals(type) && Boolean.TRUE.equals(op.get("submit"))
+                && op.get("clear_first") instanceof Boolean) {
+            int count = MiniJson.getInt(op, "characters", 0);
+            if (count > 0 && count <= 4096) {
+                return Boolean.TRUE.equals(op.get("clear_first")) ? Kind.REPLACE_AND_SUBMIT : Kind.SUBMIT;
+            }
+        }
+        return Kind.REVIEW;
+    }
+
+    String title(boolean zh) {
+        String action;
+        switch (kind) {
+            case SESSION: return zh ? "请求操作副屏" : "Display control requested";
+            case SEND: action = zh ? "发送消息" : "Send message"; break;
+            case REPLY: action = zh ? "回复消息" : "Reply to message"; break;
+            case SUBMIT: action = zh ? "输入并提交" : "Type and submit"; break;
+            case REPLACE_AND_SUBMIT: action = zh ? "替换文字并提交" : "Replace text and submit"; break;
+            default: return zh ? "请在棱镜管理中确认" : "Review in Prism Manager";
+        }
+        return chatApp(zh) + " · " + action;
+    }
+
+    String allowAction() {
+        switch (kind) {
+            case SESSION: return ApprovalReceiver.ALLOW;
+            case SEND:
+            case REPLY:
+            case SUBMIT:
+            case REPLACE_AND_SUBMIT: return ApprovalReceiver.ALLOW_ONCE;
+            default: return null;
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -30,22 +94,25 @@ final class ApprovalPrompt {
             String request = MiniJson.getString(row, "request");
             String pin = MiniJson.getString(row, "sha384");
             String name = MiniJson.getString(row, "name");
-            String kind = MiniJson.getString(MiniJson.getMap(row, "operation"), "kind");
+            Map<String, Object> op = MiniJson.getMap(row, "operation");
+            String kind = MiniJson.getString(op, "kind");
             int seconds = MiniJson.getInt(row, "seconds", 0);
             if (request == null || !request.matches("[0-9a-f]{64}") ||
                     pin == null || !pin.matches("[0-9a-f]{96}") ||
                     name == null || name.isEmpty() || seconds < 1 || seconds > 56 ||
                     !("session".equals(kind) || "viewer".equals(kind) ||
                       "tap".equals(kind) || "input".equals(kind))) continue;
-            result.put(request, new ApprovalPrompt(request, pin, name, "session".equals(kind), seconds));
+            result.put(request, new ApprovalPrompt(request, pin, name, seconds, op));
         }
         return result;
     }
 
     /** A stale click can never approve the current card by position or agent name. */
-    static String decision(Map<String, ApprovalPrompt> current, String key, boolean allow) {
+    static String decision(Map<String, ApprovalPrompt> current, String key, String action) {
         ApprovalPrompt prompt = current.get(key);
-        if (prompt == null || (allow && !prompt.session)) return null;
+        if (prompt == null || action == null) return null;
+        boolean allow = action.equals(prompt.allowAction());
+        if (!allow && !ApprovalReceiver.DENY.equals(action)) return null;
         Map<String, Object> reply = new LinkedHashMap<>();
         reply.put("request", prompt.request);
         reply.put("sha384", prompt.pin);

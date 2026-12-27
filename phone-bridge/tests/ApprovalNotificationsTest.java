@@ -15,13 +15,16 @@ import java.util.concurrent.TimeUnit;
 
 // Stand-ins for the two Android endpoints of the real notification controller.
 final class MainActivity {}
-final class ApprovalReceiver {
-    static final String WAKE = "wake", ALLOW = "allow", DENY = "deny";
+final class BridgeApp {
+    static BridgeIpcServer ensureIpc(Context context) { throw new AssertionError("Unexpected IPC startup"); }
 }
 final class BridgeIpcServer {
+    ApprovalNotifications approvals;
     int decisions;
+    Map<String, Object> last;
     String callUiRpc(String method, String payload) {
         if (!"decide_operation".equals(method)) throw new AssertionError(method);
+        last = MiniJson.parseObject(payload);
         decisions++;
         return "";
     }
@@ -56,9 +59,8 @@ public final class ApprovalNotificationsTest extends Context {
         field.setAccessible(true);
         ExecutorService worker = (ExecutorService) field.get(alerts);
         BridgeIpcServer ipc = new BridgeIpcServer();
-        String id = "ab".repeat(32);
-        List<Object> rows = List.of(Map.of("request", id, "sha384", "cd".repeat(48), "name", "demo",
-                "seconds", 45, "operation", Map.of("kind", "session")));
+        String id = ApprovalPromptTest.ID;
+        List<Object> rows = List.of(ApprovalPromptTest.row(Map.of("kind", "session")));
         try {
             for (String mode : List.of("enabled", "disabled", "enabled", "muted", "enabled")) {
                 app.permission = !mode.equals("disabled");
@@ -76,7 +78,18 @@ public final class ApprovalNotificationsTest extends Context {
             alerts.handle(ipc, ApprovalReceiver.ALLOW, id, new BroadcastReceiver.PendingResult());
             drain(worker);
             if (app.active != 0 || ipc.decisions != 3) throw new AssertionError("Stale action");
-            System.out.println("Notification permission, channel, stale action and recovery passed");
+            alerts.update(List.of(ApprovalPromptTest.row(Map.of("kind", "tap", "package", "com.tencent.mobileqq",
+                    "display_id", 2, "keyword", "发送"))));
+            alerts.handle(ipc, ApprovalReceiver.ALLOW, id, new BroadcastReceiver.PendingResult());
+            alerts.handle(ipc, ApprovalReceiver.ALLOW_ONCE, id, new BroadcastReceiver.PendingResult());
+            drain(worker);
+            if (app.active != 1 || ipc.decisions != 4 || !ipc.last.equals(Map.of("request", id,
+                    "sha384", ApprovalPromptTest.PIN, "allow", true))) throw new AssertionError("Chat decision");
+            alerts.update(List.of());
+            alerts.handle(ipc, ApprovalReceiver.ALLOW_ONCE, id, new BroadcastReceiver.PendingResult());
+            drain(worker);
+            if (app.active != 0 || ipc.decisions != 4) throw new AssertionError("Stale allow once");
+            System.out.println("Notification permissions, channel, chat callback, stale actions and recovery passed");
         } finally {
             worker.shutdownNow();
         }

@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 tar cf - android-common/src android-common/tests \
   phone-vd-host/src/io/local/vdhost/CaptureGuard.java phone-vd-host/tests/CaptureGuardTest.java \
   phone-bridge/src/io/local/phonebridge/MiniJson.java phone-capture/src/io/local/phonecapture/ShareQueue.java \
-  phone-bridge/src_root/io/local/phonebridge/ApprovalPrompt.java phone-bridge/tests/ApprovalPromptTest.java \
+  phone-bridge/src_root/io/local/phonebridge/{ApprovalPrompt,ApprovalReceiver}.java phone-bridge/tests/ApprovalPromptTest.java \
   android-common/stubs phone-bridge/stubs \
   phone-bridge/src_root/io/local/phonebridge/ApprovalNotifications.java phone-bridge/tests/ApprovalNotificationsTest.java \
   phone-capture/tests/ShareQueueTest.java |
