@@ -1109,9 +1109,17 @@ public final class ShellHelper {
                     refreshAutomation(edit.ua);
                 }
                 AccessibilityNodeInfo root = awaitApplicationRoot(edit.ua, displayId, true);
-                AccessibilityNodeInfo node = EditorTarget.resolve(root, pkg,
-                        focus && req.containsKey("left") ? req : null);
-                if (node == null) return errJson(focus ? "NO_FOCUSED_EDITOR" : "EDITOR_CHANGED");
+                Map<String, Object> target = focus && req.containsKey("left") ? req : null;
+                AccessibilityNodeInfo node = EditorTarget.resolve(root, pkg, target);
+                // Expand only during target acquisition. Never switch trees
+                // between focus, write and submit or repeat a dispatched action.
+                if (focus && node == null && root != null) {
+                    if (!pkg.equals(cs(root.getPackageName()))) return errJson("EDITOR_CHANGED");
+                    root = expandSameWindow(edit.ua, root, displayId, true);
+                    if (root == null) return errJson("EDITOR_CHANGED");
+                    node = EditorTarget.resolve(root, pkg, target);
+                }
+                if (node == null) return errJson(focus ? EditorTarget.acquisitionFailure(root) : "EDITOR_CHANGED");
                 if (!editorAllowed(displayId)) return errJson("LOCKSCREEN_VD_DISABLED");
                 if (focus) {
                     edit.target = new EditorTarget(node);
@@ -3544,15 +3552,28 @@ public final class ShellHelper {
         return null;
     }
 
+    // Android's compressed tree can contain only layout wrappers, even
+    // when a real editor is visible. Keep the original display and window.
+    private static AccessibilityNodeInfo expandSameWindow(UiAutomation ua, AccessibilityNodeInfo before,
+                                                           int displayId, boolean forInput) throws InterruptedException {
+        AccessibilityServiceInfo info = ua.getServiceInfo();
+        if (info == null) return null;
+        info.flags |= AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
+        ua.setServiceInfo(info);
+        refreshAutomation(ua);
+        AccessibilityNodeInfo after = awaitApplicationRoot(ua, displayId, forInput);
+        return EditorTarget.sameRoot(before, after) ? after : null;
+    }
+
     private static String runFastDumpLocked(HandlerThread ht, boolean compressed, int displayId) {
         long t0 = System.nanoTime();
         // A readonly observation between the two Act calls must not reset the
-        // editor window IDs. Both use the same compressed view and service flags.
+        // editor window IDs. Leave the active editor's service flags untouched.
         boolean borrowed = sEdit != null;
         UiAutomation ua = borrowed ? sEdit.ua : new UiAutomation(ht.getLooper(), new UiAutomationConnection());
         long tConn = 0, tDump = 0, tDisc = 0;
         StringBuilder nodesJson = new StringBuilder(8192);
-        int[] count = new int[] { 0 };
+        int[] count = new int[] { 0, 0 }; // visited, visible and useful
         boolean truncated = false;
         String rootPkg = "";
         String err = null;
@@ -3565,6 +3586,8 @@ public final class ShellHelper {
                 info.flags |= 0x10; // FLAG_REPORT_VIEW_IDS
                 if (compressed) {
                     info.flags &= ~AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
+                } else {
+                    info.flags |= AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
                 }
                 if (displayId > 0) {
                     info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
@@ -3581,6 +3604,14 @@ public final class ShellHelper {
                 rootPkg = p != null ? p.toString() : "";
                 if (!rootPkg.isEmpty()) {
                     truncated = serializeRec(root, nodesJson, count, 0, -1, rootPkg);
+                    if (compressed && !borrowed && !truncated && count[1] == 0) {
+                        AccessibilityNodeInfo expanded = expandSameWindow(ua, root, displayId, false);
+                        if (expanded == null) return errJson("SNAPSHOT_FOREGROUND_CHANGED");
+                        nodesJson.setLength(1);
+                        count[0] = 0;
+                        compressed = false;
+                        truncated = serializeRec(expanded, nodesJson, count, 0, -1, rootPkg);
+                    }
                 }
             }
 
@@ -3628,9 +3659,15 @@ public final class ShellHelper {
         count[0]++;
         Rect r = new Rect();
         n.getBoundsInScreen(r);
+        boolean visible = n.isVisibleToUser() && r.right > r.left && r.bottom > r.top;
+        boolean expose = visible && !n.isPassword();
+        String text = expose ? cs(n.getText()) : null;
+        String description = expose ? cs(n.getContentDescription()) : null;
+        if (visible && (n.isEditable() || n.isClickable() || n.isScrollable()
+                || (text != null && !text.isEmpty()) || (description != null && !description.isEmpty()))) count[1]++;
         sb.append("{\"c\":").append(MiniJson.quote(cs(n.getClassName())))
-          .append(",\"t\":").append(MiniJson.quote(cs(n.getText())))
-          .append(",\"d\":").append(MiniJson.quote(cs(n.getContentDescription())))
+          .append(",\"t\":").append(MiniJson.quote(text))
+          .append(",\"d\":").append(MiniJson.quote(description))
           .append(",\"id\":").append(MiniJson.quote(n.getViewIdResourceName()))
           .append(",\"b\":[").append(r.left).append(',').append(r.top).append(',').append(r.right).append(',').append(r.bottom).append(']')
           .append(",\"clk\":").append(n.isClickable())

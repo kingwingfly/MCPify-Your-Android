@@ -1098,7 +1098,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "input_text",
-        description = "Edit a verified, enabled, non-password field via ACTION_SET_TEXT. A unique live selector or eid uses ACTION_FOCUS. The active display, app and editor are checked again before writing and before optional submission. High-risk targets and outbound submissions require confirmation.",
+        description = "Edit a verified, enabled, non-password field via ACTION_SET_TEXT. A unique live selector or eid uses ACTION_FOCUS. The active display, app and editor are checked again before writing and before optional submission. On EDITOR_TREE_UNAVAILABLE stop and ask the user to enter text. High-risk targets and outbound submissions require confirmation.",
         annotations(
             title = "Input Text",
             read_only_hint = false,
@@ -1690,6 +1690,12 @@ fn validate_input_text_args(text: &str, clear_first: bool) -> Result<(), McpErro
 
 fn map_input_text_error(e: anyhow::Error) -> McpError {
     let msg = e.to_string();
+    if msg == "EDITOR_TREE_UNAVAILABLE" {
+        return McpError::invalid_request(
+            "EDITOR_TREE_UNAVAILABLE: Android exposed no usable editor tree for this window. No text written. Stop tapping and ask the user to enter text on the phone.",
+            None,
+        );
+    }
     if msg.contains("DEVICE_LOCKED")
         || msg.contains("LOCKSCREEN_VD_DISABLED")
         || msg.contains("ORIGINAL_CLIPBOARD_")
@@ -1705,6 +1711,18 @@ fn map_input_text_error(e: anyhow::Error) -> McpError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_editor_tree_stops_without_retrying_or_suggesting_a_tap() {
+        let error = map_input_text_error(anyhow::anyhow!("EDITOR_TREE_UNAVAILABLE"));
+        assert!(error.message.contains("No text written"));
+        let error = flow::with_recovery(error, true);
+        let data = error.data.unwrap();
+        assert_eq!(data["reason"], "EDITOR_TREE_UNAVAILABLE");
+        assert_eq!(data["uncertain"], false);
+        assert_eq!(data["auto_retry"], false);
+        assert_eq!(data["next"], "ask_user_to_enter_text");
+    }
 
     #[test]
     fn input_rejects_buttons_disabled_editors_and_checks_risk() {

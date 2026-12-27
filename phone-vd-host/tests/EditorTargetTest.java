@@ -14,7 +14,7 @@ public class EditorTargetTest {
         int top = 10;
         long source = 2;
         String pkg = PKG;
-        boolean focused, password, stale;
+        boolean focused, password, stale, hidden;
         Node focus;
         Node[] children = {};
 
@@ -24,7 +24,7 @@ public class EditorTargetTest {
         public boolean isEditable() { return children.length == 0; }
         public boolean isFocused() { return focused; }
         public boolean isEnabled() { return true; }
-        public boolean isVisibleToUser() { return true; }
+        public boolean isVisibleToUser() { return !hidden; }
         public boolean isPassword() { return password; }
         public boolean refresh() { return !stale; }
         public void getBoundsInScreen(Rect r) { r.left = 0; r.right = 9; r.top = top; r.bottom = top + 5; }
@@ -56,7 +56,13 @@ public class EditorTargetTest {
 
     public static void main(String[] args) {
         Node root = new Node(), field = new Node();
+        check(EditorTarget.acquisitionFailure(null).equals("EDITOR_TREE_UNAVAILABLE"));
+        root.hidden = true;
+        check(EditorTarget.acquisitionFailure(root).equals("EDITOR_TREE_UNAVAILABLE"));
         root.children = new Node[]{field};
+        check(EditorTarget.acquisitionFailure(root).equals("NO_FOCUSED_EDITOR"));
+        root.hidden = false;
+        check(EditorTarget.acquisitionFailure(root).equals("NO_FOCUSED_EDITOR"));
         Window app = new Window(0, 1, root), ime = new Window(1, 2, null);
         check(EditorTarget.appRoot(List.of(ime, app), 4, true) == root);
         check(EditorTarget.appRoot(List.of(app, ime), 4, false) == root);
@@ -71,8 +77,29 @@ public class EditorTargetTest {
         root.children = new Node[]{field, new Node()};
         check(EditorTarget.resolve(root, PKG, at) == null);
         root.children = new Node[]{field};
-        root.focus = field;
         field.focused = true;
+        check(EditorTarget.resolve(root, PKG, null) == field);
+        Node second = new Node();
+        check(EditorTarget.sameRoot(root, second));
+        second.source++;
+        check(!EditorTarget.sameRoot(root, second));
+        second.source--;
+        second.window++;
+        check(!EditorTarget.sameRoot(root, second));
+        second.window--;
+        second.pkg = "another.app";
+        check(!EditorTarget.sameRoot(root, second));
+        second.pkg = PKG;
+        second.focused = true;
+        root.children = new Node[]{field, second};
+        check(EditorTarget.resolve(root, PKG, null) == null);
+        root.children = new Node[]{field, null};
+        check(EditorTarget.resolve(root, PKG, null) == null);
+        root.children = new Node[]{field};
+        field.password = true;
+        check(EditorTarget.resolve(root, PKG, null) == null);
+        field.password = false;
+        root.focus = field;
         EditorTarget original = new EditorTarget(field);
         field.top += 90;
         check(EditorTarget.resolve(root, PKG, at) == null);

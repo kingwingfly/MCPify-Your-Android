@@ -316,6 +316,7 @@ fn reason(message: &str) -> &'static str {
         "TARGET_NOT_EDITABLE",
         "EID_NOT_FOUND",
         "NO_FOCUSED_EDITOR",
+        "EDITOR_TREE_UNAVAILABLE",
         "INVALID_EDIT_TARGET",
         "EDITOR_BUSY",
         "EDITOR_CHANGED",
@@ -376,6 +377,7 @@ impl Stop {
                 | "EID_NOT_FOUND"
                 | "TARGET_NOT_EDITABLE"
                 | "NO_FOCUSED_EDITOR"
+                | "EDITOR_TREE_UNAVAILABLE"
                 | "EDITOR_FOCUS_FAILED"
                 | "HUMAN_ACTIVE_YIELD"
                 | "VD_HUMAN_LOCKED"
@@ -414,6 +416,7 @@ impl Stop {
             | "ELEMENT_DISABLED"
             | "EID_NOT_FOUND" => (true, "refresh_screen_before_continuing"),
             "RATE_LIMIT_EXCEEDED" => (true, "wait_for_rate_limit"),
+            "EDITOR_TREE_UNAVAILABLE" => (false, "ask_user_to_enter_text"),
             "NO_FOCUSED_EDITOR" | "TARGET_NOT_EDITABLE" | "EDITOR_FOCUS_FAILED" => {
                 (true, "inspect_and_focus_editable_field")
             }
@@ -628,6 +631,7 @@ mod tests {
                 false,
             ),
             ("VD_HUMAN_LOCKED", "wait_for_user_then_refresh", false),
+            ("EDITOR_TREE_UNAVAILABLE", "ask_user_to_enter_text", false),
             ("EDITOR_SUBMIT_FAILED", "inspect_result_do_not_replay", true),
             ("SCREEN_TREE_UNAVAILABLE", "get_screen_image", false),
         ] {

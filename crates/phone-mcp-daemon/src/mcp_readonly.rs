@@ -464,7 +464,7 @@ impl ReadonlyMcpServer {
 
     #[tool(
         name = "get_screen_tree",
-        description = "Capture a pruned, read-only UI accessibility tree with stable element IDs (eid) and snapshot_id on primary display 0 or the active managed VirtualDisplay. Automatically blocked on sensitive/bank/FLAG_SECURE screens.",
+        description = "Capture a pruned, read-only UI accessibility tree with element IDs (eid) tied to snapshot_id. An empty list does not prove that a field is absent or focused. Use a managed VirtualDisplay (display 0 requires owner access). Blocked on sensitive/bank/FLAG_SECURE screens.",
         annotations(
             title = "Get Pruned Screen UI Tree",
             read_only_hint = true,

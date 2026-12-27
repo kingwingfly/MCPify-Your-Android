@@ -53,6 +53,22 @@ final class EditorTarget {
         return root != null && root.getWindowId() == top.getId() ? root : null;
     }
 
+    static boolean sameRoot(AccessibilityNodeInfo before, AccessibilityNodeInfo after) {
+        if (before == null || after == null || before.getPackageName() == null
+                || before.getWindowId() < 0 || (int) before.getSourceNodeId() == Integer.MAX_VALUE) return false;
+        return belongs(after, before.getPackageName().toString(), before.getWindowId())
+                && before.getSourceNodeId() == after.getSourceNodeId();
+    }
+
+    // Classify only an unsuccessful initial acquisition. After focus, a
+    // missing root always means the previously verified target was lost.
+    static String acquisitionFailure(AccessibilityNodeInfo root) {
+        if (root == null || (!root.isVisibleToUser() && root.getChildCount() == 0)) {
+            return "EDITOR_TREE_UNAVAILABLE";
+        }
+        return "NO_FOCUSED_EDITOR";
+    }
+
     private static boolean belongs(AccessibilityNodeInfo node, String pkg, int window) {
         return node != null && node.getWindowId() == window
                 && pkg.equals(String.valueOf(node.getPackageName()));
@@ -61,10 +77,10 @@ final class EditorTarget {
     static AccessibilityNodeInfo resolve(AccessibilityNodeInfo root, String pkg,
                                           Map<String, Object> target) {
         if (root == null || !belongs(root, pkg, root.getWindowId())) return null;
-        AccessibilityNodeInfo node;
-        if (target == null) {
-            node = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-        } else {
+        AccessibilityNodeInfo node = target == null ? root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) : null;
+        if (node == null) {
+            // Some providers omit findFocus even though the visible child
+            // exposes input focus. A partial or ambiguous walk cannot prove it.
             Search search = new Search();
             search.visit(root, root.getWindowId(), pkg, target, 0);
             node = search.invalid ? null : search.result;
@@ -97,7 +113,8 @@ final class EditorTarget {
                 invalid = true;
                 return;
             }
-            if (node.isEditable() && node.isVisibleToUser() && at(node, req)) {
+            if (node.isEditable() && node.isVisibleToUser()
+                    && (req == null ? node.isFocused() : at(node, req))) {
                 if (result != null) invalid = true;
                 result = node;
             }
