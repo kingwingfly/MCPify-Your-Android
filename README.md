@@ -66,7 +66,7 @@ adb shell "su -c '/data/adb/service.d/90-phone-mcpd.sh'"
 ### 3. 按需开启功能
 
 - **只用电脑投屏**时，无需授予任何应用通知读取权限。
-- **手机授权提醒**由 Prism Manager 发送。普通会话可直接在通知上批准或拒绝。即使关闭通知，也可以在「远程访问 → Agent → 待审批」处理请求，点旁边的「历史」查看审批结果。
+- **手机授权提醒**由 Prism Manager 发送。普通会话和部分聊天操作可以直接在通知上批准或拒绝。即使关闭通知，也可以在「远程访问 → Agent → 待审批」处理请求，点旁边的「历史」查看审批结果。
 - **手机气泡**需要为 Prism Display 允许发送通知和显示气泡，再在「远程访问 → 副屏」打开「显示副屏气泡」。
 - **锁屏时继续使用副屏**需要在「远程访问 → 副屏」打开「允许锁屏后台副屏」。重启守护进程后默认关闭。敏感窗口仍会暂停视频和输入。
 - **采集通知**时，只给 Prism Capture 开启通知使用权，并将它的电池策略设为无限制。Manager 的环境检查读取 Capture 自己上报的状态。分享文本也由 Capture 接收。
@@ -145,14 +145,39 @@ transport = "direct"
 ```bash
 ./target/release/phone-mcp-proxy gateway --config ~/.config/phone-mcp/gateway.toml --check
 ./target/release/phone-mcp-proxy gateway --config ~/.config/phone-mcp/gateway.toml --print-for 1001
-./target/release/phone-mcp-proxy gateway --config ~/.config/phone-mcp/gateway.toml --headless
+./target/release/phone-mcp-proxy gateway --config ~/.config/phone-mcp/gateway.toml
 ```
 
-4. 将第二条输出的 `mcpServers` 合并进客户端配置。客户端只运行同一个程序的 `connect` 命令，使用标准输入输出，不需要 ADB、私钥或读取桌面账号的配置。程序路径须对客户端可执行。首次启动服务会把每个配置目录绑定到指定 UID。改给其他用户使用时请单独登记。
+4. 按[客户端配置](#客户端配置)合并第二条命令的输出。客户端只运行同一个程序的 `connect` 命令，使用标准输入输出，不需要 ADB、私钥或读取桌面账号的配置。程序路径须对客户端可执行。首次启动服务会把每个配置目录绑定到指定 UID。改给其他用户使用时请单独登记。
 
-默认无窗口。需要自动投屏时将 `--headless` 换成 `--preview`。关闭投屏不会断开 MCP。操作授权方式由机主在 Manager 里选择。按 Ctrl+C 停止 Gateway 并清理它创建的转发。
+默认无窗口。可在[管理面板](#gpui-管理面板)按路由开启自动投屏，或在相应的 `[[route]]` 下设置 `auto_preview = true`。命令行 `--headless` 和 `--preview` 分别强制全部路由关闭和开启自动投屏，使用这两个参数时面板隐藏开关。关闭投屏不会断开 MCP。操作授权方式由机主在 Manager 里选择。按 Ctrl+C 停止 Gateway 并清理它创建的转发。
 
 已连接的会话会在断线后尝试恢复。**如果操作请求发出后连接中断，请先检查手机上的结果。** Gateway 不会自动重发结果未知的写入。手动更换路由、服务端指纹或证书后重启 Gateway 和对应的 MCP 客户端。
+
+### 客户端配置
+
+在 Prism Gateway 选中路由，点 **MCP 配置**，选择客户端后复制。面板一次导出一条路由。需要该用户的全部路由时，在 Gateway 所在账号运行下面的命令，将 `1001` 换成 Agent 进程的 UID，`agy` 换成表中的选项。
+
+```bash
+./target/release/phone-mcp-proxy gateway --config ~/.config/phone-mcp/gateway.toml \
+  --print-for 1001 --client agy
+```
+
+| 客户端 | `--client` | 项目内的文件 |
+| --- | --- | --- |
+| [Codex](https://developers.openai.com/codex/mcp/) | `codex` | `.codex/config.toml` |
+| [Antigravity CLI](https://antigravity.google/docs/mcp/) | `agy` | `.agents/mcp_config.json` |
+| [Claude Code](https://code.claude.com/docs/en/mcp) | `claude` | `.mcp.json` |
+| [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/mcp-memory.md) | `dsh` | `phone.cordis.yml`，用 `dsh web --patch ./phone.cordis.yml` 加载 |
+| [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/) | `gemini` | `.gemini/settings.json` |
+| [Cursor](https://cursor.com/docs/context/mcp) | `cursor` | `.cursor/mcp.json` |
+| [VS Code](https://code.visualstudio.com/docs/agents/reference/mcp-configuration) | `vscode` | `.vscode/mcp.json` |
+| [OpenCode 2](https://opencode.ai/docs/mcp-servers/) | `opencode` | `opencode.jsonc` 的 `mcp.servers` |
+| 通用 JSON | `json`（默认） | 合并到客户端的 `mcpServers` |
+
+导出只打印配置。请保留文件里原有的设置，合并新条目后从项目目录启动客户端，按提示核对项目和启动命令。只读路由只有 `-readonly`，允许操作的路由另有 `-act`。同一路由的多个客户端共用一个手机身份和副屏范围，需彼此隔离时请分别登记。
+
+同账号直接连接手机时，`phone-mcp-ctl print-mcp-config` 也支持表中的 `--client` 选项。该命令生成的启动参数引用本地 `proxy.toml`，只适合持有对应凭据的账号。
 
 ### 从 SSH 使用 Agent
 
@@ -177,9 +202,13 @@ Gateway 创建监听 socket，连接双方都核对内核提供的 UID。手机�
 | 电脑确认 | 在 Gateway 所在的桌面核对路由和 UID，再通过 Zenity 和 polkit。闲置 10 分钟后重新确认。没有桌面时无法授权 |
 | 仅限读取 | 允许该身份的只读端点，关闭操作端点和投屏控制 |
 
-手机确认和指定应用两种模式下，命中敏感规则的操作需在 Manager 内单次批准。电脑手动控制投屏需要单独批准 10 分钟，授权期间可直接点按和输入。两种会话的许可各自计时。
+手机确认和指定应用两种模式下，敏感操作都要逐次批准。解锁手机后，可直接处理 Prism Manager 的通知。
 
-普通会话通知上可点「允许 10 分钟」或「拒绝」。点通知正文打开待办。锁屏时需先解锁。55 秒内未确认、暂停、撤销或断开连接都会中止请求。通知能否在屏幕顶部弹出取决于 Android 的通知渠道与勿扰设置。请仅向可信应用开放通知读取权限，通知监听服务可能访问通知动作。
+- **允许 10 分钟**用于普通 Agent 操作会话。电脑手动控制投屏需进入 Manager 单独批准 10 分钟，两种许可各自计时。
+- **允许一次**只批准本次请求。副屏上的微信、QQ、钉钉、飞书、Telegram、系统短信和 Google 信息支持此操作。通知会标明应用以及识别出的发送、回复或输入并提交动作，隐藏正文和收件人。要核对实际聊天对象或消息内容，请先看副屏。
+- **查看**会打开 Manager 待办。仅凭坐标点击、长按、发布、评论、删除、支付、授权等请求都需要进去核对。任何请求都可以直接拒绝。
+
+点通知正文也能打开待办。55 秒内未确认、暂停、撤销或断开连接都会中止请求。通知能否在屏幕顶部弹出取决于 Android 的通知渠道与勿扰设置。请仅向可信应用开放通知读取权限，通知监听服务可能访问通知动作。
 
 **查看授权历史**时，请解锁手机，打开「远程访问 → Agent → 历史」。这里保留最近 100 次手机审批，显示 Agent 名称、证书指纹前缀、请求类型、时间和结果。记录在手机上加密保存，只有 root 版 Manager 可以读取或清空。清空不会撤销已有授权。历史只记录触发审批的请求，已放行会话里的后续操作和自动执行的操作不会逐条出现。输入内容、点按位置和屏幕内容均不写入历史。
 
@@ -201,12 +230,13 @@ Gateway 创建监听 socket，连接双方都核对内核提供的 UID。手机�
 
 填写路由名和运行 Agent 的 Linux 账号 UID，按需开启「读取和操作」或自动续期。默认只读。保存后可确认重启默认的 systemd 用户服务，自定义配置或前台服务请手动重启。重启会断开现有会话。第一次安装还需按[登录自启动](#登录自启动)启用服务。
 
-选中路由，点 **MCP 配置**，复制 Codex TOML 或通用 MCP JSON 到客户端。导出只包含连接命令和路由信息，凭据留在桌面账号。**编辑**可更名、切换传输方式和移除路由。移除路由不会撤销手机上的身份，原有的 UID 绑定也会保留。如需让该身份失效，请在手机撤销相应的 Agent。
+选中路由，点 **MCP 配置**，按[客户端配置](#客户端配置)复制到对应项目。导出只包含连接命令和路由信息，凭据留在桌面账号。**编辑**可更名、切换传输方式和移除路由。移除路由不会撤销手机上的身份，原有的 UID 绑定也会保留。如需让该身份失效，请在手机撤销相应的 Agent。
 
 **运行中**可以随时打开面板查看或管理连接。
 
 - 每行对应本机配置的一条路由。可查看接入账号、证书剩余时间、连接数、授权方式和该身份可见的副屏。电量不可用时显示「—」。面板打开期间通过独立只读会话获取状态，点「刷新」可立即检查连接。
 - **断开**只结束当前客户端连接，客户端可重新连接。**暂停接入**同时拒绝后续连接，重启后仍生效。**暂停全部接入**作用于这一个 Gateway 的全部路由。恢复后按需重新连接客户端。其他电脑、手机上已经执行的操作和副屏均不受影响。
+- **自动投屏**位于「虚拟副屏」标题旁，默认关闭。打开后，该路由的 Agent 在副屏上启动应用时，桌面会自动打开一个投屏窗口。面板把选择保存到 `gateway.toml`，当前连接立即生效。关闭开关只影响之后的自动弹窗。手动关掉窗口后，同一批副屏不会反复弹出。
 - 操作路由有副屏时点「打开投屏」可查看和手动操作。需要独占本机控制时先暂停该路由。结束副屏需在投屏窗口单独确认。即使服务以 `--headless` 启动，桌面用户也可以手动打开投屏。
 - 面板只接受运行 Gateway 的账号管理。最近活动只在内存中保留时间和事件类型，不保存输入文字、画面或 MCP 参数。手机上的全局管理、授权和撤销仍在 Prism Manager。
 
@@ -229,7 +259,7 @@ systemctl --user reenable phone-mcp-gateway.service
 systemctl --user restart phone-mcp-gateway.service
 ```
 
-修改配置后执行 `systemctl --user restart phone-mcp-gateway.service`。要停用并取消自启动，执行 `systemctl --user disable --now phone-mcp-gateway.service`。若从源码构建版迁移，记得用安装后的 `phone-mcp-proxy gateway --config ~/.config/phone-mcp/gateway.toml --print-for 1001` 重新生成客户端配置，替换示例 UID。
+手动编辑配置文件后执行 `systemctl --user restart phone-mcp-gateway.service`。要停用并取消自启动，执行 `systemctl --user disable --now phone-mcp-gateway.service`。若从源码构建版迁移，记得用安装后的 `phone-mcp-proxy gateway --config ~/.config/phone-mcp/gateway.toml --print-for 1001` 重新生成客户端配置，替换示例 UID。
 
 ### 用 ADB 登记 Agent
 
@@ -330,7 +360,21 @@ profile="$HOME/.config/phone-mcp/agents/workstation-a"
 
 ## 查看投屏
 
+**手机有气泡，电脑没有窗口**时，在运行 Gateway 的桌面账号打开 Prism Gateway，选择对应路由，点击「打开投屏」。以后希望自动看到画面，可打开「自动投屏」。没有图形会话时，Gateway 继续处理 MCP 请求。经 SSH 连接的 Agent 不会把窗口转发到 SSH 客户端。
+
 如果窗口显示 **Waiting for virtual display**，试着对已接入的 Agent 说「请在新副屏上打开计算器，算一下 23 × 19」。按所选授权方式批准后，窗口应出现计算器。若使用其他品牌的计算器，请换成手机上实际安装的包名。
+
+**在手机上看 Agent 操作**时，展开气泡或切到画中画（PiP）都能继续执行。想保持副屏布局稳定，优先用画中画。展开气泡时，旋转手机或弹出键盘可能改变副屏分辨率，应用会重新排版。Agent 应重新读取界面，避免沿用旧坐标。
+
+| 手机上的操作 | 对这块副屏的影响 |
+| --- | --- |
+| 触摸气泡里的应用或输入文字 | 暂时拒绝 Agent 的新操作。最后一次操作后约 5 秒恢复，收起气泡或切到画中画可提前结束等待。被拒绝的操作不会自动重放 |
+| 双击展开画面顶部，再点锁 | 持续由你操作，直到手动解锁。锁只限制操作，有读取权限的 Agent 仍可观察 |
+| 收起气泡、关闭画中画，或在 Manager 关掉气泡显示 | 保留副屏，Agent 可以继续操作 |
+| 把气泡拖到 ×，或在系统气泡菜单中移除它 | 结束相应副屏和任务，电脑停止显示这块屏。其他副屏和 Agent 配对不受影响 |
+| 在手机主屏打开同一个应用，Android 将该任务移回主屏 | 保留手机上的任务，结束原副屏。Agent 无法跟到主屏，等你离开该应用后才能显式恢复到新副屏 |
+
+**关闭 Linux 窗口**时，关 Prism Gateway 管理面板不影响投屏或 MCP。只关投屏窗口也会保留副屏和 MCP。停止后台的 `phone-mcp-gateway.service` 会断开它的 MCP 连接并关闭它启动的投屏窗口。手机上的副屏独立运行，默认空闲 10 分钟后回收。
 
 对应的 `phone-act` 工具是 `manage_virtual_display`。创建时可以传入以下参数，后续操作使用返回的 `display_id`。
 
@@ -343,9 +387,24 @@ profile="$HOME/.config/phone-mcp/agents/workstation-a"
 | 窗口没有系统标题栏 | 拖动工具栏左侧六个点或空白处。GNOME 下优先使用原生 Wayland，也支持 X11 |
 | 电脑显示 **Moved to your phone** | 主屏已接手。先在手机上离开该应用，再点 **Reopen on virtual display** |
 | 电脑显示 **Privacy Shield Active** | 检查锁屏策略和当前应用。安全窗口或无法确认窗口状态时，视频会暂停 |
+| Codex 显示 `not started`，工具数大于零 | [按需启动](https://github.com/openai/codex/blob/main/codex-rs/features/src/lib.rs)时会先展示缓存的工具，首次调用时才建立连接 |
 | Codex 列出端点却显示 0 个工具 | 若启动错误含 `-32020` 和 `MCP-Protocol-Version`，更新客户端配置引用的 `phone-mcp-proxy`，重新加载 MCP 或重启客户端。还需检查桌面上的用户服务、UID、路由暂停状态和手机连接 |
+| 多个客户端同时使用时，新连接立刻关闭 | 每条路由最多同时连接 8 个端点。读取和操作各占一个名额。先关闭不再使用的客户端，再重试 |
 | 想结束一个副屏 | 点击工具栏的显示器与垃圾桶图标，确认 **End display**。这会结束该任务和气泡，其他副屏及 MCP 共享继续运行 |
 | 只想试一下投屏 | 在桌面运行 `python3 scripts/test-adb-linux.py --live-preview`。它使用临时服务，不接入正式气泡和锁屏策略 |
+
+## 让 Agent 总结捕获消息
+
+在 root 版 Prism Manager 中打开 **远程访问 → Agent**，点选已配对的身份，进入 **共享捕获消息**。搜索并勾选要共享的群组或联系人，点「完成选择」，再点「保存更改」并确认。列表只包含已经由 Capture 收录的会话。使用应用白名单时，来源应用也必须在允许范围内。
+
+每个群聊或联系人只需勾选一次。部分通知没有群聊标记。只有应用、会话标识、群名和发送人都能和已确认的群消息对应时，手机才会把它们一并共享。无法确认的消息仍留在手机收件箱里。旧版群聊授权不会自动扩大，需要时可取消勾选后重新勾选并保存。
+
+重新连接客户端的只读端点。可以让 Agent「只用捕获消息总结这个群今天的讨论，列出结论和待办，不打开聊天应用」。它应先调用 `list_shared_conversations`，再用返回的 `conversation_id` 调用 `read_shared_messages`。默认返回最新 50 条，读取更早消息时沿用 `snapshot_ms`，把 `next_offset` 作为下一页的 `offset`。通知可能有缺漏或只有摘要。
+
+- **默认关闭。** 授权后，同一 Agent 身份下的所有客户端都能随时读取该会话保留的历史和后续通知，无需逐次批准。读取不会改变未读状态。非 root 版不开放此功能。
+- **可见内容。** 发送人和私聊标题使用化名，群名及脱敏后的正文可见。正文可能含有参与者自己写入的姓名等信息。手记、分享内容、捕获规则和其他会话不对 Agent 开放。
+- **撤销。** 取消勾选或点「清空选择」，再完成选择并保存。旧连接的读取权限随之失效。删除收件箱中的历史记录不会撤销未来的读取权限。
+- **会话识别。** 手机按应用、通知会话标识和群聊或私聊类型区分记录。标题末尾的「（100条以上新消息）」等未读计数会被去掉，归回原会话的消息沿用原会话授权。如果应用只提供标题，同一应用中同类型、同名的会话可能被合并。授权前请在收件箱核对。
 
 ## 通过 MCP 操作副屏
 
@@ -360,6 +419,8 @@ profile="$HOME/.config/phone-mcp/agents/workstation-a"
 `wait_for` 默认等控件出现，也能等控件消失（`gone`）或与已知 `snapshot_id` 相比界面发生变化（`changed`）。默认等 3 秒，最大 15 秒，传 0 只查一次。检查返回的 `matched`。选择器可组合 `text`、`text_contains`、`desc`、`desc_contains`、`res_id`、`class_short` 和交互状态，各条件必须同时满足。
 
 `tap` 和 `input_text` 只接受唯一、可用的选择器目标。用快照里的 `eid` 时同时传原 `snapshot_id`。控件移动或内容变化后，重新观察再操作。点击、输入、滑动和按键均可加 `feedback: {}` 获取变化摘要，或指定选择器检查结果。反馈只采样一次，遇到动画可再用 `wait_for`。已执行但反馈不可用时，先核实状态，避免重复操作。
+
+**输入文字**时，指定唯一的 `selector` 或 `eid`，也可以省略两者，使用该副屏上已有焦点的输入框。只允许可见、可用的非密码输入框。键盘弹出后输入框可以移动，工具仍会核对同一窗口和控件。若收到 `EDITOR_CHANGED`，先重新观察。开启 `submit` 会请求输入框自身的输入法动作，应用可能只换行、移到下一项或不支持该动作。提交失败时文字可能已写入，先检查结果，避免重复输入或发送。
 
 **控件描述可能滞后。** 有些版本的时钟已经开始倒计时，按钮仍报告 `Start`。上例随点击返回一张 JPEG。若画面还在过渡，用 `get_screen_image` 再看一次，确认剩余时间是否在减少。等不到 `Stop` 时不要直接再点一次。
 
@@ -383,7 +444,7 @@ profile="$HOME/.config/phone-mcp/agents/workstation-a"
 ## 权限和数据
 
 - `phone-readonly` 提供本 Agent 的界面树、条件等待、截图和 `phone://status`。`phone-act` 提供副屏管理、点击、滑动、按键、输入、启动应用、滚动阅读、批量操作和接手恢复。手机最多同时运行三个副屏，同名副屏也按证书身份区分。
-- 手机签发的 Agent 无权读取主屏、剪贴板、通知或采集规则，也不能暂停整台手机的服务。主人可以在 Manager 统一管理。普通 Agent 不能签发证书或批准自己的续期。
+- 手机签发的 Agent 无权读取主屏、剪贴板、未授权的通知或采集规则，也不能暂停整台手机的服务。机主可[逐个共享捕获会话](#让-agent-总结捕获消息)。主人可以在 Manager 统一管理。普通 Agent 不能签发证书或批准自己的续期。
 - 电脑和手机使用 TLS 1.3 双向认证并核对双方叶证书的 SHA-384 指纹。Act 请求另有绑定当前连接的签名。手机的 root 权限和管理员 ADB 连接都属于信任边界。
 - 守护进程对 SQLite 中的事件内容加密，搜索索引驻留内存。部分元数据仍可见。授权的机主客户端按规则读取脱敏内容，Manager 可显示真实发送人。Capture 无法立即投递的分享由 Android Keystore 保护，最多 100 条、1 MiB，读取时清理超过 7 天的记录。
 
