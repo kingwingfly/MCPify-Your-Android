@@ -1,4 +1,5 @@
 mod agents;
+mod shell;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -86,6 +87,16 @@ enum Commands {
     Agent {
         #[command(subcommand)]
         operation: agents::Operation,
+    },
+    /// Pair the three non-root apps on the device. Copy the Manager code on the phone first.
+    ShellPair {
+        #[arg(long)]
+        serial: Option<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Explicitly import just this peer, replacing its existing key if present.
+        #[arg(long)]
+        peer: Option<phone_mcp_core::types::PeerRole>,
     },
     /// Revoke a client certificate by SHA-384 fingerprint (or prefix) and sync allowlist
     Revoke {
@@ -233,6 +244,9 @@ enum Commands {
         /// Do not restart phone-mcpd automatically after root deploy
         #[arg(long, default_value_t = false)]
         no_restart: bool,
+        /// Explicitly switch the installed Prism apps between root and shell builds.
+        #[arg(long)]
+        replace_flavor: bool,
     },
 }
 
@@ -403,9 +417,12 @@ impl<'a> Adb<'a> {
                     .parent()
                     .and_then(|p| p.to_str())
                     .unwrap_or("/data/local/tmp/phone_mcpd/pki");
-                self.shell_capture(&["mkdir", "-p", parent])?;
+                self.shell_capture(&[&format!("mkdir -p {}", sh_single_quote(parent))])?;
                 self.push(local, remote_dest)?;
-                self.shell_capture(&["chmod", chmod_octal, remote_dest])?;
+                self.shell_capture(&[&format!(
+                    "chmod {chmod_octal} {}",
+                    sh_single_quote(remote_dest)
+                )])?;
             }
             RuntimeMode::Root => {
                 let fname = local
@@ -987,7 +1004,12 @@ fn cmd_status(
     let health_path = paths.health_path.to_string_lossy().into_owned();
     let health_raw = match mode {
         RuntimeMode::Root => adb.shell_root(&format!("cat {}", sh_single_quote(&health_path))),
-        RuntimeMode::Shell => adb.shell_capture(&["cat", &health_path]),
+        RuntimeMode::Shell => {
+            if !shell::diagnose(&adb, &paths)? {
+                return Ok(());
+            }
+            adb.shell_capture(&[&format!("cat {}", sh_single_quote(&health_path))])
+        }
     };
     match health_raw {
         Ok(raw) => match extract_json_object(&raw)
@@ -1339,6 +1361,7 @@ fn cmd_deploy(
     skip_vdhost: bool,
     enable_notifications: bool,
     no_restart: bool,
+    replace_flavor: bool,
 ) -> Result<()> {
     let repo = discover_repo_dir(repo_dir);
     let artifacts = resolve_deploy_artifacts(
@@ -1396,6 +1419,21 @@ fn cmd_deploy(
     let paths = ModePaths::for_mode(mode, data_dir);
 
     println!("=== phone-mcp-ctl deploy ({mode}) ===");
+    if mode == RuntimeMode::Shell {
+        shell::require_shell(&adb)?;
+    }
+    if !replace_flavor {
+        // Check every selected package before installing even the first APK.
+        for (pkg, selected) in [
+            (DEFAULT_BRIDGE_PACKAGE, artifacts.bridge_apk.is_some()),
+            (DEFAULT_CAPTURE_PACKAGE, artifacts.capture_apk.is_some()),
+            (DEFAULT_VDHOST_PACKAGE, artifacts.vdhost_apk.is_some()),
+        ] {
+            if selected {
+                shell::check_flavor(&adb, pkg, mode)?;
+            }
+        }
+    }
 
     if let Some(ref apk) = artifacts.vdhost_apk {
         println!(
@@ -1516,8 +1554,8 @@ fn cmd_deploy(
                 &paths.run_dir,
             ] {
                 let ds = dir.to_string_lossy().into_owned();
-                adb.shell_capture(&["mkdir", "-p", &ds])?;
-                let _ = adb.shell_capture(&["chmod", "700", &ds]);
+                let path = sh_single_quote(&ds);
+                adb.shell_capture(&[&format!("mkdir -p {path} && chmod 700 {path}")])?;
             }
             adb.install_device_file(mode, &artifacts.daemon_bin, &remote_bin, "700")?;
             adb.install_device_file(mode, &artifacts.shell_helper_dex, &remote_dex, "444")?;
@@ -1530,20 +1568,13 @@ fn cmd_deploy(
             println!(
                 "     Enroll a dedicated profile with phone-mcp-ctl --pki-dir PATH/pki agent enroll --mode shell --name NAME"
             );
-            println!("  2. Import separate pairing secrets");
-            if !skip_vdhost {
+            if !skip_bridge && !skip_capture && !skip_vdhost {
                 println!(
-                    "     adb shell {remote_bin} --mode shell import-noroot-key --peer vdhost --from-provider"
+                    "  2. Copy the pairing code in Prism Manager > Settings, then run phone-mcp-ctl shell-pair"
                 );
-            }
-            if !skip_capture {
+            } else {
                 println!(
-                    "     adb shell {remote_bin} --mode shell import-noroot-key --peer capture --from-provider"
-                );
-            }
-            if !skip_bridge {
-                println!(
-                    "     Copy the pairing secret in Prism Manager first, then run: adb shell {remote_bin} --mode shell import-noroot-key --peer bridge --from-clipboard"
+                    "  2. Pair installed apps with phone-mcp-ctl shell-pair --peer bridge|capture|vdhost"
                 );
             }
             println!(
@@ -1624,6 +1655,17 @@ fn main() -> Result<()> {
             bin_path.as_deref(),
         ),
         Commands::Agent { operation } => agents::run(&pki_dir, operation),
+        Commands::ShellPair {
+            serial,
+            data_dir,
+            peer,
+        } => shell::pair(
+            &Adb {
+                serial: serial.as_deref(),
+            },
+            &ModePaths::for_mode(RuntimeMode::Shell, data_dir.as_deref()),
+            peer,
+        ),
         Commands::Revoke {
             sha384,
             mode,
@@ -1727,6 +1769,7 @@ fn main() -> Result<()> {
             skip_bridge,
             skip_vdhost,
             no_restart,
+            replace_flavor,
         } => cmd_deploy(
             mode,
             serial.as_deref(),
@@ -1743,6 +1786,7 @@ fn main() -> Result<()> {
             skip_vdhost,
             enable_notifications,
             no_restart,
+            replace_flavor,
         ),
     }
 }

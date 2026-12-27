@@ -5,8 +5,6 @@ import android.os.IBinder;
 import android.os.Parcel;
 import android.os.RemoteException;
 
-import java.io.File;
-
 /**
  * Lightweight Shizuku v13 UserService hosted in Shizuku's privileged shell/root process
  * to launch `/data/local/tmp/phone_mcpd/bin/phone-mcpd --mode=shell serve` detached without PC ADB.
@@ -16,8 +14,32 @@ public final class DaemonStarterUserService extends Binder {
     public static final String DESCRIPTOR = "io.local.phonebridge.IDaemonStarter";
     public static final int TX_START_DAEMON = IBinder.FIRST_CALL_TRANSACTION;
 
-    private static final String DAEMON_BIN = "/data/local/tmp/phone_mcpd/bin/phone-mcpd";
-    private static final String RUN_DIR = "/data/local/tmp/phone_mcpd/run";
+    // Both the UserService and older newProcess transport run this exact command.
+    // Shell-writable payloads must never be launched by a root Shizuku server.
+    static final String START_CMD =
+            "umask 077\n"
+            + "[ \"$(id -u)\" = 2000 ] || exit 20\n"
+            + "cd /data/local/tmp/phone_mcpd || exit 21\n"
+            + "bin=$PWD/bin/phone-mcpd\n"
+            + "[ -x \"$bin\" ] && [ -s bin/shell_helper.dex ] || exit 21\n"
+            + "[ -s pki/ca-cert.pem ] && [ -s pki/server-cert.pem ] && [ -s pki/allowed_clients.toml ] || exit 22\n"
+            + "[ -s noroot_ipc.secret ] || exit 23\n"
+            + "for p in $(pidof phone-mcpd); do [ \"$(tr '\\000' '\\n' 2>/dev/null </proc/$p/cmdline | head -n 1)\" != \"$bin\" ] || exit 24; done\n"
+            + "mkdir -p run || exit 25\n"
+            + "nohup \"$bin\" --mode=shell serve >>run/daemon.log 2>&1 </dev/null &\n"
+            + "pid=$!\nsleep 1\nkill -0 \"$pid\" 2>/dev/null || exit 25";
+
+    static String startResult(int code) {
+        switch (code) {
+            case 0: return null;
+            case 20: return "shell_uid_required";
+            case 21: return "daemon_binary_missing";
+            case 22: return "phone_authority_missing";
+            case 23: return "manager_pairing_missing";
+            case 24: return "daemon_already_running";
+            default: return "daemon_start_failed";
+        }
+    }
 
     public DaemonStarterUserService() {}
 
@@ -43,20 +65,12 @@ public final class DaemonStarterUserService extends Binder {
 
     public static String startShellDaemonDetached() {
         try {
-            File bin = new File(DAEMON_BIN);
-            if (!bin.exists()) {
-                return "daemon_binary_missing:" + DAEMON_BIN;
-            }
-            File runDir = new File(RUN_DIR);
-            if (!runDir.exists()) {
-                runDir.mkdirs();
-            }
-            String cmd = "nohup " + DAEMON_BIN + " --mode=shell serve >>" + RUN_DIR + "/daemon.log 2>&1 </dev/null &";
-            Process p = new ProcessBuilder("/system/bin/sh", "-c", cmd).start();
-            p.waitFor();
-            return null;
-        } catch (Throwable t) {
-            return t.getClass().getSimpleName() + ": " + t.getMessage();
+            return startResult(new ProcessBuilder("/system/bin/sh", "-c", START_CMD).start().waitFor());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return "daemon_start_failed";
+        } catch (java.io.IOException e) {
+            return "daemon_start_failed";
         }
     }
 }

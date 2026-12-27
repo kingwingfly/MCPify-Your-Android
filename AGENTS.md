@@ -49,6 +49,7 @@ The stable workspace includes core, daemon, proxy and ctl. Keep both lockfiles c
 3. **Android APK permissions and signing**
    - Root Capture must declare zero `<uses-permission>` entries. Root Manager and Display may request only `android.permission.POST_NOTIFICATIONS`. All three root APKs forbid `INTERNET`, `SYSTEM_ALERT_WINDOW` and `<queries>`. Only Manager has a launcher icon.
    - Only the signed root Manager receives pending operations. Its private receiver can wake the app without a payload. Keep notification actions immutable, one-shot and bound to the exact request. Require unlock and route sensitive approvals through the Manager UI. Display handles Bubbles.
+   - Keep MCP and viewer grants separate and scoped to the authenticated connection. Only the unlocked signed root Manager may read or clear the encrypted history of the last 100 phone decisions. Never persist request IDs, session IDs, tool arguments, screen content, or rule matches there.
    - Keep Manager offline. Block external loads with `setBlockNetworkLoads(true)` and a 403 response in `shouldInterceptRequest`. Strip the Shizuku and pairing card UI from root builds.
    - Only Capture owns NotificationListenerService and the share receiver. Notification access is an explicit owner grant. Capture reports its own battery exemption. A missing `capture_battery_exempt` means unknown. Manager must never request package visibility to infer it.
    - Build both flavors of all three apps with independent per-app v2/v3 signing identities. Always install the trusted standalone DEX alongside the daemon. In root mode verify the installed APK digest at enrollment, pin its current signer per package and role, and verify the signer with the trusted DEX before distributing IPC secrets. Signer replacement requires the previous certificate digest and trusted new APK digest.
@@ -59,6 +60,7 @@ The stable workspace includes core, daemon, proxy and ctl. Keep both lockfiles c
    - `PeerRole::Capture` has no UI RPCs. Only it can submit notifications and Android shares. The daemon decides policy, storage and dismissal. Never dismiss on a storage failure. Preserve the Keystore-backed offline share queue.
    - `register_surface_host`, `vd_human_input`, `vd_human_release`, `set_vd_human_lock` and `vd_resized` belong to `PeerRole::VdHost`.
    - Use Wire v1 AES-256-GCM with monotonic nonces. Root uses reverse UDS, `0600`, `SO_PEERCRED`, `/proc` validation and SELinux MLS labels on `ipc.secret`. Shell uses independent loopback secrets for Bridge (18765), VdHost (18766) and Capture (18767). Require a fresh authenticated `PMS1` session on every shell connection. Read the Display and Capture pairing providers only from the device shell. The Manager uses its own clipboard flow. Never echo secrets.
+   - Require Android shell UID 2000 for non-root deployment, pairing and Shizuku launch. Keep pairing codes out of the WebView. `shell-pair` preserves existing keys unless the owner selects a specific `--peer`. Check all selected package flavors before the first APK install. A deliberate switch requires `--replace-flavor`.
 
 5. **Private virtual displays and three safety layers**
    - Layer 1 keeps an immutable deny-list for financial apps, password managers and all project packages in `crates/phone-mcp-core/src/safety.rs`.
@@ -90,9 +92,9 @@ cargo +nightly test --locked --manifest-path crates/phone-mcp-view/Cargo.toml --
 
 # Linux desktop and static ARM64 daemon
 ./scripts/build-linux.sh --with-view
-# Two isolated local daemons, routed clients, UID checks and recovery
+# Isolated Linux daemons, UID checks, recovery and a real 55-second approval timeout
 cargo build --locked -p phone-mcp-daemon
-python3 scripts/test-gateway.py
+python3 scripts/test-gateway.py --approval-timeout
 # Local Linux archives, staged systemd validation and tests using packaged binaries
 ./scripts/package-linux.sh
 python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-linux-$(uname -m).tar.gz
@@ -129,6 +131,8 @@ otool -L target/release/phone-mcp-proxy
 ```
 
 Use `--viewer` from the signed-in desktop to test viewer startup. `--live-preview` opens Calculator on a temporary shell daemon. For the real Bubble and lockscreen workflow use [the managed desktop session](README.md#连接客户端). Keep APK installation, production restarts and enrollment separate from isolated tests. Follow [the deployment instructions](README.md#首次安装) for a fresh device.
+
+Run the [full non-root setup](README.md#非-root-安装) on a separate device or emulator. Both flavors use the same package IDs. Test starting Shizuku with Manager already open, the three authenticated connections after reboot, a synthetic Capture allow/deny pair and an interactive Bubble. The isolated ADB smoke test does not install the APKs.
 
 ---
 

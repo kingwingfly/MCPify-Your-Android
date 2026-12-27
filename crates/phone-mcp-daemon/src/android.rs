@@ -1489,7 +1489,7 @@ impl AndroidBridge {
         };
         let line = self.send_worker_line(&req).await?;
         let snap: ClipboardSnapshot = serde_json::from_str(line.trim())
-            .with_context(|| format!("parse ShellHelper clip-get JSON: {}", line.trim()))?;
+            .map_err(|_| anyhow!("invalid ShellHelper clipboard response"))?;
         Ok(snap)
     }
 
@@ -1512,7 +1512,7 @@ impl AndroidBridge {
             )
             .await?;
         let resp2: ShellSimpleOkResponse = serde_json::from_str(line2.trim())
-            .with_context(|| format!("parse ShellHelper clip-set fallback JSON: {}", line2.trim()))?;
+            .map_err(|_| anyhow!("invalid ShellHelper clipboard clear response"))?;
         if !resp2.ok {
             bail!(
                 "ShellHelper clear_clipboard failed: {}",

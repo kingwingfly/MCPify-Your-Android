@@ -170,8 +170,12 @@ def check(package, flavor):
             authority = "io.local.phonecapture.pair" if package == "phone-capture" else "io.local.vdhost.pair"
             providers = [a for tag, a in manifest if tag == "provider" and a.get("authorities") == authority]
             assert len(providers) == int(flavor == "noroot"), apk.name
+            assert all(p.get("exported") is True and p.get("permission") ==
+                       "android.permission.INTERACT_ACROSS_USERS_FULL" for p in providers), apk.name
             assert (b"get_secret" in dex) == (flavor == "noroot")
-        for cmd in (b"list_agents", b"decide_agent", b"decide_operation", b"set_agent_policy", b"rotate_server", b"pair_agent", b"start_lan", b"stop_lan", b"set_retention"):
+        for cmd in (b"list_agents", b"decide_agent", b"decide_operation", b"list_approval_history",
+                    b"clear_approval_history", b"set_agent_policy", b"rotate_server", b"pair_agent",
+                    b"start_lan", b"stop_lan", b"set_retention"):
             assert (cmd in dex) == (package == "phone-bridge"), (apk.name, cmd)
         listeners = [a for tag, a in manifest if tag == "service" and
                      a.get("permission") == "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"]
@@ -189,6 +193,13 @@ def check(package, flavor):
         else:
             assert not listeners and not shares
         if package == "phone-bridge":
+            assert b"revealPairingSecret" not in dex
+            assert (b"DaemonStarterUserService" in dex) == (flavor == "noroot")
+            starters = [a for tag, a in manifest if tag == "provider" and
+                        a.get("authorities") == "io.local.phonebridge.shizuku"]
+            assert len(starters) == int(flavor == "noroot")
+            assert all(p.get("exported") is True and p.get("permission") ==
+                       "android.permission.INTERACT_ACROSS_USERS_FULL" for p in starters)
             assert b"isIgnoringBatteryOptimizations" not in dex
             assert not any(name in dex for name in (b"notif_posted", b"share_ingested", b"ShareQueue", b"NotificationListenerService", b"AndroidKeyStore"))
             assert b"list_inbox" in dex

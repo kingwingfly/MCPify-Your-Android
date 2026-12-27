@@ -16,7 +16,7 @@ public final class BridgeIpcServer extends PeerIpc {
 
     public void setStatusListener(Runnable listener) { mStatusListener = listener; }
 
-    private void changed() {
+    void changed() {
         Runnable listener = mStatusListener;
         if (listener != null) listener.run();
     }
@@ -36,6 +36,7 @@ public final class BridgeIpcServer extends PeerIpc {
             "get_status",
             "pair_agent", "start_lan", "stop_lan", "rotate_server", "set_agent_policy", "set_retention",
             "list_agents",
+            "list_approval_history", "clear_approval_history",
             "decide_operation",
             "decide_agent",
             "set_kill_switch",

@@ -24,10 +24,6 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class ShizukuLauncher {
     private static final String TAG = "PrismShizuku";
     private static final int PERM_REQ_CODE = 31337;
-    private static final String START_CMD =
-            "mkdir -p /data/local/tmp/phone_mcpd/run && "
-            + "nohup /data/local/tmp/phone_mcpd/bin/phone-mcpd --mode=shell serve "
-            + ">>/data/local/tmp/phone_mcpd/run/daemon.log 2>&1 </dev/null &";
 
     private static volatile IBinder sBinder;
     private static volatile int sServerVersion = -1;
@@ -36,6 +32,16 @@ public final class ShizukuLauncher {
     private static volatile String sServerSeContext = "";
     private static volatile boolean sPermissionGranted = false;
     private static volatile boolean sAttached = false;
+    private static volatile Runnable sStatusListener;
+
+    public static void setStatusListener(Runnable listener) {
+        sStatusListener = listener;
+    }
+
+    private static void statusChanged() {
+        Runnable listener = sStatusListener;
+        if (listener != null) listener.run();
+    }
 
     private static final Binder sAppCallback = new Binder() {
         @Override
@@ -52,6 +58,7 @@ public final class ShizukuLauncher {
                         sServerSeContext = sc != null ? sc : "";
                         sPermissionGranted = b.getBoolean(ShizukuProtocol.REPLY_PERMISSION_GRANTED, false);
                         sAttached = true;
+                        statusChanged();
                         Log.i(TAG, "bindApplication ver=" + sServerVersion + "." + sServerPatch
                                 + " uid=" + sServerUid + " granted=" + sPermissionGranted);
                     }
@@ -65,6 +72,7 @@ public final class ShizukuLauncher {
                     Bundle b = Bundle.CREATOR.createFromParcel(data);
                     if (b != null) {
                         sPermissionGranted = b.getBoolean(ShizukuProtocol.REPLY_PERMISSION_ALLOWED, false);
+                        statusChanged();
                         Log.i(TAG, "dispatchRequestPermissionResult req=" + reqCode + " granted=" + sPermissionGranted);
                     }
                 }
@@ -79,6 +87,7 @@ public final class ShizukuLauncher {
         public void binderDied() {
             Log.i(TAG, "Shizuku binder died");
             resetState();
+            statusChanged();
         }
     };
 
@@ -101,19 +110,24 @@ public final class ShizukuLauncher {
     public static synchronized void onBinderReceived(IBinder newBinder, String packageName) {
         if (newBinder == null) {
             resetState();
+            statusChanged();
             return;
         }
-        if (sBinder != null && sBinder != newBinder) {
+        // Shizuku can deliver the same binder again while the first attach
+        // callback is in flight. The server registers one application per PID.
+        if (sBinder == newBinder) return;
+        if (sBinder != null) {
             try { sBinder.unlinkToDeath(sDeathRecipient, 0); } catch (Throwable ignored) {}
         }
+        resetState();
         sBinder = newBinder;
-        sAttached = false;
         try {
             newBinder.linkToDeath(sDeathRecipient, 0);
         } catch (Throwable ignored) {}
 
-        if (!attachV13(newBinder, packageName)) {
-            attachV11(newBinder, packageName);
+        if (!attachV13(newBinder, packageName) && !attachV11(newBinder, packageName)) {
+            resetState();
+            statusChanged();
         }
     }
 
@@ -167,6 +181,7 @@ public final class ShizukuLauncher {
             return sPermissionGranted;
         } catch (Throwable t) {
             Log.w(TAG, "checkSelfPermission error: " + t.getMessage());
+            sPermissionGranted = false;
             return false;
         } finally {
             reply.recycle();
@@ -196,7 +211,7 @@ public final class ShizukuLauncher {
     public static String getStatusJson() {
         IBinder b = sBinder;
         boolean alive = b != null && b.pingBinder();
-        if (alive && !sPermissionGranted) {
+        if (alive && sAttached) {
             checkSelfPermission();
         }
         Map<String, Object> m = new LinkedHashMap<String, Object>();
@@ -219,6 +234,9 @@ public final class ShizukuLauncher {
         if (b == null || !b.pingBinder()) {
             return "{\"ok\":false,\"error\":\"shizuku_not_running\"}";
         }
+        if (!sAttached || sServerUid != 2000) {
+            return "{\"ok\":false,\"error\":\"shell_uid_required\"}";
+        }
         if (!checkSelfPermission()) {
             return "{\"ok\":false,\"error\":\"shizuku_permission_denied\"}";
         }
@@ -226,12 +244,16 @@ public final class ShizukuLauncher {
         if (usErr == null) {
             return "{\"ok\":true,\"method\":\"user_service\"}";
         }
-        Log.w(TAG, "addUserService launch failed (" + usErr + "), falling back to newProcess");
+        // Only fall back if the launcher was never reached. Starting twice
+        // after an ambiguous Binder error could race the first daemon.
+        if (!"user_service_unavailable".equals(usErr)) {
+            return "{\"ok\":false,\"error\":" + MiniJson.quote(usErr) + "}";
+        }
         String npErr = tryStartViaNewProcess(b);
         if (npErr == null) {
             return "{\"ok\":true,\"method\":\"new_process\"}";
         }
-        return "{\"ok\":false,\"error\":" + MiniJson.quote("user_service=" + usErr + "; new_process=" + npErr) + "}";
+        return "{\"ok\":false,\"error\":" + MiniJson.quote(npErr) + "}";
     }
 
     private static String tryStartViaUserService(IBinder serviceBinder, String packageName) {
@@ -264,7 +286,7 @@ public final class ShizukuLauncher {
             reply.readException();
             reply.readInt();
         } catch (Throwable t) {
-            return t.getClass().getSimpleName() + ": " + t.getMessage();
+            return "user_service_unavailable";
         } finally {
             reply.recycle();
             data.recycle();
@@ -272,11 +294,11 @@ public final class ShizukuLauncher {
 
         try {
             if (!latch.await(4000L, TimeUnit.MILLISECONDS)) {
-                return "user_service_connect_timeout";
+                return "user_service_unavailable";
             }
             IBinder remote = remoteRef.get();
             if (remote == null) {
-                return "user_service_null_binder";
+                return "user_service_unavailable";
             }
             Parcel sData = Parcel.obtain();
             Parcel sReply = Parcel.obtain();
@@ -302,7 +324,7 @@ public final class ShizukuLauncher {
                 sData.recycle();
             }
         } catch (Throwable t) {
-            return t.getClass().getSimpleName() + ": " + t.getMessage();
+            return "daemon_start_failed";
         } finally {
             Parcel rData = Parcel.obtain();
             Parcel rReply = Parcel.obtain();
@@ -321,7 +343,7 @@ public final class ShizukuLauncher {
         Parcel data = Parcel.obtain();
         Parcel reply = Parcel.obtain();
         try {
-            ShizukuProtocol.writeNewProcess(data, new String[] { "/system/bin/sh", "-c", START_CMD }, null, "/data/local/tmp");
+            ShizukuProtocol.writeNewProcess(data, new String[] { "/system/bin/sh", "-c", DaemonStarterUserService.START_CMD }, null, "/data/local/tmp");
             serviceBinder.transact(ShizukuProtocol.TX_NEW_PROCESS, data, reply, 0);
             reply.readException();
             IBinder procBinder = reply.readStrongBinder();
@@ -336,13 +358,13 @@ public final class ShizukuLauncher {
                 procBinder.transact(ShizukuProtocol.TX_PROC_WAIT_FOR, wData, wReply, 0);
                 wReply.readException();
                 int rc = wReply.readInt();
-                return rc == 0 ? null : ("shell_rc_" + rc);
+                return DaemonStarterUserService.startResult(rc);
             } finally {
                 wReply.recycle();
                 wData.recycle();
             }
         } catch (Throwable t) {
-            return t.getClass().getSimpleName() + ": " + t.getMessage();
+            return "daemon_start_failed";
         } finally {
             reply.recycle();
             data.recycle();

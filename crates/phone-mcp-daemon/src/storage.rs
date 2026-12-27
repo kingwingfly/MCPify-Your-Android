@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
+pub(crate) mod approval_history;
+use approval_history::Entry;
+
 const SCHEMA_VER: u32 = 1;
 const EVENT_HKDF_INFO: &[u8] = b"phone-mcp:v1:events";
 const DEDUP_HKDF_INFO: &[u8] = b"phone-mcp:v1:dedup-hmac";
@@ -133,6 +136,11 @@ struct EncryptedEventPayload {
 }
 
 enum DbCmd {
+    RecordApproval(Entry),
+    ApprovalHistory {
+        clear: bool,
+        reply: oneshot::Sender<Result<Vec<Entry>>>,
+    },
     Notification {
         events: Vec<NewEvent>,
         rolling: bool,
@@ -359,9 +367,23 @@ impl EventStore {
     pub fn shutdown(&self) {
         let _ = self.tx.send(DbCmd::Shutdown);
     }
+
+    pub(crate) fn record_approval(&self, entry: Entry) {
+        // The caller can be dropping a cancelled request. Never do I/O there.
+        let _ = self.tx.send(DbCmd::RecordApproval(entry));
+    }
+
+    pub(crate) async fn approval_history(&self, clear: bool) -> Result<Vec<Entry>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::ApprovalHistory { clear, reply })
+            .map_err(|_| anyhow!("storage closed"))?;
+        rx.await.context("storage dropped approval history")?
+    }
 }
 
 struct StorageActor {
+    approval_file: PathBuf,
     disk: Connection,
     mem: Connection,
     master_key: Zeroizing<[u8; 32]>,
@@ -484,6 +506,7 @@ impl StorageActor {
         let next_id = max_id.max(seq_id) + 1;
 
         let mut actor = Self {
+            approval_file: db_path.with_file_name("approval-history.bin"),
             disk,
             mem,
             master_key,
@@ -628,6 +651,16 @@ impl StorageActor {
                 }
                 DbCmd::Stats { reply } => {
                     let _ = reply.send(self.handle_stats());
+                }
+                DbCmd::RecordApproval(entry) => {
+                    if self.append_approval(entry).is_err() {
+                        tracing::warn!("could not persist approval history");
+                    }
+                }
+                DbCmd::ApprovalHistory { clear, reply } => {
+                    if !reply.is_closed() {
+                        let _ = reply.send(self.read_approvals(clear));
+                    }
                 }
                 DbCmd::Shutdown => break,
             }

@@ -102,6 +102,41 @@ async function exercise() {
     !$('#selfCheckCard').open && $('#selfCheckCollapsed.hidden') && !$('#selfCheckBadge').textContent &&
     !$('#selfCheckList').children.length && $('#swAct').disabled && $('#heroUnread').textContent === '—',
     'disconnected state hides stale results, counts and controls')
+  meta.system_lang = 'zh'
+  await refreshAll()
+  check($('#pendingText').textContent === tr('await_service'), 'offline status follows system language immediately')
+  meta.system_lang = 'en'
+  await refreshAll()
+  check($('#pendingText').textContent === 'Connecting to service…', 'first English frame while disconnected')
+  if ($('#shizukuCard')) {
+    const st = {supported:true, binder_alive:true, attached:true, server_uid:0, permission_granted:true}
+    let requestId, launches = 0, rotations = 0
+    window.LocalBridge.getExternalStarterStatus = () => JSON.stringify(st)
+    window.LocalBridge.startDaemonExternallyAsync = id => { requestId = id; launches++ }
+    window.LocalBridge.regeneratePairingSecret = () => { rotations++; return true }
+    await refreshAll()
+    check($('#startStarter').disabled && !$('#secretBox'), 'no launch as root or raw pairing key in the page')
+    st.server_uid = 2000
+    st.permission_granted = false
+    await refreshAll()
+    check(!$('#grantStarter.hidden') && $('#startStarter').disabled, 'ask for Shizuku access before launch')
+    st.permission_granted = true
+    await refreshAll()
+    $('#startStarter').click()
+    $('#startStarter').click()
+    check(launches === 1 && $('#startStarter').disabled, 'single launch while waiting for connection')
+    window.__bridgeRpcCallback(requestId, JSON.stringify({ok:false,error:'manager_pairing_missing'}))
+    check($('#shizukuDesc').textContent.includes('Pair') && !$('#startStarter').disabled, 'pairing hint on failure')
+    $('#startStarter').click()
+    window.__bridgeRpcCallback(requestId, JSON.stringify({ok:true}))
+    check($('#startStarter').disabled && $('#shizukuBadge').textContent === 'Starting', 'wait for authenticated IPC')
+    regenSecret()
+    window.__bridgeHandleBack()
+    check(rotations === 0, 'cancel pairing reset')
+    regenSecret()
+    await runConfirmAction()
+    check(rotations === 1 && !$('#secretBox'), 'confirmed pairing reset stays out of WebView')
+  }
   meta.ipc_connected = true
   failStatus = true
   const checking = window.__bridgeRefresh()
@@ -412,13 +447,6 @@ async function exercise() {
   check(fixed.every((pos,i) => pos === top(anchors[i])) &&
     activity.clientHeight > 0 && activity.scrollHeight > activity.clientHeight &&
     $('#heroAgents').textContent === '32', 'overview activity scrolls within bounds, controls stay still')
-  activity.scrollTop = 120
-  const activeRow = activity.children[3]
-  activeRow.focus({preventScroll:true})
-  const agentRow = $('#agentList .agent-line')
-  renderAgents({...inventory,agents:many})
-  check(activity.scrollTop === 120 && document.activeElement === activeRow &&
-    agentRow === $('#agentList .agent-line'), 'unchanged inventory preserves scroll, focus and touch targets')
   const activityWidth = activity.clientWidth
   activity.dispatchEvent(new Event('scroll'))
   check(activity.classList.contains('scrolling') && !$('#accessScrim .access-body.scrolling'),
@@ -426,6 +454,13 @@ async function exercise() {
   await new Promise(resolve => setTimeout(resolve, 720))
   check(!activity.classList.contains('scrolling') && activity.clientWidth === activityWidth,
     'idle scrollbar hides without resizing the list')
+  activity.scrollTop = 120
+  const activeRow = activity.children[3]
+  activeRow.focus({preventScroll:true})
+  const agentRow = $('#agentList .agent-line')
+  renderAgents({...inventory,agents:many})
+  check(activity.scrollTop === 120 && document.activeElement === activeRow &&
+    agentRow === $('#agentList .agent-line'), 'unchanged inventory preserves scroll, focus and touch targets')
   check($('#heroUnread').textContent === '3' && !$('#view-overview').innerText.includes('Full message'),
     'overview uses totals without chat content')
   $('#heroDisplays').click()
@@ -574,15 +609,55 @@ async function exercise() {
   callRpc = async method => method === 'get_status'
     ? {ok:true,data:{pending_operations:queue,unread_events:0}}
     : {ok:true,data:{...inventory,operations:queue}}
+  meta.approval_alerts = false
   window.__reviewOperations()
   await refreshAll()
   check($('#view-agents.active') && $('#requestsScrim.open .approval-request') &&
     $('#requestCount').textContent === '1' && !$('#operationBanner.hidden'), 'notification opens pending requests')
+  check(!$('#enableApprovals.hidden') && $('#requestsScrim.open .approval-request .btn-primary:not(:disabled)'),
+    'disabled notifications still allow review inside Manager')
+  meta.approval_alerts = true
+  await refreshAll()
+  check($('#enableApprovals.hidden'), 'hide settings shortcut when alerts return')
   drag($('#requestsHeading'), 0, 175)
   check(!$('.sheet-scrim.open') && !decision.allow && $('#operationBanner:not(.hidden)'),
     'dismissing review sheet leaves approval pending')
   renderOperations([])
   check($('#operationBanner.hidden') && $('#requestCount').textContent === '0', 'dismiss badge after last request')
+  renderAgents(inventory)
+  check($('#historyLink.hidden'), 'older service does not advertise approval history')
+  renderAgents({...inventory,approval_history:true})
+  check($('.approval-links').scrollWidth <= $('.approval-links').clientWidth &&
+    $('#historyLink').offsetWidth > 0, 'history and requests both fit')
+  const entries = ['allowed','denied','timed_out','cancelled'].map((outcome,i) => ({
+    name:'<img src=x>', outcome, at_ms:Date.now(),fingerprint:'ed'.repeat(6),
+    action:{kind:['session','viewer','tap','input'][i],tool:'manage_virtual_display'}
+  }))
+  let cleared = false
+  callRpc = async method => {
+    if (method === 'clear_approval_history') cleared = true
+    return {ok:true,data:{entries:cleared ? [] : entries}}
+  }
+  await showHistory()
+  check($('#historyScrim.open') && all('.history-entry').length === 4 && !$('#historyRows img') &&
+    $('#historyRows').textContent.includes('Manual display control') && $('#historyRows').textContent.includes('MCP'),
+    'phone decisions have separate labels and escaped content')
+  $('#clearHistory').click()
+  window.__bridgeHandleBack()
+  check(!cleared && $('#historyScrim.open') && $('#historyRows .allowed'), 'cancel keeps history')
+  $('#clearHistory').click()
+  await runConfirmAction()
+  check(cleared && $('#clearHistory').disabled && !$('.history-entry'), 'confirmed history clear')
+  window.__bridgeHandleBack()
+  callRpc = async () => ({ok:false,error:'PHONE_LOCKED'})
+  await showHistory()
+  check($('#historyRows').textContent === tr('agent_locked') && $('#clearHistory').disabled, 'locked history')
+  window.__bridgeHandleBack()
+  callRpc = async () => ({ok:true,data:{entries}})
+  const opening = showHistory()
+  drag($('#historyTitle'), 0, 220)
+  await opening
+  check(!$('#historyScrim.open') && !$('#historyRows').textContent, 'ignore late history after dismissal')
 }
 
 const dir = mkdtempSync(join(tmpdir(), 'prism-inbox-'))

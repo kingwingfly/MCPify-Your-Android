@@ -62,6 +62,8 @@ pub enum UiRpcCmd {
     StopLan,
     SetRetention,
     ListAgents,
+    ListApprovalHistory,
+    ClearApprovalHistory,
     DecideOperation,
     DecideAgent,
     SetKillSwitch,
@@ -109,6 +111,8 @@ impl UiRpcCmd {
                     | Self::StopLan
                     | Self::SetRetention
                     | Self::ListAgents
+                    | Self::ListApprovalHistory
+                    | Self::ClearApprovalHistory
                     | Self::DecideOperation
                     | Self::DecideAgent
                     | Self::SetKillSwitch
@@ -504,7 +508,19 @@ mod tests {
         assert!(!UiRpcCmd::SetVdHumanLock.allowed_for(PeerRole::Bridge));
         assert!(UiRpcCmd::VdHumanRelease.allowed_for(PeerRole::VdHost));
         assert!(!UiRpcCmd::VdHumanRelease.allowed_for(PeerRole::Bridge));
-        for cmd in [UiRpcCmd::ListAgents,UiRpcCmd::DecideOperation,UiRpcCmd::SetRetention,UiRpcCmd::StartLan,UiRpcCmd::StopLan,UiRpcCmd::PairAgent,UiRpcCmd::RotateServer,UiRpcCmd::SetAgentPolicy, UiRpcCmd::DecideAgent] {
+        for cmd in [
+            UiRpcCmd::ListAgents,
+            UiRpcCmd::ListApprovalHistory,
+            UiRpcCmd::ClearApprovalHistory,
+            UiRpcCmd::DecideOperation,
+            UiRpcCmd::SetRetention,
+            UiRpcCmd::StartLan,
+            UiRpcCmd::StopLan,
+            UiRpcCmd::PairAgent,
+            UiRpcCmd::RotateServer,
+            UiRpcCmd::SetAgentPolicy,
+            UiRpcCmd::DecideAgent,
+        ] {
             assert!(cmd.allowed_for(PeerRole::Bridge));
             assert!(!cmd.allowed_for(PeerRole::VdHost));
             assert!(!cmd.allowed_for(PeerRole::Capture));

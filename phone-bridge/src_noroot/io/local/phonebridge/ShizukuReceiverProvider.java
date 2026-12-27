@@ -30,6 +30,11 @@ public final class ShizukuReceiverProvider extends ContentProvider {
 
     @Override
     public boolean onCreate() {
+        // The owner may start Shizuku via ADB while Settings stays in the foreground.
+        ShizukuLauncher.setStatusListener(() -> {
+            BridgeIpcServer ipc = BridgeApp.getIpc();
+            if (ipc != null) ipc.changed();
+        });
         return true;
     }
 

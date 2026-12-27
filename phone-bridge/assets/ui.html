@@ -914,7 +914,23 @@
   .access-toolbar .card-title { font-size: 1.125rem; }
   .access-toolbar .icon-btn { color: var(--muted); }
   .agent-group { padding: 0 16px; margin-bottom: 0; }
-  .review-link { width: 100%; text-align: start; display: flex; align-items: center; gap: 12px; font-weight: 600; }
+  .card.approval-links { display: flex; padding: 0; align-items: center; overflow: hidden; }
+  .approval-links button { min-height: 60px; padding: 10px 14px; }
+  .approval-links button:active { background: var(--surface-tonal); }
+  #historyLink { display: flex; flex: none; align-items: center; gap: 8px; padding-inline-start: 0; white-space: nowrap; font-weight: 560; color: var(--primary); }
+  #historyLink::before { content: ""; height: 24px; border-left: 1px solid var(--border); margin-inline-end: 6px; }
+  #historyScrim .access-heading > div { flex: 1; }
+  #historyScrim .access-heading { gap: 8px; }
+  #historyScrim .danger { color: var(--danger); }
+  #historyRows { padding-bottom: max(22px, env(safe-area-inset-bottom)); }
+  .history-entry { padding-block: 14px; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+  .history-entry > div { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .history-entry .result { font-size: .9375rem; font-weight: 600; color: var(--muted); flex: none; }
+  .history-entry .allowed { color: var(--ok); }
+  .history-entry .denied { color: var(--danger); }
+  .history-entry .access-sub { flex-wrap: wrap; }
+  @media (max-width: 22rem) { #historyLink span { position: absolute; clip-path: inset(50%); } }
+  .review-link { flex: 1; text-align: start; display: flex; align-items: center; gap: 8px; font-weight: 600; }
   .review-link .glyph { color: var(--primary); }
   #requestCount { margin-inline-start: auto; }
   .review-link.pending { color: var(--primary); background: var(--surface-tonal); }
@@ -1069,7 +1085,9 @@
   }
   .sheet-scrim.dragging .sheet-handle::before { transform: scaleX(1.2); }
   .sheet .card-title { font-size: 1.25rem; }
-  .secret-box { user-select: all; overflow-wrap: anywhere; background: var(--surface-container); border-radius: 12px; padding: 12px; }
+  .shell-guide p { line-height: 1.45; margin: 0; color: var(--muted); }
+  .shell-guide .btn { flex: 1 1 auto; }
+  .shell-guide .chip-pill { white-space: nowrap; }
   .empty-state { color: var(--muted); padding: 32px 12px; text-align: center; }
   .hint { font-size: .9375rem; color: var(--muted); margin: 0 0 12px; }
   .toast {
@@ -1392,11 +1410,17 @@
     </nav>
 
     <section id="view-agents" class="view-panel">
-      <button class="card review-link" onclick="showRequests()">
-        <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 10a7 7 0 0 1 14 0c0 4 2 5 2 7H3c0-2 2-3 2-7M10 20a2.5 2.5 0 0 0 4 0"/></svg>
-        <span data-i18n="requests"></span>
-        <span id="requestCount">—</span><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
-      </button>
+      <div class="card approval-links">
+        <button class="review-link" onclick="showRequests()">
+          <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 10a7 7 0 0 1 14 0c0 4 2 5 2 7H3c0-2 2-3 2-7M10 20a2.5 2.5 0 0 0 4 0"/></svg>
+          <span data-i18n="requests"></span>
+          <span id="requestCount">—</span><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
+        </button>
+        <button id="historyLink" class="hidden" onclick="showHistory()" data-label="history_title">
+          <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6M12 7v5l4 2"/></svg>
+          <span data-i18n="history"></span>
+        </button>
+      </div>
       <div class="pair-intro">
         <div>
           <p data-i18n="agent_policy"></p>
@@ -1502,29 +1526,26 @@
         <div id="phoneService" class="owner-only"></div>
       </div>
       <!-- NOROOT_ONLY_START -->
-      <div class="card hidden" id="shizukuCard">
+      <div class="card shell-guide hidden" id="pairingCard">
         <div class="card-header">
-          <span class="card-title">Shizuku</span>
-          <span class="chip-pill" id="shizukuBadge">--</span>
+          <span class="card-title" data-i18n="pair_title"></span>
+          <span class="chip-pill" id="localPairState"></span>
         </div>
-        <p class="hint" id="shizukuDesc">通过 Shizuku v13 以 Shell 权限拉起本地守护进程。</p>
+        <p id="localPairHint"></p>
         <div class="btn-row">
-          <button class="btn btn-ghost btn-sm" style="flex:1;" onclick="requestShizukuPerm()" data-i18n="btn_shizuku_perm">申请授权</button>
-          <button class="btn btn-primary btn-sm" style="flex:1;" onclick="startViaShizuku()" data-i18n="btn_shizuku_start">启动守护进程</button>
+          <button class="btn btn-tonal" onclick="copySecret()" data-i18n="btn_copy"></button>
+          <button class="btn btn-ghost" onclick="regenSecret()" data-i18n="btn_regen"></button>
         </div>
       </div>
-
-      <div class="card hidden" id="pairingCard">
+      <div class="card shell-guide hidden" id="shizukuCard">
         <div class="card-header">
-          <span class="card-title" data-i18n="pair_title">本地回环配对密钥</span>
-          <span class="chip-pill mono">127.0.0.1:18765</span>
+          <span class="card-title">Shizuku</span>
+          <span class="chip-pill" id="shizukuBadge">—</span>
         </div>
-        <p class="hint" data-i18n="pair_hint">复制后在终端执行 phone-mcpd import-noroot-key --peer bridge --from-clipboard 完成配对。</p>
-        <div class="secret-box mono" id="secretBox">••••••••••••••••••••••••••••••••</div>
+        <p id="shizukuDesc" aria-live="polite"></p>
         <div class="btn-row">
-          <button class="btn btn-primary btn-sm" style="flex:1;" onclick="copySecret()" data-i18n="btn_copy">复制</button>
-          <button class="btn btn-tonal btn-sm" style="flex:1;" onclick="toggleSecret()" data-i18n="btn_reveal">显示</button>
-          <button class="btn btn-danger btn-sm" style="flex:1;" onclick="regenSecret()" data-i18n="btn_regen">重生成</button>
+          <button id="grantStarter" class="btn btn-tonal" onclick="requestShizukuPerm()" data-i18n="btn_shizuku_perm"></button>
+          <button id="startStarter" class="btn btn-primary" onclick="startViaShizuku()" data-i18n="btn_shizuku_start"></button>
         </div>
       </div>
       <!-- NOROOT_ONLY_END -->
@@ -1719,6 +1740,26 @@
     </section>
   </div>
 
+  <!-- Owner-only approval history -->
+  <div class="sheet-scrim" id="historyScrim" onclick="if(event.target===this)closeUtility(this)">
+    <section class="sheet access-sheet" role="dialog" aria-modal="true" aria-labelledby="historyTitle">
+      <div class="sheet-handle"></div>
+      <div class="access-heading">
+        <div>
+          <div class="card-title" id="historyTitle" data-i18n="history_title"></div>
+          <div class="access-sub" data-i18n="history_limit"></div>
+        </div>
+        <button id="clearHistory" class="icon-btn danger" onclick="clearHistoryPrompt()" data-label="history_clear" disabled>
+          <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18M9 6V4h6v2M5 6l1 15h12l1-15M10 10v7m4-7v7"/></svg>
+        </button>
+        <button class="icon-btn" data-label="close" onclick="closeUtility(this.closest('.sheet-scrim'))">
+          <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></svg>
+        </button>
+      </div>
+      <div class="access-body" id="historyRows" aria-live="polite"></div>
+    </section>
+  </div>
+
   <!-- Confirmation Bottom Sheet -->
   <div class="sheet-scrim" id="confirmSheetScrim" onclick="if(event.target===this)closeConfirm()">
     <div class="sheet">
@@ -1766,6 +1807,8 @@
       nav_inbox: '收件箱', nav_messages: '消息', nav_rules: '捕获规则', nav_note: '随手记',
       nav_remote: '远程访问', nav_agents: 'Agent', nav_displays: '副屏',
       create: '新建', requests: '待审批', no_requests: '暂无待审批请求',
+      history: '历史', history_title: '授权历史', history_limit: '最近 100 次手机审批',
+      history_clear: '清空授权历史', history_empty: '尚无手机审批记录',
       display_options: '副屏设置', no_displays: '暂无运行中的副屏', activity: '远程活动',
       phone_service: '手机服务', service_status: '服务状态', inbox_storage: '存储与保留',
       permissions: '系统权限', diagnostics: '诊断', approval_alerts: '管理端授权通知',
@@ -1857,14 +1900,11 @@
       sys_hic_name: 'HTML-in-Canvas 引擎',
       sys_mode_name: '通信通道模式',
       /* NOROOT_ONLY_START */
-      btn_shizuku_perm: '申请授权',
-      btn_shizuku_start: '启动守护进程',
-      pair_title: '本地回环配对密钥',
-      pair_hint: '复制后在终端执行 phone-mcpd import-noroot-key --peer bridge --from-clipboard 完成配对。',
-      btn_copy: '复制',
-      btn_reveal: '显示',
-      btn_hide: '隐藏',
-      btn_regen: '重生成',
+      btn_shizuku_perm: '授权 Shizuku',
+      btn_shizuku_start: '启动手机服务',
+      pair_title: '管理端配对',
+      btn_copy: '复制配对码',
+      btn_regen: '重置配对',
       /* NOROOT_ONLY_END */
       preset_custom: '自定义',
       rule_pkg_lbl: '应用包名',
@@ -1961,6 +2001,8 @@
       nav_inbox: 'Inbox', nav_messages: 'Messages', nav_rules: 'Capture rules', nav_note: 'Quick note',
       nav_remote: 'Remote', nav_agents: 'Agents', nav_displays: 'Displays',
       create: 'Create', requests: 'Requests', no_requests: 'No pending requests',
+      history: 'History', history_title: 'Approval history', history_limit: 'Last 100 phone requests',
+      history_clear: 'Clear approval history', history_empty: 'No phone requests yet',
       display_options: 'Display settings', no_displays: 'No active displays', activity: 'Remote activity',
       phone_service: 'Phone service', service_status: 'Service status', inbox_storage: 'Storage & retention',
       permissions: 'Permissions', diagnostics: 'Diagnostics', approval_alerts: 'Manager alerts',
@@ -2052,14 +2094,11 @@
       sys_hic_name: 'HTML-in-Canvas Engine',
       sys_mode_name: 'IPC Transport',
       /* NOROOT_ONLY_START */
-      btn_shizuku_perm: 'Grant Shizuku',
-      btn_shizuku_start: 'Start Daemon',
-      pair_title: 'Loopback Pairing Key',
-      pair_hint: 'Copy then run phone-mcpd import-noroot-key --peer bridge --from-clipboard.',
-      btn_copy: 'Copy',
-      btn_reveal: 'Show',
-      btn_hide: 'Hide',
-      btn_regen: 'Rotate',
+      btn_shizuku_perm: 'Allow Shizuku',
+      btn_shizuku_start: 'Start phone service',
+      pair_title: 'Manager pairing',
+      btn_copy: 'Copy code',
+      btn_regen: 'Reset pairing',
       /* NOROOT_ONLY_END */
       preset_custom: 'Custom',
       rule_pkg_lbl: 'App package',
@@ -2157,7 +2196,6 @@
   let editingRuleId = null;
   let formPseudo = true;
   let formEnabled = true;
-  let secretVisible = false;
   let lastCheckStatus = null;
   let checkFailed = false;
   let lastDisplays = [];
@@ -2340,6 +2378,10 @@
 
   function closeUtility(scrim) {
     scrim.classList.remove('open');
+    if (scrim.id === 'historyScrim') {
+      ++historyRequest;
+      document.getElementById('historyRows').replaceChildren();
+    }
     if (scrim.id === 'storageScrim') {
       document.getElementById('retentionCard').dataset.edited = '';
       renderRetention(lastCheckStatus?.retention);
@@ -2528,7 +2570,7 @@
     cancelSwipe();
     finishPaging?.();
     if (e.touches.length !== 1 ||
-        e.target.closest('textarea,select,input:not([type=checkbox],[type=radio]),[contenteditable],.filter-strip,.conv-action,.secret-box,.agent-pin,.inbox-menu')) return;
+        e.target.closest('textarea,select,input:not([type=checkbox],[type=radio]),[contenteditable],.filter-strip,.conv-action,.agent-pin,.inbox-menu')) return;
     const {clientX:x, clientY:y} = e.touches[0];
     const samples = [{distance:0, time:e.timeStamp}];
     const scrim = document.querySelector('#confirmSheetScrim.open') || document.querySelector('.sheet-scrim.open');
@@ -3544,6 +3586,7 @@
     fallbackHeroToDom();
   }
   document.addEventListener('visibilitychange', () => {
+    if (document.hidden) hideHistory();
     lastHeroFrame = null;
     ensureHeroLoop();
   });
@@ -4805,11 +4848,8 @@
   }
 
 
-  function operationCard(item) {
-    if (!/^[0-9a-f]{64}$/.test(item.request) || !/^[0-9a-f]{96}$/.test(item.sha384)) return '';
-    const op = item.operation || {};
-    const session = op.kind === 'session' || op.kind === 'viewer';
-    const tool = ({
+  function operationLabel(tool) {
+    return ({
       manage_virtual_display: localText('管理副屏','Manage displays'),
       launch_app: localText('启动应用','Launch app'),
       read_scroll_feed: localText('滚动并读取','Scroll and read'),
@@ -4817,7 +4857,75 @@
       input_text: localText('输入文字','Enter text'),
       swipe: localText('滑动','Swipe'),
       press_key: localText('按键','Press key'),
-    })[op.tool];
+    })[tool];
+  }
+
+  let historyRequest = 0;
+  function showHistory() {
+    if (!lastMeta.local_uds || document.getElementById('historyLink').classList.contains('hidden')) return;
+    openUtility('historyScrim');
+    return loadApprovalHistory(false);
+  }
+
+  function clearHistoryPrompt() {
+    openConfirm(tr('history_clear'), localText('删除本机的全部审批记录，现有授权保持不变。',
+      'Delete all phone approval records? Current grants stay active.'), () => loadApprovalHistory(true));
+  }
+
+  async function loadApprovalHistory(clear) {
+    const generation = ++historyRequest;
+    const rows = document.getElementById('historyRows');
+    const remove = document.getElementById('clearHistory');
+    remove.disabled = true;
+    rows.scrollTop = 0;
+    rows.textContent = tr('checking');
+    const res = await callRpc(clear ? 'clear_approval_history' : 'list_approval_history', {});
+    if (generation !== historyRequest || !document.querySelector('#historyScrim.open')) return;
+    if (!res.ok || !Array.isArray(res.data?.entries)) {
+      rows.textContent = res.error === 'PHONE_LOCKED' ? tr('agent_locked') :
+        localText('无法读取授权历史','Approval history unavailable');
+      remove.disabled = res.error !== 'HISTORY_UNAVAILABLE';
+      return;
+    }
+    const results = {
+      allowed:localText('已允许','Allowed'), denied:localText('已拒绝','Denied'),
+      timed_out:localText('已超时','Timed out'), cancelled:localText('已取消','Cancelled')
+    };
+    const actions = {
+      viewer:localText('手动控制投屏','Manual display control'),
+      tap:localText('单次确认 · 点按','One-time tap'),
+      input:localText('单次确认 · 输入','One-time input')
+    };
+    const date = new Intl.DateTimeFormat(resolvedLang === 'zh' ? 'zh-CN' : 'en', {
+      dateStyle:'medium', timeStyle:'short'
+    });
+    rows.innerHTML = res.data.entries.map(item => {
+      const {action, outcome} = item;
+      if (!Object.hasOwn(results, outcome) || !Number.isSafeInteger(item.at_ms)) return '';
+      const label = action.kind === 'session' ? 'MCP · ' + (operationLabel(action.tool) || 'Agent') : actions[action.kind];
+      return `<div class="history-entry">
+        <div><strong>${escapeHtml(item.name)}</strong><span class="result ${outcome}">${results[outcome]}</span></div>
+        <div>${escapeHtml(label)}</div>
+        <div class="access-sub"><span>${escapeHtml(date.format(item.at_ms))}</span>
+          <span class="mono">${escapeHtml(item.fingerprint)}</span></div>
+      </div>`;
+    }).join('');
+    remove.disabled = !rows.childElementCount;
+    if (remove.disabled) rows.innerHTML = `<div class="empty-state">${escapeHtml(tr('history_empty'))}</div>`;
+  }
+
+  function hideHistory() {
+    const scrim = document.querySelector('#historyScrim.open');
+    if (!scrim) return;
+    if (pendingConfirmFn) closeConfirm();
+    closeUtility(scrim);
+  }
+
+  function operationCard(item) {
+    if (!/^[0-9a-f]{64}$/.test(item.request) || !/^[0-9a-f]{96}$/.test(item.sha384)) return '';
+    const op = item.operation || {};
+    const session = op.kind === 'session' || op.kind === 'viewer';
+    const tool = operationLabel(op.tool);
     const packageDisplay = escapeHtml(op.package || '') + ' · #' + Number(op.display_id);
     let detail;
     if (op.kind === 'session' && typeof tool === 'string') {
@@ -5032,6 +5140,7 @@
 
 
   function renderAgents(data) {
+    document.getElementById('historyLink').classList.toggle('hidden', !lastMeta.local_uds || data?.approval_history !== true);
     const box = document.getElementById('agentList');
     const enrollment = document.getElementById('enrollmentList');
     inventoryAvailable = !!data?.managed && Array.isArray(data.agents);
@@ -5214,57 +5323,95 @@
   }
 
   /* NOROOT_ONLY_START */
+  let starterBusy = false;
+  let starterError = '';
+  let starterTimer = 0;
+
   function renderExternalStarterCard(localUds) {
     const card = document.getElementById('shizukuCard');
-    if (!card || localUds || !window.LocalBridge || !window.LocalBridge.getExternalStarterStatus) {
-      if (card) card.classList.add('hidden');
-      return;
-    }
-    let st = { supported: false };
+    if (localUds || !window.LocalBridge) return card.classList.add('hidden');
+    const connected = lastMeta.ipc_connected;
+    document.getElementById('localPairState').textContent = connected ? localText('已连接','Connected') : localText('本机','Local');
+    document.getElementById('localPairHint').textContent = connected
+      ? localText('手机服务已验证此管理端。','The phone service has verified this Manager.')
+      : localText('首次配对时，复制配对码并在电脑上运行 phone-mcp-ctl shell-pair。请勿分享配对码。',
+        'For first use, copy the code and run phone-mcp-ctl shell-pair on your computer. Keep the code private.');
+    let st;
     try { st = JSON.parse(window.LocalBridge.getExternalStarterStatus()); } catch (e) {}
-    if (!st.supported) { card.classList.add('hidden'); return; }
-    card.classList.remove('hidden');
+    card.classList.toggle('hidden', !st?.supported);
+    if (!st?.supported) return;
     const badge = document.getElementById('shizukuBadge');
     const desc = document.getElementById('shizukuDesc');
-    if (!st.binder_alive) {
-      badge.textContent = 'Offline';
-      desc.textContent = resolvedLang === 'zh' ? '请先在 Shizuku App 中启动服务。' : 'Start Shizuku service first.';
-    } else if (!st.permission_granted) {
-      badge.textContent = 'v' + (st.server_version || '?');
-      desc.textContent = resolvedLang === 'zh' ? '已发现 Shizuku，请先授权。' : 'Shizuku found — tap to grant permission.';
-    } else {
-      badge.textContent = 'UID ' + st.server_uid;
-      desc.textContent = resolvedLang === 'zh' ? 'Shizuku 就绪，可一键拉起守护进程。' : 'Shizuku ready to start local daemon.';
+    const grant = document.getElementById('grantStarter');
+    const start = document.getElementById('startStarter');
+    const shell = st.binder_alive && st.attached && st.server_uid === 2000;
+    if (connected) {
+      starterBusy = false;
+      starterError = '';
+      clearTimeout(starterTimer);
     }
+    grant.classList.toggle('hidden', !shell || st.permission_granted);
+    start.classList.toggle('hidden', shell && !st.permission_granted);
+    start.disabled = connected || starterBusy || !shell || !st.permission_granted;
+    const status = (title, text) => { badge.textContent = title; desc.textContent = text; };
+    if (!st.binder_alive) return status(localText('未运行','Offline'), localText(
+      '如需免电脑启动，请先打开 Shizuku 并启动服务。','To start without a computer, run Shizuku first.'));
+    if (!st.attached) return status(localText('连接中','Connecting'), localText('正在连接 Shizuku…','Connecting to Shizuku…'));
+    if (!shell) return status(localText('模式不符','Wrong mode'), localText(
+      '请用无线调试或 ADB 启动 Shizuku。','Start Shizuku with wireless debugging or ADB.'));
+    if (!st.permission_granted) return status(localText('待授权','Permission'), localText(
+      '允许管理端通过 Shizuku 启动手机服务。','Allow Manager to start the phone service with Shizuku.'));
+    if (connected) return status(localText('已就绪','Ready'), localText(
+      '手机服务正在运行。','The phone service is running.'));
+    if (starterBusy) return status(localText('启动中','Starting'),localText(
+      '正在等待手机服务连接…','Waiting for the phone service to connect…'));
+    if (starterError) {
+      const hints = {
+        daemon_binary_missing: localText('请在电脑上运行 phone-mcp-ctl deploy --mode shell。','Run phone-mcp-ctl deploy --mode shell on your computer.'),
+        phone_authority_missing: localText('请先在电脑上完成手机证书初始化和 Agent 登记。','Initialize the phone authority and enroll an agent on your computer.'),
+        manager_pairing_missing: localText('请先完成上方的管理端配对。','Pair this Manager first.'),
+        daemon_already_running: localText('手机服务已运行。请检查管理端配对。','Service already running. Check Manager pairing.')
+      };
+      return status(localText('未连接','Disconnected'), hints[starterError] ||
+        localText('请在电脑上运行 phone-mcp-ctl status --mode shell。','Run phone-mcp-ctl status --mode shell on your computer.'));
+    }
+    status(localText('已授权','Allowed'), localText('配对后，可在此启动手机服务。','After pairing, start the phone service here.'));
   }
+
   function copySecret() {
-    if (!window.LocalBridge || !window.LocalBridge.copyPairingSecretToClipboard) return;
-    showToast(window.LocalBridge.copyPairingSecretToClipboard() ? 'Copied (sensitive)' : 'Failed');
+    showToast(window.LocalBridge?.copyPairingSecretToClipboard() ?
+      localText('配对码已复制，请勿分享','Pairing code copied. Keep it private.') : localText('复制失败','Could not copy code'));
   }
-  function toggleSecret() {
-    if (!window.LocalBridge) return;
-    secretVisible = !secretVisible;
-    document.getElementById('secretBox').textContent = secretVisible
-      ? (window.LocalBridge.revealPairingSecret() || '(unavailable)')
-      : '••••••••••••••••••••••••••••••••';
-  }
+
   function regenSecret() {
-    if (!window.LocalBridge) return;
-    secretVisible = true;
-    document.getElementById('secretBox').textContent = window.LocalBridge.regeneratePairingSecret() || '(error)';
-    showToast('Rotated pairing key');
+    openConfirm(tr('btn_regen'), localText('重置会断开管理端。请复制新配对码，然后在电脑上运行 phone-mcp-ctl shell-pair --peer bridge。',
+      'Resetting disconnects Manager. Copy the new code, then run phone-mcp-ctl shell-pair --peer bridge on your computer.'), () => {
+      showToast(window.LocalBridge?.regeneratePairingSecret() ? localText('请复制新配对码','Copy the new code') : localText('重置失败','Reset failed'));
+    });
   }
+
   function requestShizukuPerm() {
-    if (!window.LocalBridge || !window.LocalBridge.requestExternalStarterPermission) return;
-    window.LocalBridge.requestExternalStarterPermission();
+    if (!window.LocalBridge?.requestExternalStarterPermission()) showToast(localText('无法申请授权','Permission request failed'));
     setTimeout(refreshAll, 1200);
   }
+
   function startViaShizuku() {
-    if (!window.LocalBridge || !window.LocalBridge.startDaemonExternallyAsync) return;
+    if (starterBusy || lastMeta.ipc_connected || document.getElementById('startStarter').disabled) return;
     const id = 'sz' + (rpcCounter++);
-    pendingRpcs[id] = (res) => {
-      showToast(res && res.ok ? 'Daemon starting...' : ('Error: ' + ((res && res.error) || 'unknown')));
-      setTimeout(refreshAll, 1200);
+    starterBusy = true;
+    starterError = '';
+    renderExternalStarterCard(false);
+    const fail = error => {
+      delete pendingRpcs[id];
+      clearTimeout(starterTimer);
+      starterBusy = false;
+      starterError = error || 'start_failed';
+      refreshAll();
+    };
+    starterTimer = setTimeout(() => fail('timeout'), 20000);
+    pendingRpcs[id] = res => {
+      if (!res?.ok) fail(res?.error);
+      else refreshAll();
     };
     window.LocalBridge.startDaemonExternallyAsync(id);
   }
@@ -5324,6 +5471,7 @@
   }
 
   function clearSnapshot() {
+    hideHistory();
     ++agentGeneration;
     agentLoading = false;
     lastCheckStatus = null;
@@ -5356,12 +5504,12 @@
     systemLang = meta.system_lang || 'zh';
     themeMode = meta.theme_mode || 'system';
     langMode = meta.lang_mode || 'system';
+    applyThemeAndLocale(true);
     if (!meta.ipc_connected) {
       clearSnapshot();
       renderRules([]);
     }
     if (!lastCheckStatus) renderSelfCheck(meta, null);
-    applyThemeAndLocale(true);
     updateSettings(meta);
 
     const localUds = !!meta.local_uds;

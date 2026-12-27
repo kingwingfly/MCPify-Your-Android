@@ -224,12 +224,17 @@ async fn cmd_import_noroot_key(
     from_provider: bool,
 ) -> Result<()> {
     sys_unix::disable_core_dumps()?;
+    anyhow::ensure!(
+        mode == RuntimeMode::Shell,
+        "import-noroot-key requires --mode shell"
+    );
+    anyhow::ensure!(
+        !from_clipboard || peer == PeerRole::Bridge,
+        "Only Manager pairs by clipboard. Use --from-provider for Display and Capture."
+    );
     paths.ensure_dirs()?;
 
     let raw_input = if from_provider {
-        if mode != RuntimeMode::Shell {
-            bail!("shell mode required");
-        }
         let uri = match peer {
             PeerRole::Capture => "content://io.local.phonecapture.pair",
             PeerRole::VdHost => "content://io.local.vdhost.pair",
@@ -292,15 +297,14 @@ async fn cmd_import_noroot_key(
         };
         let target_path = paths.noroot_secret_for(peer);
         let normalized = Zeroizing::new(hex_encode(secret.as_ref()));
-        write_secret_file(target_path, normalized.as_bytes())?;
-        if let Err(e) = android.clear_clipboard().await {
-            eprintln!("warning: imported secret to {}, but failed to clear clipboard: {e}", target_path.display());
-        }
+        let saved = write_secret_file(target_path, normalized.as_bytes());
+        let cleared = saved.is_ok() && android.clear_clipboard().await.is_ok();
         android.shutdown().await;
-        println!(
-            "Imported 32-byte noroot IPC secret for peer '{peer}' to {} (0600) and cleared clipboard",
-            target_path.display()
-        );
+        saved?;
+        println!("Imported 32-byte noroot IPC secret for peer '{peer}' (0600)");
+        if !cleared {
+            println!("CLIPBOARD_NOT_CLEARED: clear the phone clipboard manually");
+        }
         return Ok(());
     } else {
         let mut input = Zeroizing::new(String::new());

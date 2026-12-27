@@ -548,14 +548,6 @@ public final class MainActivity extends Activity {
             });
         }
 
-        /** noroot flavor ONLY: reveals current 64-hex pairing secret. */
-        @JavascriptInterface
-        public String revealPairingSecret() {
-            if (BuildFlavor.IS_ROOT) return "";
-            String hex = BridgeApp.ensureIpc(MainActivity.this).getNoRootSecretHex();
-            return hex != null ? hex : "";
-        }
-
         /** noroot flavor ONLY: copies sensitive pairing secret to clipboard with EXTRA_IS_SENSITIVE=true. */
         @JavascriptInterface
         public boolean copyPairingSecretToClipboard() {
@@ -574,17 +566,17 @@ public final class MainActivity extends Activity {
                 cm.setPrimaryClip(clip);
                 return true;
             } catch (Throwable t) {
-                Log.w(TAG, "copyPairingSecretToClipboard failed: " + t.getMessage());
+                Log.w(TAG, "Could not copy the pairing code");
                 return false;
             }
         }
 
         /** noroot flavor ONLY: rotates 64-hex pairing secret. */
         @JavascriptInterface
-        public String regeneratePairingSecret() {
-            if (BuildFlavor.IS_ROOT) return "";
+        public boolean regeneratePairingSecret() {
+            if (BuildFlavor.IS_ROOT) return false;
             String hex = BridgeApp.ensureIpc(MainActivity.this).regenerateNoRootSecretHex();
-            return hex != null ? hex : "";
+            return hex != null && !hex.isEmpty();
         }
 
         /** noroot flavor ONLY: external privilege starter status / permission / daemon launch (no-op in root flavor). */

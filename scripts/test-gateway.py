@@ -225,8 +225,8 @@ transport = "direct"
     print("Persistent UID binding passed")
 
 
-def check_headless(root, binaries):
-    """Use disposable credentials without a display server or a desktop authorization agent."""
+def prepare_headless(root, binaries):
+    """Create a temporary phone, one identity per approval policy and the matching routes."""
     home = root / "headless"
     roles = {"limited": "allowed_apps", "owner-check": "phone", "old": "desktop", "off": "read_only"}
     phone = prepare(root, home.name, roles, binaries)
@@ -244,6 +244,12 @@ def check_headless(root, binaries):
         routes.append(f'[[route]]\nname="{prefix}-{name}"\nprofile="../{name}/proxy.toml"\n'
                       'transport="direct"\naccess="act"\n')
     cfg.write_text("".join(routes))
+    return phone, cfg, prefix
+
+
+def check_headless(root, binaries, wait_for_expiry=False):
+    """Use disposable credentials without a display server or a desktop authorization agent."""
+    phone, cfg, prefix = prepare_headless(root, binaries)
     proxy = binaries / "phone-mcp-proxy"
     with ExitStack() as stack:
         start(stack, phone)
@@ -281,10 +287,21 @@ def check_headless(root, binaries):
         reply = call(other, "tools/call", params, 4, timeout=5)
         require("PHONE_APPROVAL_PENDING" in json.dumps(reply), "unanswered request did not wait on the phone")
         require("result" in call(limited, "tools/call", params, 4), "phone prompt blocked unrelated route")
-        panel(cfg, "pause", prefix + "-owner-check")
+        require(panel(cfg, "pause", prefix + "-owner-check")["outcome"] == "Ok", "pause failed")
         require(waiting.wait(timeout=4) == 0, "pending access not cancelled")
         print("No desktop: delegated control, phone approval, read-only and legacy limits passed")
-
+        if wait_for_expiry:
+            require(panel(cfg, "resume", prefix + "-owner-check")["outcome"] == "Ok", "resume failed")
+            # Two clients just used this certificate's burst. Allow five signed
+            # requests for initialize, the SSE stream, initialized, list and call.
+            time.sleep(10.5)
+            fresh = client("owner-check")
+            before = time.monotonic()
+            reply = call(fresh, "tools/call", params, 3, timeout=70)
+            require("PHONE_APPROVAL_TIMEOUT" in json.dumps(reply) and time.monotonic() - before >= 54,
+                    "unanswered phone approval did not expire safely")
+            require("result" in call(limited, "tools/call", params, 5), "timeout blocked another route")
+            print("Fresh connection after cancellation and real phone approval timeout passed")
 
 
 def check_package(archive, root):
@@ -337,9 +354,10 @@ def check_package(archive, root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", type=Path, help="test a trusted local build from scripts/package-linux.sh")
+    parser.add_argument("--approval-timeout", action="store_true", help="also wait 55s for a phone request to expire")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="prism-gateway-") as tmp:
         root = Path(tmp)
         binaries = check_package(args.package, root) if args.package else BIN
         test(root, binaries)
-        check_headless(root, binaries)
+        check_headless(root, binaries, args.approval_timeout)

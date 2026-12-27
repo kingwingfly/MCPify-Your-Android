@@ -102,7 +102,9 @@ impl FromStr for PeerRole {
             "bridge" | "prism" => Ok(Self::Bridge),
             "capture" => Ok(Self::Capture),
             "vdhost" | "vd_host" | "vd-host" => Ok(Self::VdHost),
-            other => anyhow::bail!("invalid peer role '{other}' (expected 'bridge' or 'vdhost')"),
+            other => anyhow::bail!(
+                "invalid peer role '{other}' (expected 'bridge', 'capture' or 'vdhost')"
+            ),
         }
     }
 }

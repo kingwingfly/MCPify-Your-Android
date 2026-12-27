@@ -269,6 +269,13 @@ async fn connect_shell_loopback(
     cancel: &CancellationToken,
 ) -> Result<()> {
     let secret = load_hex_secret(state.paths.noroot_secret_for(role))?;
+    // A cached Display process can be frozen after the pairing provider exits.
+    // TCP still accepts connections in that state but cannot answer PMS1.
+    if role == PeerRole::VdHost
+        && let Err(e) = state.android.wake_vdhost_service().await
+    {
+        tracing::debug!(error = %e, "VD Host wake failed, trying authenticated loopback");
+    }
     let addr = match role {
         PeerRole::Bridge => &state.config.noroot_bridge_addr,
         PeerRole::Capture => phone_mcp_core::config::DEFAULT_NOROOT_CAPTURE_ADDR,
@@ -279,7 +286,6 @@ async fn connect_shell_loopback(
     {
         Ok(Ok(s)) => s,
         first_err if role == PeerRole::VdHost => {
-            let _ = state.android.wake_vdhost_service().await;
             tokio::time::sleep(Duration::from_millis(500)).await;
             match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await {
                 Ok(Ok(s)) => s,
@@ -796,15 +802,21 @@ async fn handle_ui_rpc(
                 Ok(status)
             }
             UiRpcCmd::SetRetention => state.set_retention(payload).await,
+            UiRpcCmd::ListApprovalHistory | UiRpcCmd::ClearApprovalHistory |
             UiRpcCmd::ListAgents | UiRpcCmd::DecideOperation | UiRpcCmd::DecideAgent | UiRpcCmd::SetAgentPolicy |
             UiRpcCmd::PairAgent | UiRpcCmd::StartLan | UiRpcCmd::StopLan | UiRpcCmd::RotateServer => {
-                if role != PeerRole::Bridge || state.mode != RuntimeMode::Root {
+                if role != PeerRole::Bridge || state.mode != RuntimeMode::Root || state.is_agent() {
                     bail!("IPC_CMD_FORBIDDEN: signed root Manager required");
                 }
                 if cmd != UiRpcCmd::ListAgents && crate::gate::probe_keyguard_locked().await {
                     bail!("PHONE_LOCKED");
                 }
                 match cmd {
+                    UiRpcCmd::ListApprovalHistory | UiRpcCmd::ClearApprovalHistory => {
+                        let clear = cmd == UiRpcCmd::ClearApprovalHistory;
+                        let rows = state.store.approval_history(clear).await.context("HISTORY_UNAVAILABLE")?;
+                        return Ok(serde_json::json!({"entries":rows}));
+                    }
                     UiRpcCmd::DecideOperation => {
                         state.resolve_approval(serde_json::from_value(payload)?)?;
                         return Ok(serde_json::json!({"operations":state.approval_list()}));
@@ -2784,6 +2796,31 @@ mod regressions {
         )
         .unwrap();
         (dir, state)
+    }
+
+    #[tokio::test]
+    async fn approval_history_requires_unlocked_root_manager() {
+        let (_dir, mut state) = fixture();
+        for cmd in [
+            UiRpcCmd::ListApprovalHistory,
+            UiRpcCmd::ClearApprovalHistory,
+            UiRpcCmd::DecideOperation,
+        ] {
+            for (role, mode, error) in [
+                (PeerRole::Bridge, RuntimeMode::Shell, "IPC_CMD_FORBIDDEN"),
+                (PeerRole::Capture, RuntimeMode::Root, "IPC_CMD_FORBIDDEN"),
+                (PeerRole::VdHost, RuntimeMode::Root, "IPC_CMD_FORBIDDEN"),
+                // No Android Keyguard on this host. Unknown must fail closed.
+                (PeerRole::Bridge, RuntimeMode::Root, "PHONE_LOCKED"),
+            ] {
+                state.mode = mode;
+                let reply =
+                    handle_ui_rpc(&state, role, "test".into(), cmd, serde_json::json!({})).await;
+                assert!(
+                    matches!(reply, IpcMessage::UiRpcResp {ok:false, error:Some(e), data:None,..} if e.starts_with(error))
+                );
+            }
+        }
     }
 
     #[tokio::test]

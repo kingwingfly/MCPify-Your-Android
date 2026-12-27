@@ -62,7 +62,7 @@ final class ApprovalNotifications {
                 // A cold launch must wait for a signed peer to send the current queue.
                 awaitSnapshot();
                 Map<String, ApprovalPrompt> snapshot = current;
-                if (snapshot != null && !ApprovalReceiver.WAKE.equals(action) && request != null) {
+                if (snapshot != null && !ApprovalReceiver.WAKE.equals(action) && request != null && enabled()) {
                     String reply = ApprovalPrompt.decision(snapshot, request, ApprovalReceiver.ALLOW.equals(action));
                     if (reply != null) ipc.callUiRpc("decide_operation", reply);
                 }

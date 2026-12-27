@@ -151,9 +151,14 @@ public final class ShizukuProtocolTest {
             }
         };
 
+        final int[] refreshes = {0};
+        ShizukuLauncher.setStatusListener(() -> refreshes[0]++);
         ShizukuLauncher.onBinderReceived(mockShizukuServer, "io.local.phonebridge");
+        ShizukuLauncher.onBinderReceived(mockShizukuServer, "io.local.phonebridge");
+        assertEq("late startup refreshes visible settings once", 1, refreshes[0]);
         assertEq("handshake tx count", 1, txCodes.size());
         assertEq("handshake tx code", 18, txCodes.get(0));
+        assertTrue("refresh sees external revocation", ShizukuLauncher.getStatusJson().contains("\"permission_granted\":false"));
         assertEq("checkSelfPermission queries server (revoked)", false, ShizukuLauncher.checkSelfPermission());
         assertEq("checkSelfPermission tx code", 16, txCodes.get(1));
         String status = ShizukuLauncher.getStatusJson();
@@ -161,6 +166,9 @@ public final class ShizukuProtocolTest {
         assertTrue("status server_version=13", status.contains("\"server_version\":13"));
         assertTrue("status server_uid=2000", status.contains("\"server_uid\":2000"));
         assertTrue("status permission_granted=false after revoke", status.contains("\"permission_granted\":false"));
+        ShizukuLauncher.onBinderReceived(null, "io.local.phonebridge");
+        assertEq("disconnect refreshes settings", 2, refreshes[0]);
+        ShizukuLauncher.setStatusListener(null);
 
         System.out.println("SHIZUKU_PROTOCOL_TEST_PASS assertions=" + sPassed);
     }

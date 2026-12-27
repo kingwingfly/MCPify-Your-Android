@@ -4,9 +4,9 @@
 
 一台手机可以接入多个用户和设备。手机主人授予或撤销访问权限，每个 Agent 只能查看和操作自己的副屏。**副屏隔离只管显示和操作，应用登录的账号、文件和数据仍然共用。** 请只授权你信任的用户。
 
-当前版本为开发版 `0.1.0`。下面的流程在 Linux x86_64、GNOME Wayland 和有 root 权限的 ARM64 Android 17 手机上验证过。
+当前版本为开发版 `0.1.0`。root 版在 ARM64 Android 17 真机和 Linux GNOME Wayland 上验证过。非 root 版在 Android 16 模拟器上跑通了 Shizuku 启动、采集通知和副屏气泡，尚待在无 root 的 ARM64 真机上完整验证。
 
-[首次安装](#首次安装) · [Linux 安装包](#linux-安装包) · [连接客户端](#连接客户端) · [常驻 Gateway](#常驻-gateway) · [查看投屏](#查看投屏) · [更新已有设备](#更新已有设备) · [开发与测试](AGENTS.md) · [已验证内容和待办](HANDOFF.md)
+[首次安装](#首次安装) · [非 root 安装](#非-root-安装) · [Linux 安装包](#linux-安装包) · [连接客户端](#连接客户端) · [常驻 Gateway](#常驻-gateway) · [查看投屏](#查看投屏) · [更新已有设备](#更新已有设备) · [开发与测试](AGENTS.md) · [已验证内容和待办](HANDOFF.md)
 
 ## 手机上装了什么
 
@@ -23,6 +23,8 @@
 ## 首次安装
 
 **已经配对过的手机**可以直接[连接客户端](#连接客户端)。要换版本请看[更新已有设备](#更新已有设备)。下面所有命令都在仓库根目录执行。
+
+两种模式共用第 1 步。手机没有 root 权限时，构建完成后直接跳到[非 root 安装](#非-root-安装)。
 
 ### 1. 构建 Linux 工具和手机组件
 
@@ -64,7 +66,7 @@ adb shell "su -c '/data/adb/service.d/90-phone-mcpd.sh'"
 ### 3. 按需开启功能
 
 - **只用电脑投屏**时，无需授予任何应用通知读取权限。
-- **手机授权提醒**由 Prism Manager 发送。允许它发送通知后，普通会话可以在通知上批准或拒绝。即使关闭通知，也可以在「远程访问 → Agent → 待审批」处理请求。
+- **手机授权提醒**由 Prism Manager 发送。普通会话可直接在通知上批准或拒绝。即使关闭通知，也可以在「远程访问 → Agent → 待审批」处理请求，点旁边的「历史」查看审批结果。
 - **手机气泡**需要为 Prism Display 允许发送通知和显示气泡，再在「远程访问 → 副屏」打开「显示副屏气泡」。
 - **锁屏时继续使用副屏**需要在「远程访问 → 副屏」打开「允许锁屏后台副屏」。重启守护进程后默认关闭。敏感窗口仍会暂停视频和输入。
 - **采集通知**时，只给 Prism Capture 开启通知使用权，并将它的电池策略设为无限制。Manager 的环境检查读取 Capture 自己上报的状态。分享文本也由 Capture 接收。
@@ -173,7 +175,11 @@ Gateway 创建监听 socket，连接双方都核对内核提供的 UID。手机�
 | 电脑确认 | 在 Gateway 所在的桌面核对路由和 UID，再通过 Zenity 和 polkit。闲置 10 分钟后重新确认。没有桌面时无法授权 |
 | 仅限读取 | 允许该身份的只读端点，关闭操作端点和投屏控制 |
 
-手机确认和指定应用两种模式下，命中敏感规则的操作需在 Manager 内单次批准。电脑手动控制投屏需要单独批准 10 分钟，授权期间可直接点按和输入。普通会话通知上可点「允许 10 分钟」或「拒绝」。点通知正文打开待办。锁屏时需先解锁，55 秒内未确认、暂停、撤销或断开连接都会中止请求。通知能否在屏幕顶部弹出取决于 Android 的通知渠道与勿扰设置。请仅向可信应用开放通知读取权限，通知监听服务可能访问通知动作。
+手机确认和指定应用两种模式下，命中敏感规则的操作需在 Manager 内单次批准。电脑手动控制投屏需要单独批准 10 分钟，授权期间可直接点按和输入。两种会话的许可各自计时。
+
+普通会话通知上可点「允许 10 分钟」或「拒绝」。点通知正文打开待办。锁屏时需先解锁。55 秒内未确认、暂停、撤销或断开连接都会中止请求。通知能否在屏幕顶部弹出取决于 Android 的通知渠道与勿扰设置。请仅向可信应用开放通知读取权限，通知监听服务可能访问通知动作。
+
+**查看授权历史**时，请解锁手机，打开「远程访问 → Agent → 历史」。这里保留最近 100 次手机审批，显示 Agent 名称、证书指纹前缀、请求类型、时间和结果。记录在手机上加密保存，只有 root 版 Manager 可以读取或清空。清空不会撤销已有授权。历史只记录触发审批的请求，已放行会话里的后续操作和自动执行的操作不会逐条出现。输入内容、点按位置和屏幕内容均不写入历史。
 
 **SSH 断开后继续运行**需要 Gateway 和任务进程都留在后台。先按[登录自启动](#登录自启动)启用服务。如需在最后一次注销后仍运行，管理员可以执行 `sudo loginctl enable-linger GATEWAY_USER`。这会让该账号的 systemd 用户管理器随系统启动，并在注销后继续运行，影响它管理的全部用户服务。用 `loginctl show-user GATEWAY_USER -p Linger` 检查，用 `sudo loginctl disable-linger GATEWAY_USER` 撤销。
 
@@ -357,11 +363,22 @@ adb shell "su -c '/data/adb/phone_mcpd/bin/phone-mcpd peer-cert --peer bridge --
 
 </details>
 
-## 非 root 实验路线
+## 非 root 安装
 
-shell 版使用 Android 的 shell 身份。三个 APK 与 root 版包名相同，请在独立测试环境部署。只想在已安装 root 版的手机上检查兼容性，可运行 `python3 scripts/test-adb-linux.py --agents`，它会创建临时 shell 实例，结束时清理。
+两种模式都支持 Agent 独立副屏、手机气泡和按规则采集通知。非 root 版的守护进程以 Android shell 身份运行。请只向可信电脑和应用授予 ADB 或 Shizuku 权限，它们能访问 shell 的数据目录。
 
-在全新设备上执行以下命令。`agent init` 只用于空的证书目录。Manager、Capture 和 Display 各导入一次独立的配对密钥。Capture 和 Display 通过各自的配对组件向本机 shell 提供密钥。Manager 仍需在应用内复制配对码，再从剪贴板导入。
+| 功能 | root 版 | 非 root 版 |
+| --- | --- | --- |
+| 手机重启后 | 由 `service.d` 自动启动 | 在 Manager 通过 Shizuku 启动，或用 ADB 前台运行 |
+| 管理 Agent | Manager 或管理电脑 | 管理电脑执行 `agent … --mode shell` |
+| 操作确认 | 按授权设置在手机或电脑确认 | 在电脑确认，Linux 需要桌面授权环境 |
+| 连接方式 | ADB、隧道或手动开启局域网 | 默认 ADB 转发，Manager 无扫码和局域网开关 |
+
+**请先确认设备。** 两种版本使用相同的三个包名，无法并存。部署工具在安装前检查版本，发现冲突就会停止。`--replace-flavor` 仅供有意切换时使用，不负责停止另一版服务或迁移数据。
+
+### 1. 部署并登记第一台电脑
+
+完成[构建](#1-构建-linux-工具和手机组件)后，连接一台已允许 USB 调试的 ARM64 手机。先用 `adb shell id -u` 确认返回 `2000`。以下命令用于全新安装，已有证书时跳过 `agent init`。同一个 Agent 重连时直接复用原配置。
 
 ```bash
 ctl=./target/release/phone-mcp-ctl
@@ -369,15 +386,35 @@ profile="$HOME/.config/phone-mcp/agents/shell-office"
 "$ctl" deploy --mode shell
 "$ctl" agent init --mode shell
 "$ctl" --pki-dir "$profile/pki" agent enroll --mode shell --name shell-office
-daemon=/data/local/tmp/phone_mcpd/bin/phone-mcpd
-adb shell "$daemon" --mode shell import-noroot-key --peer vdhost --from-provider
-adb shell "$daemon" --mode shell import-noroot-key --peer capture --from-provider
-# 在 Manager 内复制配对码后执行
-adb shell "$daemon" --mode shell import-noroot-key --peer bridge --from-clipboard
-adb shell "$daemon" --mode shell serve
 ```
 
-也可以从 Manager 尝试 Shizuku 启动。shell 版保留桌面授权，不开放 Manager 的手机审批、扫码、签发、撤销和局域网开关，机主通过管理 ADB 使用 `agent` 子命令。比如只允许计算器，先从本地 Act 证书取得当前指纹。
+### 2. 配对手机上的三个组件
+
+解锁手机，在 Prism Manager 的「设置 → 管理端配对」点「复制配对码」，随即在电脑执行下面一条命令。无需把配对码粘贴到终端或发给他人。
+
+```bash
+"$ctl" shell-pair
+```
+
+Manager 的配对码在手机上从剪贴板导入，Capture 和 Display 各自提供独立密钥。若工具提示剪贴板未清空，请手动清除。重复执行会保留已有配对。重装某个组件或重置其密钥后，只需指定对应的 `--peer bridge`、`--peer capture` 或 `--peer vdhost` 重新配对。重配 Manager 前要先复制新码。
+
+### 3. 启动并检查
+
+用无线调试或 ADB 启动 Shizuku，保持其运行身份为 shell。在 Manager「设置 → Shizuku」点「授权 Shizuku」，允许后点「启动手机服务」。等到 Manager 显示在线。手机重启后重新启动 Shizuku 和手机服务即可，配对和证书会保留。
+
+也可以不装 Shizuku，在单独的终端前台运行以下命令并保持连接。
+
+```bash
+adb shell /data/local/tmp/phone_mcpd/bin/phone-mcpd --mode shell serve
+```
+
+运行 `"$ctl" status --mode shell` 检查服务、证书和配对。要采集通知，给 Prism Capture 开启通知使用权，在收件箱设置采集规则。要在手机上看副屏，允许 Prism Display 发送通知和显示气泡，并在 Manager「远程访问」打开气泡。
+
+接下来按[连接客户端](#连接客户端)配置 Gateway，使用刚生成的 `$profile/proxy.toml`。Shizuku 负责在手机上启动服务。使用 ADB 转发的 Gateway 仍需保持 ADB 连接。
+
+### 限制应用范围
+
+例如，只允许这台电脑使用下列包名的计算器。先从本地 Act 证书取得当前指纹。
 
 ```bash
 pin=$(openssl x509 -in "$profile/pki/client-act-cert.pem" -outform DER | sha384sum | cut -d' ' -f1)
