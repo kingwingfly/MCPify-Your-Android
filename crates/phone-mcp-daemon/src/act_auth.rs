@@ -71,6 +71,20 @@ pub struct ActAuthGuard {
     nonces: Arc<Mutex<HashMap<[u8; 48], NonceCache>>>,
 }
 
+/// Bound to the authenticated request in the HTTP extensions. The outer
+/// request already cost one token, even for an invalid or rejected batch.
+#[derive(Clone)]
+pub(crate) struct ActBudget {
+    guard: ActAuthGuard,
+    cert: [u8; 48],
+}
+
+impl ActBudget {
+    pub fn reserve_batch(&self, steps: usize) -> bool {
+        steps == 1 || (steps > 1 && self.guard.charge(self.cert, steps - 1))
+    }
+}
+
 impl Default for ActAuthGuard {
     fn default() -> Self {
         Self::new(DEFAULT_RATE_PER_MIN, DEFAULT_BURST)
@@ -87,7 +101,7 @@ impl ActAuthGuard {
         }
     }
 
-    fn check_rate_limit(&self, cert_fp: [u8; 48]) -> bool {
+    fn charge(&self, cert_fp: [u8; 48], cost: usize) -> bool {
         let mut map = self.buckets.lock();
         let now = Instant::now();
         let b = map.entry(cert_fp).or_insert_with(|| TokenBucket {
@@ -97,8 +111,8 @@ impl ActAuthGuard {
         let elapsed = now.duration_since(b.last_refill).as_secs_f64();
         b.tokens = (b.tokens + elapsed * self.rate_per_sec).min(self.burst);
         b.last_refill = now;
-        if b.tokens >= 1.0 {
-            b.tokens -= 1.0;
+        if b.tokens >= cost as f64 {
+            b.tokens -= cost as f64;
             true
         } else {
             false
@@ -155,7 +169,7 @@ impl ActAuthGuard {
         }
 
         // 2. Per-cert token-bucket rate limiter
-        if enforce_rate_limit && !self.check_rate_limit(auth.cert_sha384) {
+        if enforce_rate_limit && !self.charge(auth.cert_sha384, 1) {
             return Err(error_response(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate limit exceeded for /mcp/act",
@@ -285,6 +299,12 @@ impl ActAuthGuard {
             ));
         }
 
+        if enforce_rate_limit {
+            parts.extensions.insert(ActBudget {
+                guard: self.clone(),
+                cert: auth.cert_sha384,
+            });
+        }
         parts.extensions.insert(auth.clone());
         Ok(Request::from_parts(parts, Body::from(body_bytes)))
     }
@@ -311,13 +331,30 @@ mod tests {
     fn rate_limiter_and_nonce_cache_enforce_limits() {
         let guard = ActAuthGuard::new(60.0, 2.0);
         let fp = [0x11u8; 48];
-        assert!(guard.check_rate_limit(fp));
-        assert!(guard.check_rate_limit(fp));
-        assert!(!guard.check_rate_limit(fp));
+        assert!(guard.charge(fp, 1));
+        assert!(guard.charge(fp, 1));
+        assert!(!guard.charge(fp, 1));
 
         assert!(!guard.is_nonce_replayed(fp, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
         assert!(guard.record_nonce(fp, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()));
         assert!(guard.is_nonce_replayed(fp, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
         assert!(!guard.record_nonce(fp, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()));
+    }
+
+    #[test]
+    fn batch_reserves_all_extra_tokens_once_per_certificate() {
+        let guard = ActAuthGuard::new(0.0, 5.0);
+        let cert = [0x12; 48];
+        let budget = ActBudget {
+            guard: guard.clone(),
+            cert,
+        };
+        assert!(guard.charge(cert, 1));
+        assert!(!budget.reserve_batch(0));
+        assert!(!budget.reserve_batch(6));
+        assert!(budget.reserve_batch(1));
+        assert!(budget.reserve_batch(5));
+        assert!(!guard.charge(cert, 1));
+        assert!(guard.charge([0x13; 48], 5));
     }
 }

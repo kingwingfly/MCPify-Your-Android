@@ -53,10 +53,11 @@ struct ShellDumpResponse {
     #[serde(default)]
     pkg: String,
     #[serde(default)]
-    #[allow(dead_code)]
     display_id: Option<u32>,
     #[serde(default)]
     nodes: Vec<RawShellNode>,
+    #[serde(default)]
+    truncated: Option<bool>,
     #[serde(default)]
     error: Option<String>,
 }
@@ -393,8 +394,8 @@ fn classify_worker_stdout_line(trimmed: &str) -> WorkerStdoutLine {
 
 /// Parse `ShellHelper` `vd-grab` PNG response with fail-closed `FLAG_SECURE` enforcement.
 pub fn parse_vd_grab_png_response(line: &str, expected_display_id: u32) -> Result<Vec<u8>> {
-    let resp: ShellVdGrabResponse = serde_json::from_str(line.trim())
-        .with_context(|| format!("parse ShellHelper vd-grab JSON: {}", line.trim()))?;
+    let resp: ShellVdGrabResponse =
+        serde_json::from_str(line.trim()).context("invalid ShellHelper vd-grab response")?;
     if resp.secure {
         bail!(
             "BLOCKED_SENSITIVE_CONTEXT: FLAG_SECURE layer detected on display {expected_display_id}"
@@ -409,12 +410,8 @@ pub fn parse_vd_grab_png_response(line: &str, expected_display_id: u32) -> Resul
         }
         bail!("ShellHelper vd-grab failed: {err}");
     }
-    if let Some(actual_id) = resp.display_id
-        && actual_id != expected_display_id
-    {
-        bail!(
-            "ShellHelper vd-grab returned display_id={actual_id}, expected {expected_display_id}"
-        );
+    if expected_display_id == 0 || resp.display_id != Some(expected_display_id) {
+        bail!("ShellHelper vd-grab display mismatch");
     }
     let b64 = resp
         .png_base64
@@ -482,6 +479,8 @@ pub struct ScreenDumpResult {
     pub package: String,
     pub source: &'static str,
     pub elements: Vec<UiElement>,
+    /// The helper omitted a subtree before client-side pruning.
+    pub truncated: bool,
 }
 
 pub fn resolve_su_binary() -> &'static str {
@@ -1432,13 +1431,21 @@ impl AndroidBridge {
         match self.send_worker_line(&req).await {
             Ok(line) => {
                 let resp: ShellDumpResponse = serde_json::from_str(line.trim())
-                    .with_context(|| format!("parse ShellHelper dump JSON: {}", line.trim()))?;
+                    .context("invalid ShellHelper dump response")?;
                 if resp.ok {
+                    anyhow::ensure!(resp.display_id == Some(display_id), "DISPLAY_CHANGED");
+                    // Older helpers could concatenate multiple app windows on a VD.
+                    // They cannot prove that only the top application was read.
+                    anyhow::ensure!(
+                        display_id == 0 || resp.truncated.is_some(),
+                        "SCREEN_TREE_UNAVAILABLE: update ShellHelper"
+                    );
                     let elements = prune_shell_nodes(&resp.nodes, opts);
                     return Ok(ScreenDumpResult {
                         package: resp.pkg,
                         source: "shell_helper",
                         elements,
+                        truncated: resp.truncated.unwrap_or(true),
                     });
                 }
                 let err_msg = resp.error.unwrap_or_else(|| "unknown".into());
@@ -1469,6 +1476,7 @@ impl AndroidBridge {
             package,
             source: "uiautomator",
             elements,
+            truncated: false,
         })
     }
 
@@ -2155,6 +2163,11 @@ mod tests {
         let resp2 = format!(r#"{{"ok":true,"display_id":7,"data_b64":"{b64}"}}"#);
         assert_eq!(parse_vd_grab_png_response(&resp1, 7).unwrap(), sample_png);
         assert_eq!(parse_vd_grab_png_response(&resp2, 7).unwrap(), sample_png);
+        assert!(parse_vd_grab_png_response(&resp1, 8).is_err());
+        let no_id = format!(r#"{{"ok":true,"png_base64":"{b64}"}}"#);
+        assert!(parse_vd_grab_png_response(&no_id, 7).is_err());
+        let error = parse_vd_grab_png_response("synthetic-invalid-image", 7).unwrap_err();
+        assert!(!error.to_string().contains("synthetic-invalid-image"));
     }
 
     #[tokio::test]

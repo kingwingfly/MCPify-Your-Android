@@ -70,7 +70,6 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -89,7 +88,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * - 3-VD Pool (0x0001EDCB / 0x0001FDCB, always omits VIRTUAL_DISPLAY_FLAG_SECURE)
  * - 1-hop IVdSurface Binder pushed to io.local.vdhost.surface for zero-copy 60 FPS GPU SurfaceView,
  *   dynamic VirtualDisplay.resize(), monotonic attachToken detach handoff, and sub-ms touch/key injection
- * - Primary screenshots via SDK 37 IWindowManager.captureDisplay (ScreenCaptureInternal) with
+ * - Per-display screenshots via IWindowManager.captureDisplay with
  *   containsSecureLayers() fail-closed FLAG_SECURE detection even while SurfaceView is attached
  * - Real-time ActivityTaskManager TaskStackListener for Desktop<->Bubble handoff (`vd_task_handoff`)
  *   plus targeted per-VD `removeTask()` on explicit Bubble dismiss/close (`vd-destroy remove_task=true`)
@@ -3424,7 +3423,7 @@ public final class ShellHelper {
     }
 
     // ------------------------------------------------------------------
-    // VirtualDisplay Screenshot Capture (SDK 37 ScreenCaptureInternal Primary)
+    // VirtualDisplay screenshot capture (Android 16 and 17)
     // ------------------------------------------------------------------
 
     private static final class ScreenCaptureOutcome {
@@ -3437,7 +3436,7 @@ public final class ShellHelper {
     }
 
     /**
-     * SDK 37 primary display screenshot via IWindowManager.captureDisplay(ScreenCaptureInternal).
+     * Capture a specific display through IWindowManager on SDK 36 and 37.
      * Works seamlessly even while a SurfaceView is attached to the VirtualDisplay, and reports
      * containsSecureLayers() so FLAG_SECURE windows fail closed!
      */
@@ -3448,19 +3447,28 @@ public final class ShellHelper {
             IWindowManager wm = IWindowManager.Stub.asInterface(wb);
             if (wm == null) return null;
 
-            Class<?> sciCls = Class.forName("android.window.ScreenCaptureInternal");
-            Class<?> argsCls = Class.forName("android.window.ScreenCaptureInternal$CaptureArgs");
-            Class<?> builderCls = Class.forName("android.window.ScreenCaptureInternal$CaptureArgs$Builder");
-            Class<?> listenerCls = Class.forName("android.window.ScreenCaptureInternal$ScreenCaptureListener");
+            // Resolve the API before submitting the one capture. Never switch
+            // methods after a secure, failed or inconclusive capture.
+            Class<?> capture;
+            try {
+                capture = Class.forName("android.window.ScreenCaptureInternal");
+            } catch (ClassNotFoundException sdk36) {
+                capture = Class.forName("android.window.ScreenCapture");
+            }
+            String prefix = capture.getName();
+            Class<?> argsCls = Class.forName(prefix + "$CaptureArgs");
+            Class<?> builderCls = Class.forName(prefix + "$CaptureArgs$Builder");
+            Class<?> listenerCls = Class.forName(prefix + "$ScreenCaptureListener");
 
             Object builder = builderCls.getDeclaredConstructor().newInstance();
             Object args = builderCls.getMethod("build").invoke(builder);
-            Object syncListener = sciCls.getMethod("createSyncCaptureListener").invoke(null);
+            Method factory = capture.getMethod("createSyncCaptureListener");
+            Object syncListener = factory.invoke(null);
 
-            Method capMethod = wm.getClass().getMethod("captureDisplay", int.class, argsCls, listenerCls);
+            Method capMethod = IWindowManager.class.getMethod("captureDisplay", int.class, argsCls, listenerCls);
             capMethod.invoke(wm, Integer.valueOf(displayId), args, syncListener);
 
-            Object shb = syncListener.getClass().getMethod("getBuffer").invoke(syncListener);
+            Object shb = factory.getReturnType().getMethod("getBuffer").invoke(syncListener);
             if (shb == null) return null;
 
             Bitmap hwBmp = null;
@@ -3517,7 +3525,7 @@ public final class ShellHelper {
 
         Bitmap targetBmp = null;
         try {
-            // 1. Primary SDK 37 path: IWindowManager.captureDisplay (works with SurfaceView attached + FLAG_SECURE check)
+            // IWindowManager works with an attached SurfaceView and reports secure layers.
             ScreenCaptureOutcome cap = captureDisplayViaWindowManager(displayId);
             if (cap != null) {
                 if (cap.secure) {
@@ -3609,101 +3617,67 @@ public final class ShellHelper {
         }
     }
 
+    // Rank windows before requesting a root. A hidden or missing top root must
+    // never make a lower app (including another app's window) the dump target.
+    private static AccessibilityNodeInfo topApplicationRoot(UiAutomation ua, int displayId) {
+        SparseArray<List<AccessibilityWindowInfo>> all = ua.getWindowsOnAllDisplays();
+        List<AccessibilityWindowInfo> windows = all == null ? null : all.get(displayId);
+        if (windows == null) return null;
+        AccessibilityWindowInfo top = null;
+        boolean tied = false;
+        for (AccessibilityWindowInfo window : windows) {
+            if (window == null || window.getDisplayId() != displayId || window.getLayer() < 0) return null;
+            if (top == null || window.getLayer() > top.getLayer()) {
+                top = window;
+                tied = false;
+            } else if (window.getLayer() == top.getLayer()) {
+                tied = true;
+            }
+        }
+        if (top == null || tied || top.getType() != AccessibilityWindowInfo.TYPE_APPLICATION
+                || (!top.isFocused() && !top.isActive())) return null;
+        AccessibilityNodeInfo root = top.getRoot();
+        return root != null && root.getWindowId() == top.getId() ? root : null;
+    }
+
     private static String runFastDumpLocked(HandlerThread ht, boolean compressed, int displayId) {
         long t0 = System.nanoTime();
         UiAutomation ua = new UiAutomation(ht.getLooper(), new UiAutomationConnection());
         long tConn = 0, tDump = 0, tDisc = 0;
         StringBuilder nodesJson = new StringBuilder(8192);
         int[] count = new int[] { 0 };
+        boolean truncated = false;
         String rootPkg = "";
         String err = null;
         try {
             ua.connect();
             AccessibilityServiceInfo info = ua.getServiceInfo();
             if (info != null) {
-                boolean changed = false;
+                // Selectors and stale-target checks need the same view IDs as agent-edit.
+                info.flags |= 0x10; // FLAG_REPORT_VIEW_IDS
                 if (compressed) {
                     info.flags &= ~AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
-                    changed = true;
                 }
                 if (displayId > 0) {
                     info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
-                    changed = true;
                 }
-                if (changed) {
-                    ua.setServiceInfo(info);
-                }
+                ua.setServiceInfo(info);
             }
             tConn = (System.nanoTime() - t0) / 1_000_000L;
             long d0 = System.nanoTime();
             nodesJson.append('[');
 
-            if (displayId == 0) {
-                AccessibilityNodeInfo root = null;
-                for (int r = 0; r < 15; r++) {
-                    root = ua.getRootInActiveWindow();
-                    if (root != null) break;
-                    Thread.sleep(15);
-                }
-                if (root != null) {
-                    CharSequence p = root.getPackageName();
-                    rootPkg = p != null ? p.toString() : "";
-                    serializeRec(root, nodesJson, count, 0, -1);
-                }
-            } else {
-                List<AccessibilityWindowInfo> displayWins = null;
-                for (int r = 0; r < 14; r++) {
-                    SparseArray<List<AccessibilityWindowInfo>> all = ua.getWindowsOnAllDisplays();
-                    if (all != null) {
-                        List<AccessibilityWindowInfo> cands = all.get(displayId);
-                        if (cands != null && !cands.isEmpty()) {
-                            boolean hasRoot = false;
-                            for (int i = 0; i < cands.size(); i++) {
-                                AccessibilityWindowInfo w = cands.get(i);
-                                if (w != null && w.getRoot() != null) {
-                                    hasRoot = true;
-                                    break;
-                                }
-                            }
-                            if (hasRoot) {
-                                displayWins = cands;
-                                break;
-                            }
-                        }
-                    }
-                    Thread.sleep(15);
-                }
-
-                if (displayWins != null && !displayWins.isEmpty()) {
-                    List<AccessibilityWindowInfo> appWins = new ArrayList<AccessibilityWindowInfo>();
-                    List<AccessibilityWindowInfo> fallbackWins = new ArrayList<AccessibilityWindowInfo>();
-                    for (int i = 0; i < displayWins.size(); i++) {
-                        AccessibilityWindowInfo w = displayWins.get(i);
-                        if (w == null || w.getRoot() == null) continue;
-                        fallbackWins.add(w);
-                        if (w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION) {
-                            appWins.add(w);
-                        }
-                    }
-                    List<AccessibilityWindowInfo> selected = !appWins.isEmpty() ? appWins : fallbackWins;
-                    Collections.sort(selected, new Comparator<AccessibilityWindowInfo>() {
-                        @Override
-                        public int compare(AccessibilityWindowInfo a, AccessibilityWindowInfo b) {
-                            int fa = (a.isFocused() ? 2 : 0) + (a.isActive() ? 1 : 0);
-                            int fb = (b.isFocused() ? 2 : 0) + (b.isActive() ? 1 : 0);
-                            if (fa != fb) return fb - fa;
-                            return Integer.compare(b.getLayer(), a.getLayer());
-                        }
-                    });
-                    for (int i = 0; i < selected.size(); i++) {
-                        AccessibilityNodeInfo root = selected.get(i).getRoot();
-                        if (root == null) continue;
-                        if (rootPkg.isEmpty()) {
-                            CharSequence p = root.getPackageName();
-                            if (p != null) rootPkg = p.toString();
-                        }
-                        serializeRec(root, nodesJson, count, 0, -1);
-                    }
+            AccessibilityNodeInfo root = null;
+            for (int r = 0; r < 15; r++) {
+                root = displayId == 0 ? ua.getRootInActiveWindow() : topApplicationRoot(ua, displayId);
+                if (root != null) break;
+                Thread.sleep(15);
+            }
+            if (root != null) {
+                CharSequence p = root.getPackageName();
+                rootPkg = p != null ? p.toString() : "";
+                if (!rootPkg.isEmpty()) {
+                    truncated = serializeRec(root, nodesJson, count, 0, -1, rootPkg);
                 }
             }
 
@@ -3733,14 +3707,17 @@ public final class ShellHelper {
            .append(",\"disconnect_ms\":").append(tDisc)
            .append(",\"total_ms\":").append(totalMs)
            .append(",\"pkg\":").append(MiniJson.quote(rootPkg))
+           .append(",\"truncated\":").append(truncated)
            .append(",\"node_count\":").append(count[0])
            .append(",\"nodes\":").append(nodesJson)
            .append('}');
         return out.toString();
     }
 
-    private static void serializeRec(AccessibilityNodeInfo n, StringBuilder sb, int[] count, int depth, int parentIdx) {
-        if (n == null || count[0] >= MAX_NODES || depth > MAX_DEPTH) return;
+    // Report partial traversal even when the omitted children would have
+    // disappeared during pruning. They could contain a second matching node.
+    private static boolean serializeRec(AccessibilityNodeInfo n, StringBuilder sb, int[] count,
+                                        int depth, int parentIdx, String rootPkg) {
         int myIdx = count[0];
         if (myIdx > 0) sb.append(',');
         count[0]++;
@@ -3760,10 +3737,19 @@ public final class ShellHelper {
           .append(",\"depth\":").append(depth)
           .append(",\"parent\":").append(parentIdx)
           .append('}');
+        boolean truncated = false;
         int cc = n.getChildCount();
         for (int i = 0; i < cc; i++) {
-            serializeRec(n.getChild(i), sb, count, depth + 1, myIdx);
+            if (count[0] >= MAX_NODES || depth >= MAX_DEPTH) return true;
+            AccessibilityNodeInfo child = n.getChild(i);
+            if (child == null || child.getWindowId() != n.getWindowId()
+                    || !rootPkg.equals(cs(child.getPackageName()))) {
+                truncated = true;
+                continue;
+            }
+            truncated |= serializeRec(child, sb, count, depth + 1, myIdx, rootPkg);
         }
+        return truncated;
     }
 
     // ------------------------------------------------------------------

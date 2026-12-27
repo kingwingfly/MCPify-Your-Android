@@ -913,9 +913,9 @@ impl DaemonState {
             && self.active_vds().is_empty()
     }
 
-    /// An explicit, signed request from the original viewer. The retired ID
+    /// An explicit, signed request from the original owner. The retired ID
     /// is only a reference. Never send input to it or to the phone display.
-    pub async fn reopen_handoff(&self, key: VdHandoff) -> Result<()> {
+    pub async fn reopen_handoff(&self, key: VdHandoff) -> Result<u32> {
         let permit = self.act_permit()?;
         let _launch = self.launch_lock.lock().await;
         let _lifecycle = self.vd_lifecycle.lock().await;
@@ -929,11 +929,11 @@ impl DaemonState {
         let main = gate::check_display_context(0, None, false).await?;
         let package = entry.foreground_pkg.as_deref().context("HANDOFF_EXPIRED")?;
         gate::check_main_display_foreground_conflict(&main, package)?;
-        self.restore_display(&entry, &permit).await?;
+        let id = self.restore_display(&entry, &permit).await?;
         self.prepare_vd_host(true).await;
         let _ = self.write_health_file().await;
         self.notify_vd_state_changed().await;
-        Ok(())
+        Ok(id)
     }
 
     /// Look up the most recent tombstone recorded for `display_id` (bounded to last 10 destroyed VDs).
@@ -2146,7 +2146,7 @@ impl DaemonState {
         if worker_count == local_count {
             for (entry, permit) in restore {
                 match self.restore_display(entry, &permit).await {
-                    Ok(()) => any_restored = true,
+                    Ok(_) => any_restored = true,
                     Err(error) => tracing::warn!(
                         display_id = entry.display_id,
                         error = %error,
@@ -2652,9 +2652,12 @@ mod tests {
         assert!(!event.contains("app.4"));
         let ro = crate::mcp_readonly::ReadonlyMcpServer::new(alpha.clone());
         assert!(ro.get_tool("get_screen_tree").is_some());
+        assert!(ro.get_tool("wait_for").is_some());
         assert!(ro.get_tool("query_notifications").is_none());
         let act = crate::mcp_act::ActMcpServer::new(alpha.clone());
         assert!(act.get_tool("manage_virtual_display").is_some());
+        assert!(act.get_tool("batch").is_some());
+        assert!(act.get_tool("handoff").is_some());
         assert!(act.get_tool("manage_capture_rules").is_none());
         assert!(
             beta.destroy_vd_by_id(Some(3), true, VdCloseReason::ExplicitDestroy)

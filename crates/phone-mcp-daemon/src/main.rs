@@ -13,6 +13,8 @@ mod screen_tree;
 mod state;
 mod storage;
 mod sys_unix;
+mod ui_action;
+mod ui_query;
 mod vd_internal;
 
 #[global_allocator]
@@ -642,7 +644,7 @@ async fn dispatch_authed_http(
             return Ok(reply(StatusCode::FORBIDDEN, "PHONE_APPROVAL_REQUIRED"));
         }
         return Ok(match state.reopen_handoff(key).await {
-            Ok(()) => reply(StatusCode::NO_CONTENT, ""),
+            Ok(_) => reply(StatusCode::NO_CONTENT, ""),
             Err(e) if e.to_string().starts_with("HANDOFF_EXPIRED") => {
                 reply(StatusCode::NOT_FOUND, "HANDOFF_EXPIRED")
             }
@@ -1218,7 +1220,7 @@ mod tests {
         assert!(notif_resp.status().is_success());
         let _ = notif_resp.into_body().collect().await.unwrap();
 
-        // tools/list -> must expose ONLY our 5 readonly tools (zero mutating/act tools!)
+        // tools/list -> must expose ONLY our 6 readonly tools (zero mutating/act tools!)
         let list_req = Request::builder()
             .method("POST")
             .uri("https://cas.phone-mcp.internal/mcp/readonly")
@@ -1247,6 +1249,7 @@ mod tests {
             "list_capture_rules",
             "get_screen_tree",
             "get_screen_image",
+            "wait_for",
         ] {
             assert!(list_body.contains(expected), "missing tool {expected}");
         }
@@ -1846,6 +1849,8 @@ mod tests {
             "input_text",
             "press_key",
             "launch_app",
+            "batch",
+            "handoff",
         ] {
             assert!(
                 list_text.contains(tool_name),
@@ -2666,6 +2671,7 @@ mod tests {
         }
 
         // 12e. POST /internal/vd/pause with valid channel-bound ML-DSA-87 signature -> 200 OK, sets act_paused=true & destroys all VDs
+        let sample_vd = state.active_vd(4).unwrap();
         let pause_uri = "https://cas.phone-mcp.internal/internal/vd/pause";
         let ok_pause_req = signed_post(
             pause_uri,
@@ -2823,6 +2829,116 @@ mod tests {
                 "expected VD_CLOSED_BY_PAUSE for {tool_name}, got: {txt}"
             );
         }
+
+        // 13. Exercise the signed batch path with only the Android window
+        // probe and key sink replaced. Keep all HTTP, approval and VD checks.
+        state
+            .insert_vd_entry(crate::state::ManagedVdEntry {
+                display_id: 8,
+                created_seq: 0,
+                ..sample_vd
+            })
+            .unwrap();
+        *state.test_vd_input_log.lock() = Some(Vec::new());
+        *state.test_window_states.lock() = Some(std::collections::HashMap::from([(
+            8,
+            crate::gate::DeviceWindowState {
+                display_id: 8,
+                screen_on: true,
+                locked: false,
+                ce_unlocked: true,
+                foreground_pkg: "tv.danmaku.bili".into(),
+                foreground_activity: "tv.danmaku.bili/.Main".into(),
+                visible_windows: vec![],
+                flag_secure: false,
+            },
+        )]));
+        let mut call = async |id: u32, name: &str, arguments: serde_json::Value| {
+            let body = serde_json::json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            });
+            let request = signed_post(
+                act_uri,
+                &sid,
+                now_ts(),
+                &generate_act_nonce().unwrap(),
+                &cli_exporter,
+                body.to_string().as_bytes(),
+                &act_key_pem,
+            );
+            let response = sender.send_request(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut body = response.into_body();
+            let reply =
+                read_next_sse_json(&mut body, &mut String::new(), Duration::from_secs(3)).await;
+            assert_eq!(reply["id"], id);
+            reply
+        };
+        let steps = |settle_ms: u32| {
+            serde_json::json!({
+                "display_id":8, "expected_package":"tv.danmaku.bili",
+                "steps":[{"op":"press_key","key":"delete","settle_ms":settle_ms},
+                         {"op":"press_key","key":"back"}]
+            })
+        };
+        let done = call(140, "batch", steps(0)).await;
+        assert_eq!(done["result"]["isError"], false);
+        assert_eq!(done["result"]["structuredContent"]["completed"], 2);
+        assert_eq!(
+            *state.test_vd_input_log.lock(),
+            Some(vec![(8, "key:67".into()), (8, "key:4".into())])
+        );
+
+        let after_key = async |count: usize| {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while state.test_vd_input_log.lock().as_ref().unwrap().len() < count {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        let (paused, ()) = tokio::join!(call(141, "batch", steps(500)), async {
+            after_key(3).await;
+            state.set_kill_switch(KillSwitch {
+                act_paused: true,
+                ..Default::default()
+            });
+        });
+        assert_eq!(paused["result"]["isError"], true);
+        let cursor = &paused["result"]["structuredContent"];
+        assert_eq!(cursor["completed"], 1);
+        assert_eq!(cursor["stopped_at"], 2);
+        assert_eq!(cursor["reason"], "ACT_PAUSED_BY_USER");
+        assert_eq!(cursor["uncertain"], false);
+        state.set_kill_switch(KillSwitch::default());
+        let (moved, ()) = tokio::join!(call(142, "batch", steps(300)), async {
+            after_key(4).await;
+            state
+                .handle_shell_event(crate::android::ShellHelperEvent::VdTaskHandoff {
+                    display_id: 8,
+                    task_id: 9,
+                    new_display_id: 0,
+                })
+                .await;
+        });
+        let cursor = &moved["result"]["structuredContent"];
+        assert_eq!(cursor["completed"], 1);
+        assert_eq!(cursor["reason"], "VD_HANDED_OFF_TO_USER");
+        assert_eq!(cursor["can_resume"], false);
+        assert_eq!(state.test_vd_input_log.lock().as_ref().unwrap().len(), 4);
+        let status = call(
+            143,
+            "handoff",
+            serde_json::json!({"op":"status","display_id":8}),
+        )
+        .await;
+        let status = &status["result"]["structuredContent"];
+        assert_eq!(status["status"], "on_phone");
+        assert_eq!(status["can_reopen"], true);
+        assert!(status["closed_at_ms"].is_i64());
+        assert!(state.active_vd_ids().is_empty());
 
         drop(sender);
         drv_h.abort();

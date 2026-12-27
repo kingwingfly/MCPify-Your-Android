@@ -72,6 +72,9 @@ pub struct CachedSnapshot {
     pub foreground_pkg: String,
     pub display_w: u32,
     pub display_h: u32,
+    // Preserve the projection for comparisons against a later tree.
+    pub options: PruneOptions,
+    pub truncated: bool,
     pub elements: Vec<UiElement>,
     created_at: Instant,
 }
@@ -144,6 +147,8 @@ pub fn make_snapshot(
         foreground_pkg,
         display_w,
         display_h,
+        options: PruneOptions::default(),
+        truncated: false,
         elements,
         created_at: Instant::now(),
     }

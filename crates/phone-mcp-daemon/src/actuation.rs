@@ -215,6 +215,40 @@ pub fn check_act_gate_with_state(
     )
 }
 
+/// The app and coordinate space must survive both a window probe and any
+/// delay between actions. Timestamps and cached artwork may change freely.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct VdTarget {
+    owner: Option<String>,
+    created_seq: u64,
+    worker_gen: u64,
+    app_epoch: u64,
+    pub(crate) app_exited: bool,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    dpi: u32,
+}
+
+pub(crate) fn vd_target(state: &DaemonState, id: u32) -> Result<VdTarget> {
+    let Some(vd) = state.active_vd(id) else {
+        if state.is_agent() && state.recent_vd_tombstone(id).is_none() {
+            bail!("INVALID_DISPLAY_ID: select a virtual display owned by this agent");
+        }
+        bail!("{}", state.format_inactive_vd_error(id));
+    };
+    state.check_vd_human_control(id)?;
+    Ok(VdTarget {
+        owner: vd.owner,
+        created_seq: vd.created_seq,
+        worker_gen: vd.worker_gen,
+        app_epoch: vd.app_epoch,
+        app_exited: vd.app_exited,
+        width: vd.width,
+        height: vd.height,
+        dpi: vd.dpi,
+    })
+}
+
 /// Live pre-flight barrier before any actuation step on `display_id`.
 pub async fn preflight_act_on_display(
     state: &DaemonState,
@@ -222,29 +256,57 @@ pub async fn preflight_act_on_display(
     allow_screen_off: bool,
     expected_package: Option<&str>,
 ) -> Result<DeviceWindowState> {
+    let probe = async {
+        #[cfg(test)]
+        if let Some(window) = state
+            .test_window_states
+            .lock()
+            .as_ref()
+            .and_then(|windows| windows.get(&display_id).cloned())
+        {
+            return Ok(window);
+        }
+        gate::probe_display_window_state(display_id).await
+    };
+    preflight_with_probe(state, display_id, allow_screen_off, expected_package, probe).await
+}
+
+async fn preflight_with_probe(
+    state: &DaemonState,
+    display_id: u32,
+    allow_screen_off: bool,
+    expected_package: Option<&str>,
+    probe: impl Future<Output = Result<DeviceWindowState>>,
+) -> Result<DeviceWindowState> {
     let ks = state.kill_switch();
     if ks.act_paused {
         bail!("ACT_PAUSED_BY_USER: actuation is paused via kill-switch");
     }
-    if !state.can_access_display(display_id) {
+    if display_id == 0 && state.is_agent() {
         bail!("INVALID_DISPLAY_ID: select a virtual display owned by this agent");
     }
-    let active_vd = state.is_active_vd(display_id).then_some(display_id);
-    if display_id > 0 {
-        if active_vd.is_none() {
-            bail!("{}", state.format_inactive_vd_error(display_id));
-        }
-        state.check_vd_human_control(display_id)?;
+    let before = if display_id > 0 {
+        let target = vd_target(state, display_id)?;
         state.touch_vd(display_id);
+        Some(target)
+    } else {
+        None
+    };
+    let win_state = probe.await?;
+    // Reject a recycled display before any window-specific diagnostic can
+    // disclose a different owner's foreground package or activity.
+    if win_state.display_id != display_id
+        || (before.is_some() && Some(vd_target(state, display_id)?) != before)
+    {
+        bail!("DISPLAY_CHANGED");
     }
-    let win_state = gate::probe_display_window_state(display_id).await?;
     state.check_window_apps(&win_state)?;
     let ks_now = state.kill_switch();
     let effective_lockscreen = state.effective_vd_allow_lockscreen(display_id);
     check_act_gate_with_state_for_display(
         ks_now.act_paused,
         &win_state,
-        active_vd,
+        before.as_ref().map(|_| display_id),
         effective_lockscreen,
         allow_screen_off,
         expected_package,
@@ -884,6 +946,102 @@ mod tests {
             .is_ok()
         );
         assert!(validate_launch_target(false, "com.android.settings", None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn act_rechecks_display_and_human_control_after_window_probe() {
+        let dir = tempdir().unwrap();
+        let paths = ModePaths::for_mode(RuntimeMode::Shell, Some(dir.path()));
+        paths.ensure_dirs().unwrap();
+        let state = DaemonState::new(
+            RuntimeMode::Shell,
+            paths,
+            DaemonConfig::default(),
+            Zeroizing::new([0x44; 32]),
+            vec![],
+        )
+        .unwrap();
+        let display = crate::state::ManagedVdEntry {
+            display_id: 7,
+            owner: None,
+            name: "test".into(),
+            width: 600,
+            height: 960,
+            dpi: 280,
+            allow_lockscreen_vd: false,
+            foreground_pkg: Some("example.clock".into()),
+            app_label: None,
+            icon_sha256: None,
+            icon_png_b64: None,
+            human_yield_until_ms: 0,
+            human_locked: false,
+            app_exited: false,
+            app_epoch: 1,
+            last_used_ms: 0,
+            worker_gen: state.android.worker_generation(),
+            created_seq: 1,
+        };
+        let window = DeviceWindowState {
+            display_id: 7,
+            screen_on: true,
+            locked: false,
+            ce_unlocked: true,
+            foreground_pkg: "example.clock".into(),
+            foreground_activity: "example.clock/.Main".into(),
+            visible_windows: vec![],
+            flag_secure: false,
+        };
+        // Inject each transition inside the probe, while the returned
+        // window itself still describes the original foreground.
+        let check = async |change: fn(&DaemonState)| {
+            state.insert_vd_entry(display.clone()).unwrap();
+            preflight_with_probe(&state, 7, false, Some("example.clock"), async {
+                change(&state);
+                Ok(window.clone())
+            })
+            .await
+            .err()
+            .map(|e| e.to_string().split(':').next().unwrap().to_owned())
+        };
+        assert!(check(|_| {}).await.is_none());
+        let locked = check(|s| {
+            s.set_vd_human_lock(7, true).unwrap();
+        })
+        .await;
+        assert_eq!(locked.as_deref(), Some("VD_HUMAN_LOCKED"));
+        let active = check(|s| {
+            s.record_human_input(7).unwrap();
+        })
+        .await;
+        assert_eq!(active.as_deref(), Some("HUMAN_ACTIVE_YIELD"));
+        let changes: [fn(&DaemonState); 4] = [
+            |s| s.vds.write().get_mut(&7).unwrap().width += 1,
+            |s| s.vds.write().get_mut(&7).unwrap().app_epoch += 1,
+            |s| s.vds.write().get_mut(&7).unwrap().app_exited = true,
+            |s| s.vds.write().get_mut(&7).unwrap().created_seq += 1,
+        ];
+        for change in changes {
+            assert_eq!(check(change).await.as_deref(), Some("DISPLAY_CHANGED"));
+        }
+        let worker_restarted = check(|s| s.vds.write().get_mut(&7).unwrap().worker_gen += 1).await;
+        assert_eq!(worker_restarted.as_deref(), Some("INVALID_DISPLAY_ID"));
+        let removed = check(|s| {
+            s.vds.write().remove(&7);
+        })
+        .await;
+        assert_eq!(removed.as_deref(), Some("INVALID_DISPLAY_ID"));
+        state.insert_vd_entry(display).unwrap();
+        let changed = preflight_with_probe(&state, 7, false, Some("example.clock"), async {
+            state.vds.write().get_mut(&7).unwrap().owner = Some("other".into());
+            Ok(DeviceWindowState {
+                foreground_pkg: "other.package".into(),
+                ..window
+            })
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(changed.to_string(), "DISPLAY_CHANGED");
+        state.store.shutdown();
     }
 
     #[tokio::test]

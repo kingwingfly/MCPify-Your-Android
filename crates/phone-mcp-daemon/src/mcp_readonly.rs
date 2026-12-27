@@ -1,8 +1,7 @@
-use phone_mcp_core::pqc::{hex_encode, random_bytes};
 use phone_mcp_core::safety;
 use phone_mcp_core::types::{
     ClipboardDto, McpListConversationsResponse, McpListRulesResponse,
-    McpQueryNotificationsResponse, ScreenTreeDto,
+    McpQueryNotificationsResponse, ScreenTreeDto, TlsSessionAuth,
 };
 use rmcp::{
     ErrorData as McpError, ServerHandler,
@@ -21,9 +20,10 @@ use serde::Deserialize;
 
 use crate::gate::{self, GateDecision};
 use crate::image_som::{OutputImageFormat, process_screenshot};
-use crate::screen_tree::{PruneOptions, make_snapshot};
+use crate::screen_tree::PruneOptions;
 use crate::state::{DaemonState, now_epoch_ms};
 use crate::storage::EventQuery;
+use crate::ui_query::{self, WaitForParams};
 
 const CONVERSATION_URI_PREFIX: &str = "phone://conversations/";
 
@@ -148,52 +148,15 @@ impl ReadonlyMcpServer {
         let mut tool_router = Self::tool_router();
         if state.is_agent() {
             for tool in tool_router.list_all() {
-                if !matches!(tool.name.as_ref(), "get_screen_tree" | "get_screen_image") {
+                if !matches!(
+                    tool.name.as_ref(),
+                    "get_screen_tree" | "get_screen_image" | "wait_for"
+                ) {
                     tool_router.remove_route(&tool.name);
                 }
             }
         }
         Self { state, tool_router }
-    }
-
-    async fn check_preflight_gate_on_display(
-        &self,
-        display_id: u32,
-    ) -> Result<gate::DeviceWindowState, McpError> {
-        if !self.state.can_access_display(display_id) {
-            return Err(McpError::invalid_request(
-                "INVALID_DISPLAY_ID: select your own virtual display",
-                None,
-            ));
-        }
-        let active_vd = self.state.is_active_vd(display_id).then_some(display_id);
-        let allow_lockscreen_vd = self.state.effective_vd_allow_lockscreen(display_id);
-        if display_id > 0 {
-            if active_vd.is_none() {
-                return Err(McpError::invalid_request(
-                    self.state.format_inactive_vd_error(display_id),
-                    None,
-                ));
-            }
-            self.state.touch_vd(display_id);
-        }
-        gate::check_display_context(display_id, active_vd, allow_lockscreen_vd)
-            .await
-            .and_then(|window| {
-                self.state.check_window_apps(&window)?;
-                Ok(window)
-            })
-            .map_err(|e| McpError::invalid_request(e.to_string(), None))
-    }
-
-    async fn display_dimensions(&self, display_id: u32) -> (u32, u32) {
-        if display_id > 0
-            && let Some(vd) = self.state.active_vd(display_id)
-        {
-            return (vd.width, vd.height);
-        }
-        let m = self.state.android.read_display_metrics().await;
-        (m.width_px, m.height_px)
     }
 
     async fn read_status_resource(&self) -> Result<String, McpError> {
@@ -450,74 +413,51 @@ impl ReadonlyMcpServer {
         Parameters(p): Parameters<GetScreenTreeParams>,
     ) -> Result<CallToolResult, McpError> {
         let display_id = p.display_id.unwrap_or(0);
-        let win_state = self.check_preflight_gate_on_display(display_id).await?;
-        let (disp_w, disp_h) = self.display_dimensions(display_id).await;
-
         let opts = PruneOptions {
             max_depth: p.max_depth,
             interactive_only: p.interactive_only,
             include_invisible: p.include_invisible,
             max_nodes: p.max_nodes.clamp(1, 1000) as usize,
         };
-        let dump = self
-            .state
-            .android
-            .dump_screen_tree(display_id, opts)
-            .await
-            .map_err(|e| {
-                let msg = e.to_string();
-                if msg.starts_with("SHELL_HELPER_TIMEOUT:") {
-                    McpError::internal_error(msg, None)
-                } else {
-                    McpError::internal_error(format!("screen tree dump failed: {msg}"), None)
-                }
-            })?;
-
-        if !dump.package.is_empty() {
-            self.state
-                .check_app(&dump.package)
-                .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
-        }
-        let fg_pkg = if !dump.package.is_empty() {
-            dump.package
-        } else {
-            win_state.foreground_pkg
-        };
-        // Secondary post-dump check in case foreground switched during dump
-        if safety::is_hard_denied_package(&fg_pkg) {
-            return Err(McpError::invalid_request(
-                format!(
-                    "BLOCKED_SENSITIVE_CONTEXT: display {display_id} switched to deny-listed '{fg_pkg}'"
-                ),
-                None,
-            ));
-        }
-
-        let rnd = random_bytes::<6>().map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        let snapshot_id = format!("snap_{}", hex_encode(rnd.as_ref()));
-        let captured_at_ms = now_epoch_ms();
-
-        self.state.snapshots.insert(make_snapshot(
-            snapshot_id.clone(),
-            captured_at_ms,
-            display_id,
-            fg_pkg.clone(),
-            disp_w,
-            disp_h,
-            dump.elements.clone(),
-        ));
-
+        let (snapshot, source) =
+            ui_query::capture_with_options(&self.state, display_id, opts).await?;
         let dto = ScreenTreeDto {
-            snapshot_id,
-            captured_at_ms,
+            snapshot_id: snapshot.snapshot_id.clone(),
+            captured_at_ms: snapshot.captured_at_ms,
             display_id,
-            foreground_pkg: fg_pkg,
-            display: [disp_w, disp_h],
-            source: dump.source.to_string(),
-            elements: dump.elements,
+            foreground_pkg: snapshot.foreground_pkg.clone(),
+            display: [snapshot.display_w, snapshot.display_h],
+            source: source.to_owned(),
+            elements: snapshot.elements.clone(),
         };
-        let json = serde_json::to_string_pretty(&dto)
+        self.state.snapshots.insert(snapshot);
+        let json = serde_json::to_string(&dto)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+    }
+
+    #[tool(
+        name = "wait_for",
+        description = "Find matching UI elements or wait for present, gone, changed since snapshot_id, or foreground package. Use timeout_ms=0 for one lookup. Returns matched, timed_out, count and limited elements. Use eid with the returned snapshot_id for actions. Foreground checks use only the window manager and have no snapshot_id. Observation failures are errors.",
+        annotations(
+            title = "Find or Wait for Screen Elements",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn wait_for(
+        &self,
+        Parameters(p): Parameters<WaitForParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = context
+            .extensions
+            .get::<http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<TlsSessionAuth>())
+            .ok_or_else(|| McpError::invalid_request("missing connection authorization", None))?;
+        let json = ui_query::wait_for(&self.state, p, auth, &context.ct).await?;
         Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
     }
 
@@ -540,30 +480,14 @@ impl ReadonlyMcpServer {
         let cached_for_sid = p
             .snapshot_id
             .as_deref()
-            .and_then(|sid| self.state.snapshots.get(sid))
-            .filter(|s| self.state.can_access_display(s.display_id));
-        if p.snapshot_id.is_some() && cached_for_sid.is_none() {
-            return Err(McpError::invalid_params(
-                "SNAPSHOT_EXPIRED_OR_NOT_FOUND",
-                None,
-            ));
-        }
-        let display_id = match (p.display_id, cached_for_sid.as_ref()) {
-            (Some(d), Some(snap)) if d != snap.display_id => {
-                return Err(McpError::invalid_params(
-                    format!(
-                        "DISPLAY_ID_MISMATCH: snapshot '{}' belongs to display {}, but request specified display {d}",
-                        snap.snapshot_id, snap.display_id
-                    ),
-                    None,
-                ));
-            }
-            (Some(d), _) => d,
-            (None, Some(snap)) => snap.display_id,
-            (None, None) => 0,
-        };
-
-        let win_state = self.check_preflight_gate_on_display(display_id).await?;
+            .map(|sid| ui_query::lookup_snapshot(&self.state, sid, p.display_id))
+            .transpose()?;
+        let display_id = p
+            .display_id
+            .or_else(|| cached_for_sid.as_ref().map(|s| s.display_id))
+            .unwrap_or(0);
+        let capture = ui_query::begin_capture(&self.state, display_id).await?;
+        let win_state = &capture.window;
         let fmt = match p.format.trim().to_ascii_lowercase().as_str() {
             "png" => OutputImageFormat::Png,
             _ => OutputImageFormat::Jpeg,
@@ -580,88 +504,43 @@ impl ReadonlyMcpServer {
                 None,
             ));
         }
+        let mut pending_snapshot = None;
         let som_elements = if p.som_overlay {
-            let cached = match cached_for_sid {
-                Some(snap) => Some(snap),
-                None if p.snapshot_id.is_none() => self
-                    .state
+            let cached = cached_for_sid.or_else(|| {
+                self.state
                     .snapshots
                     .latest_for_display(display_id)
-                    .filter(|s| s.foreground_pkg == win_state.foreground_pkg),
-                None => None,
-            };
+                    .filter(|s| s.foreground_pkg == win_state.foreground_pkg)
+            });
             if let Some(snap) = cached {
                 expected_size = Some((snap.display_w, snap.display_h));
                 resolved_snapshot_id = Some(snap.snapshot_id);
                 Some(snap.elements)
             } else {
-                // Capture fresh tree atomically on target display_id so SoM labels align with snapshot_id
-                let (disp_w, disp_h) = self.display_dimensions(display_id).await;
-                let dump = self
-                    .state
-                    .android
-                    .dump_screen_tree(display_id, PruneOptions::default())
-                    .await
-                    .map_err(|e| {
-                        let msg = e.to_string();
-                        if msg.starts_with("SHELL_HELPER_TIMEOUT:") {
-                            McpError::internal_error(msg, None)
-                        } else {
-                            McpError::internal_error(format!("SoM tree dump failed: {msg}"), None)
-                        }
-                    })?;
-                if !dump.package.is_empty() {
-                    self.state
-                        .check_app(&dump.package)
-                        .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
-                }
-                let fg_pkg = if !dump.package.is_empty() {
-                    dump.package
-                } else {
-                    win_state.foreground_pkg.clone()
-                };
-                if safety::is_hard_denied_package(&fg_pkg) {
+                let (snapshot, _) = ui_query::capture_with_options(
+                    &self.state,
+                    display_id,
+                    PruneOptions::default(),
+                )
+                .await?;
+                // This was the only asynchronous work since the initial gate.
+                capture.recheck(&self.state).await?;
+                if snapshot.foreground_pkg != win_state.foreground_pkg {
                     return Err(McpError::invalid_request(
-                        format!("BLOCKED_SENSITIVE_CONTEXT: '{fg_pkg}'"),
+                        "SNAPSHOT_FOREGROUND_CHANGED",
                         None,
                     ));
                 }
-                let rnd = random_bytes::<6>()
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-                let sid = format!("snap_{}", hex_encode(rnd.as_ref()));
-                self.state.snapshots.insert(make_snapshot(
-                    sid.clone(),
-                    now_epoch_ms(),
-                    display_id,
-                    fg_pkg,
-                    disp_w,
-                    disp_h,
-                    dump.elements.clone(),
-                ));
-                expected_size = Some((disp_w, disp_h));
-                resolved_snapshot_id = Some(sid);
-                Some(dump.elements)
+                expected_size = Some((snapshot.display_w, snapshot.display_h));
+                resolved_snapshot_id = Some(snapshot.snapshot_id.clone());
+                let elements = snapshot.elements.clone();
+                pending_snapshot = Some(snapshot);
+                Some(elements)
             }
         } else {
             None
         };
 
-        // Re-check per-display gate right before capture
-        let latest = self.check_preflight_gate_on_display(display_id).await?;
-        if latest.foreground_pkg != win_state.foreground_pkg
-            || latest.foreground_activity != win_state.foreground_activity
-            || resolved_snapshot_id.as_deref().is_some_and(|sid| {
-                self.state
-                    .snapshots
-                    .get(sid)
-                    .is_none_or(|snap| snap.foreground_pkg != latest.foreground_pkg)
-            })
-        {
-            return Err(McpError::invalid_request(
-                "SNAPSHOT_FOREGROUND_CHANGED",
-                None,
-            ));
-        }
         let raw_png = self
             .state
             .android
@@ -687,11 +566,19 @@ impl ReadonlyMcpServer {
         .map_err(|e| McpError::internal_error(format!("image worker join error: {e}"), None))?
         .map_err(|e| McpError::internal_error(format!("image processing failed: {e}"), None))?;
 
+        // A handoff, policy change or new secure window during capture must
+        // suppress both the image and any newly generated overlay snapshot.
+        capture.recheck(&self.state).await?;
         if expected_size.is_some_and(|dims| dims != (processed.orig_w, processed.orig_h)) {
             return Err(McpError::invalid_params(
                 "SNAPSHOT_DISPLAY_SIZE_CHANGED",
                 None,
             ));
+        }
+        if let Some(snapshot) = pending_snapshot {
+            self.state.snapshots.insert(snapshot);
+        } else if let Some(sid) = resolved_snapshot_id.as_deref() {
+            ui_query::lookup_snapshot(&self.state, sid, Some(display_id))?;
         }
         let meta = serde_json::json!({
             "display_id": display_id,
@@ -867,6 +754,7 @@ fn hex_val(b: u8) -> Result<u8, ()> {
 #[cfg(all(test, not(target_os = "android")))]
 mod review {
     use super::*;
+    use crate::screen_tree::make_snapshot;
     use phone_mcp_core::config::{DaemonConfig, ModePaths};
     use phone_mcp_core::types::RuntimeMode;
     use zeroize::Zeroizing;

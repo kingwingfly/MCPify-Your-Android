@@ -58,7 +58,7 @@ impl DaemonState {
         &self,
         entry: &ManagedVdEntry,
         permit: &CancellationToken,
-    ) -> Result<()> {
+    ) -> Result<u32> {
         let scoped = self.for_agent(entry.owner.clone());
         let valid = || {
             !permit.is_cancelled()
@@ -103,7 +103,7 @@ impl DaemonState {
         if launch.is_err() {
             let _ = scoped.android.vd_destroy_one(id, true).await;
         }
-        launch
+        launch.map(|()| id)
     }
 }
 

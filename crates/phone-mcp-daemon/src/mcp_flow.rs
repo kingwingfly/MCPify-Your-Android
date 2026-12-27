@@ -1,0 +1,831 @@
+//! Short, stateless action sequences and explicit recovery after a handoff.
+//! Never store a continuation, the text being entered, or per-action results.
+use super::{
+    ActMcpServer, AndroidKey, CallToolResult, ConnectionPermit, DaemonState, ErrorCode,
+    InputTextParams, McpError, Parameters, PressKeyParams, RequestContext, RoleServer, SwipeParams,
+    TapParams, VdCloseReason, input_text_requires_elicitation, validate_input_text_args,
+    validate_long_press_ms, validate_raw_tap_bounds,
+};
+use crate::act_auth::ActBudget;
+use crate::actuation::{
+    VdTarget, resolve_eid_from_snapshot, resolve_snapshot_for_action, vd_target,
+};
+use phone_mcp_core::types::VdHandoff;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::json;
+use std::{sync::Arc, time::Duration};
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BatchParams {
+    /// One managed display for every step. Physical display 0 is forbidden.
+    #[schemars(range(min = 1))]
+    display_id: u32,
+    /// The foreground package must remain the same throughout the batch.
+    expected_package: String,
+    /// Each step takes the corresponding single action's arguments (no feedback).
+    /// Use selector or an explicit snapshot_id with eid for element targets.
+    #[schemars(length(min = 1, max = 8))]
+    steps: Vec<Step>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(transform = describe_step)]
+struct Step {
+    /// Pause after this step, before checking the next one. Defaults to 180 ms.
+    #[serde(default = "default_settle")]
+    #[schemars(range(max = 1000))]
+    settle_ms: u32,
+    #[serde(flatten)]
+    action: Action,
+}
+
+// Keep the individual tools' schemas in sync, without advertising physical
+// display defaults, per-action feedback or phone-wide keys inside a batch.
+fn describe_step(schema: &mut schemars::Schema) {
+    let Some(variants) = schema.get_mut("oneOf").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    for variant in variants {
+        if let Some(properties) = variant["properties"].as_object_mut() {
+            for inherited in ["display_id", "expected_package", "feedback"] {
+                properties.remove(inherited);
+            }
+            if let Some(key) = properties.get_mut("key") {
+                *key = json!({"type":"string", "enum":["back","enter","delete"]});
+            }
+        }
+    }
+}
+
+fn default_settle() -> u32 {
+    180
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum Action {
+    Tap(TapParams),
+    Swipe(SwipeParams),
+    InputText(InputTextParams),
+    PressKey(PressKeyParams),
+}
+
+fn invalid(message: &'static str) -> McpError {
+    McpError::invalid_params(message, None)
+}
+
+impl BatchParams {
+    /// Validate the entire plan before dispatch. No unrelated phone action,
+    /// display switch or package change may be hidden inside a later step.
+    fn prepare(&mut self) -> Result<(), McpError> {
+        if self.display_id == 0 {
+            return Err(invalid(
+                "INVALID_DISPLAY_ID: batch requires a virtual display",
+            ));
+        }
+        if !(1..=8).contains(&self.steps.len()) {
+            return Err(invalid("batch requires 1 to 8 steps"));
+        }
+        let package = self.expected_package.as_str();
+        if package.trim().is_empty() || package != package.trim() {
+            return Err(invalid("expected_package is required"));
+        }
+        for step in &mut self.steps {
+            if step.settle_ms > 1000 {
+                return Err(invalid("settle_ms exceeds 1000"));
+            }
+            let (display, expected, feedback) = match &mut step.action {
+                Action::Tap(p) => {
+                    validate_long_press_ms(p.long_press_ms)?;
+                    let targeted = p.eid.is_some() || p.selector.is_some();
+                    if p.eid.is_some() != p.snapshot_id.is_some()
+                        || (p.eid.is_some() && p.selector.is_some())
+                        || p.x.is_some() != p.y.is_some()
+                        || targeted == p.x.is_some()
+                    {
+                        return Err(invalid(
+                            "tap requires one of selector, eid with snapshot_id, or x with y",
+                        ));
+                    }
+                    if let Some(selector) = &p.selector {
+                        selector
+                            .validate()
+                            .map_err(|_| invalid("Invalid selector"))?;
+                    }
+                    (&mut p.display_id, &mut p.expected_package, &p.feedback)
+                }
+                Action::InputText(p) => {
+                    validate_input_text_args(&p.text, p.clear_first)?;
+                    if p.eid.is_some() != p.snapshot_id.is_some()
+                        || (p.eid.is_some() && p.selector.is_some())
+                    {
+                        return Err(invalid(
+                            "input_text accepts selector or eid with snapshot_id",
+                        ));
+                    }
+                    if let Some(selector) = &p.selector {
+                        selector
+                            .validate()
+                            .map_err(|_| invalid("Invalid selector"))?;
+                    }
+                    (&mut p.display_id, &mut p.expected_package, &p.feedback)
+                }
+                Action::Swipe(p) => {
+                    if p.duration_ms > 4500 {
+                        return Err(invalid("swipe duration_ms exceeds 4500"));
+                    }
+                    (&mut p.display_id, &mut p.expected_package, &p.feedback)
+                }
+                Action::PressKey(p) => {
+                    match p.key {
+                        AndroidKey::Enter
+                            if input_text_requires_elicitation(true, package).is_some() =>
+                        {
+                            return Err(invalid(
+                                "Use input_text with submit=true for an approved submission",
+                            ));
+                        }
+                        AndroidKey::Back | AndroidKey::Enter | AndroidKey::Delete => {}
+                        _ => {
+                            return Err(invalid(
+                                "Only back, enter and delete are allowed in a batch",
+                            ));
+                        }
+                    }
+                    (&mut p.display_id, &mut p.expected_package, &p.feedback)
+                }
+            };
+            if feedback.is_some() {
+                return Err(invalid(
+                    "Request feedback on individual operations outside batch",
+                ));
+            }
+            if display.is_some_and(|id| id != self.display_id) {
+                return Err(invalid("DISPLAY_ID_MISMATCH"));
+            }
+            if expected.as_deref().is_some_and(|pkg| pkg != package) {
+                return Err(invalid("TOCTOU_PACKAGE_MISMATCH"));
+            }
+            *display = Some(self.display_id);
+            *expected = Some(package.to_owned());
+        }
+        Ok(())
+    }
+}
+
+fn target(state: &DaemonState, id: u32) -> Result<VdTarget, &'static str> {
+    let vd = vd_target(state, id).map_err(|e| reason(&e.to_string()))?;
+    if vd.app_exited {
+        return Err("VD_APP_EXITED");
+    }
+    Ok(vd)
+}
+
+impl Action {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Tap(_) => "tap",
+            Self::Swipe(_) => "swipe",
+            Self::InputText(_) => "input_text",
+            Self::PressKey(_) => "press_key",
+        }
+    }
+
+    fn validate_target(
+        &self,
+        state: &DaemonState,
+        id: u32,
+        package: &str,
+        target: &VdTarget,
+    ) -> Result<(), McpError> {
+        let check = |x, y| validate_raw_tap_bounds(id, x, y, target.width, target.height);
+        // An explicit snapshot already binds a step to one display. Reject
+        // mixed plans before the first write, then resolve live again per step.
+        let check_snapshot = |sid: &str, eid| {
+            let (snap, _) = resolve_snapshot_for_action(state, Some(sid), Some(id))
+                .map_err(|e| invalid(reason(&e.to_string())))?;
+            let element = resolve_eid_from_snapshot(&snap, eid, package)
+                .map_err(|e| invalid(reason(&e.to_string())))?;
+            if (snap.display_w, snap.display_h) != (target.width, target.height) {
+                return Err(invalid("TOCTOU_SNAPSHOT_STALE"));
+            }
+            if !element.enabled {
+                return Err(invalid("ELEMENT_DISABLED"));
+            }
+            if matches!(self, Self::InputText(_)) && !element.editable {
+                return Err(invalid("TARGET_NOT_EDITABLE"));
+            }
+            Ok(())
+        };
+        match self {
+            Self::Tap(TapParams {
+                eid: Some(eid),
+                snapshot_id: Some(sid),
+                ..
+            })
+            | Self::InputText(InputTextParams {
+                eid: Some(eid),
+                snapshot_id: Some(sid),
+                ..
+            }) => check_snapshot(sid, *eid),
+            Self::Tap(TapParams {
+                x: Some(x),
+                y: Some(y),
+                ..
+            }) => check(*x, *y),
+            Self::Swipe(p) => {
+                check(p.x1, p.y1)?;
+                check(p.x2, p.y2)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    async fn execute(
+        self,
+        server: &ActMcpServer,
+        ctx: &RequestContext<RoleServer>,
+    ) -> Result<(), Stop> {
+        // A multi-stage edit may already have changed the field when a later
+        // check stops submission. Do not suggest replaying even its first part.
+        let editing = matches!(self, Self::InputText(_));
+        let result = match self {
+            Self::Tap(p) => server.tap(Parameters(p), ctx.clone()).await,
+            Self::InputText(p) => server.input_text(Parameters(p), ctx.clone()).await,
+            Self::Swipe(p) => server.swipe(Parameters(p)).await,
+            Self::PressKey(p) => server.press_key(Parameters(p)).await,
+        };
+        match result {
+            Ok(reply) if reply.is_error != Some(true) => Ok(()),
+            Ok(_) => Err(Stop {
+                reason: "STEP_FAILED",
+                uncertain: true,
+            }),
+            Err(error) => Err(Stop::action_error(error, editing)),
+        }
+    }
+}
+
+// Only fixed error codes can leave a step. Never forward raw Android errors,
+// user-supplied text, snapshot IDs or application content into a batch report.
+fn reason(message: &str) -> &'static str {
+    const CODES: &[&str] = &[
+        "ACT_PAUSED_BY_USER",
+        "APP_NOT_ALLOWED",
+        "AGENT_AUTHORIZATION_CHANGED",
+        "AGENT_INACTIVE",
+        "AGENT_POLICY_UNAVAILABLE",
+        "AGENT_READ_ONLY",
+        "CLIENT_DISCONNECTED",
+        "BLOCKED_SENSITIVE_CONTEXT",
+        "LOCKSCREEN_VD_DISABLED",
+        "VD_HANDED_OFF_TO_USER",
+        "VD_DISMISSED_BY_USER",
+        "VD_POLICY_CHANGED",
+        "VD_CLOSED_BY_PAUSE",
+        "VD_IDLE_EXPIRED",
+        "VD_HUMAN_LOCKED",
+        "HUMAN_ACTIVE_YIELD",
+        "DISPLAY_CHANGED",
+        "DISPLAY_ID_MISMATCH",
+        "INVALID_DISPLAY_ID",
+        "TOCTOU_PACKAGE_MISMATCH",
+        "TOCTOU_SNAPSHOT_STALE",
+        "SNAPSHOT_EXPIRED_OR_NOT_FOUND",
+        "SNAPSHOT_FOREGROUND_CHANGED",
+        "SELECTOR_NOT_FOUND",
+        "SELECTOR_AMBIGUOUS",
+        "ELEMENT_DISABLED",
+        "SCREEN_TREE_INCOMPLETE",
+        "SCREEN_TREE_UNAVAILABLE",
+        "SHELL_HELPER_TIMEOUT",
+        "TARGET_NOT_EDITABLE",
+        "EID_NOT_FOUND",
+        "NO_FOCUSED_EDITOR",
+        "INVALID_EDIT_TARGET",
+        "EDITOR_CHANGED",
+        "EDITOR_FOCUS_FAILED",
+        "EDITOR_WRITE_FAILED",
+        "EDITOR_SUBMIT_FAILED",
+        "EDITOR_CHECK_FAILED",
+        "ELICITATION_DECLINED",
+        "ELICITATION_TIMED_OUT",
+        "ELICITATION_CANCELLED",
+        "ELICITATION_UNAVAILABLE",
+        "ELICITATION_UNSUPPORTED",
+        "PHONE_APPROVAL_DECLINED",
+        "PHONE_APPROVAL_CANCELLED",
+        "PHONE_APPROVAL_PENDING",
+        "PHONE_APPROVAL_TIMEOUT",
+        "PHONE_APPROVAL_UNAVAILABLE",
+    ];
+    let code = message.split(':').next().unwrap_or_default();
+    CODES
+        .iter()
+        .copied()
+        .find(|&candidate| candidate == code)
+        .unwrap_or("STEP_FAILED")
+}
+
+struct Stop {
+    reason: &'static str,
+    uncertain: bool,
+}
+
+impl Stop {
+    fn action_error(error: McpError, editing: bool) -> Self {
+        let reason = reason(&error.message);
+        // Even an internal tree-read failure is known to precede the first
+        // write. Conversely an editor can fail *after* writing the text.
+        let before_write = matches!(
+            reason,
+            "SCREEN_TREE_UNAVAILABLE"
+                | "SCREEN_TREE_INCOMPLETE"
+                | "SNAPSHOT_FOREGROUND_CHANGED"
+                | "SNAPSHOT_EXPIRED_OR_NOT_FOUND"
+                | "TOCTOU_SNAPSHOT_STALE"
+                | "SELECTOR_NOT_FOUND"
+                | "SELECTOR_AMBIGUOUS"
+                | "ELEMENT_DISABLED"
+                | "EID_NOT_FOUND"
+                | "TARGET_NOT_EDITABLE"
+        ) || reason.starts_with("ELICITATION_")
+            || reason.starts_with("PHONE_APPROVAL_");
+        Self {
+            reason,
+            uncertain: !before_write && (editing || error.code == ErrorCode::INTERNAL_ERROR),
+        }
+    }
+
+    fn before(reason: &'static str) -> Self {
+        Self {
+            reason,
+            uncertain: false,
+        }
+    }
+
+    fn report(self, display_id: u32, completed: usize) -> CallToolResult {
+        let (can_resume, next) = match self.reason {
+            _ if self.uncertain => (false, "inspect_result_do_not_replay"),
+            "HUMAN_ACTIVE_YIELD" | "VD_HUMAN_LOCKED" => (true, "wait_for_user_then_refresh"),
+            "VD_HANDED_OFF_TO_USER" => (false, "handoff_status"),
+            "SCREEN_TREE_INCOMPLETE" | "SCREEN_TREE_UNAVAILABLE" => (true, "get_screen_image"),
+            "DISPLAY_CHANGED"
+            | "TOCTOU_PACKAGE_MISMATCH"
+            | "TOCTOU_SNAPSHOT_STALE"
+            | "SNAPSHOT_EXPIRED_OR_NOT_FOUND"
+            | "SNAPSHOT_FOREGROUND_CHANGED"
+            | "SELECTOR_NOT_FOUND"
+            | "SELECTOR_AMBIGUOUS"
+            | "ELEMENT_DISABLED"
+            | "EID_NOT_FOUND" => (true, "refresh_screen_before_continuing"),
+            "RATE_LIMIT_EXCEEDED" => (true, "wait_for_rate_limit"),
+            _ => (false, "stop"),
+        };
+        CallToolResult::structured_error(json!({
+            "display_id": display_id, "completed": completed, "stopped_at": completed + 1,
+            "reason": self.reason, "can_resume": can_resume, "uncertain": self.uncertain, "next": next
+        }))
+    }
+}
+
+/// Only a cursor is shared with the cancellation path. It disappears with
+/// the request, including if the MCP transport goes away during a step.
+#[derive(Clone, Default)]
+pub(super) struct Progress(Arc<parking_lot::Mutex<Option<Cursor>>>);
+struct Cursor {
+    display_id: u32,
+    completed: usize,
+    dispatched: bool,
+}
+
+impl Progress {
+    pub(super) fn paused(&self) -> Option<CallToolResult> {
+        self.0.lock().as_ref().map(|current| {
+            Stop {
+                reason: "ACT_PAUSED_BY_USER",
+                uncertain: current.dispatched,
+            }
+            .report(current.display_id, current.completed)
+        })
+    }
+
+    fn record(&self, display_id: u32, completed: usize, dispatched: bool) {
+        *self.0.lock() = Some(Cursor {
+            display_id,
+            completed,
+            dispatched,
+        });
+    }
+}
+
+pub(super) async fn batch(
+    server: &ActMcpServer,
+    mut p: BatchParams,
+    ctx: &RequestContext<RoleServer>,
+) -> Result<CallToolResult, McpError> {
+    p.prepare()?;
+    let state = &server.state;
+    let id = p.display_id;
+    let initial = match target(state, id) {
+        Ok(target) => target,
+        Err(code) => return Ok(Stop::before(code).report(id, 0)),
+    };
+    for step in &p.steps {
+        step.action
+            .validate_target(state, id, &p.expected_package, &initial)?;
+    }
+    let permit = ActMcpServer::commit_permit(ctx)?;
+    let access = ctx
+        .extensions
+        .get::<ConnectionPermit>()
+        .ok_or_else(|| invalid("Missing connection authorization"))?;
+    let parts = ctx
+        .extensions
+        .get::<http::request::Parts>()
+        .ok_or_else(|| invalid("Missing connection"))?;
+    let budget = parts
+        .extensions
+        .get::<ActBudget>()
+        .ok_or_else(|| invalid("Missing Act budget"))?;
+    if !budget.reserve_batch(p.steps.len()) {
+        return Ok(Stop::before("RATE_LIMIT_EXCEEDED").report(id, 0));
+    }
+    let session = parts.headers.get("mcp-session-id").map(|v| v.as_bytes());
+    let progress = ctx
+        .extensions
+        .get::<Progress>()
+        .ok_or_else(|| invalid("Missing batch cursor"))?;
+    let n = p.steps.len();
+    progress.record(id, 0, false);
+    for (i, step) in p.steps.into_iter().enumerate() {
+        if let Err(error) = access
+            .authorize_tool(state, session, step.action.name())
+            .await
+            .and_then(|_| permit.run(|| Ok(())))
+        {
+            return Ok(Stop::before(reason(&error.to_string())).report(id, i));
+        }
+        match target(state, id) {
+            Ok(current) if current == initial => {}
+            Ok(_) => return Ok(Stop::before("DISPLAY_CHANGED").report(id, i)),
+            Err(code) => return Ok(Stop::before(code).report(id, i)),
+        }
+        // Each handler performs its usual live foreground and window preflight,
+        // including the per-action sensitive confirmation where required.
+        progress.record(id, i, true);
+        if let Err(stop) = step.action.execute(server, ctx).await {
+            return Ok(stop.report(id, i));
+        }
+        progress.record(id, i + 1, false);
+        if i + 1 < n && step.settle_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(step.settle_ms.into())).await;
+        }
+    }
+    Ok(CallToolResult::structured(json!({
+        "display_id": id, "completed": n, "stopped_at": null, "uncertain": false,
+        "can_resume": false, "next": "done"
+    })))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum HandoffOp {
+    Status,
+    Reopen,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HandoffParams {
+    op: HandoffOp,
+    /// The old managed display ID. Never use the main display.
+    #[schemars(range(min = 1))]
+    display_id: u32,
+    /// Required only for reopen. Copy the exact value from a recent status.
+    closed_at_ms: Option<i64>,
+}
+
+fn handoff_status(state: &DaemonState, id: u32) -> Result<CallToolResult, McpError> {
+    if state.is_active_vd(id) {
+        let blocked = state
+            .check_vd_human_control(id)
+            .err()
+            .map(|e| reason(&e.to_string()));
+        return Ok(CallToolResult::structured(json!({
+            "status": if blocked.is_some() { "human_control" } else { "active" },
+            "display_id": id, "reason": blocked, "can_reopen": false
+        })));
+    }
+    let tomb = state
+        .recent_vd_tombstone(id)
+        .ok_or_else(|| invalid("INVALID_DISPLAY_ID"))?;
+    let key = VdHandoff {
+        display_id: id,
+        closed_at_ms: tomb.closed_at_ms,
+    };
+    // The tombstone describes this agent's own display only. Never inspect or
+    // expose the current main-screen app to determine availability.
+    let moved = tomb.reason == VdCloseReason::HandedOffToUser;
+    let available = moved && state.has_handoff(key);
+    Ok(CallToolResult::structured(json!({
+        "status": if moved {"on_phone"} else {"closed"},
+        "display_id": id, "closed_at_ms": available.then_some(key.closed_at_ms),
+        "can_reopen": available
+    })))
+}
+
+pub(super) async fn handoff(
+    server: &ActMcpServer,
+    p: HandoffParams,
+    ctx: &RequestContext<RoleServer>,
+) -> Result<CallToolResult, McpError> {
+    let state = &server.state;
+    if p.display_id == 0 {
+        return Err(invalid("INVALID_DISPLAY_ID"));
+    }
+    let key = match (p.op, p.closed_at_ms) {
+        (HandoffOp::Status, None) => return handoff_status(state, p.display_id),
+        (HandoffOp::Reopen, Some(closed_at_ms)) => VdHandoff {
+            display_id: p.display_id,
+            closed_at_ms,
+        },
+        _ => return Err(invalid("Only reopen requires closed_at_ms")),
+    };
+    if !state.has_handoff(key) {
+        return Err(McpError::invalid_request("HANDOFF_EXPIRED", None));
+    }
+    ActMcpServer::commit_permit(ctx)?
+        .run(|| Ok(()))
+        .map_err(|_| McpError::invalid_request("ACT_PAUSED_BY_USER", None))?;
+    // Reuse the signed viewer path's launch lock, ownership, anti-steal and
+    // stale-key checks. The MCP grant remains separate from the viewer grant.
+    match state.reopen_handoff(key).await {
+        Ok(new_id) => Ok(CallToolResult::structured(json!({
+            "status": "reopened", "display_id": new_id, "previous_display_id": p.display_id,
+            "next": "refresh_screen_before_continuing"
+        }))),
+        Err(error) => {
+            let code = match error.to_string().split(':').next() {
+                Some("HANDOFF_EXPIRED") => "HANDOFF_EXPIRED",
+                Some("FOREGROUND_CONFLICT") => "FOREGROUND_CONFLICT",
+                _ => "HANDOFF_UNAVAILABLE",
+            };
+            Err(McpError::invalid_request(code, None))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{android::ShellHelperEvent, state::ManagedVdEntry};
+    use phone_mcp_core::{
+        config::{DaemonConfig, ModePaths},
+        types::RuntimeMode,
+    };
+    use serde_json::Value;
+    use zeroize::Zeroizing;
+
+    fn plan(steps: Value) -> BatchParams {
+        serde_json::from_value(json!({
+            "display_id": 7, "expected_package": "example.clock", "steps": steps
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn actions_inherit_the_display_and_package_without_cross_target_fallbacks() {
+        let schema = serde_json::to_value(schemars::schema_for!(Step)).unwrap();
+        let variants = schema["oneOf"].as_array().unwrap();
+        assert_eq!(variants.len(), 4);
+        for variant in variants {
+            let fields = &variant["properties"];
+            assert!(fields.get("feedback").is_none() && fields.get("display_id").is_none());
+            if fields["op"]["const"] == "press_key" {
+                assert_eq!(fields["key"]["enum"], json!(["back", "enter", "delete"]));
+            }
+        }
+        let mut args = plan(json!([
+            {"op":"tap","selector":{"desc":"Start"},"settle_ms":0},
+            {"op":"input_text","text":"example","selector":{"editable":true}},
+            {"op":"swipe","x1":2,"y1":20,"x2":2,"y2":2},
+            {"op":"press_key","key":"back"}
+        ]));
+        args.prepare().unwrap();
+        assert_eq!(args.steps[0].settle_ms, 0);
+        assert_eq!(args.steps[1].settle_ms, 180);
+        for step in args.steps {
+            let (id, expected) = match step.action {
+                Action::Tap(p) => (p.display_id, p.expected_package),
+                Action::InputText(p) => (p.display_id, p.expected_package),
+                Action::Swipe(p) => (p.display_id, p.expected_package),
+                Action::PressKey(p) => (p.display_id, p.expected_package),
+            };
+            assert_eq!(id, Some(7));
+            assert_eq!(expected.as_deref(), Some("example.clock"));
+        }
+    }
+
+    #[test]
+    fn checks_android_utf16_limit_before_dispatching_an_earlier_action() {
+        let edit = |text: &str| {
+            plan(json!([
+                {"op":"press_key","key":"back"},
+                {"op":"input_text","text":text}
+            ]))
+        };
+        let full = "🌱".repeat(2048);
+        assert!(edit(&full).prepare().is_ok());
+        assert!(edit(&format!("{full}种")).prepare().is_err());
+    }
+
+    #[test]
+    fn malformed_later_steps_fail_before_dispatch() {
+        let key = json!({"op":"press_key","key":"back"});
+        for invalid in [
+            json!({"op":"tap","x":1,"y":2,"display_id":0}),
+            json!({"op":"input_text","text":"a","display_id":8}),
+            json!({"op":"press_key","key":"back","expected_package":"other"}),
+            json!({"op":"tap","x":1,"y":2,"selector":{"text":"duplicate"}}),
+            json!({"op":"tap","eid":7}),
+            json!({"op":"tap","selector":{}}),
+            json!({"op":"input_text","text":"a","feedback":{}}),
+            json!({"op":"press_key","key":"home"}),
+            json!({"op":"press_key","key":"back","settle_ms":1001}),
+        ] {
+            assert!(plan(json!([key, invalid])).prepare().is_err());
+        }
+        assert!(plan(json!([])).prepare().is_err());
+        assert!(plan(Value::Array(vec![key.clone(); 9])).prepare().is_err());
+        let mut physical = plan(json!([key]));
+        physical.display_id = 0;
+        assert!(physical.prepare().is_err());
+        let mut outbound = plan(json!([
+            {"op":"input_text","text":"example"},
+            {"op":"press_key","key":"enter"}
+        ]));
+        outbound.expected_package = "com.tencent.mm".into();
+        assert!(outbound.prepare().is_err());
+        assert!(serde_json::from_value::<Step>(json!({"op":"launch_app"})).is_err());
+        assert!(serde_json::from_value::<Step>(json!({"op":"batch"})).is_err());
+        assert!(
+            serde_json::from_value::<Step>(json!({
+                "op": "input_text", "text": "example", "seletor": {"editable": true}
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<Step>(json!({
+                "op": "input_text", "text": "example", "x": 1, "y": 2
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn distinguishes_read_failures_from_edits_with_uncertain_outcomes() {
+        let tree = Stop::action_error(
+            McpError::internal_error("SCREEN_TREE_UNAVAILABLE: use get_screen_image", None),
+            true,
+        );
+        assert!(!tree.uncertain);
+        assert_eq!(
+            tree.report(3, 0).structured_content.unwrap()["next"],
+            "get_screen_image"
+        );
+        let denied = Stop::action_error(invalid("PHONE_APPROVAL_DECLINED"), true);
+        assert!(!denied.uncertain);
+        assert_eq!(
+            denied.report(3, 2).structured_content.unwrap()["can_resume"],
+            false
+        );
+        let stale = Stop::action_error(invalid("SNAPSHOT_FOREGROUND_CHANGED"), true);
+        assert!(!stale.uncertain);
+        assert_eq!(
+            stale.report(3, 1).structured_content.unwrap()["can_resume"],
+            true
+        );
+        let edit = Stop::action_error(invalid("TOCTOU_PACKAGE_MISMATCH"), true);
+        assert!(edit.uncertain);
+        assert_eq!(
+            edit.report(3, 1).structured_content.unwrap()["can_resume"],
+            false
+        );
+    }
+
+    #[test]
+    fn cancellation_during_a_step_reports_uncertainty_without_replay_or_private_text() {
+        let progress = Progress::default();
+        assert!(progress.paused().is_none());
+        progress.record(3, 2, true);
+        let response = progress.paused().unwrap();
+        assert_eq!(response.is_error, Some(true));
+        let value = response.structured_content.unwrap();
+        assert_eq!(value["completed"], 2);
+        assert_eq!(value["stopped_at"], 3);
+        assert_eq!(value["uncertain"], true);
+        assert_eq!(value["can_resume"], false);
+        let code = reason("HUMAN_ACTIVE_YIELD: synthetic private text");
+        let report = Stop::before(code).report(3, 1);
+        assert!(!serde_json::to_string(&report).unwrap().contains("private"));
+        assert_eq!(report.structured_content.unwrap()["can_resume"], true);
+        assert_eq!(reason("PRIVATE_CONTENT"), "STEP_FAILED");
+    }
+
+    #[tokio::test]
+    async fn scoped_batch_and_handoff_reject_foreign_or_stale_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ModePaths::for_mode(RuntimeMode::Shell, Some(dir.path()));
+        paths.ensure_dirs().unwrap();
+        let phone = DaemonState::new(
+            RuntimeMode::Shell,
+            paths,
+            DaemonConfig::default(),
+            Zeroizing::new([0x55; 32]),
+            vec![],
+        )
+        .unwrap();
+        let a = phone.for_agent(Some("a".into()));
+        let b = phone.for_agent(Some("b".into()));
+        a.insert_vd_entry(ManagedVdEntry {
+            owner: Some("a".into()),
+            display_id: 7,
+            name: "private".into(),
+            width: 600,
+            height: 960,
+            dpi: 280,
+            allow_lockscreen_vd: false,
+            foreground_pkg: Some("example.clock".into()),
+            app_label: None,
+            icon_sha256: None,
+            icon_png_b64: None,
+            human_yield_until_ms: 0,
+            human_locked: false,
+            app_exited: false,
+            app_epoch: 1,
+            last_used_ms: 0,
+            worker_gen: phone.android.worker_generation(),
+            created_seq: 0,
+        })
+        .unwrap();
+        let original = target(&a, 7).unwrap();
+        phone.snapshots.insert(crate::screen_tree::make_snapshot(
+            "test_primary".into(),
+            0,
+            0,
+            "example.clock".into(),
+            600,
+            960,
+            vec![],
+        ));
+        let mixed = plan(json!([
+            {"op":"press_key","key":"back"},
+            {"op":"tap","snapshot_id":"test_primary","eid":1}
+        ]));
+        let last = &mixed.steps[1].action;
+        let rejected = last
+            .validate_target(&a, 7, "example.clock", &original)
+            .unwrap_err();
+        assert_eq!(rejected.message, "SNAPSHOT_EXPIRED_OR_NOT_FOUND");
+        let rejected = last
+            .validate_target(&phone, 7, "example.clock", &original)
+            .unwrap_err();
+        assert_eq!(rejected.message, "DISPLAY_ID_MISMATCH");
+        assert_eq!(target(&b, 7), Err("INVALID_DISPLAY_ID"));
+        assert!(handoff_status(&b, 7).is_err());
+        a.set_vd_human_lock(7, true).unwrap();
+        assert_eq!(target(&a, 7), Err("VD_HUMAN_LOCKED"));
+        let status = handoff_status(&a, 7).unwrap().structured_content.unwrap();
+        assert_eq!(status["status"], "human_control");
+        a.set_vd_human_lock(7, false).unwrap();
+        phone.vds.write().get_mut(&7).unwrap().app_epoch += 1;
+        assert_ne!(target(&a, 7).unwrap(), original);
+        phone
+            .handle_shell_event(ShellHelperEvent::VdTaskHandoff {
+                display_id: 7,
+                task_id: 1,
+                new_display_id: 0,
+            })
+            .await;
+        let status = handoff_status(&a, 7).unwrap().structured_content.unwrap();
+        assert!(!status.to_string().contains("example.clock"));
+        assert_eq!(status["can_reopen"], true);
+        assert_eq!(target(&a, 7), Err("VD_HANDED_OFF_TO_USER"));
+        assert_eq!(target(&b, 7), Err("INVALID_DISPLAY_ID"));
+        assert!(handoff_status(&b, 7).is_err());
+        let key = VdHandoff {
+            display_id: 7,
+            closed_at_ms: status["closed_at_ms"].as_i64().unwrap(),
+        };
+        assert!(a.has_handoff(key));
+        assert!(!b.has_handoff(key));
+        assert!(!a.has_handoff(VdHandoff {
+            closed_at_ms: key.closed_at_ms - 1,
+            ..key
+        }));
+        phone.store.shutdown();
+    }
+}

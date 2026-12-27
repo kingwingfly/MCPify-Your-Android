@@ -21,12 +21,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::actuation::{
     self, ScrollFeedParamsInternal, input_text_requires_elicitation, preflight_act_on_display,
-    resolve_display_dimensions, resolve_eid_from_snapshot, resolve_snapshot_for_action,
-    run_read_scroll_feed, tap_requires_elicitation, validate_launch_target,
+    resolve_display_dimensions, resolve_snapshot_for_action, run_read_scroll_feed,
+    tap_requires_elicitation, validate_launch_target,
 };
 use crate::gate;
 use crate::state::{ActCommit, DaemonState, VdCloseReason, sanitize_vd_name};
 use crate::storage::ConsumeInboxRequest;
+use crate::ui_action::{ActionScreen, Feedback};
+use crate::ui_query::Selector;
 
 const ELICITATION_TIMEOUT: Duration = Duration::from_secs(60);
 const VD_APP_READY_TIMEOUT: Duration = Duration::from_millis(1_500);
@@ -137,7 +139,14 @@ pub struct ReadScrollFeedParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TapParams {
+    /// Opt into a fresh compact change summary and reusable snapshot after this action.
+    #[serde(default)]
+    pub feedback: Option<Feedback>,
+    /// Exact combination of attributes. Must match one enabled visible element. Do not mix with eid or coordinates.
+    #[serde(default)]
+    pub selector: Option<Selector>,
     /// Target Android display ID (default 0, or automatically inherited from `snapshot_id` when using `eid`).
     #[serde(default)]
     pub display_id: Option<u32>,
@@ -162,7 +171,11 @@ pub struct TapParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SwipeParams {
+    /// Opt into a fresh compact change summary and reusable snapshot after this action.
+    #[serde(default)]
+    pub feedback: Option<Feedback>,
     /// Target Android display ID (default 0 = primary display; >0 = active managed VirtualDisplay).
     #[serde(default)]
     pub display_id: Option<u32>,
@@ -179,7 +192,14 @@ pub struct SwipeParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct InputTextParams {
+    /// Opt into a fresh compact change summary and reusable snapshot after this action.
+    #[serde(default)]
+    pub feedback: Option<Feedback>,
+    /// Exact combination of attributes. Must match one enabled visible element. Do not mix with eid or coordinates.
+    #[serde(default)]
+    pub selector: Option<Selector>,
     /// Target Android display ID (default 0, or automatically inherited from `snapshot_id` when using `eid`).
     #[serde(default)]
     pub display_id: Option<u32>,
@@ -203,7 +223,14 @@ pub struct InputTextParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PressKeyParams {
+    /// Opt into a fresh compact change summary and reusable snapshot after this action.
+    #[serde(default)]
+    pub feedback: Option<Feedback>,
+    /// Refuse if the foreground application has changed.
+    #[serde(default)]
+    pub expected_package: Option<String>,
     /// Target Android display ID (default 0 = primary display; >0 = active managed VirtualDisplay).
     #[serde(default)]
     pub display_id: Option<u32>,
@@ -265,6 +292,8 @@ impl ActMcpServer {
                         | "press_key"
                         | "input_text"
                         | "launch_app"
+                        | "batch"
+                        | "handoff"
                 ) {
                     tool_router.remove_route(&tool.name);
                 }
@@ -278,6 +307,14 @@ impl ActMcpServer {
             .get::<ActCommit>()
             .cloned()
             .ok_or_else(|| McpError::invalid_request("missing Act permit", None))
+    }
+
+    fn check_access(&self, ctx: &RequestContext<RoleServer>) -> Result<(), McpError> {
+        ctx.extensions
+            .get::<ConnectionPermit>()
+            .ok_or_else(|| McpError::invalid_request("missing connection authorization", None))?
+            .check(&self.state)
+            .map_err(|e| McpError::invalid_request(e.to_string(), None))
     }
 
     async fn confirm_risk(
@@ -790,7 +827,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "tap",
-        description = "Tap an element by (eid, snapshot_id) or raw (x, y) coordinates on primary display 0 or the active managed VirtualDisplay. Protected by kill-switch, per-display Layer 2 gate, TOCTOU foreground check, and mandatory MCP Elicitation on money/destructive/privilege keywords (any app), outbound send/post/comment buttons (messaging/social/commerce apps), or blind raw (x, y) taps without eid in sensitive messaging/commerce apps.",
+        description = "Tap a unique live selector, an element by (eid, snapshot_id) or raw (x, y) coordinates on primary display 0 or the active managed VirtualDisplay. Protected by kill-switch, per-display Layer 2 gate, TOCTOU foreground check, and mandatory MCP Elicitation on money/destructive/privilege keywords (any app), outbound send/post/comment buttons (messaging/social/commerce apps), or blind raw (x, y) taps without eid in sensitive messaging/commerce apps.",
         annotations(
             title = "Tap Screen Element",
             read_only_hint = false,
@@ -805,6 +842,15 @@ impl ActMcpServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         validate_long_press_ms(p.long_press_ms)?;
+        if p.selector.is_some() && (p.eid.is_some() || p.snapshot_id.is_some())
+            || (p.eid.is_some() || p.selector.is_some()) && (p.x.is_some() || p.y.is_some())
+            || p.snapshot_id.is_some() && p.eid.is_none()
+        {
+            return Err(McpError::invalid_params(
+                "AMBIGUOUS_TARGET: use selector, eid, or coordinates separately",
+                None,
+            ));
+        }
         if let Some(did) = p.display_id
             && did > 0
             && !self.state.is_active_vd(did)
@@ -833,27 +879,33 @@ impl ActMcpServer {
         .await
         .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
-        let (resolved_el, rx, ry) = if let Some(eid) = p.eid {
-            let snap = resolved_snap.as_ref().expect("resolved above");
-            let el = resolve_eid_from_snapshot(snap, eid, &win_state.foreground_pkg)
-                .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
-            let x = el.center[0].max(0) as u32;
-            let y = el.center[1].max(0) as u32;
-            (Some(el), x, y)
+        let observation = ActionScreen::prepare(
+            &self.state,
+            display_id,
+            &win_state.foreground_pkg,
+            resolved_snap.as_ref().zip(p.eid),
+            p.selector.as_ref(),
+            p.feedback.as_ref(),
+        )
+        .await?;
+        let resolved_el = observation.target.as_ref();
+        let (rx, ry) = if let Some(el) = resolved_el {
+            let (w, h) = resolve_display_dimensions(&self.state, display_id).await;
+            let [x, y] = el.center;
+            validate_raw_tap_bounds(display_id, x as u32, y as u32, w, h)?;
+            (x as u32, y as u32)
         } else if let (Some(x), Some(y)) = (p.x, p.y) {
             let (disp_w, disp_h) = resolve_display_dimensions(&self.state, display_id).await;
             validate_raw_tap_bounds(display_id, x, y, disp_w, disp_h)?;
-            (None, x, y)
+            (x, y)
         } else {
             return Err(McpError::invalid_params(
-                "tap requires either 'eid' or both 'x' and 'y'",
+                "tap requires a selector, eid or both x and y",
                 None,
             ));
         };
 
-        if let Some(risk) =
-            tap_requires_elicitation(resolved_el.as_ref(), &win_state.foreground_pkg)
-        {
+        if let Some(risk) = tap_requires_elicitation(resolved_el, &win_state.foreground_pkg) {
             let prompt = format!(
                 "Confirm high-risk TAP on display {display_id} in '{}' at ({rx}, {ry}): {}",
                 win_state.foreground_pkg, risk.reason
@@ -885,6 +937,18 @@ impl ActMcpServer {
             {
                 return Err(McpError::invalid_request("DISPLAY_CHANGED", None));
             }
+            observation
+                .recheck(&self.state, p.selector.as_ref())
+                .await?;
+            if resolved_snap
+                .as_ref()
+                .is_some_and(|s| self.state.snapshots.get(&s.snapshot_id).is_none())
+            {
+                return Err(McpError::invalid_request(
+                    "SNAPSHOT_EXPIRED_OR_NOT_FOUND",
+                    None,
+                ));
+            }
             // Re-verify per-display gate after waiting for user confirmation (prevents TOCTOU window switch!)
             preflight_act_on_display(
                 &self.state,
@@ -896,6 +960,7 @@ impl ActMcpServer {
             .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
         }
 
+        self.check_access(&ctx)?;
         self.state
             .android
             .input_tap(display_id, rx, ry, p.long_press_ms)
@@ -914,9 +979,9 @@ impl ActMcpServer {
             resolved_xy: Some([rx as i32, ry as i32]),
             detail: resolved_el.map(|e| format!("eid={}", e.eid)),
         };
-        let json = serde_json::to_string_pretty(&resp)
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+        observation
+            .finish(&self.state, resp, p.feedback.as_ref())
+            .await
     }
 
     #[tool(
@@ -943,6 +1008,15 @@ impl ActMcpServer {
         )
         .await
         .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        let observation = ActionScreen::prepare(
+            &self.state,
+            display_id,
+            &win_state.foreground_pkg,
+            None,
+            None,
+            p.feedback.as_ref(),
+        )
+        .await?;
         let (disp_w, disp_h) = resolve_display_dimensions(&self.state, display_id).await;
         let (x1, y1, x2, y2, dur) =
             actuation::humanize_swipe(p.x1, p.y1, p.x2, p.y2, p.duration_ms, disp_w, disp_h);
@@ -960,14 +1034,14 @@ impl ActMcpServer {
             resolved_xy: Some([x2 as i32, y2 as i32]),
             detail: Some(format!("({x1},{y1})->({x2},{y2}) {dur}ms")),
         };
-        let json = serde_json::to_string_pretty(&resp)
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+        observation
+            .finish(&self.state, resp, p.feedback.as_ref())
+            .await
     }
 
     #[tool(
         name = "input_text",
-        description = "Edit a verified, enabled, non-password field via ACTION_SET_TEXT. Optional eid uses ACTION_FOCUS. The active display, app and editor are checked again before writing and before optional submission. High-risk targets and outbound submissions require confirmation.",
+        description = "Edit a verified, enabled, non-password field via ACTION_SET_TEXT. A unique live selector or eid uses ACTION_FOCUS. The active display, app and editor are checked again before writing and before optional submission. High-risk targets and outbound submissions require confirmation.",
         annotations(
             title = "Input Text",
             read_only_hint = false,
@@ -982,6 +1056,12 @@ impl ActMcpServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         validate_input_text_args(&p.text, p.clear_first)?;
+        if p.selector.is_some() && p.eid.is_some() || p.snapshot_id.is_some() && p.eid.is_none() {
+            return Err(McpError::invalid_params(
+                "AMBIGUOUS_TARGET: use selector or eid separately",
+                None,
+            ));
+        }
         if let Some(did) = p.display_id
             && did > 0
             && !self.state.is_active_vd(did)
@@ -1013,17 +1093,17 @@ impl ActMcpServer {
         .await
         .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
-        let focus_el = if let Some(eid) = p.eid {
-            let snap = resolved_snap.as_ref().expect("resolved above");
-            Some(
-                resolve_eid_from_snapshot(snap, eid, &win_state.foreground_pkg)
-                    .map_err(|e| McpError::invalid_params(e.to_string(), None))?,
-            )
-        } else {
-            None
-        };
-
-        let risk = editor_risk(focus_el.as_ref(), p.submit, &win_state.foreground_pkg)?;
+        let observation = ActionScreen::prepare(
+            &self.state,
+            display_id,
+            &win_state.foreground_pkg,
+            resolved_snap.as_ref().zip(p.eid),
+            p.selector.as_ref(),
+            p.feedback.as_ref(),
+        )
+        .await?;
+        let focus_el = observation.target.as_ref();
+        let risk = editor_risk(focus_el, p.submit, &win_state.foreground_pkg)?;
         if let Some(reason) = risk {
             let preview: String = p.text.chars().take(80).collect();
             let prompt = format!(
@@ -1042,6 +1122,9 @@ impl ActMcpServer {
                 prompt,
             )
             .await?;
+            observation
+                .recheck(&self.state, p.selector.as_ref())
+                .await?;
         }
 
         let recheck = async || -> Result<(), McpError> {
@@ -1067,7 +1150,7 @@ impl ActMcpServer {
                     .check_vd_human_control(display_id)
                     .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
             }
-            Ok(())
+            self.check_access(&ctx)
         };
         recheck().await?;
         if resolved_snap
@@ -1085,7 +1168,7 @@ impl ActMcpServer {
             })
         };
         let mut target = edit("focus");
-        let resolved_xy = focus_el.as_ref().map(|el| el.center);
+        let resolved_xy = focus_el.map(|el| el.center);
         if let Some(el) = focus_el {
             for (key, value) in ["left", "top", "right", "bottom"]
                 .into_iter()
@@ -1093,7 +1176,7 @@ impl ActMcpServer {
             {
                 target[key] = value.into();
             }
-            target["res_id"] = el.res_id.into();
+            target["res_id"] = el.res_id.clone().into();
         }
         let focused = self
             .state
@@ -1104,7 +1187,7 @@ impl ActMcpServer {
         let editor = focused["editor"]
             .as_str()
             .ok_or_else(|| McpError::invalid_request("NO_FOCUSED_EDITOR", None))?;
-        if p.eid.is_some() {
+        if focus_el.is_some() {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         recheck().await?;
@@ -1141,9 +1224,9 @@ impl ActMcpServer {
                 p.clear_first, p.submit
             )),
         };
-        let json = serde_json::to_string_pretty(&resp)
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+        observation
+            .finish(&self.state, resp, p.feedback.as_ref())
+            .await
     }
 
     #[tool(
@@ -1171,15 +1254,43 @@ impl ActMcpServer {
             return Err(McpError::invalid_request("PHONE_OWNER_REQUIRED", None));
         }
         let allow_screen_off = p.key == AndroidKey::Wake && display_id == 0;
-        let win_state = preflight_act_on_display(&self.state, display_id, allow_screen_off, None)
-            .await
-            .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        let win_state = preflight_act_on_display(
+            &self.state,
+            display_id,
+            allow_screen_off,
+            p.expected_package.as_deref(),
+        )
+        .await
+        .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        let observation = ActionScreen::prepare(
+            &self.state,
+            display_id,
+            &win_state.foreground_pkg,
+            None,
+            None,
+            p.feedback.as_ref(),
+        )
+        .await?;
 
-        self.state
-            .android
-            .input_keyevent(display_id, p.key.keycode())
-            .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        #[cfg(test)]
+        let recorded = self
+            .state
+            .test_vd_input_log
+            .lock()
+            .as_mut()
+            .is_some_and(|log| {
+                log.push((display_id, format!("key:{}", p.key.keycode())));
+                true
+            });
+        #[cfg(not(test))]
+        let recorded = false;
+        if !recorded {
+            self.state
+                .android
+                .input_keyevent(display_id, p.key.keycode())
+                .await
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        }
 
         let resp = McpActExecResponse {
             executed: true,
@@ -1189,9 +1300,9 @@ impl ActMcpServer {
             resolved_xy: None,
             detail: Some(format!("key={:?} keycode={}", p.key, p.key.keycode())),
         };
-        let json = serde_json::to_string_pretty(&resp)
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+        observation
+            .finish(&self.state, resp, p.feedback.as_ref())
+            .await
     }
 
     #[tool(
@@ -1282,7 +1393,48 @@ impl ActMcpServer {
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
     }
+
+    #[tool(
+        name = "batch",
+        description = "Run 1–8 ordered tap, swipe, input_text or press_key steps on one managed display in one expected package. All normal approvals apply. Stops at the first failure. No rollback or automatic retry. Inspect completed and stopped_at (1-based) before continuing. Verify uncertain results on screen.",
+        annotations(
+            title = "Run Display Actions",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn batch(
+        &self,
+        Parameters(p): Parameters<flow::BatchParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        flow::batch(self, p, &ctx).await
+    }
+
+    #[tool(
+        name = "handoff",
+        description = "Use status with your old display_id to check whether the phone user took over. Only after the user releases the app, explicitly request reopen with that display_id and closed_at_ms. Read the new display before continuing. Never automatically resume actions.",
+        annotations(
+            title = "Check or Reopen a Handed-Off Display",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn handoff(
+        &self,
+        Parameters(p): Parameters<flow::HandoffParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        flow::handoff(self, p, &ctx).await
+    }
 }
+
+#[path = "mcp_flow.rs"]
+mod flow;
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for ActMcpServer {
@@ -1317,19 +1469,33 @@ impl ServerHandler for ActMcpServer {
         // Carry the original policy generation through elicitation and the SQLite queue.
         context.extensions.insert(permit.clone());
         context.extensions.insert(access.clone());
+        let progress = (request.name == "batch").then(flow::Progress::default);
+        if let Some(cursor) = &progress {
+            context.extensions.insert(cursor.clone());
+        }
         let cancelled = context.ct.clone();
         tokio::select! {
             biased;
             _ = connection.cancelled() => Err(McpError::invalid_request("CLIENT_DISCONNECTED", None)),
-            _ = permit.policy_changed() => Err(McpError::invalid_request(
-                "ACT_PAUSED_BY_USER: policy changed during operation", None,
-            )),
+            _ = permit.policy_changed() => match progress.and_then(|p| p.paused()) {
+                Some(result) => Ok(result.into()),
+                None => Err(McpError::invalid_request(
+                    "ACT_PAUSED_BY_USER: policy changed during operation", None,
+                )),
+            },
             _ = cancelled.cancelled() => Err(McpError::invalid_request("OPERATION_CANCELLED", None)),
             result = async {
                 access.authorize_tool(&self.state, session.as_ref().map(|h|h.as_bytes()), &request.name)
                     .await.map_err(|e|McpError::invalid_request(e.to_string(),None))?;
+                let feedback = request.arguments.as_ref().is_some_and(|args| args.contains_key("feedback"));
                 let call=rmcp::handler::server::tool::ToolCallContext::new(self,request,context);
-                self.tool_router.call(call).await
+                let result = self.tool_router.call(call).await?;
+                if feedback {
+                    access.check(&self.state).map_err(|_|McpError::invalid_request(
+                        "AGENT_AUTHORIZATION_CHANGED: action may have executed, verify before continuing", None
+                    ))?;
+                }
+                Ok(result)
             } => result,
         }
     }
@@ -1428,9 +1594,9 @@ fn validate_input_text_args(text: &str, clear_first: bool) -> Result<(), McpErro
             None,
         ));
     }
-    if text.chars().count() > 4_096 {
+    if text.encode_utf16().count() > 4_096 {
         return Err(McpError::invalid_params(
-            "input_text exceeds maximum length of 4096 characters",
+            "input_text exceeds maximum length of 4096 UTF-16 code units",
             None,
         ));
     }
