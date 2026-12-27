@@ -59,7 +59,7 @@ async function exercise() {
     {thread_id:keys[1], latest:event(2, '<img src=x>'), count:1, unread:1}
   ]
   const history = Array.from({length:126}, (_, i) => event(128 - i))
-  const meta = {ipc_connected:true, system_lang:'en', system_dark:false, pinned_threads:[]}
+  const meta = {ipc_connected:true, local_uds:false, system_lang:'en', system_dark:false, pinned_threads:[]}
   window.LocalBridge = {
     getAppMeta() { return JSON.stringify(meta) },
     setThreadPinned(id, pinned) {
@@ -73,7 +73,8 @@ async function exercise() {
     requests.push(method)
     if (method === 'get_status') return failStatus ? {ok:false} : {ok:true, data:{
       capture_connected:true, listener_connected:true, capture_battery_exempt:true, queued_shares:0,
-      vdhost_connected:true, event_count:127, unread_events:3, rule_count:4
+      vdhost_connected:true, event_count:127, unread_events:3, rule_count:4,
+      retention:{days:7,max_events:50000,db_bytes:2097152}
     }}
     if (method === 'delete_event') {
       deleted = query
@@ -98,20 +99,53 @@ async function exercise() {
   await refreshAll()
   await stale
   check(!$('#selfCheckPending.hidden') && $('#pendingText').textContent === tr('await_service') &&
-    $('#selfCheckCard.hidden') && $('#selfCheckCollapsed.hidden') && !$('#selfCheckBadge').textContent &&
-    !$('#selfCheckList').children.length && $('#swAct').disabled && $('#heroGreeting').textContent === '—',
+    !$('#selfCheckCard').open && $('#selfCheckCollapsed.hidden') && !$('#selfCheckBadge').textContent &&
+    !$('#selfCheckList').children.length && $('#swAct').disabled && $('#heroUnread').textContent === '—',
     'disconnected state hides stale results, counts and controls')
   meta.ipc_connected = true
   failStatus = true
   const checking = window.__bridgeRefresh()
-  check($('#pendingText').textContent === tr('checking') && $('#selfCheckCard.hidden'), 'checking before first response')
+  check($('#pendingText').textContent === tr('checking') && !$('#selfCheckCard').open, 'checking before first response')
   await checking
-  check($('#pendingText').textContent === tr('check_retry') && $('#selfCheckCard.hidden'), 'retry without alarm')
+  check($('#pendingText').textContent === tr('check_retry') && !$('#selfCheckCard').open, 'retry without alarm')
   failStatus = false
   requests.length = 0
   await refreshAll()
   check(requests.join(',') === 'get_status' && !$('#selfCheckCollapsed.hidden') &&
     $('#selfCheckPending.hidden') && !$('#swAct').disabled, 'one status request renders overview')
+  check(Array.from(all('.drawer-item'), el => el.dataset.view).join(',') === 'overview,messages,remote,system',
+    'four primary destinations')
+  check($('#swAct').getAttribute('aria-checked') === 'true' && $('#swCapture').classList.contains('on'),
+    'quick controls show enabled activity')
+  currentKill.act_paused = true
+  renderKillSwitches()
+  check(!$('#swAct.on') && $('#swActLabel').textContent === tr('act_paused'), 'paused control is off')
+  currentKill.act_paused = false
+  renderKillSwitches()
+  $('#selfCheckCollapsed').click()
+  check($('#view-system.active #selfCheckCard[open]') && !$('#view-overview #selfCheckList'),
+    'full environment check is in settings')
+  $('.drawer-item[data-view=remote]').click()
+  await refreshAll()
+  check($('#view-displays.active #swLockVd') && $('#view-displays.active #swVdBubble') &&
+    !$('#heroAgents').offsetWidth && !$('#agentNav').offsetWidth, 'shell mode offers only displays')
+  drag($('#swVdBubble'), 138)
+  check($('#navDrawer.open') && currentView === 'displays', 'shell display is the first and only remote page')
+  drag($('#drawerScrim'), -140)
+  window.__reviewOperations()
+  await loadAgents()
+  check(!requests.includes('list_agents') && !requests.includes('list_inbox') && !$('.sheet-scrim.open'),
+    'shell navigation issues no owner RPCs or inbox reads')
+  selectView('overview')
+  await refreshAll()
+  openDrawer()
+  $('.drawer-foot button').click()
+  check(!$('#navDrawer.open') && $('#noteScrim.open') && document.body.classList.contains('drawer-open'),
+    'drawer opens quick note in place')
+  $('#noteText').value = 'Unsent example'
+  drag($('#noteHeading'), 0, 160)
+  check(!$('.sheet-scrim.open') && currentView === 'overview' && !document.body.classList.contains('drawer-open'),
+    'dismissing note returns to originating screen')
   for (const [month, season] of [[0,'winter'], [3,'spring'], [6,'summer'], [10,'autumn']]) {
     for (const hour of [0, 6, 12, 18, 23]) {
       const sky = meadowLight(new Date(2026, month, 16, hour))
@@ -147,9 +181,10 @@ async function exercise() {
   await refreshAll()
   check(document.documentElement.dataset.theme === 'light' &&
     $('#themeSeg .active').dataset.themeMode === 'system', 'system changed')
-  check($('#heroGreeting').textContent === '3', 'overview shows unread count')
+  check($('#heroUnread').textContent === '3' && tr('greetings').includes($('#heroGreeting').textContent),
+    'overview shows unread count and local greeting')
   check(scene === heroStory, 'theme and count updates preserve the story')
-  check($('#overviewQueueBadge.hidden') && $('#noteQueueChip.hidden'), 'hide empty queue')
+  check($('#queueBtn').disabled, 'disable clearing an empty share queue')
   for (const mode of ['zh','en']) {
     setLangMode(mode)
     check($('#tagChips button').textContent === (mode === 'zh' ? '#书摘' : '#Quote'), 'localized tags')
@@ -164,6 +199,10 @@ async function exercise() {
   closeRuleSheet()
   openRuleSheet(null)
   check(!$('#ruleFilters').open && !$('#ruleTitleRe').value, 'hide unused filters')
+  check(!$('#ruleSheetScrim select') && all('input[name=ruleAction]').length === 3 &&
+    $('input[name=ruleAction]:checked').value === 'capture_only', 'rule choices have a safe default')
+  $('.rule-options input[value=ignore]').click()
+  check($('input[name=ruleAction]:checked').value === 'ignore', 'radio selection')
   drag($('#rulePkg'), 0, 170)
   check($('#ruleSheetScrim.open'), 'leave text fields to the system')
   drag($('#ruleSheetTitle'), 0, 170)
@@ -192,8 +231,54 @@ async function exercise() {
   check(!$('#navDrawer.open'), 'close navigation')
   selectView('messages')
   await loadMessages()
+  $('#createActions summary').click()
+  $('#createActions [data-i18n=nav_note]').click()
+  check($('#noteScrim.open') && $('#noteText').value === 'Unsent example' && !$('#createActions').open,
+    'quick note draft shared between inbox and drawer')
+  window.__bridgeHandleBack()
+  $('#inboxActions summary').click()
+  $('#storageBtn').click()
+  check($('#storageScrim.open #retentionDays').value === '7' && !$('#view-system #retentionCard'),
+    'storage belongs to inbox')
+  $('#retentionDays').value = '8'
+  $('#retentionDays').dispatchEvent(new Event('input',{bubbles:true}))
+  saveRetention()
+  window.__bridgeHandleBack()
+  check($('#storageScrim.open') && $('#retentionDays').value === '8', 'keep storage draft when cancelling confirmation')
+  window.__bridgeHandleBack()
+  check(!$('.sheet-scrim.open') && $('#retentionDays').value === '7', 'drop cancelled retention change')
+  $('[data-pane=rules]').click()
+  check($('#view-rules.active') && $('.drawer-item[data-view=messages].active') &&
+    $('#inboxTabs [data-pane=rules][aria-current]'), 'rules share the inbox')
+  $('[data-pane=messages]').click()
+  await loadMessages()
   check(all('.conv-row').length === 2 && !$('.conv-title img'), 'complete list with escaped preview')
   check($('#msgSummaryText').textContent.includes('127 messages'), 'matching message count')
+  drag($('#msgSearch'), -180)
+  drag($('#msgFilterRow .chip'), -180)
+  drag($('#msgSummaryText'), -42)
+  drag($('#inboxTabs'), -145, 0, 205, 'touchcancel')
+  check(currentView === 'messages' && !$('.dragging') && !$('#navDrawer.open'),
+    'native inputs, horizontal filters, short drags and cancelled swipes stay in the inbox')
+  touch(title, 'touchstart', 310, 260, 0)
+  touch(title, 'touchmove', 95, 260, 140)
+  check($('#inboxTabs.dragging') && $('#view-messages.active') &&
+    (reduceMotion.matches || ($('#view-rules.paging').inert && $('#view-messages').style.transform)),
+    'track adjacent page without selecting it prematurely')
+  touch(title, 'touchmove', 178, 260, 195)
+  touch(title, 'touchend', 178, 260, 200)
+  check(currentView === 'messages', 'reverse flick cancels the page switch')
+  drag($('.conv-row'), -160, 4, innerWidth - 40)
+  check($('#view-rules.active') && !revealedRow && !$('#navDrawer.open'), 'right margin changes pages')
+  drag($('#view-rules'), -155)
+  check(currentView === 'rules' && !$('#navDrawer.open'), 'last page does not wrap')
+  drag($('#view-rules'), 235)
+  check($('#view-messages.active') && !$('#navDrawer.open'), 'right swipe steps back a single page')
+  drag(title, 150)
+  check($('#navDrawer.open') && !$('.paging,.view-panel[inert]'), 'second right swipe opens drawer')
+  drag($('#drawerScrim'), -130)
+  check(currentView === 'messages' && !$('#navDrawer.open'), 'swipe from drawer returns to first page')
+  await loadMessages()
   const virtualChats = Array.from({length:79}, (_, i) => ({...conversationRows()[0],key:String(i)}))
   renderConversationList(virtualChats)
   window.scrollTo(0, document.documentElement.scrollHeight)
@@ -247,6 +332,7 @@ async function exercise() {
   closeConfirm()
   check(!deleted, 'cancel')
   await openMsgThread(keys[0])
+  check($('#inboxTabs.hidden') && $('#inboxTools.hidden'), 'thread keeps its own actions')
   check(all('.chat-row').length === 126 && $('.bubble-text').textContent === 'Full message 3', 'auto history')
   check(document.documentElement.scrollHeight - innerHeight - scrollY < 4, 'initial scroll position')
   history.unshift(event(129))
@@ -292,6 +378,8 @@ async function exercise() {
   closeConfirm()
   const invite = 'prism-mcp://pair/192.168.1.12:32100/laptop/' + 'ab'.repeat(48) + '/' +
     (Math.floor(Date.now()/1000)+60) + '/' + 'ce'.repeat(32)
+  meta.local_uds = true
+  await refreshAll()
   window.__bridgeInvite(invite)
   check($('#confirmSheetScrim.open') && $('#confirmTitle').textContent.includes('laptop'), 'pairing consent')
   closeConfirm()
@@ -303,17 +391,81 @@ async function exercise() {
   check(!$('#operationList img') && $('#operationList').textContent.includes('Delete') &&
     $('#operationList').textContent.includes('120 ms'), 'sensitive operation details are escaped')
   const agent = {name:'workstation',sha384:'bc'.repeat(48),policy:{approval:'phone'}}
+  const inventory = {managed:true,phone_approval:true,operations:[],pending:[],agents:[],server_sha384:'ab'.repeat(48)}
+  const many = Array.from({length:32}, (_,i) => ({...agent, name:'device-'+i, online:true}))
+  const top = selector => $(selector).getBoundingClientRect().top
+  renderAgents(inventory)
+  const pairingTop = top('.pair-intro')
+  renderAgents({...inventory,agents:many,operations:queue})
+  check(top('.pair-intro') === pairingTop && $('#agentList').children.length && !$('#view-agents .agent-server') &&
+    $('#view-system .agent-server'), 'growing the agent list does not move pairing or server settings')
+  $('#operationBanner').click()
+  check($('#requestsScrim.open .approval-request') && !$('#view-agents .approval-request'), 'approvals open separately')
+  window.__bridgeHandleBack()
+  selectView('overview')
+  await refreshAll()
+  renderAgents(inventory)
+  const anchors = ['#swCapture','#swAct','#selfCheckCollapsed']
+  const fixed = anchors.map(top)
+  renderAgents({...inventory,agents:many,operations:queue})
+  const activity = $('#activityRows')
+  check(fixed.every((pos,i) => pos === top(anchors[i])) &&
+    activity.clientHeight > 0 && activity.scrollHeight > activity.clientHeight &&
+    $('#heroAgents').textContent === '32', 'overview activity scrolls within bounds, controls stay still')
+  activity.scrollTop = 120
+  const activeRow = activity.children[3]
+  activeRow.focus({preventScroll:true})
+  const agentRow = $('#agentList .agent-line')
+  renderAgents({...inventory,agents:many})
+  check(activity.scrollTop === 120 && document.activeElement === activeRow &&
+    agentRow === $('#agentList .agent-line'), 'unchanged inventory preserves scroll, focus and touch targets')
+  const activityWidth = activity.clientWidth
+  activity.dispatchEvent(new Event('scroll'))
+  check(activity.classList.contains('scrolling') && !$('#accessScrim .access-body.scrolling'),
+    'only the scrolling list reveals a scrollbar')
+  await new Promise(resolve => setTimeout(resolve, 720))
+  check(!activity.classList.contains('scrolling') && activity.clientWidth === activityWidth,
+    'idle scrollbar hides without resizing the list')
+  check($('#heroUnread').textContent === '3' && !$('#view-overview').innerText.includes('Full message'),
+    'overview uses totals without chat content')
+  $('#heroDisplays').click()
+  await refreshAll()
+  const switchTop = top('#swLockVd')
+  renderVdList([1,2,3].map(id => ({display_id:id,active:true,name:'Display '+id})))
+  check($('#view-displays.active') && top('#swLockVd') === switchTop && top('#vdActiveList') > top('#swVdBubble') &&
+    all('.vd-row').length === 3, 'more displays cannot push preferences down')
+  const displayButton = $('.vd-row button')
+  $('#vdHeader').click()
+  renderVdList(lastDisplays)
+  check(!$('#vdCard').open && !displayButton.checkVisibility() && displayButton === $('.vd-row button'),
+    'polling keeps displays collapsed and retains unchanged controls')
+  $('#vdHeader').click()
+  check($('#vdCard').open && displayButton.checkVisibility(), 'displays reopen')
+  renderVdList([])
+  drag($('#swLockVd'), 146, 3)
+  check(currentView === 'agents' && !$('#navDrawer.open'), 'right swipe from displays returns to agents')
+  await loadAgents()
+  renderAgents({...inventory,agents:many})
+  window.scrollTo(0, 230)
+  drag($('#agentList .agent-line'), -160, 2, 240)
+  check(currentView === 'displays' && scrollY === 0 && !$('#accessScrim.open'),
+    'agent swipe switches to displays without opening the agent')
+  drag($('#remoteTabs'), 44, 2, 90, 'touchend', 42)
+  check(currentView === 'agents' && scrollY === 230 && !$('#navDrawer.open'),
+    'flick restores independent agent scroll position')
+  window.scrollTo(0,0)
+  await loadAgents()
   const centerY = el => {
     const rect = el.getBoundingClientRect()
     return rect.top + rect.height / 2
   }
   for (const online of [false,true]) {
     renderAgents({managed:true, phone_approval:true, operations:[], pending:[],agents:[{...agent,online}]})
-    const row = $('.agent-line')
+    const row = $('#agentList .agent-line')
     const state = $('.agent-state')
     check(state.textContent === (online ? 'Connected' : 'Idle'), 'report the authenticated connection')
     check(row.offsetWidth > 0 && row.scrollWidth === row.clientWidth &&
-      [state,$('.agent-copy'),$('.agent-line > .glyph')].every(el => Math.abs(centerY(el)-centerY(row)) < 1),
+      [state,$('#agentList .agent-copy'),$('#agentList .agent-line > .glyph')].every(el => Math.abs(centerY(el)-centerY(row)) < 1),
       'agent state, text block and arrow centered on the same row')
   }
   renderAgents({managed:true, phone_approval:true, operations:queue,
@@ -321,7 +473,7 @@ async function exercise() {
     name:'desktop',sha384:'cd'.repeat(48),online:true,last_ms:Date.now(),
     displays:[{id:1,package:'<img src=x>'}],policy:{packages:['org.example.chat'],auto_renew:true}
   }]})
-  check(!$('.agent-apps img') && $('.agent-line').textContent.includes('desktop'), 'safe activity')
+  check($('#agentList .agent-line').textContent.includes('desktop'), 'paired identity')
   check(!$('#operationList img') && $('#operationList .btn-primary').textContent.includes('10'),
     'escaped one-session request')
   check(!$('.agent-server details').open && $('.agent-server code').textContent.replace(/\s/g, '') ===
@@ -335,12 +487,13 @@ async function exercise() {
   openAccessSheet('pair')
   window.__bridgeHandleBack()
   check(!$('#accessScrim.open') && !document.body.classList.contains('drawer-open'), 'back closes editor')
-  drag($('.agent-line'), 115, 8)
+  drag($('#agentList .agent-line'), 115, 8)
   check($('#navDrawer.open') && !$('#accessScrim.open'), 'navigation can start from agent row')
   closeDrawer()
   const body = $('.access-body')
   body.style.maxHeight = '170px'
-  $('.agent-line').click()
+  $('#agentList .agent-line').click()
+  check(!$('.agent-apps img') && $('.agent-apps').textContent.includes('<img src=x>'), 'active app text is escaped')
   body.scrollTop = 80
   check(body.scrollTop > 0, 'scrollable editor')
   drag(body, 0, 140)
@@ -349,7 +502,7 @@ async function exercise() {
   check($('#accessScrim.open') && !$('.access-sheet').style.transform, 'cancelled sheet drag')
   drag($('#accessTitle'), 0, 145)
   check(!$('#accessScrim.open'), 'fixed heading dismisses scrolled editor')
-  $('.agent-line').click()
+  $('#agentList .agent-line').click()
   drag(body, 120, 5)
   drag(body, 0, 32)
   check($('#accessScrim.open') && !$('#navDrawer.open'), 'short pull and horizontal gestures stay in editor')
@@ -365,11 +518,11 @@ async function exercise() {
   check(!$('#accessScrim.open') && !$('.dragging') && !document.body.classList.contains('drawer-open'),
     'short flick at top closes and unlocks')
   body.style.maxHeight = ''
-  $('.agent-line').click()
+  $('#agentList .agent-line').click()
   check($('#accessScrim.open') && document.body.classList.contains('drawer-open'), 'access sheet opened')
   check(all('.agent-policy .limited').length === 1 && $('.agent-policy .limited').checked &&
     $('.agent-policy .renew').checked, 'agent policy retained')
-  check($('#agentList .approval-mode:checked').value === 'phone' &&
+  check($('#enrollmentList .approval-mode:checked').value === 'phone' &&
     $('.agent-policy .approval-mode:checked').value === 'desktop' && $('#saveAccessBtn').disabled,
     'phone approval for new pairings, desktop retained on existing profiles')
   $('.agent-policy .approval-mode[value=allowed_apps]').click()
@@ -418,6 +571,18 @@ async function exercise() {
     'sensitive request requires separate one-time approval')
   await decideOperation($('#operationList .btn-tonal'),false)
   check(!decision.allow && !$('#operationList .approval-request'), 'phone denial')
+  callRpc = async method => method === 'get_status'
+    ? {ok:true,data:{pending_operations:queue,unread_events:0}}
+    : {ok:true,data:{...inventory,operations:queue}}
+  window.__reviewOperations()
+  await refreshAll()
+  check($('#view-agents.active') && $('#requestsScrim.open .approval-request') &&
+    $('#requestCount').textContent === '1' && !$('#operationBanner.hidden'), 'notification opens pending requests')
+  drag($('#requestsHeading'), 0, 175)
+  check(!$('.sheet-scrim.open') && !decision.allow && $('#operationBanner:not(.hidden)'),
+    'dismissing review sheet leaves approval pending')
+  renderOperations([])
+  check($('#operationBanner.hidden') && $('#requestCount').textContent === '0', 'dismiss badge after last request')
 }
 
 const dir = mkdtempSync(join(tmpdir(), 'prism-inbox-'))

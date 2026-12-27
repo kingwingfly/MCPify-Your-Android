@@ -22,7 +22,8 @@ const document = {
 }
 const render = vm.runInNewContext(
   section('const APP_LABELS =', 'function showToast(') +
-  section('function renderSelfCheck(', 'function renderVdList(') +
+  section('function localText(', 'function approvalLabel(') +
+  section('function permissionStatus(', 'function renderVdList(') +
   `(lang, ui, meta, status) => {
     systemLang = lang
     resolvedLang = ui

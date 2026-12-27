@@ -60,8 +60,27 @@
     --shadow-md: 0 8px 28px #05080e70;
     --scrim: #02071291;
   }
-  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
+    box-sizing: border-box;
+    -webkit-tap-highlight-color: transparent;
+  }
+  /* Keep the gutter stable while only the active scroller's thumb fades. */
+  html, textarea, .access-body, .inbox-menu, #activityRows { transition: scrollbar-color .2s; }
+  .scrolling { scrollbar-color: var(--switch-track) transparent; }
+  ::-webkit-scrollbar { width: 5px; height: 5px; }
+  ::-webkit-scrollbar-thumb { background: transparent; border-radius: 99px; }
+  .scrolling::-webkit-scrollbar-thumb { background: var(--switch-track); }
+  ::-webkit-scrollbar-track { background: transparent; }
+  summary { list-style: none; }
+  summary::-webkit-details-marker, input[type=number]::-webkit-inner-spin-button,
+  input[type=number]::-webkit-outer-spin-button { display: none; }
+  input[type=date] { min-width: 0; color-scheme: inherit; }
+  input[type=date]::-webkit-calendar-picker-indicator { opacity: .75; }
+  html:not(.owner) .owner-only { display: none !important; }
   html {
+    overflow-x: clip;
     background: var(--bg);
     color: var(--text);
     font: 100%/1.45 system-ui, Roboto, "Noto Sans CJK SC", sans-serif;
@@ -161,6 +180,8 @@
   .drawer-scrim.open, .sheet-scrim.open { visibility: visible; }
   .drawer-scrim.open, .sheet-scrim.open::before { opacity: var(--shade, 1); }
   .drawer {
+    display: flex;
+    flex-direction: column;
     position: fixed;
     inset: 0 auto 0 0;
     width: min(87%, 340px);
@@ -172,7 +193,7 @@
     overscroll-behavior: contain;
     touch-action: pan-y;
     transform: translateX(-100%);
-    transition: transform var(--settle), visibility .24s;
+    transition: transform var(--settle), visibility .24s, scrollbar-color .2s;
     visibility: hidden;
   }
   .drawer-scrim { touch-action: none; }
@@ -181,6 +202,9 @@
   .drawer.open { transform: none; visibility: visible; }
   .drawer-brand { padding: 12px 0 22px 10px; margin-bottom: 16px; border-bottom: 1px solid var(--border); gap: 4px; }
   .drawer-logo { width: 44px; height: 44px; flex: none; }
+  .drawer-brand, .drawer-nav, .drawer-foot { flex: none; }
+  .drawer-foot { margin-top: auto; padding: 20px 0 4px; }
+  .drawer-foot .btn { border-radius: 28px; min-height: 54px; }
   .drawer-sub { font-size: .875rem; color: var(--muted); }
   .drawer-item {
     width: 100%;
@@ -199,6 +223,41 @@
   main { padding: 8px var(--gutter) 0; max-width: 620px; margin: auto; }
   .view-panel { display: none; }
   .view-panel.active { display: block; }
+  .view-panel.paging:not(.active) {
+    display: block; position: fixed; top: var(--page-top);
+    inset-inline: var(--gutter); max-width: calc(620px - 2 * var(--gutter));
+    margin-inline: auto; pointer-events: none;
+  }
+  .section-tabs {
+    position: sticky; top: var(--bar); z-index: 5; background: var(--bg);
+    display: flex; margin: -6px 0 16px; border-bottom: 1px solid var(--border);
+  }
+  .section-tabs::before {
+    content: ""; position: absolute; z-index: -1; pointer-events: none;
+    inset: -4px calc(50% - 50vw) 0; background: var(--bg);
+  }
+  .section-tabs button {
+    flex: 1; min-height: 48px; font-weight: 580;
+    color: var(--muted); font-size: 1rem; padding: 8px 2px;
+  }
+  .section-tabs button[aria-current] { color: var(--primary); }
+  .section-tabs::after {
+    content: ""; position: absolute; left: 12.5%; bottom: -1px; width: 25%; height: 3px;
+    background: var(--primary); border-radius: 3px; pointer-events: none;
+    transform: translateX(var(--cursor, 0%)); transition: transform var(--settle);
+  }
+  .section-tabs:has(button:last-child[aria-current]) { --cursor: 200%; }
+  .section-tabs.dragging::after { transition: none; }
+  .section-title { margin: 22px 4px 10px; font-size: 1.125rem; font-weight: 660; }
+  #inboxTools { display: flex; }
+  .topbar:has(#inboxTools:not(.hidden)) .status-pill { display: none; }
+  .icon-btn .dots { stroke-width: 3.7; }
+  #operationBanner { position: relative; color: var(--primary); }
+  #requestBadge {
+    position: absolute; right: 0; top: 2px; min-width: 19px; padding: 0 5px;
+    background: var(--primary); color: var(--primary-ink); border-radius: 14px;
+    font-size: .8125rem; font-weight: 650;
+  }
 
   /* Overview */
   .card, .summary, .health-pill-bar {
@@ -216,26 +275,24 @@
   .hero-card { width: max-content; max-width: 49cqw; color: #183276; line-height: 1.2; }
   .hero-stage.night .hero-card { color: #fff; }
   .hero-change { position: absolute; inset: 0 0 0 55%; width: 45%; border-radius: var(--radius); }
-  .hero-eyebrow { font-weight: 550; }
-  .hero-greeting { font-size: min(3.25rem, 16cqw); font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -.04em; margin-top: 4px; }
-  .hero-stats { display: grid; grid-template-columns: 55fr 45fr; align-items: center; padding-block: 6px; }
+  .hero-eyebrow { display: block; font-weight: 550; font-size: .9375rem; }
+  .hero-greeting { font-size: clamp(1.25rem, 7cqw, 2rem); font-weight: 720; letter-spacing: -.035em; margin-top: 5px; text-wrap: balance; }
+  .hero-greeting:lang(en) { font-size: clamp(1.25rem, 6.5cqw, 2rem); }
+  .hero-stats { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; padding-block: 6px; }
   .hero-stats button {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 9px;
-    min-height: 48px;
-    font-weight: 600;
-    font-size: .9375rem;
-    position: relative;
+    position: relative; display: grid; justify-items: center; align-content: center;
+    gap: 1px; min-height: 68px; color: var(--muted); font-size: .9375rem; font-weight: 550;
   }
-  .hero-stats span { text-wrap: balance; }
-  .hero-stats button:active { color: var(--primary); }
-  .hero-stats button + button::before { content: ""; position: absolute; left: 0; height: 24px; width: 1px; background: var(--border); }
-  .hero-stats svg { color: var(--primary); flex: none; }
+  .hero-stats strong { color: var(--text); font-size: min(1.45rem, 7cqw); font-variant-numeric: tabular-nums; line-height: 1.25; }
+  .hero-stats button:active strong { color: var(--primary); }
+  .hero-stats button + button::before {
+    content: ""; position: absolute; left: 0; top: 25%; height: 50%; width: 1px; background: var(--border);
+  }
+  #activityRows { max-height: min(15rem, 36dvh); overflow-y: auto; }
+  #activityRows .agent-line { padding-block: 12px; }
   .card-header { margin-bottom: 12px; }
   .card-title { font-size: 1.125rem; font-weight: 660; line-height: 1.35; }
-  .collapsible { cursor: pointer; margin: -6px 0; min-height: 36px; }
+  #vdHeader { margin: -10px 0; min-height: 44px; }
   .chip-pill { font-size: .9375rem; font-weight: 550; color: var(--muted); overflow-wrap: anywhere; }
   .chip-pill.ok { color: var(--ok); }
   .chip-pill.warn { color: var(--warn); }
@@ -278,9 +335,19 @@
   .controls .m3-switch:disabled { background: var(--switch-track); }
   .controls .m3-switch:disabled::after { display: none; }
   #selfCheckExpandLbl { margin-left: auto; color: var(--ok); font-size: .9375rem; }
-  .chevron { width: 20px; height: 20px; flex: none; color: var(--muted); transition: transform .2s; }
-  .chevron.open { transform: rotate(180deg); }
-  #selfCheckCard:not(:has(.chip-pill.ok)) .chevron { display: none; }
+  summary > .chevron { width: 20px; height: 20px; color: var(--muted); transition: transform .2s; }
+  details[open] > summary > .chevron { transform: rotate(180deg); }
+  .health-pill-bar.warn .checkmark { background: var(--surface-container); color: var(--warn); }
+  #healthLabel { flex: 1; min-width: 0; }
+  #healthLabel .check-sub { overflow-wrap: anywhere; }
+  .health-pill-bar.waiting .checkmark { background: var(--surface-container); color: var(--muted); }
+  .health-pill-bar > .glyph { color: var(--muted); width: 18px; }
+  #selfCheckCollapsed:is(.waiting,.warn) #selfCheckExpandLbl { color: inherit; }
+  #selfCheckCard { scroll-margin-block-start: var(--bar); }
+  #selfCheckCard .btn-full { margin: 12px auto; }
+  #selfCheckCard .check-row { display:flex; }
+  #selfCheckCard .check-sub { display: block; }
+  #selfCheckCard .check-sub::after { content: none; }
   .check-row, .vd-row, .switch-row { padding: 15px 0; }
   .check-row + .check-row, .vd-row + .vd-row, .switch-row + .switch-row { border-top: 1px solid var(--border); }
   .check-row:last-child, .vd-row:last-child, .switch-row:last-child { padding-bottom: 3px; }
@@ -324,8 +391,7 @@
     transition: transform .18s;
   }
   .m3-switch.on { background: var(--primary); }
-  .m3-switch.danger-on { background: var(--danger); }
-  .m3-switch:is(.on,.danger-on)::after { transform: translateX(20px); background: var(--primary-ink); }
+  .m3-switch.on::after { transform: translateX(20px); background: var(--primary-ink); }
 
   /* Actions and filters */
   .btn-row, .chip-row, .filter-strip { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -505,7 +571,7 @@
     font-size: .875rem;
     color: var(--muted);
   }
-  #msgSummaryText { text-wrap: balance; }
+  #msgSummaryText { text-wrap: balance; padding-block: 9px 6px; }
   .inbox-actions { position: relative; }
   .inbox-actions summary { list-style: none; }
   .inbox-actions[open] summary { color: var(--primary); background: var(--surface-tonal); }
@@ -514,6 +580,9 @@
     top: calc(100% + 4px);
     right: 0;
     width: max-content;
+    max-width: min(17rem, 73vw);
+    max-height: calc(100dvh - var(--bar) - 22px);
+    overflow-y: auto;
     z-index: 3;
     background: var(--surface);
     padding: 5px;
@@ -523,7 +592,7 @@
   }
   .inbox-menu button { display: block; padding: 12px 18px; width: 100%; text-align: left; }
   .inbox-menu button:active { background: var(--tint); }
-  .inbox-menu button:last-child { color: var(--danger); }
+  .inbox-menu button { border-radius: 12px; min-height: 48px; }
 
   /* Chat Bubble Thread View */
   .thread-bar {
@@ -759,11 +828,14 @@
     font-weight: 550;
     padding-block: 15px;
   }
-  .setting-link + .setting-link, .runtime { border-top: 1px solid var(--border); }
-  .setting-link .glyph { color: var(--muted); }
+  .setting-link + .setting-link, .runtime + .runtime, .agent-server { border-top: 1px solid var(--border); }
+  .setting-link > span:first-child { flex: 1; }
+  .setting-link .glyph, .runtime .glyph, .review-link .glyph:last-child { color: var(--muted); width: 19px; height: 22px; }
+  .setting-state, #requestCount { font-weight: 520; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .setting-state.ok { color: var(--ok); }
+  .setting-state.warn { color: var(--warn); }
   .runtime summary { list-style: none; }
   .runtime summary .chip-pill { margin-left: auto; }
-  .runtime[open] .chevron { transform: rotate(180deg); }
   .runtime .check-row { display: block; padding: 10px 0; }
   .runtime .chip-pill { font-size: .875rem; }
   .runtime .check-sub { display: inline; }
@@ -785,7 +857,8 @@
   @container editor (max-width: 19em) {
     .editor .chip-row { grid-template-columns: 1fr 1fr; }
   }
-  #noteQueueChip { margin-bottom: 12px; }
+  #noteScrim .editor, .storage-usage { margin-bottom: 18px; }
+  .storage-usage { display: flex; justify-content: space-between; color: var(--muted); }
 
   /* Rules and agent access */
   .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; }
@@ -808,7 +881,22 @@
   .rule-state::before { content: ""; width: 8px; height: 8px; background: currentColor; border-radius: 50%; }
   .rule-title { display: flex; align-items: baseline; gap: 4px 12px; flex-wrap: wrap; }
   #ruleFilters { margin: 10px 0; }
-  #ruleFilters summary { padding: 10px 0; font-weight: 550; color: var(--primary); }
+  #ruleFilters summary {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 12px 4px; font-weight: 560; color: var(--primary); min-height: 46px;
+  }
+  #ruleFilters .chevron { color: inherit; }
+  .rule-options { border: 0; padding: 0; margin: 0 0 8px; min-width: 0; display: grid; gap: 5px; }
+  .rule-options label {
+    display: flex; align-items: center; gap: 12px; cursor: pointer;
+    background: var(--surface-container); border-radius: 14px; min-height: 48px; padding: 11px 14px;
+  }
+  .rule-options label:has(:checked) { background: var(--surface-tonal); color: var(--primary); font-weight: 580; }
+  .rule-options input {
+    appearance: none; margin: 0; width: 20px; height: 20px; border-radius: 50%; flex: none;
+    border: 2px solid var(--muted); transition: border-width .14s;
+  }
+  .rule-options input:checked { border: 6px solid var(--primary); }
   /* Agent access */
   .pair-intro, .agent-line, .access-heading, .approval-option, .access-setting,
   .server-line { display: flex; align-items: center; gap: 12px; }
@@ -825,7 +913,15 @@
   .access-toolbar { margin: 14px -4px 6px 3px; }
   .access-toolbar .card-title { font-size: 1.125rem; }
   .access-toolbar .icon-btn { color: var(--muted); }
-  .agent-group, .agent-server { padding: 0 16px; margin-bottom: 0; }
+  .agent-group { padding: 0 16px; margin-bottom: 0; }
+  .review-link { width: 100%; text-align: start; display: flex; align-items: center; gap: 12px; font-weight: 600; }
+  .review-link .glyph { color: var(--primary); }
+  #requestCount { margin-inline-start: auto; }
+  .review-link.pending { color: var(--primary); background: var(--surface-tonal); }
+  .review-link.pending #requestCount { color: inherit; }
+  .agent-copy > .agent-name, .agent-copy > .access-sub {
+    display: block; text-overflow: ellipsis; white-space: nowrap; overflow: hidden;
+  }
   .agent-line, .server-line {
     width: 100%; padding: 16px 0; text-align: start; overflow-wrap: anywhere;
   }
@@ -854,9 +950,7 @@
     font-weight: 640; margin: 26px 3px 12px;
     font-size: 1.125rem; letter-spacing: -.015em;
   }
-  .agent-server summary { list-style: none; }
-  .agent-server summary::-webkit-details-marker { display: none; }
-  .agent-server details[open] summary > .glyph:last-child { transform: rotate(90deg); }
+  .agent-server .server-line { min-height: 60px; }
   .server-line > .glyph:first-child { color: var(--primary); }
   .server-line .access-sub { margin: 0; }
   .server-line .btn { padding-inline: 12px; }
@@ -912,8 +1006,7 @@
   .agent-policy .renewal + .access-sub { margin-top: 12px; }
   .access-save-note { color: var(--primary); }
   #pairApproval { margin-top: 18px; }
-  #enableApprovals, #operationBanner { display: flex; width: 100%; margin-bottom: 12px; }
-  main:has(#view-agents.active) #operationBanner { display: none; }
+  #enableApprovals { margin-bottom: 12px; }
   .approval-request { border: 1px solid var(--primary); }
   .approval-request .btn-row { justify-content: flex-end; margin-top: 14px; }
   .approval-request .rule-summary { color: var(--text); margin-block: 10px; }
@@ -965,7 +1058,7 @@
     border-radius: 26px 26px 0 0;
     padding: 0 20px calc(max(16px, env(safe-area-inset-bottom)) + 10px);
     transform: translateY(100%);
-    transition: transform var(--settle);
+    transition: transform var(--settle), scrollbar-color .2s;
   }
   .sheet-scrim.open .sheet { transform: none; }
   .sheet-handle, .access-heading { touch-action: none; user-select: none; }
@@ -1005,7 +1098,6 @@
     .conv-row { padding-inline: 12px; }
     .conv-swipe { --action-width: max(62px, 3.75rem); }
     .conv-avatar { width: 42px; height: 42px; }
-    .hero-stats button { gap: 5px; }
     .conv-swipe + .conv-swipe .conv-row::after { left: 63px; }
     .agent-pin { font-size: .875rem; padding-inline: 9px; }
   }
@@ -1019,7 +1111,8 @@
     :lang(en) .status-pill { width: 32px; justify-content: center; }
   }
   @container overview (max-width: 20em) {
-    .hero-stats svg { display: none; }
+    .hero-stats button { font-size: .875rem; }
+    .hero-card { max-width: 46cqw; }
   }
   @media (max-width: 21.5rem) {
     .agent-pin { white-space: normal; }
@@ -1045,14 +1138,28 @@
       <span class="topbar-title" id="topbarTitle">棱镜管理</span>
     </div>
     <div class="topbar-right">
-      <button class="icon-btn tonal" id="btnQuickTheme" onclick="toggleQuickTheme()" data-label="sys_theme_lbl">
-        <svg id="iconThemeSun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
-          <circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>
-        </svg>
-        <svg id="iconThemeMoon" class="hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
-        </svg>
+      <button id="operationBanner" class="icon-btn hidden" onclick="showRequests()" data-label="requests">
+        <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 10a7 7 0 0 1 14 0c0 4 2 5 2 7H3c0-2 2-3 2-7M10 20a2.5 2.5 0 0 0 4 0"/></svg><span id="requestBadge"></span>
       </button>
+      <div class="hidden" id="inboxTools">
+        <details class="inbox-actions" id="createActions">
+          <summary class="icon-btn" data-label="create"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></summary>
+          <div class="inbox-menu">
+            <button onclick="openUtility('noteScrim')" data-i18n="nav_note"></button>
+            <button onclick="openRuleSheet(null)" data-i18n="btn_add_rule"></button>
+          </div>
+        </details>
+        <details class="inbox-actions" id="inboxActions">
+          <summary class="icon-btn" data-label="msg_actions"><svg class="glyph dots" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v.2m0 6.8v.2M12 19v.2"/></svg></summary>
+          <div class="inbox-menu">
+            <button onclick="refreshAll()" data-i18n="btn_refresh"></button>
+            <button id="storageBtn" onclick="openUtility('storageScrim')" data-i18n="inbox_storage" disabled></button>
+            <button id="queueBtn" onclick="promptClearQueue()" disabled></button>
+            <button onclick="openConfirm(tr('btn_clear_read'),tr('clear_read_desc'),clearReadMessages)" data-i18n="btn_clear_read">清理已读消息</button>
+            <button class="danger" onclick="promptClearAllMessages()" data-i18n="btn_clear_all">清空全部消息</button>
+          </div>
+        </details>
+      </div>
       <button class="status-pill" onclick="refreshAll()">
         <span class="pulse-dot" id="headerDot"></span>
         <span id="headerState">--</span>
@@ -1109,34 +1216,18 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
           </svg>
-          <span data-i18n="nav_messages">捕获消息</span>
+          <span data-i18n="nav_inbox">收件箱</span>
         </span>
         <span class="drawer-badge accent hidden" id="drawerUnreadBadge">0</span>
       </button>
-      <button class="drawer-item" data-view="note" onclick="selectView('note')">
-        <span class="drawer-item-left">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>
-          </svg>
-          <span data-i18n="nav_note">随手记</span>
-        </span>
-      </button>
-      <button class="drawer-item" data-view="rules" onclick="selectView('rules')">
-        <span class="drawer-item-left">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
-            <polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>
-          </svg>
-          <span data-i18n="nav_rules">捕获规则</span>
-        </span>
-        <span class="drawer-badge" id="drawerRuleBadge">0</span>
-      </button>
-      <button class="drawer-item hidden" id="agentNav" data-view="agents" onclick="selectView('agents')">
+      <button class="drawer-item" data-view="remote" onclick="selectView('remote')">
         <span class="drawer-item-left">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round">
             <rect x="3" y="4" width="18" height="13" rx="3"/><path d="M8 21h8M12 17v4M9 10l2 2 4-4"/>
           </svg>
-          <span data-i18n="nav_agents">Agent 授权</span>
+          <span data-i18n="nav_remote">远程访问</span>
         </span>
+        <span class="drawer-badge hidden" id="drawerAgentBadge"></span>
       </button>
       <button class="drawer-item" data-view="system" onclick="selectView('system')">
         <span class="drawer-item-left">
@@ -1147,11 +1238,12 @@
         </span>
       </button>
     </nav>
-
+    <div class="drawer-foot">
+      <button class="btn btn-tonal btn-full" onclick="openUtility('noteScrim')"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span data-i18n="nav_note"></span></button>
+    </div>
   </aside>
 
   <main>
-    <button class="btn btn-tonal hidden" id="operationBanner" onclick="selectView('agents')"></button>
     <!-- VIEW 1: OVERVIEW -->
     <section id="view-overview" class="view-panel active">
       <div class="summary">
@@ -1166,14 +1258,30 @@
           <button class="hero-change" data-label="hero_change" onclick="nextHeroScene()"></button>
         </div>
         <div class="hero-stats">
-          <button onclick="selectView('messages')">
-            <svg viewBox="0 0 24 24"><path d="M21 14a4 4 0 0 1-4 4H9l-6 4V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4Z M7.5 8.5h9m-9 4h5"/></svg>
-            <span id="heroMsgStat"></span>
-          </button>
-          <button onclick="selectView('rules')">
-            <svg viewBox="0 0 24 24"><path d="M3 7h4m6 0h8M3 17h8m6 0h4"/><circle cx="10" cy="7" r="3"/><circle cx="14" cy="17" r="3"/></svg>
-            <span id="heroRuleStat"></span>
-          </button>
+          <button onclick="selectView('messages')"><strong id="heroUnread">—</strong><span data-i18n="flt_unread"></span></button>
+          <button class="owner-only" onclick="selectView('agents')"><strong id="heroAgents">—</strong><span data-i18n="nav_agents"></span></button>
+          <button onclick="selectView('displays')"><strong id="heroDisplays">—</strong><span data-i18n="nav_displays"></span></button>
+        </div>
+      </div>
+
+      <div class="card controls">
+        <div class="card-header">
+          <span class="card-title" data-i18n="switches_title">快捷控制</span>
+        </div>
+        <div class="switch-row">
+          <span class="switch-icon"><svg class="glyph" viewBox="0 0 24 24"><path d="M18 9a6 6 0 1 0-12 0c0 4-2 5-2 7h16c0-2-2-3-2-7Zm-8 11q2 2 4 0"/></svg></span>
+          <div>
+            <div class="switch-title" data-i18n="sw_capture_t">通知采集</div>
+          </div>
+          <button data-state="capture_paused" id="swCapture" class="m3-switch" role="switch" onclick="toggleKill('capture')"></button>
+        </div>
+        <div class="switch-row">
+          <span class="switch-icon"><svg class="glyph" viewBox="0 0 24 24"><path d="M10 18H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v5M12 12l3 10 2-5 5-2Z"/></svg></span>
+          <div>
+            <div class="switch-title" data-i18n="sw_act_t">远程控制</div>
+            <div class="switch-desc" data-i18n="sw_act_d">关闭后将结束所有运行中的副屏</div>
+          </div>
+          <button data-state="act_paused" id="swAct" class="m3-switch" role="switch" onclick="toggleKill('act')"></button>
         </div>
       </div>
 
@@ -1182,76 +1290,24 @@
         <span id="pendingText" role="status"></span>
         <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4v6h-6M4 20v-6h6M4.6 9a8 8 0 0 1 15-1L20 10M4 14l.4 2a8 8 0 0 0 15-1"/></svg>
       </button>
-      <button class="health-pill-bar hidden" id="selfCheckCollapsed" onclick="toggleSelfCheck()">
+      <button class="health-pill-bar hidden" id="selfCheckCollapsed" onclick="showDiagnostics()">
         <span class="checkmark">
           <svg class="glyph" viewBox="0 0 24 24"><path d="m12 2 8 3v6q0 7-8 11-8-4-8-11V5Z M8.5 11.5 11 14l5-5"/></svg>
         </span>
-        <span data-i18n="selfcheck_all_ok">环境检查通过</span>
-        <span id="selfCheckExpandLbl"></span>
-        <svg class="glyph chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+        <span id="healthLabel">环境检查通过</span>
+        <span id="selfCheckExpandLbl"></span><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
       </button>
-      <div class="card hidden" id="selfCheckCard">
-        <div class="card-header collapsible expanded" onclick="toggleSelfCheck()">
-          <div class="card-title-wrap">
-            <span class="card-title" data-i18n="selfcheck_title">环境检查</span>
-            <span class="chip-pill" id="selfCheckBadge">--</span>
-          </div>
-          <svg class="chevron open" id="selfCheckChev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
-        </div>
-        <div id="selfCheckList"></div>
-      </div>
 
-      <!-- Collapsible Active Virtual Displays Card -->
-      <div class="card hidden" id="vdCard">
-        <div class="card-header collapsible expanded" id="vdHeader" onclick="toggleVdSection()">
-          <div class="card-title-wrap">
-            <span class="card-title" data-i18n="vd_title">运行中的副屏</span>
-            <span class="chip-pill ok" id="vdCountBadge">0</span>
-          </div>
-          <svg class="chevron open" id="vdChev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
-        </div>
-        <div id="vdActiveList"></div>
-      </div>
-
-      <div class="card controls">
-        <div class="card-header">
-          <span class="card-title" data-i18n="switches_title">快捷控制</span>
-          <span class="chip-pill hidden" id="overviewQueueBadge"></span>
-        </div>
-        <div class="switch-row">
-          <span class="switch-icon"><svg class="glyph" viewBox="0 0 24 24"><path d="M18 9a6 6 0 1 0-12 0c0 4-2 5-2 7h16c0-2-2-3-2-7Zm-8 11q2 2 4 0"/></svg></span>
-          <div>
-            <div class="switch-title" data-i18n="sw_capture_t">暂停通知采集</div>
-          </div>
-          <button data-state="capture_paused" id="swCapture" class="m3-switch" role="switch" onclick="toggleKill('capture')"></button>
-        </div>
-        <div class="switch-row">
-          <span class="switch-icon"><svg class="glyph" viewBox="0 0 24 24"><path d="M10 18H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v5M12 12l3 10 2-5 5-2Z"/></svg></span>
-          <div>
-            <div class="switch-title" data-i18n="sw_act_t">暂停远程控制</div>
-            <div class="switch-desc" data-i18n="sw_act_d">将关闭所有运行中的副屏</div>
-          </div>
-          <button data-state="act_paused" id="swAct" class="m3-switch" role="switch" onclick="toggleKill('act')"></button>
-        </div>
-        <div class="switch-row">
-          <span class="switch-icon"><svg class="glyph" viewBox="0 0 24 24"><path d="M7 10V7a5 5 0 0 1 10 0v3M6 10h12a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2Zm6 4v3"/></svg></span>
-          <div>
-            <div class="switch-title" data-i18n="sw_lockvd_t">允许锁屏后台副屏</div>
-            <div class="switch-desc" data-i18n="sw_lockvd_d">切换会重建副屏，未保存的内容可能丢失。</div>
-          </div>
-          <button id="swLockVd" class="m3-switch" role="switch" onclick="toggleKill('lock_vd')"></button>
-        </div>
-        <div class="switch-row">
-          <span class="switch-icon"><svg class="glyph" viewBox="0 0 24 24"><path d="M17 10a7 7 0 0 1-7 7H3l1.4-3A7 7 0 1 1 17 10Zm-6 9a6 6 0 0 0 4 1.5h6l-1-2a6 6 0 0 0-.2-7"/></svg></span>
-          <div>
-            <div class="switch-title" data-i18n="sw_bubble_t">显示副屏气泡</div>
-          </div>
-          <button id="swVdBubble" class="m3-switch on" role="switch" onclick="toggleKill('vd_bubble')"></button>
-        </div>
-      </div>
+      <section class="hidden" id="remoteActivity">
+        <h2 class="section-title" data-i18n="activity"></h2>
+        <div id="activityRows" class="card agent-group"></div>
+      </section>
     </section>
 
-    <!-- VIEW 2: CAPTURED MESSAGES (Conversation List + Chat Bubble Thread) -->
+    <nav id="inboxTabs" class="section-tabs hidden" data-label="nav_inbox">
+      <button data-pane="messages" onclick="selectView('messages')" data-i18n="nav_messages"></button>
+      <button data-pane="rules" onclick="selectView('rules')" data-i18n="nav_rules"></button>
+    </nav>
     <section id="view-messages" class="view-panel">
       <!-- 2A: Conversation List -->
       <div id="msgListView">
@@ -1283,16 +1339,6 @@
         </div>
         <div class="list-summary">
           <span id="msgSummaryText" role="status"></span>
-          <details class="inbox-actions" id="inboxActions">
-            <summary class="icon-btn" data-label="msg_actions">
-              <svg viewBox="0 0 24 24" style="fill:currentColor;stroke:none"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
-            </summary>
-            <div class="inbox-menu">
-              <button onclick="loadMessages()" data-i18n="btn_refresh">刷新</button>
-              <button onclick="openConfirm(tr('btn_clear_read'),tr('clear_read_desc'),clearReadMessages)" data-i18n="btn_clear_read">清理已读消息</button>
-              <button onclick="promptClearAllMessages()" data-i18n="btn_clear_all">清空全部消息</button>
-            </div>
-          </details>
         </div>
         <div id="msgConvContainer"></div>
       </div>
@@ -1325,26 +1371,6 @@
       </div>
     </section>
 
-    <!-- VIEW 3: QUICK NOTE -->
-    <section id="view-note" class="view-panel">
-      <button class="chip hidden" id="noteQueueChip" onclick="promptClearQueue()"></button>
-      <div class="card editor">
-        <input id="noteTitle" type="text" data-label="note_lbl_title" oninput="syncNoteTags()">
-        <textarea id="noteText" data-label="note_lbl_body"></textarea>
-        <div class="chip-row" id="tagChips">
-          <button class="chip" data-tag="#书摘" onclick="toggleNoteTag(this)">#书摘</button>
-          <button class="chip" data-tag="#灵感" onclick="toggleNoteTag(this)">#灵感</button>
-          <button class="chip" data-tag="#待调研" onclick="toggleNoteTag(this)">#待调研</button>
-          <button class="chip" data-tag="#链接" onclick="toggleNoteTag(this)">#链接</button>
-        </div>
-      </div>
-      <button class="btn btn-primary btn-full" onclick="submitNote()">
-        <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>
-        <span data-i18n="note_submit">保存到收件箱</span>
-      </button>
-    </section>
-
-    <!-- VIEW 4: CAPTURE RULES -->
     <section id="view-rules" class="view-panel">
       <div class="toolbar">
         <div class="card-title-wrap">
@@ -1360,10 +1386,17 @@
       <div id="rulesList"></div>
     </section>
 
+    <nav id="remoteTabs" class="section-tabs hidden owner-only" data-label="nav_remote">
+      <button id="agentNav" data-pane="agents" onclick="selectView('agents')" data-i18n="nav_agents"></button>
+      <button data-pane="displays" onclick="selectView('displays')" data-i18n="nav_displays"></button>
+    </nav>
+
     <section id="view-agents" class="view-panel">
-      <div id="operationList" aria-live="polite"></div>
-      <button class="btn btn-tonal hidden" id="enableApprovals"
-        onclick="window.LocalBridge?.openApprovalSettings?.()"></button>
+      <button class="card review-link" onclick="showRequests()">
+        <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 10a7 7 0 0 1 14 0c0 4 2 5 2 7H3c0-2 2-3 2-7M10 20a2.5 2.5 0 0 0 4 0"/></svg>
+        <span data-i18n="requests"></span>
+        <span id="requestCount">—</span><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
+      </button>
       <div class="pair-intro">
         <div>
           <p data-i18n="agent_policy"></p>
@@ -1408,7 +1441,39 @@
       <div id="agentList" aria-live="polite"></div>
     </section>
 
-    <!-- VIEW 5: APPEARANCE & SYSTEM -->
+    <section id="view-displays" class="view-panel">
+      <div class="card controls">
+        <div class="card-header"><span class="card-title" data-i18n="display_options"></span></div>
+        <div class="switch-row">
+          <span class="switch-icon"><svg class="glyph" viewBox="0 0 24 24"><path d="M7 10V7a5 5 0 0 1 10 0v3M6 10h12a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2Zm6 4v3"/></svg></span>
+          <div>
+            <div class="switch-title" data-i18n="sw_lockvd_t">允许锁屏后台副屏</div>
+            <div class="switch-desc" data-i18n="sw_lockvd_d">切换会重建副屏，未保存的内容可能丢失。</div>
+          </div>
+          <button id="swLockVd" class="m3-switch" role="switch" onclick="toggleKill('lock_vd')"></button>
+        </div>
+        <div class="switch-row">
+          <span class="switch-icon"><svg class="glyph" viewBox="0 0 24 24"><path d="M17 10a7 7 0 0 1-7 7H3l1.4-3A7 7 0 1 1 17 10Zm-6 9a6 6 0 0 0 4 1.5h6l-1-2a6 6 0 0 0-.2-7"/></svg></span>
+          <div>
+            <div class="switch-title" data-i18n="sw_bubble_t">显示副屏气泡</div>
+          </div>
+          <button id="swVdBubble" class="m3-switch on" role="switch" onclick="toggleKill('vd_bubble')"></button>
+        </div>
+      </div>
+      <details class="card hidden" id="vdCard" open>
+        <summary class="card-header" id="vdHeader">
+          <span class="card-title-wrap">
+            <span class="card-title" data-i18n="vd_title">运行中的副屏</span>
+            <span class="chip-pill ok" id="vdCountBadge">0</span>
+          </span>
+          <svg class="glyph chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+        </summary>
+        <div id="vdActiveList"></div>
+      </details>
+      <div class="card empty-state" id="noDisplays"></div>
+    </section>
+
+    <!-- Settings -->
     <section id="view-system" class="view-panel">
       <div class="card">
         <div class="card-header">
@@ -1429,47 +1494,13 @@
         </div>
       </div>
 
-      <div class="card hidden" id="retentionCard" oninput="this.dataset.edited='1'">
-        <div class="card-header">
-          <span class="card-title" data-i18n="storage_title"></span>
-          <span class="chip-pill" id="storageUsed"></span>
-        </div>
-        <div class="field-pair">
-          <label class="field-label"><span data-i18n="storage_days"></span>
-            <input type="number" min="1" max="3650" class="form-value" id="retentionDays"></label>
-          <label class="field-label"><span data-i18n="storage_max"></span>
-            <input type="number" min="1" max="500000" class="form-value" id="retentionMax"></label>
-        </div>
-        <button class="btn btn-tonal btn-sm" data-i18n="storage_save" onclick="saveRetention()"></button>
-      </div>
+      <h2 class="section-title" data-i18n="phone_service"></h2>
       <div class="card settings-links">
-        <button class="setting-link" onclick="openListenerSettings()">
-          <span data-i18n="btn_notif_perm">通知使用权设置</span>
-          <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg>
+        <button class="setting-link" onclick="refreshAll()">
+          <span data-i18n="service_status"></span><span class="setting-state" id="serviceState"></span>
         </button>
-        <button class="setting-link" onclick="openBatterySettings()">
-          <span data-i18n="btn_battery_opt">采集应用设置</span>
-          <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg>
-        </button>
-        <details class="runtime">
-          <summary>
-            <span data-i18n="sys_cap_title">运行信息</span>
-            <span class="chip-pill" id="sysVerBadge">v0.1.0</span>
-            <svg class="glyph chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
-          </summary>
-          <div class="check-row">
-            <div class="check-name" data-i18n="sys_hic_name">HTML-in-Canvas 引擎</div>
-            <div class="check-sub" id="sysHicDesc">--</div>
-            <span class="chip-pill" id="sysHicBadge">--</span>
-          </div>
-          <div class="check-row">
-            <div class="check-name" data-i18n="sys_mode_name">通信通道模式</div>
-            <div class="check-sub" id="sysModeDesc">--</div>
-            <span class="chip-pill" id="sysModeBadge">--</span>
-          </div>
-        </details>
+        <div id="phoneService" class="owner-only"></div>
       </div>
-
       <!-- NOROOT_ONLY_START -->
       <div class="card hidden" id="shizukuCard">
         <div class="card-header">
@@ -1497,8 +1528,113 @@
         </div>
       </div>
       <!-- NOROOT_ONLY_END -->
+
+      <h2 class="section-title" data-i18n="permissions"></h2>
+      <div class="card settings-links">
+        <button class="setting-link owner-only" onclick="window.LocalBridge?.openApprovalSettings?.()">
+          <span data-i18n="approval_alerts"></span><span id="approvalState" class="setting-state"></span><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
+        </button>
+        <button class="setting-link" onclick="openListenerSettings()">
+          <span data-i18n="capture_access"></span><span id="listenerState" class="setting-state"></span><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
+        </button>
+        <button class="setting-link" onclick="openBatterySettings()">
+          <span data-i18n="capture_battery"></span><span id="batteryState" class="setting-state"></span><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
+        </button>
+        <button class="setting-link" onclick="window.LocalBridge?.openDisplaySettings?.()">
+          <span data-i18n="display_alerts"></span><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
+        </button>
+      </div>
+
+      <h2 class="section-title" data-i18n="diagnostics"></h2>
+      <div class="card settings-links">
+        <details class="runtime">
+          <summary>
+            <span data-i18n="sys_cap_title">运行信息</span>
+            <span class="chip-pill" id="sysVerBadge">v0.1.0</span>
+            <svg class="glyph chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+          </summary>
+          <div class="check-row">
+            <div class="check-name" data-i18n="sys_hic_name">HTML-in-Canvas 引擎</div>
+            <div class="check-sub" id="sysHicDesc">--</div>
+            <span class="chip-pill" id="sysHicBadge">--</span>
+          </div>
+          <div class="check-row">
+            <div class="check-name" data-i18n="sys_mode_name">通信通道模式</div>
+            <div class="check-sub" id="sysModeDesc">--</div>
+            <span class="chip-pill" id="sysModeBadge">--</span>
+          </div>
+        </details>
+        <details id="selfCheckCard" class="runtime">
+          <summary>
+            <span data-i18n="selfcheck_title"></span>
+            <span class="chip-pill" id="selfCheckBadge"></span>
+            <svg class="glyph chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+          </summary>
+          <div id="selfCheckList"></div>
+          <button class="btn btn-tonal btn-full" onclick="refreshAll()" data-i18n="btn_refresh"></button>
+        </details>
+      </div>
     </section>
   </main>
+
+  <div class="sheet-scrim" id="noteScrim" onclick="if(event.target===this)closeUtility(this)">
+    <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="noteHeading">
+      <div class="sheet-handle"></div>
+      <div class="card-header">
+        <span class="card-title" id="noteHeading" data-i18n="nav_note"></span>
+        <button class="icon-btn" data-label="close" onclick="closeUtility(this.closest('.sheet-scrim'))"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></svg></button>
+      </div>
+      <div class="editor">
+        <input id="noteTitle" type="text" data-label="note_lbl_title" oninput="syncNoteTags()">
+        <textarea id="noteText" data-label="note_lbl_body"></textarea>
+        <div class="chip-row" id="tagChips">
+          <button class="chip" data-tag="#书摘" onclick="toggleNoteTag(this)">#书摘</button>
+          <button class="chip" data-tag="#灵感" onclick="toggleNoteTag(this)">#灵感</button>
+          <button class="chip" data-tag="#待调研" onclick="toggleNoteTag(this)">#待调研</button>
+          <button class="chip" data-tag="#链接" onclick="toggleNoteTag(this)">#链接</button>
+        </div>
+      </div>
+      <button class="btn btn-primary btn-full" onclick="submitNote()">
+        <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>
+        <span data-i18n="note_submit">保存到收件箱</span>
+      </button>
+    </section>
+  </div>
+
+  <div class="sheet-scrim" id="storageScrim" onclick="if(event.target===this)closeUtility(this)">
+    <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="storageHeading">
+      <div class="sheet-handle"></div>
+      <div class="card-header">
+        <span class="card-title" id="storageHeading" data-i18n="inbox_storage"></span>
+        <button class="icon-btn" data-label="close" onclick="closeUtility(this.closest('.sheet-scrim'))"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></svg></button>
+      </div>
+      <div id="retentionCard" oninput="this.dataset.edited='1'">
+        <div class="storage-usage"><span data-i18n="storage_title"></span><span id="storageUsed"></span></div>
+        <div class="field-pair">
+          <label class="field-label"><span data-i18n="storage_days"></span>
+            <input type="number" min="1" max="3650" class="form-value" id="retentionDays"></label>
+          <label class="field-label"><span data-i18n="storage_max"></span>
+            <input type="number" min="1" max="500000" class="form-value" id="retentionMax"></label>
+        </div>
+        <button class="btn btn-tonal btn-sm" data-i18n="storage_save" onclick="saveRetention()"></button>
+      </div>
+    </section>
+  </div>
+
+  <div class="sheet-scrim" id="requestsScrim" onclick="if(event.target===this)closeUtility(this)">
+    <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="requestsHeading">
+      <div class="sheet-handle"></div>
+      <div class="card-header">
+        <span class="card-title" id="requestsHeading" data-i18n="requests"></span>
+        <button class="icon-btn" data-label="close" onclick="closeUtility(this.closest('.sheet-scrim'))"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></svg></button>
+      </div>
+      <button class="btn btn-tonal hidden" id="enableApprovals"
+        onclick="window.LocalBridge?.openApprovalSettings?.()"></button>
+      <div id="operationList" aria-live="polite"></div>
+      <div id="enrollmentList"></div>
+      <div class="empty-state" id="noRequests" data-i18n="no_requests"></div>
+    </section>
+  </div>
 
   <!-- Rule Editor Bottom Sheet -->
   <div class="sheet-scrim" id="ruleSheetScrim" onclick="if(event.target===this)closeRuleSheet()">
@@ -1522,18 +1658,21 @@
       <label class="field-label" for="rulePkg" data-i18n="rule_pkg_lbl">应用包名</label>
       <input id="rulePkg" type="text" class="mono" placeholder="com.tencent.mobileqq" oninput="syncPresetHighlight()">
       <details id="ruleFilters">
-        <summary data-i18n="rule_filters">筛选标题和正文</summary>
+        <summary>
+          <span data-i18n="rule_filters">筛选标题和正文</span>
+          <svg class="glyph chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+        </summary>
         <label class="field-label" for="ruleTitleRe" data-i18n="rule_title_lbl">标题正则表达式</label>
         <input id="ruleTitleRe" type="text" spellcheck="false">
         <label class="field-label" for="ruleBodyRe" data-i18n="rule_body_lbl">正文正则表达式</label>
         <input id="ruleBodyRe" type="text" spellcheck="false">
       </details>
-      <label class="field-label" for="ruleAction" data-i18n="rule_action_lbl">处理方式</label>
-      <select id="ruleAction">
-        <option value="capture_only" data-i18n="act_capture_only">采集并保留通知</option>
-        <option value="capture_and_dismiss" data-i18n="act_capture_dismiss">采集后清除通知</option>
-        <option value="ignore" data-i18n="act_ignore">忽略通知</option>
-      </select>
+      <fieldset class="rule-options">
+        <legend class="field-label" data-i18n="rule_action_lbl"></legend>
+        <label><input type="radio" name="ruleAction" value="capture_only" checked><span data-i18n="act_capture_only"></span></label>
+        <label><input type="radio" name="ruleAction" value="capture_and_dismiss"><span data-i18n="act_capture_dismiss"></span></label>
+        <label><input type="radio" name="ruleAction" value="ignore"><span data-i18n="act_ignore"></span></label>
+      </fieldset>
       <div class="switch-row" style="margin-top:6px;">
         <div>
           <div class="switch-title" data-i18n="rule_pseudo_t">在 MCP 中使用化名</div>
@@ -1624,13 +1763,16 @@
       storage_title:'本机收件箱', storage_days:'保留天数', storage_max:'最多保留条数', storage_save:'保存并清理',
       date_start:'开始日期', date_end:'结束日期', date_filter:'日期', date_reset:'清除日期',
       flt_person:'联系人', flt_group:'群聊',
-      nav_messages: '捕获消息',
-      nav_note: '随手记',
-      nav_rules: '捕获规则',
-      nav_agents: 'Agent 授权',
+      nav_inbox: '收件箱', nav_messages: '消息', nav_rules: '捕获规则', nav_note: '随手记',
+      nav_remote: '远程访问', nav_agents: 'Agent', nav_displays: '副屏',
+      create: '新建', requests: '待审批', no_requests: '暂无待审批请求',
+      display_options: '副屏设置', no_displays: '暂无运行中的副屏', activity: '远程活动',
+      phone_service: '手机服务', service_status: '服务状态', inbox_storage: '存储与保留',
+      permissions: '系统权限', diagnostics: '诊断', approval_alerts: '管理端授权通知',
+      capture_access: '采集端通知使用权', capture_battery: '采集端电池用量', display_alerts: '副屏通知与气泡',
+      action_needed: '需要处理', greetings: ['夜深了', '早上好', '下午好', '晚上好'],
       agent_refresh: '刷新',
       agent_policy: '每个 Agent 使用独立副屏，应用账号和数据仍然共享。',
-      agent_queue: '等待你批准',
       agent_registered: '已登记的 Agent',
       agent_empty: '还没有已配对的 Agent。',
       agent_loading: '正在读取授权…',
@@ -1656,7 +1798,6 @@
       await_service: '正在连接手机服务…',
       checking: '正在检查…',
       check_retry: '暂时无法获取状态，点按重试',
-      hero_unread: '未读消息',
       hero_change: '换一个场景',
       msg_actions: '消息操作',
       clear_read_desc: '将永久删除收件箱中所有已读消息。',
@@ -1670,9 +1811,9 @@
       selfcheck_title: '环境检查',
       vd_title: '运行中的副屏',
       switches_title: '快捷控制',
-      sw_capture_t: '暂停通知采集',
-      sw_act_t: '暂停远程控制',
-      sw_act_d: '将关闭所有运行中的副屏',
+      sw_capture_t: '通知采集',
+      sw_act_t: '远程控制',
+      sw_act_d: '关闭后将结束所有运行中的副屏',
       sw_lockvd_t: '允许锁屏后台副屏',
       sw_lockvd_d: '切换会重建副屏，未保存的内容可能丢失。',
       sw_bubble_t: '显示副屏气泡',
@@ -1715,8 +1856,6 @@
       sys_cap_title: '运行信息',
       sys_hic_name: 'HTML-in-Canvas 引擎',
       sys_mode_name: '通信通道模式',
-      btn_notif_perm: '通知使用权设置',
-      btn_battery_opt: '采集应用设置',
       /* NOROOT_ONLY_START */
       btn_shizuku_perm: '申请授权',
       btn_shizuku_start: '启动守护进程',
@@ -1747,8 +1886,6 @@
       empty_rules: '添加规则后，才会开始采集通知。',
       offline_msgs: '守护进程未连接，无法读取加密收件箱',
       msg_summary: (shown, total, unread) => `${shown} 个会话 · ${total} 条消息 · ${unread} 未读`,
-      count_events: n => `${n} 条消息`,
-      count_rules: n => `${n} 条规则`,
       clear_queue: '清空离线暂存',
       clear_queue_desc: '永久删除棱镜采集中尚未同步的分享。',
       toast_queue_error: '离线队列操作失败，请检查存储空间',
@@ -1821,13 +1958,16 @@
       storage_title:'Local inbox', storage_days:'Days to keep', storage_max:'Message limit', storage_save:'Save and clean up',
       date_start:'From', date_end:'Through', date_filter:'Dates', date_reset:'Clear dates',
       flt_person:'Contacts', flt_group:'Groups',
-      nav_messages: 'Messages',
-      nav_note: 'Quick Note',
-      nav_rules: 'Capture rules',
-      nav_agents: 'Agent access',
+      nav_inbox: 'Inbox', nav_messages: 'Messages', nav_rules: 'Capture rules', nav_note: 'Quick note',
+      nav_remote: 'Remote', nav_agents: 'Agents', nav_displays: 'Displays',
+      create: 'Create', requests: 'Requests', no_requests: 'No pending requests',
+      display_options: 'Display settings', no_displays: 'No active displays', activity: 'Remote activity',
+      phone_service: 'Phone service', service_status: 'Service status', inbox_storage: 'Storage & retention',
+      permissions: 'Permissions', diagnostics: 'Diagnostics', approval_alerts: 'Manager alerts',
+      capture_access: 'Capture access', capture_battery: 'Capture battery use', display_alerts: 'Display notifications & bubbles',
+      action_needed: 'Needs attention', greetings: ['Good night', 'Good morning', 'Good afternoon', 'Good evening'],
       agent_refresh: 'Refresh',
       agent_policy: 'Each agent has its own display. Apps and accounts are shared.',
-      agent_queue: 'Awaiting approval',
       agent_registered: 'Registered agents',
       agent_empty: 'No paired agents yet.',
       agent_loading: 'Loading agents…',
@@ -1853,7 +1993,6 @@
       await_service: 'Connecting to service…',
       checking: 'Checking…',
       check_retry: 'Status unavailable. Tap to retry.',
-      hero_unread: 'Unread messages',
       hero_change: 'Change scene',
       msg_actions: 'Message actions',
       clear_read_desc: 'Permanently delete all read messages from the inbox.',
@@ -1867,9 +2006,9 @@
       selfcheck_title: 'Environment',
       vd_title: 'Active displays',
       switches_title: 'Quick controls',
-      sw_capture_t: 'Pause capture',
-      sw_act_t: 'Pause remote control',
-      sw_act_d: 'Closes all active displays.',
+      sw_capture_t: 'Notification capture',
+      sw_act_t: 'Remote control',
+      sw_act_d: 'Turning off closes active displays.',
       sw_lockvd_t: 'Displays while locked',
       sw_lockvd_d: 'Switching restarts displays. Unsaved changes may be lost.',
       sw_bubble_t: 'Show display bubbles',
@@ -1893,7 +2032,7 @@
       notes_thread: 'Quick Notes',
       shares_thread: 'Shared Items',
       member_tag: hex => `Member #${hex}`,
-      thread_sub: (app, n) => `${app} · ${n} messages`,
+      thread_sub: (app, n) => `${app} · ${n} ${n === 1 ? 'message' : 'messages'}`,
       note_lbl_title: 'Title (Optional)',
       note_lbl_body: 'Content',
       note_title_ph: 'Title (optional)',
@@ -1912,8 +2051,6 @@
       sys_cap_title: 'System details',
       sys_hic_name: 'HTML-in-Canvas Engine',
       sys_mode_name: 'IPC Transport',
-      btn_notif_perm: 'Notification Access',
-      btn_battery_opt: 'Capture app settings',
       /* NOROOT_ONLY_START */
       btn_shizuku_perm: 'Grant Shizuku',
       btn_shizuku_start: 'Start Daemon',
@@ -1943,9 +2080,7 @@
       empty_msgs: 'No captured messages match this filter',
       empty_rules: 'Add a rule to start capturing notifications.',
       offline_msgs: 'Daemon offline — encrypted inbox unavailable',
-      msg_summary: (shown, total, unread) => `${shown} chats · ${total} messages · ${unread} unread`,
-      count_events: n => `${n} ${n === '1' ? 'message' : 'messages'}`,
-      count_rules: n => `${n} ${n === '1' ? 'rule' : 'rules'}`,
+      msg_summary: (shown, total, unread) => `${shown} ${shown === 1 ? 'chat' : 'chats'} · ${total} ${total === 1 ? 'message' : 'messages'} · ${unread} unread`,
       clear_queue: 'Clear offline queue',
       clear_queue_desc: 'Permanently delete shares waiting to sync in Prism Capture.',
       toast_queue_error: 'Offline queue unavailable. Check storage.',
@@ -2018,7 +2153,6 @@
   let lastMeta = { ipc_connected: false, local_uds: true, app_ver: '0.1.0', queued_shares: 0 };
   let currentKill = { capture_paused: false, act_paused: false, allow_lockscreen_vd: false, vd_bubble_enabled: true };
   let cachedRules = [];
-  let cachedEventCount = null;
   let cachedUnreadCount = null;
   let editingRuleId = null;
   let formPseudo = true;
@@ -2027,9 +2161,6 @@
   let lastCheckStatus = null;
   let checkFailed = false;
   let lastDisplays = [];
-  let selfCheckExpanded = false;
-  let lastSelfCheckAllOk = false;
-  let vdSectionExpanded = true;
   let pendingConfirmFn = null;
 
   // Messages state (Conversation List <-> Chat Bubble Thread)
@@ -2096,8 +2227,7 @@
     document.documentElement.setAttribute('data-theme', resolvedDark ? 'dark' : 'light');
     document.documentElement.lang = resolvedLang === 'zh' ? 'zh-CN' : 'en';
 
-    document.getElementById('iconThemeSun').classList.toggle('hidden', !resolvedDark);
-    document.getElementById('iconThemeMoon').classList.toggle('hidden', resolvedDark);
+    document.documentElement.classList.toggle('owner', !!lastMeta.local_uds);
 
     if (syncNativeBars && window.LocalBridge && window.LocalBridge.setSystemBarStyle) {
       const isLight = !resolvedDark;
@@ -2177,34 +2307,50 @@
       window.LocalBridge.saveUiPrefs(themeMode, langMode);
     }
     applyThemeAndLocale(false);
-    if (currentView === "agents") loadAgents();
+    if (lastMeta.local_uds && lastMeta.ipc_connected) loadAgents();
     if (currentView === 'rules') renderRules(cachedRules);
-    else document.getElementById('drawerRuleBadge').textContent = lastCheckStatus?.rule_count ?? '—';
     if (currentView === 'messages') renderMessagesView(false);
     renderSelfCheck(lastMeta, lastCheckStatus, checkFailed);
     renderVdList(lastDisplays);
     renderQueueBadges(lastMeta);
+    updateSettings(lastMeta);
     if (typeof renderExternalStarterCard === 'function') renderExternalStarterCard(lastMeta.local_uds);
   }
 
-  function toggleQuickTheme() {
-    setThemeMode(resolvedDark ? 'light' : 'dark');
+  // The drawer and all sheets share scroll locking and Android back handling.
+  function syncCanGoBack() {
+    const canGoBack = currentView !== 'overview' || !!document.querySelector('.sheet-scrim.open, .drawer.open');
+    try { window.LocalBridge?.setCanGoBack?.(canGoBack); } catch (e) {}
   }
 
-  // ---------------------------------------------------------------------------
-  // Collapsible Left Navigation Drawer + Scroll-Chaining Lock + Edge Swipes
-  // ---------------------------------------------------------------------------
-  function syncCanGoBack() {
-    const canGoBack =
-      document.getElementById('confirmSheetScrim').classList.contains('open') ||
-      document.getElementById('accessScrim').classList.contains('open') ||
-      document.getElementById('ruleSheetScrim').classList.contains('open') ||
-      document.getElementById('navDrawer').classList.contains('open') ||
-      (currentView === 'messages' && activeThreadKey != null) ||
-      currentView !== 'overview';
-    if (window.LocalBridge && window.LocalBridge.setCanGoBack) {
-      try { window.LocalBridge.setCanGoBack(!!canGoBack); } catch (e) {}
+  function closeMenus(except) {
+    for (const menu of document.querySelectorAll('.inbox-actions[open]')) {
+      if (menu !== except) menu.open = false;
     }
+  }
+
+  function openUtility(id) {
+    if (document.querySelector('.sheet-scrim.open')) return;
+    closeDrawer();
+    const scrim = document.getElementById(id);
+    scrim.classList.add('open');
+    scrim.querySelector('.sheet').scrollTop = 0;
+    syncScrollLock();
+  }
+
+  function closeUtility(scrim) {
+    scrim.classList.remove('open');
+    if (scrim.id === 'storageScrim') {
+      document.getElementById('retentionCard').dataset.edited = '';
+      renderRetention(lastCheckStatus?.retention);
+    }
+    syncScrollLock();
+  }
+
+  function showRequests() {
+    if (!lastMeta.local_uds) return;
+    openUtility('requestsScrim');
+    loadAgents(true);
   }
 
   window.__bridgeHandleBack = function() {
@@ -2220,14 +2366,13 @@
       closeRuleSheet();
       return;
     }
+    const utility = document.querySelector('.sheet-scrim.open');
+    if (utility) return closeUtility(utility);
     if (document.getElementById('navDrawer').classList.contains('open')) {
       closeDrawer();
       return;
     }
-    if (document.getElementById('inboxActions').open) {
-      document.getElementById('inboxActions').open = false;
-      return;
-    }
+    if (document.querySelector('.inbox-actions[open]')) return closeMenus();
     if (revealedRow) {
       closeRowActions();
       return;
@@ -2245,18 +2390,14 @@
 
   function syncScrollLock() {
     cancelSwipe();
-    const locked =
-      document.getElementById('navDrawer').classList.contains('open') ||
-      document.getElementById('accessScrim').classList.contains('open') ||
-      document.getElementById('ruleSheetScrim').classList.contains('open') ||
-      document.getElementById('confirmSheetScrim').classList.contains('open');
+    const locked = !!document.querySelector('.drawer.open, .sheet-scrim.open');
     document.documentElement.classList.toggle('drawer-open', locked);
     document.body.classList.toggle('drawer-open', locked);
     syncCanGoBack();
   }
 
   function openDrawer() {
-    document.getElementById('inboxActions').open = false;
+    closeMenus();
     closeRowActions();
     document.getElementById('navDrawer').classList.add('open');
     document.getElementById('drawerScrim').classList.add('open');
@@ -2272,6 +2413,76 @@
   const drawerScrim = document.getElementById('drawerScrim');
   let swipe = null;
   let revealedRow = null;
+
+  const scrollTimers = new WeakMap();
+  document.addEventListener('scroll', e => {
+    const box = e.target === document ? document.documentElement : e.target;
+    if (!box.classList || box.classList.contains('filter-strip')) return;
+    box.classList.add('scrolling');
+    clearTimeout(scrollTimers.get(box));
+    scrollTimers.set(box, setTimeout(() => {
+      box.classList.remove('scrolling');
+      scrollTimers.delete(box);
+    }, 650));
+  }, {capture:true, passive:true});
+
+  // Only the active page participates in document scrolling. Its neighbor
+  // is temporarily fixed at the position it will occupy after the switch.
+  const paneScroll = new Map();
+  let finishPaging = null;
+  function startPaging(drag, tab) {
+    const from = document.querySelector('.view-panel.active');
+    const to = document.getElementById('view-' + tab.dataset.pane);
+    const top = from.getBoundingClientRect().top;
+    drag.page = {from, to, tabs:tab.parentElement, view:tab.dataset.pane, offset:0};
+    drag.size = from.parentElement.offsetWidth;
+    tab.parentElement.classList.add('dragging');
+    if (reduceMotion.matches) return;
+    from.style.setProperty('--page-top', top + 'px');
+    to.style.setProperty('--page-top', top + scrollY - (paneScroll.get(tab.dataset.pane) || 0) + 'px');
+    from.classList.add('paging');
+    to.classList.add('paging');
+    to.inert = true;
+  }
+
+  function movePage(drag, dx) {
+    const {page, direction, size} = drag;
+    const progress = Math.max(0, Math.min(1, dx * direction / size));
+    page.tabs.style.setProperty('--cursor', (direction < 0 ? progress : 1 - progress) * 200 + '%');
+    if (reduceMotion.matches) return;
+    page.offset = progress * direction * size;
+    page.from.style.transform = `translateX(${page.offset}px)`;
+    page.to.style.transform = `translateX(${page.offset - direction * size}px)`;
+  }
+
+  function settlePage(drag, commit) {
+    const {from, to, tabs, view, offset} = drag.page;
+    const width = drag.direction * drag.size;
+    if (commit) selectView(view);
+    tabs.style.removeProperty('--cursor');
+    tabs.classList.remove('dragging');
+    from.style.transform = to.style.transform = '';
+    to.inert = !commit;
+    from.inert = commit;
+    const animations = [];
+    const finish = () => {
+      for (const animation of animations) animation.cancel();
+      for (const panel of [from, to]) {
+        panel.inert = false;
+        panel.classList.remove('paging');
+        panel.style.removeProperty('--page-top');
+      }
+      finishPaging = null;
+    };
+    if (reduceMotion.matches || !from.animate || document.hidden) return finish();
+    const end = commit ? width : 0;
+    const slide = (panel, start, stop) => panel.animate(
+      [{transform:`translateX(${start}px)`}, {transform:`translateX(${stop}px)`}],
+      {duration:240, easing:'cubic-bezier(.2,.8,.2,1)', fill:'both'});
+    animations.push(slide(from, offset, end), slide(to, offset - width, end - width));
+    finishPaging = finish;
+    animations[0].onfinish = () => { if (finishPaging === finish) finish(); };
+  }
 
   function revealRow(row, side) {
     if (revealedRow && revealedRow !== row) revealRow(revealedRow, '');
@@ -2292,6 +2503,8 @@
       scrim.classList.remove('dragging');
       scrim.style.removeProperty('--shade');
       sheet.style.transform = '';
+    } else if (drag.page) {
+      settlePage(drag, false);
     } else if (row) {
       delete row.parentElement.dataset.drag;
       row.style.transition = row.style.transform = '';
@@ -2313,8 +2526,9 @@
 
   document.addEventListener('touchstart', e => {
     cancelSwipe();
+    finishPaging?.();
     if (e.touches.length !== 1 ||
-        e.target.closest('textarea,select,input:not([type=checkbox],[type=radio]),[contenteditable],.filter-strip,.conv-action,.secret-box,.agent-pin')) return;
+        e.target.closest('textarea,select,input:not([type=checkbox],[type=radio]),[contenteditable],.filter-strip,.conv-action,.secret-box,.agent-pin,.inbox-menu')) return;
     const {clientX:x, clientY:y} = e.touches[0];
     const samples = [{distance:0, time:e.timeStamp}];
     const scrim = document.querySelector('#confirmSheetScrim.open') || document.querySelector('.sheet-scrim.open');
@@ -2327,8 +2541,8 @@
       return;
     }
     const open = navDrawerEl.classList.contains('open');
-    // Keep the left margin of conversations available for navigation.
-    const row = !open && x > 52 ? e.target.closest('.conv-row') : null;
+    // Reserve both outside margins for navigation, even in a long inbox.
+    const row = !open && x > 52 && x < innerWidth - 52 ? e.target.closest('.conv-row') : null;
     if (revealedRow !== row) closeRowActions();
     swipe = {x, y, samples, row, open, side:row?.parentElement.dataset.side};
   }, {passive:true});
@@ -2356,12 +2570,19 @@
         drag.size = sheet.offsetHeight;
         scrim.classList.add('dragging');
       } else {
-        if (Math.abs(dx) < Math.abs(dy) * 1.2 || (!row && (open ? dx > 0 : dx < 0))) return cancelSwipe();
+        if (Math.abs(dx) < Math.abs(dy) * 1.2) return cancelSwipe();
+        drag.direction = Math.sign(dx);
+        const tab = !row && !open && document.querySelector('.section-tabs button[aria-current]');
+        const neighbor = tab?.offsetWidth && (dx < 0 ? tab.nextElementSibling : tab.previousElementSibling);
         if (row) {
           drag.size = row.parentElement.querySelector('.conv-action').offsetWidth;
           drag.origin = row.getBoundingClientRect().left - row.parentElement.getBoundingClientRect().left;
           row.style.transition = 'none';
+        } else if (neighbor) {
+          closeMenus();
+          startPaging(drag, neighbor);
         } else {
+          if (open ? dx > 0 : dx < 0) return cancelSwipe();
           drag.size = navDrawerEl.offsetWidth;
           drag.origin = navDrawerEl.getBoundingClientRect().left;
           navDrawerEl.classList.add('dragging');
@@ -2377,6 +2598,8 @@
       const offset = Math.max(0, Math.min(size, dy - 6));
       sheet.style.transform = `translateY(${offset}px)`;
       scrim.style.setProperty('--shade', 1 - offset / size);
+    } else if (drag.page) {
+      movePage(drag, dx);
     } else if (row) {
       const offset = Math.max(-size, Math.min(size, drag.origin + dx));
       row.parentElement.dataset.drag = offset > 0 ? 'pin' : 'delete';
@@ -2389,7 +2612,12 @@
   }, {passive:false});
 
   document.addEventListener('touchcancel', cancelSwipe);
-  document.addEventListener('visibilitychange', cancelSwipe);
+  function resetPaging() {
+    cancelSwipe();
+    finishPaging?.();
+  }
+  document.addEventListener('visibilitychange', resetPaging);
+  window.addEventListener('resize', resetPaging);
   document.addEventListener('touchend', e => {
     const drag = swipe;
     if (!drag?.dragging || !e.changedTouches.length) return cancelSwipe();
@@ -2398,8 +2626,8 @@
     const touch = e.changedTouches[0];
     const distance = sheet ? touch.clientY - drag.y : touch.clientX - drag.x;
     const speed = sampleSwipe(drag, distance, e.timeStamp);
-    cancelSwipe();
     if (row) {
+      cancelSwipe();
       if (!row.isConnected) return;
       const reach = Math.abs(distance);
       const next = distance > 0 ? 'pin' : 'delete';
@@ -2408,19 +2636,25 @@
       if (commit) revealRow(row, side && side !== next && reach < size * 1.5 ? '' : next);
       return;
     }
-    const direction = open ? -1 : 1;
+    const direction = sheet ? 1 : drag.direction;
     const travel = direction * distance, velocity = direction * speed;
     const threshold = sheet ? Math.min(120, size * .28) : size * .26;
     // Project another 110 ms of travel so a quick, short swipe feels like a
     // longer pull. Keep a minimum travel and let the user flick back to cancel.
-    if (travel < 24 || velocity < -.4 || travel + velocity * 110 < threshold) return;
+    const commit = travel >= 24 && velocity >= -.4 && travel + velocity * 110 >= threshold;
+    if (drag.page) {
+      swipe = null;
+      return settlePage(drag, commit);
+    }
+    cancelSwipe();
+    if (!commit) return;
     if (sheet) window.__bridgeHandleBack();
     else if (open) closeDrawer();
     else openDrawer();
   }, {passive:false});
 
   document.addEventListener('click', e => {
-    if (!e.target.closest('#inboxActions summary')) document.getElementById('inboxActions').open = false;
+    closeMenus(e.target.closest('.inbox-actions summary')?.parentElement);
     if (revealedRow && !e.target.closest('.conv-action')) {
       if (revealedRow.contains(e.target)) e.stopPropagation();
       closeRowActions();
@@ -2428,19 +2662,37 @@
   }, true);
 
   function updateTopbarTitle() {
-    const map = {
-      overview: tr('brand'),
-      messages: tr('nav_messages'),
-      note: tr('nav_note'),
-      rules: tr('nav_rules'),
-      agents: tr('nav_agents'),
-      system: tr('nav_system')
-    };
-    document.getElementById('topbarTitle').textContent = map[currentView] || tr('brand');
+    const inbox = currentView === 'messages' || currentView === 'rules';
+    const remote = currentView === 'agents' || currentView === 'displays';
+    const thread = currentView === 'messages' && activeThreadKey != null;
+    const group = inbox ? 'messages' : remote ? 'remote' : currentView;
+    document.getElementById('topbarTitle').textContent =
+      tr(inbox ? 'nav_inbox' : remote ? 'nav_remote' : currentView === 'system' ? 'nav_system' : 'brand');
+    document.getElementById('inboxTabs').classList.toggle('hidden', !inbox || thread);
+    document.getElementById('inboxTools').classList.toggle('hidden', !inbox || thread);
+    document.getElementById('remoteTabs').classList.toggle('hidden', !remote);
+    for (const el of document.querySelectorAll('[data-pane],.drawer-item')) {
+      const selected = el.dataset.pane ? el.dataset.pane === currentView : el.dataset.view === group;
+      el.classList.toggle('active', selected);
+      if (selected) el.setAttribute('aria-current', 'page');
+      else el.removeAttribute('aria-current');
+    }
   }
 
   function selectView(view) {
-    document.getElementById('inboxActions').open = false;
+    finishPaging?.();
+    if (view === 'remote' || (view === 'agents' && !lastMeta.local_uds)) {
+      view = lastMeta.local_uds ? 'agents' : 'displays';
+    }
+    const changed = currentView !== view;
+    if (changed) {
+      const tab = document.querySelector('.section-tabs button[aria-current]');
+      if (tab?.offsetWidth && tab.parentElement.querySelector(`[data-pane="${view}"]`)) {
+        paneScroll.set(currentView, scrollY);
+      } else {
+        paneScroll.clear();
+      }
+    }
     if (currentView === 'messages' && view !== currentView) {
       clearTimeout(msgSearchTimer);
       ++listGeneration;
@@ -2448,26 +2700,18 @@
       document.getElementById('msgThreadView').classList.add('hidden');
       document.getElementById('msgListView').classList.remove('hidden');
     }
-    if (currentView !== view) window.scrollTo(0,0);
     currentView = view;
     closeDrawer();
     document.querySelectorAll('.view-panel').forEach(p => p.classList.toggle('active', p.id === 'view-' + view));
-    document.querySelectorAll('.drawer-item').forEach(b => b.classList.toggle('active', b.dataset.view === view));
     updateTopbarTitle();
-    syncCanGoBack();
-    if (view === 'agents') loadAgents();
-    if (view === 'rules') refreshAll();
-    if (view === 'messages') {
-      loadMessages();
-    }
-    if (view === 'overview') {
-      ensureHeroLoop();
-    }
+    if (changed) window.scrollTo(0, paneScroll.get(view) || 0);
+    if (view === 'messages') loadMessages();
+    else if (view === 'agents') loadAgents();
+    else refreshAll();
+    if (view === 'overview') ensureHeroLoop();
   }
 
-  // ---------------------------------------------------------------------------
-  // Seasonal meadow with a DOM fallback for the unread count
-  // ---------------------------------------------------------------------------
+  // Local time and a seasonal meadow, with a DOM fallback.
   const heroCanvas = document.getElementById('heroCanvas');
   const heroCtx = heroCanvas.getContext('2d');
   const heroCardEl = document.getElementById('heroCardDrawable');
@@ -2655,7 +2899,7 @@
         path('M-40 9C-42 1 -34 -5 -24 -4C-18 -24 9 -23 14 -7Q29 -12 33 1Q42 1 42 9Q-4 13 -40 9Z', '#fff');
         ctx.restore();
       }
-      // Quiet sky behind the live number, independent of the outer theme.
+      // Quiet sky behind the greeting, independent of the outer theme.
       const veil = ctx.createLinearGradient(0, 0, .62 * w, 0);
       veil.addColorStop(0, light.haze + 'c4');
       veil.addColorStop(.6, light.haze + 'a8');
@@ -3211,6 +3455,7 @@
     const ctx = heroCtx, w = heroCssW, h = heroCssH;
     const second = Math.floor(Date.now() / 1000);
     if (lightSecond !== second) {
+      if (Math.floor(lightSecond / 60) !== Math.floor(second / 60)) updateGreeting();
       lightSecond = second;
       light = meadowLight(new Date());
       const pool = storiesFor(light);
@@ -3304,19 +3549,23 @@
   });
   window.addEventListener('resize', () => drawHeroScene(performance.now()));
 
+  function updateGreeting() {
+    const now = new Date();
+    const hour = now.getHours();
+    const date = now.toLocaleDateString(resolvedLang === 'zh' ? 'zh-CN' : 'en',
+      {month:'short',day:'numeric',weekday:'short'});
+    const greeting = tr('greetings')[hour < 5 ? 0 : hour < 12 ? 1 : hour < 18 ? 2 : 3];
+    document.getElementById('heroEyebrow').textContent = date;
+    document.getElementById('heroGreeting').textContent = greeting;
+    if (htmlInCanvasMode) heroCanvas.setAttribute('aria-label', date + ' · ' + greeting);
+  }
+
   function updateHeroCopy() {
-    const connected = lastMeta.ipc_connected;
-    const number = n => connected && Number.isSafeInteger(n) ? n.toLocaleString(resolvedLang) : '—';
-    const count = document.getElementById('heroGreeting');
-    const label = document.getElementById('heroEyebrow');
-    label.textContent = tr('hero_unread');
-    count.textContent = number(cachedUnreadCount);
-    // Keep even a six-digit inbox clear of the illustration.
-    count.style.fontSize = count.textContent.length > 3
-      ? `min(3.25rem, ${69 / count.textContent.length}cqw)` : '';
-    if (htmlInCanvasMode) heroCanvas.setAttribute('aria-label', label.textContent + ' ' + count.textContent);
-    document.getElementById('heroMsgStat').textContent = tr('count_events')(number(cachedEventCount));
-    document.getElementById('heroRuleStat').textContent = tr('count_rules')(number(lastCheckStatus?.rule_count ?? (lastCheckStatus ? cachedRules.length : null)));
+    updateGreeting();
+    const number = n => lastCheckStatus && Number.isSafeInteger(n) ? n.toLocaleString(resolvedLang) : '—';
+    document.getElementById('heroUnread').textContent = number(cachedUnreadCount);
+    document.getElementById('heroDisplays').textContent = number(lastDisplays.length);
+    document.getElementById('heroAgents').textContent = number(connectedAgents()?.length);
     ensureHeroLoop();
   }
 
@@ -3344,38 +3593,33 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Overview Sections (Collapsible VDs, Self-Check, Quick Switches)
+  // Diagnostics, virtual displays and quick controls
   // ---------------------------------------------------------------------------
-  function toggleSelfCheck() {
-    const collapsed = document.getElementById('selfCheckCollapsed');
-    const card = document.getElementById('selfCheckCard');
-    if (lastSelfCheckAllOk) {
-      selfCheckExpanded = !selfCheckExpanded;
-      collapsed.classList.toggle('hidden', selfCheckExpanded);
-      card.classList.toggle('hidden', !selfCheckExpanded);
-    }
+  function showDiagnostics() {
+    selectView('system');
+    const details = document.getElementById('selfCheckCard');
+    details.open = true;
+    details.scrollIntoView({block:'start'});
   }
 
-  function toggleVdSection() {
-    vdSectionExpanded = !vdSectionExpanded;
-    document.getElementById('vdActiveList').classList.toggle('hidden', !vdSectionExpanded);
-    document.getElementById('vdHeader').classList.toggle('expanded', vdSectionExpanded);
-    document.getElementById('vdChev').classList.toggle('open', vdSectionExpanded);
+  function permissionStatus(id, value, yes, no) {
+    const el = document.getElementById(id);
+    el.textContent = value === true ? yes : value === false ? no : '—';
+    el.className = 'setting-state' + (value === true ? ' ok' : value === false ? ' warn' : '');
   }
 
   function renderSelfCheck(meta, status, failed = false) {
     const pending = document.getElementById('selfCheckPending');
     const collapsed = document.getElementById('selfCheckCollapsed');
-    const card = document.getElementById('selfCheckCard');
     const list = document.getElementById('selfCheckList');
     const badge = document.getElementById('selfCheckBadge');
     const label = document.getElementById('selfCheckExpandLbl');
     lastCheckStatus = meta.ipc_connected ? status : null;
     checkFailed = failed;
     if (!lastCheckStatus) {
-      lastSelfCheckAllOk = false;
+      permissionStatus('listenerState', null);
+      permissionStatus('batteryState', null);
       collapsed.classList.add('hidden');
-      card.classList.add('hidden');
       list.innerHTML = badge.textContent = label.textContent = '';
       pending.className = 'health-pill-bar' + (failed ? ' stalled' : '');
       document.getElementById('pendingText').textContent =
@@ -3394,6 +3638,8 @@
         && status.listener_connected === false ? false : null;
     const battery = reported && typeof status.capture_battery_exempt === 'boolean'
       ? status.capture_battery_exempt : null;
+    permissionStatus('listenerState', listener, localText('已开启','On'), localText('已关闭','Off'));
+    permissionStatus('batteryState', battery, localText('无限制','Unrestricted'), localText('受限','Limited'));
     const display = status.vdhost_connected || meta.vdhost_installed ? true
       : status.vdhost_connected === false && meta.vdhost_installed === false ? false : null;
     const items = [
@@ -3423,7 +3669,10 @@
     const passed = items.filter(i => i.ok).length;
     const waiting = items.some(i => i.ok == null);
     const problem = items.some(i => i.ok === false);
-    lastSelfCheckAllOk = passed === items.length;
+    collapsed.className = 'health-pill-bar' + (problem ? ' warn' : waiting ? ' waiting' : '');
+    const summary = document.getElementById('healthLabel');
+    summary.innerHTML = escapeHtml(tr(problem ? 'action_needed' : waiting ? 'selfcheck_title' : 'selfcheck_all_ok')) +
+      items.filter(it => it.ok === false).map(it => `<span class="check-sub">${escapeHtml(it.name)}</span>`).join('');
     badge.className = 'chip-pill ' + (problem ? 'warn' : waiting ? 'waiting' : 'ok');
     label.textContent = badge.textContent = waiting ? tr('checking') : `${passed}/${items.length}`;
     list.innerHTML = items.map(it => `
@@ -3438,31 +3687,23 @@
         ${it.btn || ''}
       </div>`).join('');
 
-    if (lastSelfCheckAllOk && !selfCheckExpanded) {
-      collapsed.classList.remove('hidden');
-      card.classList.add('hidden');
-    } else {
-      collapsed.classList.add('hidden');
-      card.classList.remove('hidden');
-    }
   }
 
-
   function renderVdList(displays) {
-    lastDisplays = displays;
     const card = document.getElementById('vdCard');
     const box = document.getElementById('vdActiveList');
-    const activeList = (Array.isArray(displays) ? displays : []).filter(v => v && v.active && v.display_id != null);
-    if (!activeList.length) {
-      card.classList.add('hidden');
-      box.innerHTML = '';
-      return;
-    }
-    card.classList.remove('hidden');
+    const empty = document.getElementById('noDisplays');
+    const activeList = displays.filter(v => v && v.active && Number.isInteger(v.display_id));
+    lastDisplays = activeList;
+    card.classList.toggle('hidden', !activeList.length);
+    empty.classList.toggle('hidden', !!activeList.length);
+    empty.textContent = tr(lastCheckStatus ? 'no_displays' : lastMeta.ipc_connected ? 'checking' : 'await_service');
     document.getElementById('vdCountBadge').textContent = String(activeList.length);
-    box.innerHTML = activeList.map(vd => {
+    renderActivity();
+    updateRows(box, activeList.map(vd => {
       const titleStr = vd.app_label || appLabelFor(vd.foreground_pkg, vd.name || ('VD #' + vd.display_id));
-      const metaParts = ['#' + vd.display_id];
+      const owner = displayOwner(vd.display_id);
+      const metaParts = [owner?.name || '#' + vd.display_id];
       if (vd.width && vd.height) metaParts.push(vd.width + '×' + vd.height);
       if (vd.human_locked) metaParts.push(tr('locked_lbl'));
       else if (vd.human_yield_remaining_ms > 0) metaParts.push(tr('yield_lbl'));
@@ -3489,17 +3730,18 @@
             </button>
           </div>
         </div>`;
-    }).join('');
+    }).join(''));
   }
 
-  function setSwitch(id, on, activeClass = 'on') {
+  function setSwitch(id, on) {
     const button = document.getElementById(id);
-    button.classList.toggle(activeClass, on);
+    button.classList.toggle('on', on);
     button.setAttribute('aria-checked', String(on));
     if (button.dataset.state) {
       const label = button.closest('.switch-row').querySelector('.switch-title');
-      label.textContent = tr(on ? button.dataset.state : label.dataset.i18n);
-      label.classList.toggle('danger', on);
+      const paused = !on && !!lastCheckStatus;
+      label.textContent = tr(paused ? button.dataset.state : label.dataset.i18n);
+      label.classList.toggle('danger', paused);
     }
   }
 
@@ -3507,8 +3749,9 @@
     document.querySelectorAll('.controls .m3-switch').forEach(button => {
       button.disabled = !lastCheckStatus;
     });
-    setSwitch('swCapture', !!currentKill.capture_paused, 'danger-on');
-    setSwitch('swAct', !!currentKill.act_paused, 'danger-on');
+    // The UI shows enabled features. The wire protocol stores pause flags.
+    setSwitch('swCapture', !currentKill.capture_paused);
+    setSwitch('swAct', !currentKill.act_paused);
     setSwitch('swLockVd', !!currentKill.allow_lockscreen_vd);
     setSwitch('swVdBubble', currentKill.vd_bubble_enabled !== false);
   }
@@ -3779,7 +4022,6 @@
         if (data.has_more && (activeThreadKey || summaries.length)) return;
         const prior = summaries.find(t => t.thread_id === activeThreadKey);
         summaries = rows;
-        cachedEventCount = Number(data.total_events || 0);
         cachedUnreadCount = Number(data.unread_events || 0);
         updateUnreadBadges();
         updateHeroCopy();
@@ -4001,6 +4243,8 @@
     const threadView = document.getElementById('msgThreadView');
 
     const activeThread = activeThreadKey ? threads.find(t => t.key === activeThreadKey) : null;
+    if (!activeThread) activeThreadKey = null;
+    updateTopbarTitle();
     if (activeThread) {
       listView.classList.add('hidden');
       threadView.classList.remove('hidden');
@@ -4011,7 +4255,6 @@
       return;
     }
 
-    activeThreadKey = null;
     threadView.classList.add('hidden');
     listView.classList.remove('hidden');
     renderConversationList(threads);
@@ -4188,7 +4431,7 @@
     const res = await callRpc('clear_inbox', { only_consumed: true });
     if (res.ok && res.data) {
       showToast(tr('toast_cleared')(res.data.deleted || 0));
-      await loadMessages();
+      await refreshAll();
     } else {
       showToast(res.error || 'error');
     }
@@ -4208,7 +4451,7 @@
         resetThread();
         for (const key of pinnedThreads) setPinned(key, false);
         showToast(tr('toast_cleared')(res.data.deleted || 0));
-        await loadMessages();
+        await refreshAll();
       } else {
         showToast(res.error || 'error');
       }
@@ -4289,6 +4532,7 @@
       titleEl.value = '';
       textEl.value = '';
       document.querySelectorAll('#tagChips .chip').forEach(c => c.classList.remove('active'));
+      closeUtility(document.getElementById('noteScrim'));
       showToast(tr('toast_note_ok'));
       refreshAll();
     } else {
@@ -4335,7 +4579,9 @@
     document.getElementById('rulePkg').value = r ? (r.package || '') : '';
     document.getElementById('ruleTitleRe').value = r ? (r.title_regex || '') : '';
     document.getElementById('ruleBodyRe').value = r ? (r.body_regex || '') : '';
-    document.getElementById('ruleAction').value = r ? (r.action || 'capture_only') : 'capture_only';
+    for (const choice of document.querySelectorAll('input[name=ruleAction]')) {
+      choice.checked = choice.value === (r?.action || 'capture_only');
+    }
     formPseudo = r ? (r.pseudonymize !== false) : true;
     formEnabled = r ? (r.enabled !== false) : true;
     renderFormSwitches();
@@ -4353,6 +4599,14 @@
   let agentGeneration = 0;
   let agentSaving = false;
   let agentLoading = false;
+
+  // Keep focus and touch targets intact when a poll returns the same rows.
+  const renderedRows = new WeakMap();
+  function updateRows(box, html) {
+    if (box.firstElementChild && renderedRows.get(box) === html) return;
+    box.innerHTML = html;
+    renderedRows.set(box, html);
+  }
 
   function groupedFingerprint(pin) {
     return pin.match(/.{1,24}/g).map(row => row.match(/.{1,6}/g).join(' ')).join('\n');
@@ -4434,6 +4688,42 @@
   }
 
   let registeredAgents = [];
+  let inventoryAvailable = false;
+
+  function connectedAgents() {
+    return inventoryAvailable ? registeredAgents.filter(a => a.online === true) : null;
+  }
+
+  function displayOwner(id) {
+    return registeredAgents.find(a => a.displays?.some(d => d.id === id && !d.exited));
+  }
+
+  function renderActivity() {
+    const online = connectedAgents();
+    const badge = document.getElementById('drawerAgentBadge');
+    badge.classList.toggle('hidden', !online?.length);
+    badge.textContent = online?.length || '';
+    const rows = [];
+    const add = (name, detail, target) => {
+      rows.push(`<button class="agent-line" onclick="selectView('${target}')">
+        <span class="access-mark">${accessIcon('desktop')}</span>
+        <span class="agent-copy"><strong class="agent-name">${escapeHtml(name)}</strong>
+          <span class="access-sub">${escapeHtml(detail)}</span></span>${accessIcon('next')}</button>`);
+    };
+    const shown = new Set();
+    for (const vd of lastDisplays) {
+      const owner = displayOwner(vd.display_id);
+      if (owner) shown.add(owner);
+      const app = vd.app_label || appLabelFor(vd.foreground_pkg, vd.name || '#' + vd.display_id);
+      add(owner?.name || app, owner ? app : tr('nav_displays') + ' · #' + vd.display_id, 'displays');
+    }
+    for (const agent of online || []) {
+      if (!shown.has(agent)) add(agent.name, localText('已连接','Connected'), 'agents');
+    }
+    document.getElementById('remoteActivity').classList.toggle('hidden', !rows.length);
+    updateRows(document.getElementById('activityRows'), rows.join(''));
+  }
+
   let editingAgent = null;
   let initialAccess = '';
   let hasPhoneApproval = false;
@@ -4463,7 +4753,7 @@
   }
 
   function openAccessSheet(index) {
-    if (agentSaving || pendingConfirmFn) return;
+    if (!lastMeta.local_uds || agentSaving || pendingConfirmFn) return;
     const pairing = index === 'pair';
     editingAgent = pairing ? null : registeredAgents[index];
     if (!pairing && !editingAgent) return;
@@ -4555,14 +4845,24 @@
   }
 
   let operationClock = 0;
-  function renderOperations(items) {
+
+  function updateRequestCount() {
+    const count = document.getElementById('operationList').childElementCount +
+      document.getElementById('enrollmentList').childElementCount;
     const banner = document.getElementById('operationBanner');
+    banner.classList.toggle('hidden', !count || !lastMeta.local_uds);
+    banner.setAttribute('aria-label', tr('requests') + ' · ' + count);
+    document.getElementById('requestBadge').textContent = count > 99 ? '99+' : count;
+    document.getElementById('requestCount').textContent = count;
+    document.querySelector('.review-link').classList.toggle('pending', count > 0);
+    document.getElementById('noRequests').classList.toggle('hidden', count > 0);
+  }
+
+  function renderOperations(items) {
     const list = document.getElementById('operationList');
-    if (!banner || !list) return;
     const cards = Array.isArray(items) ? items.map(operationCard).join('') : '';
-    banner.classList.toggle('hidden', !cards);
-    banner.textContent = localText('有操作等待你确认','Review pending requests') + '  ›';
     list.innerHTML = cards;
+    updateRequestCount();
     clearInterval(operationClock);
     if (cards) operationClock = setInterval(() => {
       for (const badge of list.querySelectorAll('.time-left')) {
@@ -4570,10 +4870,8 @@
         if (remaining > 0) badge.textContent = remaining + ' s';
         else badge.closest('.approval-request').remove();
       }
-      if (!list.childElementCount) {
-        clearInterval(operationClock);
-        banner.classList.add('hidden');
-      }
+      if (!list.childElementCount) clearInterval(operationClock);
+      updateRequestCount();
     }, 1000);
   }
 
@@ -4623,6 +4921,8 @@
       </label>
       <div class="access-sub">${localText('最近活动','Last active')} · ${escapeHtml(last)}</div>
       <div class="access-sub">${agentExpiry(item.expires_at)}</div>
+      ${(item.displays || []).filter(v => !v.exited).map(v =>
+        `<div class="agent-apps">#${Number(v.id)} · ${escapeHtml(v.package || '—')}</div>`).join('')}
       <button class="btn btn-full danger" data-name="${escapeHtml(item.name)}" data-pin="${escapeHtml(item.sha384)}"
         data-action="revoke" onclick="confirmAgent(this.dataset)">${escapeHtml(tr('agent_revoke'))}</button>
     </div>`;
@@ -4631,8 +4931,7 @@
   function agentServer(data) {
     if (!/^[0-9a-f]{96}$/.test(data.server_sha384 || '')) return '';
     const addr = data.lan || data.last_lan;
-    return `<div class="access-section">${localText('手机服务','Phone service')}</div>
-    <div class="card agent-server">
+    return `<div class="agent-server">
       <div class="server-line">
         ${accessIcon('lan')}
         <span class="server-copy">${localText('局域网连接','Local network')}
@@ -4644,7 +4943,8 @@
       <details>
         <summary class="server-line">${accessIcon('shield')}
           <span class="server-copy">${escapeHtml(tr('agent_server'))}
-            <small>${agentExpiry(data.server_expires_at)}</small></span>${accessIcon('next')}
+            <small>${agentExpiry(data.server_expires_at)}</small></span>
+          <svg class="glyph chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
         </summary>
         <code class="agent-pin">${escapeHtml(groupedFingerprint(data.server_sha384))}</code>
         <button class="btn btn-ghost btn-sm" data-pin="${data.server_sha384}" onclick="rotateServer(this.dataset.pin)">
@@ -4668,6 +4968,7 @@
       else if (cmd === 'pair_agent') document.getElementById('agentList').textContent = tr('agent_failure');
       showToast(tr(res.ok ? 'agent_saved' : res.error === 'PHONE_LOCKED' ? 'agent_locked' : 'agent_failure'));
       if (res.ok && (cmd === 'pair_agent' || cmd === 'rotate_server')) {
+        if (currentView !== 'system') selectView('system');
         const certificate = document.querySelector('.agent-server details');
         if (certificate) {
           certificate.open = true;
@@ -4717,7 +5018,9 @@
       showToast(localText('无效或过期的配对码','Invalid or expired invitation'));
       return;
     }
-    if (agentSaving || pendingConfirmFn || editingAgent) return;
+    if (!lastMeta.local_uds || agentSaving || pendingConfirmFn || editingAgent) return;
+    const scrim = document.querySelector('.sheet-scrim.open');
+    if (scrim && scrim.id !== 'accessScrim') window.__bridgeHandleBack();
     if (currentView !== 'agents') selectView('agents');
     const [,addr,name,pin] = match;
     const approval = document.querySelector('#accessScrim.open #pairApproval .approval-mode:checked')?.value
@@ -4730,17 +5033,22 @@
 
   function renderAgents(data) {
     const box = document.getElementById('agentList');
-    if (!data || !data.managed) {
+    const enrollment = document.getElementById('enrollmentList');
+    inventoryAvailable = !!data?.managed && Array.isArray(data.agents);
+    registeredAgents = inventoryAvailable ? data.agents : [];
+    updateRows(document.getElementById('phoneService'), inventoryAvailable ? agentServer(data) : '');
+    renderVdList(lastDisplays);
+    updateHeroCopy();
+    if (!inventoryAvailable) {
+      enrollment.replaceChildren();
+      updateRequestCount();
       box.textContent = tr(data ? 'agent_unmanaged' : 'agent_unavailable');
       return;
     }
     const capable = data.phone_approval === true;
     hasPhoneApproval = capable;
     if (capable) renderOperations(data.operations);
-    registeredAgents = data.agents;
     const members = data.agents.map((item, index) => {
-      const apps = (item.displays || []).filter(v => !v.exited).map(v =>
-        '#' + Number(v.id) + ' · ' + escapeHtml(v.package || '—')).join('<br>');
       const mode = capable ? approvalLabel(item.policy?.approval || 'desktop', true) : localText('管理授权','Manage access');
       const remaining = Number.isSafeInteger(item.expires_at) ? item.expires_at * 1000 - Date.now() : Infinity;
       const due = remaining > 0 && remaining <= 7 * 86400000;
@@ -4750,13 +5058,12 @@
           <strong class="agent-name">${escapeHtml(item.name)}</strong>
           <span class="access-sub">${mode}</span>
           ${due ? `<span class="access-sub">${agentExpiry(item.expires_at)}</span>` : ''}
-          ${apps ? `<span class="agent-apps">${apps}</span>` : ''}
         </span>
         ${agentConnection(item, remaining <= 0)}
         ${accessIcon('next')}
       </button>`;
     }).join('');
-    const pending = data.pending.map(item => {
+    const pending = (data.pending || []).map(item => {
       const pin = escapeHtml(item.sha384);
       const button = (action, style) => `<button class="btn ${style}" data-name="${escapeHtml(item.name)}" data-pin="${pin}"
         data-action="${action}" onclick="confirmAgent(this.dataset,this.closest('.agent-pending').querySelector('.approval-mode:checked')?.value)">${escapeHtml(tr('agent_'+action))}</button>`;
@@ -4767,23 +5074,23 @@
         <div class="btn-row">${button('reject','btn-tonal')}${button('approve','btn-primary')}</div>
       </div>`;
     }).join('');
-    box.innerHTML = (members ? `<div class="card agent-group">${members}</div>` :
-        `<div class="card empty-state">${escapeHtml(tr('agent_empty'))}</div>`)
-      + (pending ? `<div class="access-section">${escapeHtml(tr('agent_queue'))}</div>` + pending : '')
-      + (agentServer(data) || `<p class="hint">${escapeHtml(tr('agent_server'))} · ${agentExpiry(data.server_expires_at)}</p>`);
+    updateRows(box, members ? `<div class="card agent-group">${members}</div>` :
+      `<div class="card empty-state">${escapeHtml(tr('agent_empty'))}</div>`);
+    enrollment.innerHTML = pending;
+    updateRequestCount();
   }
 
-
   function postponeAgentRefresh() {
-    return document.hidden || currentView !== 'agents' || pendingConfirmFn ||
-      document.querySelector('#accessScrim.open, #agentList details[open], #agentList .approval-choice[data-edited]');
+    return document.hidden || pendingConfirmFn ||
+      document.querySelector('#accessScrim.open, #view-system.active #phoneService details[open], #requestsScrim.open .approval-choice[data-edited]');
   }
 
   async function loadAgents(quiet = false) {
-    if (agentSaving || (quiet && (agentLoading || postponeAgentRefresh()))) return;
+    if (!lastMeta.local_uds || !lastMeta.ipc_connected || agentSaving ||
+        (quiet && (agentLoading || postponeAgentRefresh()))) return;
     const generation = ++agentGeneration;
     agentLoading = true;
-    if (!quiet) document.getElementById('agentList').textContent = tr('agent_loading');
+    if (!quiet && !inventoryAvailable) document.getElementById('agentList').textContent = tr('agent_loading');
     try {
       const res = await callRpc('list_agents', {});
       if (generation !== agentGeneration || (quiet && postponeAgentRefresh())) return;
@@ -4820,7 +5127,6 @@
     cachedRules = Array.isArray(rules) ? rules : [];
     const enabled = cachedRules.filter(r => r.enabled !== false).length;
     document.getElementById('rulesCountBadge').textContent = `${enabled}/${cachedRules.length}`;
-    document.getElementById('drawerRuleBadge').textContent = String(cachedRules.length);
     const box = document.getElementById('rulesList');
     if (!cachedRules.length) {
       box.innerHTML = `<div class="empty-state">${escapeHtml(tr('empty_rules'))}</div>`;
@@ -4873,7 +5179,7 @@
       package: pkg,
       title_regex: document.getElementById('ruleTitleRe').value.trim() || null,
       body_regex: document.getElementById('ruleBodyRe').value.trim() || null,
-      action: document.getElementById('ruleAction').value,
+      action: document.querySelector('input[name=ruleAction]:checked').value,
       pseudonymize: !!formPseudo,
       enabled: !!formEnabled
     };
@@ -4969,8 +5275,11 @@
   // ---------------------------------------------------------------------------
   function renderRetention(config) {
     const card = document.getElementById('retentionCard');
-    card.classList.toggle('hidden', !config);
-    if (!config) return;
+    document.getElementById('storageBtn').disabled = !config;
+    if (!config) {
+      if (document.getElementById('storageScrim').classList.contains('open')) closeUtility(document.getElementById('storageScrim'));
+      return;
+    }
     document.getElementById('storageUsed').textContent = (config.db_bytes / 1048576).toFixed(1) + ' MiB';
     if (card.dataset.edited !== '1') {
       document.getElementById('retentionDays').value = config.days;
@@ -4991,8 +5300,8 @@
       async () => {
         const res = await callRpc('set_retention',{days,max_events});
         if (!res.ok) return showToast(res.error || tr('offline_msgs'));
-        document.getElementById('retentionCard').dataset.edited = '';
-        renderRetention(res.data);
+        if (lastCheckStatus) lastCheckStatus.retention = res.data;
+        closeUtility(document.getElementById('storageScrim'));
         showToast(tr('toast_cleared')(res.data.deleted));
         refreshAll();
       });
@@ -5000,17 +5309,35 @@
 
 
   function renderQueueBadges(meta) {
-    for (const id of ['overviewQueueBadge', 'noteQueueChip']) {
-      const badge = document.getElementById(id);
-      const available = Number.isInteger(meta.queued_shares) && meta.queued_shares >= 0;
-      badge.disabled = !available || meta.queued_shares === 0;
-      badge.classList.toggle('hidden', badge.disabled);
-      badge.textContent = tr('queue_lbl')(available ? meta.queued_shares : '—');
-    }
+    const button = document.getElementById('queueBtn');
+    const count = meta.queued_shares;
+    button.disabled = !Number.isInteger(count) || count <= 0;
+    button.textContent = tr('queue_lbl')(Number.isInteger(count) ? count : '—');
   }
 
-  // The authenticated status snapshot is enough to render Overview. Do not
-  // fetch message content or wait for a rules listing just to display totals.
+  function updateSettings(meta) {
+    document.getElementById('serviceState').textContent = tr(meta.ipc_connected ? 'online' : 'offline');
+    permissionStatus('approvalState', meta.approval_alerts, localText('已开启','On'), localText('已关闭','Off'));
+    const alerts = document.getElementById('enableApprovals');
+    alerts.classList.toggle('hidden', !meta.local_uds || meta.approval_alerts !== false);
+    alerts.textContent = localText('开启授权通知', 'Enable approval alerts');
+  }
+
+  function clearSnapshot() {
+    ++agentGeneration;
+    agentLoading = false;
+    lastCheckStatus = null;
+    cachedUnreadCount = null;
+    lastDisplays = [];
+    updateUnreadBadges();
+    renderOperations([]);
+    renderAgents(null);
+    renderRetention(null);
+    renderQueueBadges({});
+    renderKillSwitches();
+  }
+
+  // Render status first. Fetch agent activity separately on owner screens only.
   let refreshGeneration = 0;
   let refreshTimer = 0;
   async function refreshAll() {
@@ -5024,29 +5351,20 @@
     }
     const meta = JSON.parse(window.LocalBridge.getAppMeta());
     lastMeta = meta;
-    const alerts = document.getElementById('enableApprovals');
-    alerts.classList.toggle('hidden', !meta.local_uds || meta.approval_alerts !== false);
     systemDark = readSystemDark(meta);
     pinnedThreads = new Set(Array.isArray(meta.pinned_threads) ? meta.pinned_threads : []);
     systemLang = meta.system_lang || 'zh';
     themeMode = meta.theme_mode || 'system';
     langMode = meta.lang_mode || 'system';
     if (!meta.ipc_connected) {
-      renderOperations([]);
-      lastCheckStatus = null;
-      cachedEventCount = cachedUnreadCount = null;
-      updateUnreadBadges();
-      renderRetention(null);
-      renderVdList([]);
+      clearSnapshot();
       renderRules([]);
-      document.getElementById('drawerRuleBadge').textContent = '—';
     }
     if (!lastCheckStatus) renderSelfCheck(meta, null);
     applyThemeAndLocale(true);
-    alerts.textContent = localText('开启授权通知', 'Enable approval alerts');
+    updateSettings(meta);
 
     const localUds = !!meta.local_uds;
-    document.getElementById('agentNav').classList.toggle('hidden', !localUds);
     /* NOROOT_ONLY_START */
     document.getElementById('pairingCard').classList.toggle('hidden', localUds);
     renderExternalStarterCard(localUds);
@@ -5055,9 +5373,8 @@
     document.getElementById('sysVerBadge').textContent = 'v' + (meta.app_ver || '0.1.0');
     document.getElementById('headerDot').className = meta.ipc_connected ? 'pulse-dot ok' : 'pulse-dot waiting';
     if (!meta.ipc_connected) {
-      renderQueueBadges(meta);
       if (currentView === 'messages') loadMessages();
-      if (currentView === 'agents') renderAgents(null);
+      document.getElementById('agentList').textContent = tr('agent_unavailable');
       return;
     }
 
@@ -5067,10 +5384,7 @@
     renderSelfCheck(meta, status, !status);
     renderOperations(status?.pending_operations);
     if (status) hasPhoneApproval = Array.isArray(status.pending_operations);
-    if (!status) {
-      renderKillSwitches();
-      return;
-    }
+    if (!status) return clearSnapshot();
     const ks = status.kill_switch || status;
     if (ks.capture_paused != null) currentKill.capture_paused = !!ks.capture_paused;
     if (ks.act_paused != null) currentKill.act_paused = !!ks.act_paused;
@@ -5083,42 +5397,26 @@
     renderRetention(status.retention);
     renderKillSwitches();
     renderQueueBadges(meta);
-    cachedEventCount = status.event_count ?? null;
     cachedUnreadCount = status.unread_events ?? cachedUnreadCount;
-    document.getElementById('drawerRuleBadge').textContent = status.rule_count ?? '—';
     updateUnreadBadges();
     updateHeroCopy();
 
-    if (localUds && currentView === 'agents') loadAgents(true);
-    if (currentView === 'rules' || status.rule_count == null) {
+    if (localUds && !['messages','rules'].includes(currentView)) loadAgents(true);
+    if (currentView === 'rules') {
       const rl = await callRpc('list_rules', {});
       if (generation !== refreshGeneration) return;
-      if (rl.ok && rl.data) {
-        renderRules(Array.isArray(rl.data) ? rl.data : (rl.data.rules || []));
-        updateHeroCopy();
-      }
+      if (rl.ok && rl.data) renderRules(Array.isArray(rl.data) ? rl.data : (rl.data.rules || []));
     }
-    if (currentView === 'messages') {
-      await loadMessages();
-    } else if (status.unread_events == null) {
-      // Compatibility with devices running a daemon from before count-only status.
-      const peek = await callRpc('list_inbox', {limit: 1, include_consumed: true});
-      if (generation !== refreshGeneration) return;
-      if (peek.ok && peek.data) {
-        cachedEventCount = peek.data.total_events ?? cachedEventCount;
-        cachedUnreadCount = peek.data.unread_events ?? null;
-        updateUnreadBadges();
-        updateHeroCopy();
-      }
-    }
+    if (currentView === 'messages') await loadMessages();
   }
 
   window.__bridgeConfigChanged = refreshAll;
   window.__reviewOperations = () => {
-    if (pendingConfirmFn) return;
-    if (document.getElementById('accessScrim').classList.contains('open')) closeAccessSheet();
+    if (!lastMeta.local_uds || pendingConfirmFn) return;
+    if (document.querySelector('.sheet-scrim.open')) window.__bridgeHandleBack();
     selectView('agents');
     window.scrollTo(0, 0);
+    showRequests();
     refreshAll();
   };
   window.__bridgeRefresh = () => {
@@ -5127,7 +5425,8 @@
   };
 
   setInterval(() => {
-    if (lastMeta?.local_uds && currentView === 'agents') loadAgents(true);
+    if (['overview','agents','displays'].includes(currentView) ||
+        document.getElementById('requestsScrim').classList.contains('open')) loadAgents(true);
   }, 5000);
   renderFormSwitches();
   syncCanGoBack();

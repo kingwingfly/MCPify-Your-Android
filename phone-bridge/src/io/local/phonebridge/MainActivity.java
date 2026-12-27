@@ -295,6 +295,10 @@ public final class MainActivity extends Activity {
             String html = readAssetUtf8("ui.html");
             WebView wv = new WebView(this);
             wv.setBackgroundColor(resolveInitialIsLight() ? SUNNY_BG : STARRY_BG);
+            // Match the platform viewport scrollbar to the nested lists in ui.html.
+            wv.setScrollbarFadingEnabled(true);
+            wv.setScrollBarDefaultDelayBeforeFade(650);
+            wv.setScrollBarFadeDuration(200);
             // The local document owns both palettes. Avoid a second darkening pass.
             wv.setForceDarkAllowed(false);
             WebSettings s = wv.getSettings();
@@ -488,11 +492,19 @@ public final class MainActivity extends Activity {
 
         @JavascriptInterface
         public void openApprovalSettings() {
-            if (!BuildFlavor.IS_ROOT) return;
+            if (BuildFlavor.IS_ROOT) openNotificationSettings(getPackageName());
+        }
+
+        @JavascriptInterface
+        public void openDisplaySettings() {
+            openNotificationSettings("io.local.vdhost");
+        }
+
+        private void openNotificationSettings(String packageName) {
             runOnUiThread(() -> {
                 try {
                     startActivity(new Intent("android.settings.APP_NOTIFICATION_SETTINGS")
-                            .putExtra("android.provider.extra.APP_PACKAGE", getPackageName()));
+                            .putExtra("android.provider.extra.APP_PACKAGE", packageName));
                 } catch (RuntimeException unavailable) {
                     Log.w(TAG, "Notification settings unavailable");
                 }

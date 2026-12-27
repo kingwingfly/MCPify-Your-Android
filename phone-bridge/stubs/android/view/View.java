@@ -8,6 +8,9 @@ public class View {
         void onClick(View v);
     }
     public View(Context context) {}
+    public void setScrollbarFadingEnabled(boolean enabled) {}
+    public void setScrollBarDefaultDelayBeforeFade(int delay) {}
+    public void setScrollBarFadeDuration(int duration) {}
     public void setForceDarkAllowed(boolean allowed) {}
     public void setBackgroundColor(int color) {}
     public void setBackground(Drawable background) {}

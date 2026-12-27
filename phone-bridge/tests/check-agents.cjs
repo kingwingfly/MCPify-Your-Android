@@ -14,12 +14,13 @@ const part = (from, to) => {
   return html.slice(start, end)
 }
 assert(html.includes('id="agentNav"') && html.includes('id="view-agents"'))
-const box = {}
+const boxes = {}
+const getElementById = id => boxes[id] ??= {classList:{toggle(){}}, setAttribute(){}, replaceChildren(){this.innerHTML = ""}}
 const pin = 'a1'.repeat(48)
 const later = Math.floor(Date.now()/1000) + 3*86400
 const data = {
   managed: true, pending: [{name: 'workstation', sha384: pin}],
-  server_expires_at: later,
+  server_sha384: 'ef'.repeat(48), server_expires_at: later,
   agents: [{name: '<img onerror=alert(1)>', sha384: 'b2'.repeat(48), expires_at: 1},
     {name:'active', sha384: 'bb'.repeat(48),online:true},
     {name:'idle', sha384: 'bc'.repeat(48),online:false}],
@@ -28,8 +29,9 @@ let confirm, rpc, message
 const methods = vm.runInNewContext(
   part('const APP_LABELS =', 'function showToast(') +
   part('let agentGeneration =', 'function renderRules(') +
-  '({renderAgents, confirmAgent, loadAgents, language(v) { resolvedLang = v }})', {
-    window:{}, document: { getElementById: () => box },
+  '({renderAgents, confirmAgent, loadAgents, language(v) { resolvedLang = v; lastMeta.ipc_connected = true }})', {
+    window:{}, document: { getElementById, querySelector:getElementById },
+    updateHeroCopy(){}, renderVdList(){},
     openConfirm(title, description, callback, fingerprint, approving) { confirm = { title, description, callback, fingerprint, approving } },
     showToast(text) { message = text },
     async callRpc(method, args) {
@@ -42,13 +44,15 @@ async function check() {
     methods.language(lang)
     await methods.loadAgents()
     assert.equal(rpc.method, 'list_agents')
-    assert(box.innerHTML.includes(lang === 'en' ? 'Awaiting approval' : '等待你批准'))
+    const box = boxes.agentList
+    assert(boxes.enrollmentList.innerHTML.includes('workstation'))
+    assert(!box.innerHTML.includes('workstation'))
     assert(box.innerHTML.includes(lang === 'en' ? 'Expired' : '已过期'))
     assert(box.innerHTML.includes(lang === 'en' ? 'Connected' : '已连接'))
     assert(box.innerHTML.includes(lang === 'en' ? 'Idle' : '空闲'))
-    assert(box.innerHTML.includes(lang === 'en' ? 'Expires soon' : '即将到期'))
+    assert(boxes.phoneService.innerHTML.includes(lang === 'en' ? 'Expires soon' : '即将到期'))
     assert(!box.innerHTML.includes('<img'))
-    assert(box.innerHTML.includes(pin))
+    assert(boxes.enrollmentList.innerHTML.includes(pin))
     for (const action of ['approve','reject','revoke']) {
       rpc = null
       methods.confirmAgent({name: 'workstation', pin, action})
