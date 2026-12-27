@@ -34,6 +34,8 @@ struct Entry {
     serial: Option<String>,
     #[serde(default)]
     auto_renew: bool,
+    #[serde(default)]
+    auto_preview: bool,
 }
 
 #[derive(Deserialize)]
@@ -51,6 +53,8 @@ pub(super) struct Profile {
     pub config: ProxyConfig,
     pub forward: Option<Arc<adb::Forward>>,
     pub auto_renew: bool,
+    pub auto_preview: bool,
+    pub gateway_path: PathBuf,
 }
 
 pub(super) fn valid_name(name: &str) -> bool {
@@ -212,6 +216,8 @@ fn validate(base: &Path, file: FileConfig) -> Result<Vec<Profile>> {
             access,
             forward,
             auto_renew: entry.auto_renew,
+            auto_preview: entry.auto_preview && access.allows_act(),
+            gateway_path: base.to_owned(),
         };
         profile.bind_uid(false)?;
         // Renewal also uses the pair's Act key internally. The exported roles

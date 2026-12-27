@@ -12,6 +12,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use phone_mcp_core::{
+    client_config::{ClientConfig, ClientFormat, StdioServer},
     config::{
         AllowedClients, DEFAULT_BRIDGE_PACKAGE, DEFAULT_CAPTURE_PACKAGE, DEFAULT_SERVER_NAME,
         DEFAULT_VDHOST_PACKAGE, ModePaths, ProxyConfig,
@@ -155,8 +156,10 @@ enum Commands {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
-    /// Print ready-to-paste MCP client JSON configuring both `phone-readonly` and `phone-act`
+    /// Print direct stdio configuration for both phone-readonly and phone-act
     PrintMcpConfig {
+        #[arg(long, visible_alias = "format", default_value = "json", help = ClientFormat::HELP)]
+        client: ClientFormat,
         /// Path to phone-mcp-proxy binary (defaults to sibling of phone-mcp-ctl or "phone-mcp-proxy")
         #[arg(long)]
         proxy_bin: Option<PathBuf>,
@@ -1025,11 +1028,7 @@ fn cmd_status(
     Ok(())
 }
 
-fn build_mcp_config_json(
-    proxy_bin: &Path,
-    proxy_config: &Path,
-    auto_adb_forward: bool,
-) -> serde_json::Value {
+fn build_mcp_config(proxy_bin: &Path, proxy_config: &Path, auto_adb_forward: bool) -> ClientConfig {
     let bin = proxy_bin.to_string_lossy().into_owned();
     let cfg = proxy_config.to_string_lossy().into_owned();
     let make_args = |endpoint: &str| {
@@ -1045,18 +1044,19 @@ fn build_mcp_config_json(
         }
         args
     };
-    serde_json::json!({
-        "mcpServers": {
-            "phone-readonly": {
-                "command": bin,
-                "args": make_args("readonly")
-            },
-            "phone-act": {
-                "command": bin,
-                "args": make_args("act")
-            }
-        }
-    })
+    ClientConfig {
+        servers: ["readonly", "act"]
+            .map(|role| {
+                (
+                    format!("phone-{role}"),
+                    StdioServer {
+                        command: bin.clone(),
+                        args: make_args(role),
+                    },
+                )
+            })
+            .into(),
+    }
 }
 
 fn resolve_proxy_config_path(pki_dir: &Path, config: Option<&Path>) -> PathBuf {
@@ -1595,6 +1595,7 @@ fn cmd_deploy(
 }
 
 fn cmd_print_mcp_config(
+    client: ClientFormat,
     pki_dir: &Path,
     proxy_bin: Option<&Path>,
     config: Option<&Path>,
@@ -1612,8 +1613,8 @@ fn cmd_print_mcp_config(
     let local = ProxyConfig::load(&resolved_cfg)
         .map(|c| c.target_addr.starts_with("127.0.0.1:"))
         .unwrap_or(true);
-    let doc = build_mcp_config_json(&resolved_bin, &resolved_cfg, auto_adb_forward && local);
-    println!("{}", serde_json::to_string_pretty(&doc)?);
+    let doc = build_mcp_config(&resolved_bin, &resolved_cfg, auto_adb_forward && local);
+    println!("{}", doc.render(client)?.trim_end());
     Ok(())
 }
 
@@ -1717,10 +1718,12 @@ fn main() -> Result<()> {
             data_dir,
         } => cmd_status(&pki_dir, mode, serial.as_deref(), data_dir.as_deref()),
         Commands::PrintMcpConfig {
+            client,
             proxy_bin,
             config,
             auto_adb_forward,
         } => cmd_print_mcp_config(
+            client,
             &pki_dir,
             proxy_bin.as_deref(),
             config.as_deref(),
@@ -1890,11 +1893,12 @@ mod tests {
 
     #[test]
     fn generates_mcp_client_config_for_readonly_and_act() {
-        let doc = build_mcp_config_json(
+        let doc = build_mcp_config(
             Path::new("/usr/local/bin/phone-mcp-proxy"),
             Path::new("/Users/test/.config/phone-mcp/proxy.toml"),
             true,
         );
+        let doc = serde_json::to_value(doc).unwrap();
         let ro = &doc["mcpServers"]["phone-readonly"];
         let act = &doc["mcpServers"]["phone-act"];
         assert_eq!(ro["command"], "/usr/local/bin/phone-mcp-proxy");

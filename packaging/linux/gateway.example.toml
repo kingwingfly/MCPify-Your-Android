@@ -12,3 +12,6 @@ transport = "adb"
 
 # Also grant renewal in Prism Manager. The client cannot enable it.
 # auto_renew = true
+
+# Optional for Act routes. Also configurable live in the desktop panel.
+# auto_preview = true

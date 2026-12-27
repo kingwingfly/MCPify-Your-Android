@@ -134,13 +134,13 @@ enum Style {
 impl Panel {
     fn button(
         &self,
-        title: &'static str,
+        title: impl IntoElement,
         glyph: &'static str,
         cmd: Request,
         style: Style,
         t: Palette,
         cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
+    ) -> gpui::Stateful<Div> {
         let (fg, bg, hover, border) = match style {
             Style::Plain => (t.text, t.surface, t.hover, t.border),
             Style::Accent => (0xffffff, 0x5b50dc, 0x4a3ec7, 0x5b50dc),
@@ -156,12 +156,50 @@ impl Panel {
             .border_1()
             .border_color(rgb(border))
             .bg(rgb(bg))
+            .text_size(px(14.))
+            .line_height(px(14. * 1.4))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(fg))
             .cursor_pointer()
             .hover(move |s| s.bg(rgb(hover)))
             .when(self.waiting, |s| s.opacity(0.55))
             .on_click(cx.listener(move |this, _, _, cx| this.send(cmd.clone(), cx)))
             .child(icon(glyph, 16., fg))
-            .child(bold(title, 14., fg))
+            .child(title)
+    }
+
+    fn preview_switch(
+        &self,
+        r: &RouteInfo,
+        t: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let enabled = r.auto_preview;
+        let command = Request::SetAutoPreview {
+            route: r.name.clone(),
+            enabled: !enabled,
+        };
+        row()
+            .id("auto-preview")
+            .h(px(36.))
+            .gap(px(9.))
+            .px(px(8.))
+            .rounded(px(9.))
+            .cursor_pointer()
+            .hover(move |style| style.bg(rgb(t.hover)))
+            .when(self.waiting, |s| s.opacity(0.55))
+            .on_click(cx.listener(move |this, _, _, cx| this.send(command.clone(), cx)))
+            .child(label(self.tr("自动投屏", "Auto-open viewer"), 14., t.text))
+            .child(
+                row()
+                    .w(px(36.))
+                    .h(px(21.))
+                    .px(px(3.))
+                    .rounded_full()
+                    .bg(rgb(if enabled { 0x5b50dc } else { t.muted }))
+                    .when(enabled, |s| s.justify_end())
+                    .child(div().size(px(15.)).rounded_full().bg(rgb(0xffffff))),
+            )
     }
 
     fn state(&self, r: &RouteInfo, t: Palette) -> (&'static str, u32, u32) {
@@ -540,7 +578,10 @@ impl Panel {
                 row()
                     .gap(px(8.))
                     .child(bold(self.tr("虚拟副屏", "Virtual displays"), 19., t.text))
-                    .child(label(screens.len().to_string(), 16., t.muted)),
+                    .child(label(screens.len().to_string(), 16., t.muted))
+                    .when(control && r.can_set_auto_preview, |s| {
+                        s.child(self.preview_switch(r, t, cx))
+                    }),
             )
             .when(r.viewer, |s| {
                 s.child(self.button(
@@ -771,7 +812,7 @@ impl Panel {
                 ),
                 Outcome::StorageFailure => self.tr(
                     "无法保存状态，请检查配置目录权限",
-                    "Could not save access state. Check profile permissions.",
+                    "Could not save changes. Check the configuration and its permissions.",
                 ),
                 _ => self.tr(
                     "操作未确认，请刷新后检查",
@@ -877,12 +918,28 @@ impl Render for Panel {
                 },
             )
             .when_some(chosen.filter(|_| self.manager.home()), |s, r| {
+                // Both labels size the same cell, keeping the icon and toolbar
+                // stationary even when the locale or the UI font changes.
+                let caption = div()
+                    .grid()
+                    .grid_cols_max_content(1)
+                    .flex_shrink_0()
+                    .text_center()
+                    .children(
+                        [
+                            (self.tr("刷新", "Refresh"), !r.checking),
+                            (self.tr("正在检查", "Checking"), r.checking),
+                        ]
+                        .map(|(text, show)| {
+                            div()
+                                .col_start(1)
+                                .row_start(1)
+                                .when(!show, |s| s.invisible())
+                                .child(text)
+                        }),
+                    );
                 s.child(self.button(
-                    if r.checking {
-                        self.tr("正在检查", "Checking")
-                    } else {
-                        self.tr("刷新", "Refresh")
-                    },
+                    caption,
                     "icons/refresh.svg",
                     Request::Refresh {
                         route: r.name.clone(),

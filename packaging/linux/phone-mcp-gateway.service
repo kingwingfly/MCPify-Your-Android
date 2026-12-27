@@ -5,7 +5,7 @@ ConditionPathExists=%E/phone-mcp/gateway.toml
 [Service]
 Type=exec
 Environment=PRISM_USER_SERVICE=1
-ExecStart=/usr/bin/phone-mcp-proxy gateway --config %E/phone-mcp/gateway.toml --headless
+ExecStart=/usr/bin/phone-mcp-proxy gateway --config %E/phone-mcp/gateway.toml
 Restart=on-failure
 RestartSec=10s
 UMask=0077

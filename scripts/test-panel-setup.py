@@ -113,6 +113,29 @@ def test_configure(root):
             "args": ["connect", "--owner-uid", str(uid), "--route", name, "--endpoint", role],
         } for role in roles}
         require(export == {"mcpServers": servers}, "export leaked details or included wrong roles")
+        cmd = [PROXY, "gateway", "--config", cfg, "--print-for", str(route["client_uid"])]
+        for client in ("json", "agy", "cursor", "gemini"):
+            require(json.loads(run(*cmd, "--client", client)) == export, f"wrong {client} export")
+        typed = {name: dict(server, type="stdio") for name, server in servers.items()}
+        for client, key in (("claude", "mcpServers"), ("vscode", "servers")):
+            require(json.loads(run(*cmd, "--client", client)) == {key: typed}, f"wrong {client} export")
+        local = {name: {"type": "local", "command": [server["command"], *server["args"]]}
+                 for name, server in servers.items()}
+        require(json.loads(run(*cmd, "--client", "opencode")) == {"mcp": {"servers": local}},
+                "wrong OpenCode v2 export")
+        codex = tomllib.loads(run(*cmd, "--client", "codex").decode())
+        expected = {key: dict(value, tool_timeout_sec=150) if key.endswith("-act") else value
+                    for key, value in servers.items()}
+        require(codex == {"mcp_servers": expected}, "wrong Codex export or Act timeout")
+        patch = run(*cmd, "--client", "dsh").decode()
+        require(patch.startswith("- insert:\n") and patch.count("toolCallTimeoutMs: 150000") == route["act"],
+                "wrong DSH patch or Act timeout")
+        for field, values in (("serverName", list(servers)), ("command", [v["command"] for v in servers.values()]),
+                              ("args", [v["args"] for v in servers.values()])):
+            entries = [json.loads(line.split(": ", 1)[1]) for line in patch.splitlines()
+                       if line.strip().startswith(field + ": ")]
+            require(sorted(entries) == sorted(values), f"wrong DSH {field}")
+        run(*cmd, "--client", "unknown", expect=False)
 
     usb = {"name": "usb", "profile": "usb/proxy.toml", "client_uid": uid + 1,
            "adb": True, "act": False, "auto_renew": False}
@@ -133,6 +156,8 @@ def test_configure(root):
     run(PROXY, "gateway", "--config", cfg, "--check")
     check_export(edited, ["readonly", "act"])
     check_export(other, ["readonly"])
+    run(PROXY, "gateway", "--config", cfg, "--client", "agy", expect=False)
+    print("All client exports preserved UID, roles, stdio arguments and approval timeouts")
     binding = root / "usb/desktop-client.uid"
     require(not binding.exists(), "offline edits unexpectedly bound a client UID")
     binding.write_text(str(uid + 1))

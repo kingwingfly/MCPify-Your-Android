@@ -1,7 +1,7 @@
 use super::manage::Method;
 use super::*;
 use gpui::{Entity, img};
-use phone_mcp_core::desktop::RouteDraft;
+use phone_mcp_core::{client_config::ClientFormat, desktop::RouteDraft};
 
 fn field(name: &'static str, value: &Entity<input::Field>, t: Palette) -> Div {
     col()
@@ -443,6 +443,87 @@ impl Panel {
             .child(instructions)
     }
 
+    fn export_page(&self, text: &str, t: Palette, cx: &Context<Self>) -> Div {
+        use ClientFormat::*;
+        let preset = |format| match format {
+            Codex => ("Codex", ".codex/config.toml"),
+            Agy => ("Antigravity · agy", ".agents/mcp_config.json"),
+            Claude => ("Claude Code", ".mcp.json"),
+            Dsh => ("DeepSeek · dsh", "phone.cordis.yml"),
+            Gemini => ("Gemini CLI", ".gemini/settings.json"),
+            Cursor => ("Cursor", ".cursor/mcp.json"),
+            VsCode => ("VS Code", ".vscode/mcp.json"),
+            OpenCode => ("OpenCode 2", "opencode.jsonc"),
+            Json => ("MCP JSON", "mcpServers"),
+        };
+        let active = self.manager.client;
+        let instructions = match active {
+            Dsh => self.tr(
+                "保存后运行 dsh web --patch ./phone.cordis.yml",
+                "Run dsh web --patch ./phone.cordis.yml",
+            ),
+            Json => self.tr(
+                "将条目合并到客户端的 MCP 配置。",
+                "Merge these entries into your client’s MCP config.",
+            ),
+            _ => self.tr(
+                "合并到项目配置后，在客户端确认信任。",
+                "Merge into the project file and confirm trust in the client.",
+            ),
+        };
+        let clients =
+            col().w(px(168.)).flex_shrink_0().gap(px(3.)).children(
+                ClientFormat::ALL.into_iter().map(|format| {
+                    let selected = active == format;
+                    row()
+                        .id(format.key())
+                        .flex_1()
+                        .max_h(px(36.))
+                        .rounded(px(9.))
+                        .px(px(10.))
+                        .justify_between()
+                        .cursor_pointer()
+                        .when(selected, |s| s.bg(rgb(t.soft)))
+                        .when(!selected, |s| s.hover(move |s| s.bg(rgb(t.hover))))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.manage(Action::Client(format), w, cx)
+                        }))
+                        .child(bold(
+                            preset(format).0,
+                            14.,
+                            if selected { t.accent } else { t.muted },
+                        ))
+                        .when(selected, |s| {
+                            s.child(icon("panel/check.svg", 16., t.accent))
+                        })
+                }),
+            );
+        let preview = col()
+            .min_w_0()
+            .flex_1()
+            .gap(px(8.))
+            .child(bold(preset(active).1, 16., t.text).font_family("monospace"))
+            .child(label(instructions, 14., t.muted).h(px(40.)))
+            .child(
+                div()
+                    .id(("client-code", active as usize))
+                    .overflow_scroll()
+                    .flex_1()
+                    .min_h_0()
+                    .rounded(px(13.))
+                    .bg(rgb(t.rail))
+                    .p(px(14.))
+                    .child(label(text.to_owned(), 14., t.text).font_family("monospace")),
+            );
+        div()
+            .flex()
+            .h_full()
+            .min_h(px(304.))
+            .gap(px(18.))
+            .child(clients)
+            .child(preview)
+    }
+
     pub(super) fn setup_page(&self, t: Palette, cx: &Context<Self>) -> Div {
         let m = &self.manager;
         let (title, main) = match &m.page {
@@ -506,44 +587,10 @@ impl Panel {
                     t.text,
                 ),
             ),
-            Page::Export(data) => {
-                let text = if m.toml { &data.toml } else { &data.json };
-                (
-                    self.tr("MCP 客户端配置", "MCP client config"),
-                    col()
-                        .gap(px(14.))
-                        .child(self.choices(
-                            "export",
-                            [("Codex · TOML", Action::Toml(true), m.toml), ("MCP · JSON", Action::Toml(false), !m.toml)],
-                            t,
-                            cx,
-                        ))
-                        .child(label(
-                            if m.toml {
-                                self.tr(
-                                    "合并到客户端账号的 Codex config.toml 中，随后重新连接。",
-                                    "Add these entries to Codex config.toml for the client account and reconnect.",
-                                )
-                            } else {
-                                self.tr(
-                                    "将 mcpServers 条目合并到客户端配置，随后重新连接。",
-                                    "Merge the mcpServers entries into the client configuration, then reconnect.",
-                                )
-                            },
-                            15.,
-                            t.muted,
-                        ))
-                        .child(
-                            div()
-                                .id("client-code")
-                                .overflow_x_scroll()
-                                .rounded(px(13.))
-                                .bg(rgb(t.rail))
-                                .p(px(16.))
-                                .child(label(text.clone(), 14., t.text).font_family("monospace").whitespace_nowrap()),
-                        ),
-                )
-            }
+            Page::Export(data) => (
+                self.tr("MCP 客户端配置", "MCP client config"),
+                self.export_page(&data[&m.client], t, cx),
+            ),
             Page::Home => unreachable!(),
         };
         let next = match &m.page {

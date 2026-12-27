@@ -12,6 +12,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use config::Profile;
+use phone_mcp_core::client_config::{ClientConfig, ClientFormat, StdioServer};
 use phone_mcp_core::desktop::{self, Event};
 use std::{
     io::{self, BufRead, Read, Write},
@@ -19,7 +20,7 @@ use std::{
     os::linux::net::SocketAddrExt,
     os::unix::net::{SocketAddr, UnixListener as StdListener, UnixStream as StdStream},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 use tokio::{
@@ -34,10 +35,10 @@ pub(crate) struct Serve {
     /// Owner's private gateway.toml. Profile paths are relative to this file.
     #[arg(long)]
     config: PathBuf,
-    /// No automatic preview (default). The desktop owner may still open a viewer.
+    /// Force automatic preview off for all routes. The owner can still open a viewer.
     #[arg(long, conflicts_with = "preview")]
     headless: bool,
-    /// Show one shared GPUI preview per active Act route, on demand.
+    /// Force automatic preview on for all Act routes. Otherwise use each route’s setting.
     #[arg(long)]
     preview: bool,
     /// Check profiles and permissions without binding listeners or connecting.
@@ -46,6 +47,8 @@ pub(crate) struct Serve {
     /// Print MCP client configuration only for this Linux UID and exit.
     #[arg(long, value_name = "UID")]
     print_for: Option<u32>,
+    #[arg(long, visible_alias = "format", requires = "print_for", help = ClientFormat::HELP)]
+    client: Option<ClientFormat>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -73,23 +76,34 @@ fn address(owner: u32, uid: u32, name: &str, role: ClientRole) -> Result<SocketA
     Ok(SocketAddr::from_abstract_name(label.as_bytes())?)
 }
 
-fn client_config(routes: &[Profile], uid: u32) -> Result<serde_json::Value> {
-    let exe = std::env::current_exe()?;
-    let mut servers = serde_json::Map::new();
+fn client_config(routes: &[Profile], uid: u32) -> Result<ClientConfig> {
+    let exe = std::env::current_exe()?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("MCP requires a UTF-8 executable path"))?;
+    let owner = owner_uid().to_string();
+    let mut config = ClientConfig::default();
     for route in routes.iter().filter(|r| r.uid == uid) {
         for role in route.endpoints() {
-            servers.insert(
+            config.servers.insert(
                 format!("phone-{}-{role}", route.name),
-                serde_json::json!({
-                    "command":exe,
-                    "args":["connect","--owner-uid",owner_uid().to_string(),
-                            "--route",route.name,"--endpoint",role.to_string()]
-                }),
+                StdioServer {
+                    command: exe.clone(),
+                    args: vec![
+                        "connect".into(),
+                        "--owner-uid".into(),
+                        owner.clone(),
+                        "--route".into(),
+                        route.name.clone(),
+                        "--endpoint".into(),
+                        role.to_string(),
+                    ],
+                },
             );
         }
     }
-    ensure!(!servers.is_empty(), "no routes for this UID");
-    Ok(serde_json::json!({"mcpServers":servers}))
+    ensure!(!config.servers.is_empty(), "no routes for this UID");
+    Ok(config)
 }
 
 // Flush each chunk, including the final newline of a multi-buffer MCP reply.
@@ -163,7 +177,8 @@ pub(crate) fn connect(args: Connect) -> Result<()> {
 
 struct Route {
     profile: Profile,
-    native: bool,
+    preview_override: Option<bool>,
+    auto_preview: Arc<AtomicBool>,
     preview: OnceCell<Option<Arc<NativePreviewManager>>>,
     slots: Arc<Semaphore>,
     renewal: renewal::Schedule,
@@ -171,6 +186,24 @@ struct Route {
 }
 
 impl Route {
+    async fn viewer(&self, client: &Arc<PqcMtlsClient>) -> Option<Arc<NativePreviewManager>> {
+        self.preview
+            .get_or_init(|| async {
+                let manager = build_preview_manager(
+                    client,
+                    ClientRole::Act,
+                    &self.profile.path,
+                    PreviewMode::Native,
+                    false,
+                    false,
+                )?;
+                manager.attach_gateway(self.auto_preview.clone(), self.profile.forward.clone());
+                Some(manager)
+            })
+            .await
+            .clone()
+    }
+
     async fn session(&self, socket: UnixStream, role: ClientRole) -> Result<()> {
         let profile = &self.profile;
         // Keep a read lease until this session ends. A renewal replaces both
@@ -206,29 +239,14 @@ impl Route {
             }),
         ));
         let _session = self.control.register(role, &gate);
-        let mut cfg = profile.config.clone();
-        let want_viewer = self.native && role == ClientRole::Act;
-        if want_viewer && let Some(forward) = &profile.forward {
-            cfg.target_addr = forward.ensure().await?.to_string();
-        }
-        let mut client = PqcMtlsClient::new(cfg, role, false, gate)?;
+        let mut client = PqcMtlsClient::new(profile.config.clone(), role, false, gate)?;
         client.gateway = true;
         client.forward = profile.forward.clone();
         let client = Arc::new(client);
-        let preview = if want_viewer {
-            self.preview
-                .get_or_init(|| async {
-                    build_preview_manager(
-                        &client,
-                        role,
-                        &profile.path,
-                        PreviewMode::Native,
-                        false,
-                        false,
-                    )
-                })
-                .await
-                .clone()
+        // Attach on Act even when the route switch is initially off so existing
+        // sessions see owner changes. Never open an ADB forward just for a viewer.
+        let preview = if role.allows_act() && self.preview_override != Some(false) {
+            self.viewer(&client).await
         } else {
             None
         };
@@ -284,9 +302,10 @@ impl Route {
 pub(crate) async fn serve(args: Serve) -> Result<()> {
     let profiles = config::load(&args.config)?;
     if let Some(uid) = args.print_for {
+        let config = client_config(&profiles, uid)?;
         println!(
             "{}",
-            serde_json::to_string_pretty(&client_config(&profiles, uid)?)?
+            config.render(args.client.unwrap_or_default())?.trim_end()
         );
         return Ok(());
     }
@@ -305,9 +324,13 @@ pub(crate) async fn serve(args: Serve) -> Result<()> {
     let panel_listener = UnixListener::from_std(panel_listener)?;
     for profile in profiles {
         let paused = profile.path.with_file_name("desktop-paused").try_exists()?;
+        let preview_override = (args.preview || args.headless).then_some(args.preview);
+        let auto_preview =
+            profile.access.allows_act() && preview_override.unwrap_or(profile.auto_preview);
         let route = Arc::new(Route {
             profile,
-            native: args.preview && !args.headless,
+            preview_override,
+            auto_preview: Arc::new(AtomicBool::new(auto_preview)),
             preview: OnceCell::new(),
             slots: Arc::new(Semaphore::new(8)),
             renewal: renewal::Schedule::default(),

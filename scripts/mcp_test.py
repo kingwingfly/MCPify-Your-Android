@@ -19,12 +19,12 @@ def require(condition, error):
         raise RuntimeError(error)
 
 
-def panel(cfg, op="snapshot", route=None):
+def panel(cfg, op="snapshot", route=None, **fields):
     digest = hashlib.sha384(os.fsencode(cfg.resolve())).hexdigest()[:32]
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         peer.settimeout(10)
         peer.connect(f"\0io.local.phonemcp.panel.v1.{os.geteuid()}.{digest}")
-        payload = {"op": op}
+        payload = {"op": op, **fields}
         if route:
             payload["route"] = route
         peer.sendall(json.dumps(payload).encode() + b"\n")

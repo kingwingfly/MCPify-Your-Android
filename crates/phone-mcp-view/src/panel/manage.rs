@@ -1,8 +1,8 @@
 use super::{Panel, input::Field};
 use crate::panel::setup::{self, Job, Setup, Update};
 use gpui::{App, ClipboardItem, Context, Entity, RenderImage, Window};
+use phone_mcp_core::client_config::{ClientConfig, ClientFormat};
 use phone_mcp_core::desktop::{RouteDraft, SetupOutcome, SetupReply, SetupRequest};
-use serde::Deserialize;
 use std::{collections::BTreeMap, net::Ipv4Addr, sync::Arc};
 use tokio::sync::oneshot;
 
@@ -67,34 +67,20 @@ impl Editor {
     }
 }
 
-pub(super) struct Formats {
-    pub json: String,
-    pub toml: String,
-}
+pub(super) type Formats = BTreeMap<ClientFormat, String>;
 
 // An export contains only connect commands, never a profile or a credential.
 // Reject unexpected helper output before showing it or touching the clipboard.
-fn formats(route: &str, raw: &str) -> Option<Formats> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Config {
-        #[serde(rename = "mcpServers")]
-        servers: BTreeMap<String, Server>,
-    }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Server {
-        command: String,
-        args: Vec<String>,
-    }
-    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let cfg: Config = serde_json::from_value(value.clone()).ok()?;
+fn formats(route: &str, act: bool, raw: &str) -> Option<Formats> {
+    let cfg: ClientConfig = serde_json::from_str(raw).ok()?;
     if !setup::valid_name(route) || !cfg.servers.contains_key(&format!("phone-{route}-readonly")) {
         return None;
     }
     let owner = unsafe { libc::geteuid() }.to_string();
-    let mut toml = String::new();
-    for (key, server) in cfg.servers {
+    if cfg.servers.contains_key(&format!("phone-{route}-act")) != act {
+        return None;
+    }
+    for (key, server) in &cfg.servers {
         let role = key.strip_prefix(&format!("phone-{route}-"))?;
         if !matches!(role, "readonly" | "act")
             || server.args
@@ -113,16 +99,11 @@ fn formats(route: &str, raw: &str) -> Option<Formats> {
         {
             return None;
         }
-        let cmd = serde_json::to_string(&server.command).ok()?;
-        let args = serde_json::to_string(&server.args).ok()?;
-        toml.push_str(&format!(
-            "[mcp_servers.{key}]\ncommand = {cmd}\nargs = {args}\n\n"
-        ));
     }
-    Some(Formats {
-        json: serde_json::to_string_pretty(&value).ok()?,
-        toml,
-    })
+    ClientFormat::ALL
+        .into_iter()
+        .map(|client| Some((client, cfg.render(client).ok()?)))
+        .collect()
 }
 
 pub(in crate::panel) struct Manager {
@@ -136,7 +117,7 @@ pub(in crate::panel) struct Manager {
     pub restart: bool,
     pub busy: bool,
     pub copied: bool,
-    pub toml: bool,
+    pub client: ClientFormat,
     pub setup: Setup,
     pending: Option<SetupRequest>,
     confirm: Option<oneshot::Sender<String>>,
@@ -156,7 +137,7 @@ impl Manager {
             restart: false,
             setup,
             copied: false,
-            toml: true,
+            client: ClientFormat::Codex,
             pending: Some(SetupRequest::List),
             confirm: None,
         }
@@ -194,7 +175,7 @@ pub(super) enum Action {
     Delete,
     Export,
     Copy,
-    Toml(bool),
+    Client(ClientFormat),
     Restart,
     Apply,
     Reload,
@@ -264,7 +245,10 @@ impl Panel {
                 self.manager.restart = true;
             }
             Some(SetupRequest::Export { route }) => {
-                if let Some(config) = reply.export.and_then(|raw| formats(&route, &raw)) {
+                let saved = self.manager.saved.iter().find(|r| r.name == route);
+                if let Some(config) =
+                    saved.and_then(|r| formats(&route, r.act, reply.export.as_deref()?))
+                {
                     self.manager.page = Page::Export(config);
                     self.manager.copied = false;
                 } else {
@@ -532,17 +516,13 @@ impl Panel {
                     }));
                 }
             }
-            Toml(on) => {
-                self.manager.toml = on;
+            Client(client) => {
+                self.manager.client = client;
                 self.manager.copied = false;
             }
             Copy => {
                 if let Page::Export(data) = &self.manager.page {
-                    let config = if self.manager.toml {
-                        &data.toml
-                    } else {
-                        &data.json
-                    };
+                    let config = &data[&self.manager.client];
                     cx.write_to_clipboard(ClipboardItem::new_string(config.clone()));
                     self.manager.copied = true;
                 }
@@ -575,18 +555,27 @@ mod tests {
             "command":"/opt/Prism Suite/phone-mcp-proxy",
             "args":["connect","--owner-uid",owner,"--route","demo","--endpoint","readonly"]
         }}});
-        let valid = formats("demo", &config.to_string()).unwrap();
-        assert!(valid.toml.contains("[mcp_servers.phone-demo-readonly]"));
-        assert!(valid.toml.contains("/opt/Prism Suite/phone-mcp-proxy"));
+        let valid = formats("demo", false, &config.to_string()).unwrap();
+        assert!(valid[&ClientFormat::Codex].contains("[mcp_servers.phone-demo-readonly]"));
+        assert!(valid[&ClientFormat::Codex].contains("/opt/Prism Suite/phone-mcp-proxy"));
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&valid.json).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&valid[&ClientFormat::Json]).unwrap(),
             config
         );
-        assert!(formats("other", &config.to_string()).is_none());
+        assert_eq!(valid.len(), ClientFormat::ALL.len());
+        assert!(valid.values().all(|text| !text.contains("phone-demo-act")));
+        assert!(formats("other", false, &config.to_string()).is_none());
+        assert!(formats("demo", true, &config.to_string()).is_none());
+        let mut both = config.clone();
+        both["mcpServers"]["phone-demo-act"] = config["mcpServers"]["phone-demo-readonly"].clone();
+        both["mcpServers"]["phone-demo-act"]["args"][6] = "act".into();
+        assert!(formats("demo", false, &both.to_string()).is_none());
+        let valid = formats("demo", true, &both.to_string()).unwrap();
+        assert!(valid.values().all(|text| text.contains("phone-demo-act")));
         config["mcpServers"]["phone-demo-readonly"]["args"][6] = "act".into();
-        assert!(formats("demo", &config.to_string()).is_none());
+        assert!(formats("demo", false, &config.to_string()).is_none());
         config["mcpServers"]["phone-demo-readonly"]["args"][6] = "readonly".into();
         config["mcpServers"]["phone-demo-readonly"]["env"] = serde_json::json!({});
-        assert!(formats("demo", &config.to_string()).is_none());
+        assert!(formats("demo", false, &config.to_string()).is_none());
     }
 }

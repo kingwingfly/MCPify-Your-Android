@@ -1,8 +1,8 @@
 //! Desktop-only control plane. No TCP listener, phone credentials, arbitrary
 //! MCP calls or user-provided executable paths are exposed here.
 use super::{
-    BiometricGate, ClientRole, PqcMtlsClient, PreviewMode, Route, UnixListener, UnixStream,
-    build_preview_manager, observe, owner_uid,
+    BiometricGate, ClientRole, PqcMtlsClient, Route, UnixListener, UnixStream, config, observe,
+    owner_uid,
 };
 use anyhow::{Result, ensure};
 use parking_lot::Mutex;
@@ -16,7 +16,7 @@ use phone_mcp_core::{
 use std::{
     collections::VecDeque,
     fs,
-    sync::{Arc, Weak},
+    sync::{Arc, Weak, atomic::Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -206,6 +206,8 @@ impl Route {
             controllers: act,
             authorized,
             viewer,
+            auto_preview: self.auto_preview.load(Ordering::Acquire),
+            can_set_auto_preview: profile.access.allows_act() && self.preview_override.is_none(),
             checking: local.checking,
             connection: local.connection.clone(),
             events: local.activity.iter().copied().collect(),
@@ -227,32 +229,13 @@ impl Route {
             };
             display.id
         };
-        let mut cfg = self.profile.config.clone();
-        if let Some(forward) = &self.profile.forward {
-            // A successful probe already established this mapping. Never
-            // hold up pause/disconnect while a phone is being reconnected.
-            cfg.target_addr = forward.active_address()?.to_string();
-        }
         let client = Arc::new(PqcMtlsClient::new(
-            cfg,
+            self.profile.config.clone(),
             ClientRole::Act,
             false,
             Arc::new(BiometricGate::new(true, Duration::ZERO)),
         )?);
-        let preview = self
-            .preview
-            .get_or_init(|| async {
-                build_preview_manager(
-                    &client,
-                    ClientRole::Act,
-                    &self.profile.path,
-                    PreviewMode::Native,
-                    false,
-                    false,
-                )
-            })
-            .await;
-        let Some(manager) = preview else {
+        let Some(manager) = self.viewer(&client).await else {
             return Ok(false);
         };
         let opened = manager.open_from_panel(id).await;
@@ -322,6 +305,7 @@ async fn apply(routes: &[Arc<Route>], req: Request, work: &mut JoinSet<()>) -> O
         | Request::Pause { route }
         | Request::Resume { route }
         | Request::OpenViewer { route }
+        | Request::SetAutoPreview { route, .. }
         | Request::CloseViewer { route } => route,
     };
     let Some(route) = routes.iter().find(|r| r.profile.name == *name) else {
@@ -335,6 +319,25 @@ async fn apply(routes: &[Arc<Route>], req: Request, work: &mut JoinSet<()>) -> O
             let mut local = route.control.0.lock();
             local.disconnect();
             local.record(Event::Disconnected);
+        }
+        Request::SetAutoPreview { enabled, .. } => {
+            if !route.profile.access.allows_act() {
+                return Outcome::ReadOnly;
+            }
+            if route.preview_override.is_some() {
+                return Outcome::Unavailable;
+            }
+            if config::editor::set_auto_preview(&route.profile, enabled).is_err() {
+                return Outcome::StorageFailure;
+            }
+            let changed = route.auto_preview.swap(enabled, Ordering::AcqRel) != enabled;
+            if changed
+                && enabled
+                && route.control.token().is_some()
+                && let Some(Some(manager)) = route.preview.get()
+            {
+                manager.open_if_ready().await;
+            }
         }
         Request::OpenViewer { .. } => {
             if !route.profile.access.allows_act() {

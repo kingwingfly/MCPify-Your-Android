@@ -118,7 +118,7 @@ transport = "direct"
     print("Offline profile validation, duplicate identities and per-UID exports passed")
     with ExitStack() as stack:
         main = start(stack, one)
-        service = stack.enter_context(process(*gateway, "--headless"))
+        service = stack.enter_context(process(*gateway))
         for _ in range(100):
             require(service.poll() is None, "Gateway exited during startup")
             if (root / "other/desktop-client.uid").exists():
@@ -167,6 +167,16 @@ transport = "direct"
                                                                 "127.0.0.1", "sha384", "request.json"]), "unsafe panel data")
         require(panel(cfg, "open_viewer", name + "-observer")["outcome"] == "ReadOnly", "readonly viewer allowed")
         require(panel(cfg, "pause", "unknown")["outcome"] == "UnknownRoute", "unknown route accepted")
+        require(a["can_set_auto_preview"] and not any(r["auto_preview"] for r in state["routes"]),
+                "automatic preview was enabled by default")
+        require(panel(cfg, "set_auto_preview", name + "-observer", enabled=True)["outcome"] == "ReadOnly",
+                "readonly route enabled automatic preview")
+        updated = panel(cfg, "set_auto_preview", alpha_name, enabled=True)
+        require(updated["outcome"] == "Ok" and [r["name"] for r in updated["routes"] if r["auto_preview"]] == [alpha_name],
+                "live automatic preview change crossed routes")
+        require(cfg.stat().st_mode & 0o777 == 0o600 and tomllib.loads(cfg.read_text())["route"][0]["auto_preview"],
+                "route preference was not privately persisted")
+        require("result" in call(act, "tools/list", {}, 100), "toggle disconnected the Act client")
         check_limits(uid, name, beta)
         require("error" in call(alpha, "resources/read", {"uri": "phone://clipboard"}, 3),
                 "delegated client got owner resources")
@@ -200,7 +210,7 @@ transport = "direct"
         for conn in (alpha, beta, act):
             require(conn.wait(timeout=5) == 0, "connector survived Gateway shutdown")
         print("Loss isolation, restart recovery, individual EOF and clean shutdown passed")
-        service = stack.enter_context(process(*gateway, "--headless"))
+        service = stack.enter_context(process(*gateway))
         for _ in range(100):
             require(service.poll() is None, "Gateway restart failed")
             try:
@@ -212,6 +222,12 @@ transport = "direct"
             raise RuntimeError("restarted panel unavailable")
         require(len(routes_after_restart) == 4 and all(r["paused"] for r in routes_after_restart),
                 "pause did not survive restart")
+        require([r["name"] for r in routes_after_restart if r["auto_preview"]] == [alpha_name],
+                "route preview setting did not survive restart")
+        updated = panel(cfg, "set_auto_preview", alpha_name, enabled=False)
+        require(updated["outcome"] == "Ok" and not any(r["auto_preview"] for r in updated["routes"]),
+                "failed to disable automatic preview")
+        print("Live preview preference, privacy, route isolation and persistence passed")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as blocked:
             blocked.settimeout(3)
             blocked.connect(f"\0io.local.phonemcp.v2.{uid}.{uid}.{alpha_name}.act")
@@ -242,7 +258,7 @@ def prepare_headless(root, binaries):
         run(*phone[0], "authority", "policy", "--name", name, "--sha384", identity["sha384"],
             "--set-approval", data=policy)
         routes.append(f'[[route]]\nname="{prefix}-{name}"\nprofile="../{name}/proxy.toml"\n'
-                      'transport="direct"\naccess="act"\n')
+                      'transport="direct"\naccess="act"\nauto_preview=true\n')
     cfg.write_text("".join(routes))
     return phone, cfg, prefix
 
@@ -254,12 +270,15 @@ def check_headless(root, binaries, wait_for_expiry=False):
     with ExitStack() as stack:
         start(stack, phone)
         gateway = stack.enter_context(process("env", "-u", "DISPLAY", "-u", "WAYLAND_DISPLAY", "-u", "PRISM_USER_SERVICE",
-                                               proxy, "gateway", "--config", cfg, "--headless"))
+                                               proxy, "gateway", "--config", cfg))
         for _ in range(80):
             require(gateway.poll() is None, "headless Gateway exited")
             if (root / "off/desktop-client.uid").exists():
                 break
             time.sleep(.04)
+
+        require(all(r["auto_preview"] and not r["viewer"] for r in panel(cfg)["routes"]),
+                "desktop-free preview setting must not start a viewer")
 
         def client(name, role="act", allowed=True):
             p = stack.enter_context(process(proxy, "connect", "--route", prefix + "-" + name,
@@ -410,6 +429,7 @@ def check_package(archive, root):
     # Change only its path in the verification copy.
     service = (unit_dir / unit).read_text()
     require("ExecStart=/usr/bin/phone-mcp-proxy gateway " in service, "invalid Gateway command")
+    require("--preview" not in service and "--headless" not in service, "service overrides route settings")
     (root / unit).write_text(service.replace("/usr/bin/", f"{stage}/usr/bin/"))
     run("env", f"XDG_RUNTIME_DIR={root}", "systemd-analyze", "--user", "--generators=no",
         "--man=no", "verify", root / unit)

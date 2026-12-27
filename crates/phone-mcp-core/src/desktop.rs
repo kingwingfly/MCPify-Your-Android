@@ -71,6 +71,7 @@ pub enum Request {
     PauseAll,
     OpenViewer { route: String },
     CloseViewer { route: String },
+    SetAutoPreview { route: String, enabled: bool },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -103,6 +104,11 @@ pub struct RouteInfo {
     pub controllers: u8,
     pub authorized: u8,
     pub viewer: bool,
+    #[serde(default)]
+    pub auto_preview: bool,
+    /// Absent on older Gateways and false when a command line flag overrides the route.
+    #[serde(default)]
+    pub can_set_auto_preview: bool,
     pub checking: bool,
     pub connection: Connection,
     pub events: Vec<Activity>,

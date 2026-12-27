@@ -118,6 +118,14 @@ fn modify(raw: &str, drafts: &[RouteDraft], req: SetupRequest) -> Edit<String> {
             {
                 row.remove("serial");
             }
+            // A replacement identity must opt in to displaying its screen again.
+            if !route.act
+                || drafts.get(index).is_some_and(|d| {
+                    !d.act || d.profile != route.profile || d.client_uid != route.client_uid
+                })
+            {
+                row.remove("auto_preview");
+            }
             set_field(row, "name", route.name);
             set_field(row, "profile", route.profile);
             set_field(row, "client_uid", i64::from(route.client_uid));
@@ -133,30 +141,63 @@ fn modify(raw: &str, drafts: &[RouteDraft], req: SetupRequest) -> Edit<String> {
     Ok(doc.to_string())
 }
 
-fn execute(path: &Path, request: SetupRequest) -> Edit<SetupReply> {
-    if owner_uid() == 0 || path.file_name().is_none() {
-        return Err(Outcome::InvalidConfig);
-    }
+fn lock_directory(path: &Path) -> Edit<fs::File> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    create_private_dir_all(parent).map_err(|_| Outcome::StorageFailure)?;
+    let dir = fs::File::open(parent).map_err(|_| Outcome::StorageFailure)?;
+    let meta = dir.metadata().map_err(|_| Outcome::StorageFailure)?;
+    if meta.uid() != owner_uid() || meta.mode() & 0o022 != 0 {
+        return Err(Outcome::StorageFailure);
+    }
+    dir.try_lock().map_err(|_| Outcome::StorageFailure)?;
+    Ok(dir)
+}
+
+// Live control accepts only a boolean. Resolve the route against the current
+// owner file under the same lock as the offline editor, never a client path.
+pub(crate) fn set_auto_preview(profile: &super::Profile, enabled: bool) -> Edit<()> {
+    let path = &profile.gateway_path;
+    let _lock = lock_directory(path)?;
+    let raw = read(path)?.ok_or(Outcome::InvalidConfig)?;
+    let file = parse(&raw)?;
+    let index = file
+        .route
+        .iter()
+        .position(|r| r.name == profile.name)
+        .ok_or(Outcome::UnknownRoute)?;
+    let routes = validate(path, file).map_err(|_| Outcome::ProfileRejected)?;
+    let current = &routes[index];
+    if !current.access.allows_act() || current.uid != profile.uid || current.path != profile.path {
+        return Err(Outcome::InvalidRoute);
+    }
+    let mut doc = raw
+        .parse::<DocumentMut>()
+        .map_err(|_| Outcome::InvalidConfig)?;
+    let table = doc
+        .get_mut("route")
+        .and_then(Item::as_array_of_tables_mut)
+        .and_then(|tables| tables.get_mut(index))
+        .ok_or(Outcome::InvalidConfig)?;
+    set_field(table, "auto_preview", enabled);
+    let next = doc.to_string();
+    if next.len() > MAX_REPLY || read(path)?.as_ref() != Some(&raw) {
+        return Err(Outcome::StorageFailure);
+    }
+    write_secret_file(path, next.as_bytes()).map_err(|_| Outcome::StorageFailure)
+}
+
+fn execute(path: &Path, request: SetupRequest) -> Edit<SetupReply> {
+    if owner_uid() == 0 || path.file_name().is_none() {
+        return Err(Outcome::InvalidConfig);
+    }
     let editing = matches!(
         request,
         SetupRequest::RemoveRoute { .. } | SetupRequest::SaveRoute { .. }
     );
-    let _lock = if editing {
-        create_private_dir_all(parent).map_err(|_| Outcome::StorageFailure)?;
-        let dir = fs::File::open(parent).map_err(|_| Outcome::StorageFailure)?;
-        let meta = dir.metadata().map_err(|_| Outcome::StorageFailure)?;
-        if meta.uid() != owner_uid() || meta.mode() & 0o022 != 0 {
-            return Err(Outcome::StorageFailure);
-        }
-        dir.try_lock().map_err(|_| Outcome::StorageFailure)?;
-        Some(dir)
-    } else {
-        None
-    };
+    let _lock = editing.then(|| lock_directory(path)).transpose()?;
     let initial = read(path)?;
     let raw = initial.as_deref().unwrap_or("route = []\n");
     let mut file = parse(raw)?;
@@ -220,6 +261,42 @@ pub(crate) fn configure(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_opt_in_only_survives_edits_to_the_same_act_identity() {
+        let raw = r#"[[route]]
+name = "one"
+profile = "a/proxy.toml"
+client_uid = 42
+access = "act"
+transport = "adb"
+auto_preview = true
+"#;
+        let drafts = list(&parse(raw).unwrap()).unwrap();
+        let updated = |route| {
+            let next = modify(
+                raw,
+                &drafts,
+                SetupRequest::SaveRoute {
+                    original: Some("one".into()),
+                    route,
+                },
+            )
+            .unwrap();
+            parse(&next).unwrap().route[0].auto_preview
+        };
+        let mut route = drafts[0].clone();
+        route.name = "renamed".into();
+        assert!(updated(route.clone()));
+        route.client_uid = 24;
+        assert!(!updated(route));
+        let mut route = drafts[0].clone();
+        route.act = false;
+        assert!(!updated(route));
+        let mut route = drafts[0].clone();
+        route.profile = "b/proxy.toml".into();
+        assert!(!updated(route));
+    }
 
     #[test]
     fn updates_keep_inline_comments_on_changed_and_unchanged_fields() {

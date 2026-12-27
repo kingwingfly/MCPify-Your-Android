@@ -68,8 +68,20 @@ struct RunningViewer {
     kill_tx: Option<oneshot::Sender<()>>,
 }
 
+#[cfg(target_os = "linux")]
+struct GatewaySettings {
+    automatic: Arc<std::sync::atomic::AtomicBool>,
+    forward: Option<Arc<crate::adb::Forward>>,
+}
+
 #[derive(Default)]
 struct ManagerState {
+    #[cfg(target_os = "linux")]
+    gateway: Option<GatewaySettings>,
+    ready: bool,
+    launching: bool,
+    #[cfg(target_os = "linux")]
+    desktop_unavailable: Option<std::time::Instant>,
     running: Option<RunningViewer>,
     known_active_ids: HashSet<u32>,
     /// Set if the user manually closes `phone-mcp-view` while VDs remain active; reset once all
@@ -80,6 +92,30 @@ struct ManagerState {
     next_gen: u64,
     warned_no_viewer: bool,
     shutting_down: bool,
+}
+
+impl ManagerState {
+    fn may_open(&self, manual: bool) -> bool {
+        if self.shutting_down
+            || self.known_active_ids.is_empty()
+            || self.running.is_some()
+            || self.silenced
+        {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if !manual && let Some(settings) = &self.gateway {
+            return settings
+                .automatic
+                .load(std::sync::atomic::Ordering::Acquire)
+                && self
+                    .desktop_unavailable
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = manual;
+        true
+    }
 }
 
 /// Manages a single multi-VD native `phone-mcp-view` child process spawned on demand when at
@@ -143,13 +179,35 @@ impl NativePreviewManager {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn attach_gateway(
+        &self,
+        automatic: Arc<std::sync::atomic::AtomicBool>,
+        forward: Option<Arc<crate::adb::Forward>>,
+    ) {
+        self.state.lock().gateway = Some(GatewaySettings { automatic, forward });
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn open_if_ready(self: &Arc<Self>) {
+        {
+            let mut state = self.state.lock();
+            state.silenced = false;
+            state.desktop_unavailable = None;
+        }
+        self.ensure_viewer(false).await;
+    }
+
+    #[cfg(target_os = "linux")]
     pub async fn open_from_panel(self: &Arc<Self>, display_id: u32) -> bool {
-        self.state.lock().silenced = false;
-        self.apply_update(VdSyncUpdate::EnsureSingle(ActiveVdSpec {
-            display_id,
-            label: String::new(),
-        }))
-        .await;
+        if display_id == 0 {
+            return false;
+        }
+        {
+            let mut state = self.state.lock();
+            state.silenced = false;
+            state.known_active_ids.insert(display_id);
+        }
+        self.ensure_viewer(true).await;
         self.is_viewer_running().await
     }
 
@@ -186,17 +244,7 @@ impl NativePreviewManager {
         if self.mode != PreviewMode::Native {
             return;
         }
-        let Some(viewer_bin) = self.viewer_bin.clone() else {
-            let mut st = self.state.lock();
-            if !st.warned_no_viewer {
-                st.warned_no_viewer = true;
-                warn!("phone-mcp-view binary unavailable; skipping native desktop preview");
-            }
-            return;
-        };
-
         let mut kill_tx_opt: Option<oneshot::Sender<()>> = None;
-        let mut spawn_gen: Option<u64> = None;
 
         {
             let mut st = self.state.lock();
@@ -219,37 +267,23 @@ impl NativePreviewManager {
                         None => false,
                     };
 
+                    st.ready = !ready.is_empty() || phone_triggered;
                     st.known_active_ids = existing_ids;
                     if st.known_active_ids.is_empty() {
+                        st.ready = false;
                         st.silenced = false;
                         if let Some(mut running) = st.running.take() {
                             kill_tx_opt = running.kill_tx.take();
                         }
-                    } else {
-                        if phone_triggered {
-                            info!(
-                                preview_open_seq = ?preview_open_seq,
-                                focus_display_id = ?preview_focus_display_id,
-                                "phone requested desktop preview; clearing silence and ensuring viewer is open"
-                            );
-                            st.silenced = false;
-                        }
-                        if (!ready.is_empty() || phone_triggered)
-                            && st.running.is_none()
-                            && !st.silenced
-                        {
-                            st.next_gen = st.next_gen.wrapping_add(1);
-                            spawn_gen = Some(st.next_gen);
-                        }
+                    } else if phone_triggered {
+                        info!(focus_display_id = ?preview_focus_display_id, "phone requested desktop preview");
+                        st.silenced = false;
                     }
                 }
                 VdSyncUpdate::EnsureSingle(spec) => {
                     if spec.display_id > 0 {
                         st.known_active_ids.insert(spec.display_id);
-                        if st.running.is_none() && !st.silenced {
-                            st.next_gen = st.next_gen.wrapping_add(1);
-                            spawn_gen = Some(st.next_gen);
-                        }
+                        st.ready = true;
                     }
                 }
             }
@@ -260,11 +294,47 @@ impl NativePreviewManager {
             let _ = tx.send(());
         }
 
-        let Some(generation) = spawn_gen else {
+        self.ensure_viewer(false).await;
+    }
+
+    async fn ensure_viewer(self: &Arc<Self>, manual: bool) {
+        if self.mode != PreviewMode::Native {
+            return;
+        }
+        let Some(viewer_bin) = self.viewer_bin.clone() else {
+            let mut st = self.state.lock();
+            if !st.warned_no_viewer {
+                st.warned_no_viewer = true;
+                warn!("phone-mcp-view binary unavailable; skipping native desktop preview");
+            }
             return;
         };
 
-        let args = build_native_viewer_args(&self.launch_spec);
+        let generation = {
+            let mut st = self.state.lock();
+            if (!manual && !st.ready) || st.launching || !st.may_open(manual) {
+                return;
+            }
+            st.launching = true;
+            st.next_gen = st.next_gen.wrapping_add(1);
+            st.next_gen
+        };
+        // Never put desktop/session discovery on the MCP response path. A
+        // headless SSH session may be serving requests before graphical login.
+        #[cfg(target_os = "linux")]
+        if !manual && crate::linux_auth::user_service() {
+            let manager = self.clone();
+            tokio::spawn(async move {
+                manager.launch(viewer_bin, generation, false).await;
+                manager.state.lock().launching = false;
+            });
+            return;
+        }
+        self.launch(viewer_bin, generation, manual).await;
+        self.state.lock().launching = false;
+    }
+
+    async fn launch(&self, viewer_bin: PathBuf, generation: u64, manual: bool) {
         let launch = std::process::Command::new(&viewer_bin);
         #[cfg(target_os = "linux")]
         let launch = if crate::linux_auth::user_service() {
@@ -275,13 +345,35 @@ impl NativePreviewManager {
             })
             .await
             else {
-                warn!("No owner desktop available to open the viewer");
+                self.state.lock().desktop_unavailable = Some(std::time::Instant::now());
+                tracing::debug!("No owner desktop available to open the viewer");
                 return;
             };
             ready
         } else {
             launch
         };
+        // Resolve the live ADB mapping only after an authenticated response
+        // or owner probe. Never use a profile's placeholder loopback port.
+        #[cfg(target_os = "linux")]
+        let spec = {
+            let mut st = self.state.lock();
+            st.desktop_unavailable = None;
+            if !st.may_open(manual) || (!manual && !st.ready) {
+                return;
+            }
+            let mut spec = self.launch_spec.clone();
+            if let Some(forward) = st.gateway.as_ref().and_then(|g| g.forward.as_ref()) {
+                let Ok(address) = forward.active_address() else {
+                    return;
+                };
+                spec.endpoint_url = format!("https://{address}");
+            }
+            spec
+        };
+        #[cfg(not(target_os = "linux"))]
+        let spec = self.launch_spec.clone();
+        let args = build_native_viewer_args(&spec);
         let mut cmd = Command::from(launch);
         cmd.args(&args)
             .stdin(Stdio::null())
@@ -294,11 +386,7 @@ impl NativePreviewManager {
                 let (kill_tx, kill_rx) = oneshot::channel::<()>();
                 let inserted = {
                     let mut st = self.state.lock();
-                    if st.shutting_down
-                        || st.known_active_ids.is_empty()
-                        || st.running.is_some()
-                        || st.silenced
-                    {
+                    if !st.may_open(manual) || (!manual && !st.ready) {
                         false
                     } else {
                         st.running = Some(RunningViewer {
@@ -315,7 +403,7 @@ impl NativePreviewManager {
                 }
                 info!(
                     bin = %viewer_bin.display(),
-                    endpoint = %self.launch_spec.endpoint_url,
+                    endpoint = %spec.endpoint_url,
                     "spawned native PQC phone-mcp-view window"
                 );
 
@@ -796,6 +884,42 @@ mod tests {
             "act_paused":false
         }))
         .await;
+        assert!(!mgr.is_viewer_running().await);
+        assert!(mgr.open_from_panel(45).await);
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn live_auto_preview_change_respects_close_and_manual_open() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mgr = NativePreviewManager::new_with_binary(
+            fake_viewer(),
+            sample_spec(),
+            false,
+            Arc::new(|| Box::pin(async { panic!("unexpected pause") })),
+        );
+        let enabled = Arc::new(AtomicBool::new(false));
+        mgr.attach_gateway(enabled.clone(), None);
+        let ready = serde_json::json!({"active_displays":[
+            {"active":true, "display_id":45, "foreground_pkg":"org.example.app"}
+        ],"act_paused":false});
+        let empty = serde_json::json!({"active_displays":[], "act_paused":false});
+        mgr.sync_from_vd_state_json(&ready).await;
+        assert!(!mgr.is_viewer_running().await);
+        enabled.store(true, Ordering::Release);
+        mgr.open_if_ready().await;
+        assert!(mgr.is_viewer_running().await);
+        mgr.close_from_panel();
+        mgr.sync_from_vd_state_json(&ready).await;
+        assert!(!mgr.is_viewer_running().await);
+        mgr.sync_from_vd_state_json(&empty).await;
+        mgr.sync_from_vd_state_json(&ready).await;
+        assert!(mgr.is_viewer_running().await);
+        enabled.store(false, Ordering::Release);
+        assert!(mgr.is_viewer_running().await);
+        mgr.sync_from_vd_state_json(&empty).await;
+        mgr.sync_from_vd_state_json(&ready).await;
         assert!(!mgr.is_viewer_running().await);
         assert!(mgr.open_from_panel(45).await);
         mgr.shutdown_all().await;
