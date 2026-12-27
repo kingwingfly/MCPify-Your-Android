@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Offline Linux panel setup with disposable profiles and a local USB stand-in."""
+import hashlib
+import inspect
+import json
+import os
+import runpy
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+from unittest.mock import patch
+
+from mcp_test import BIN, ROOT, require
+
+gateway = runpy.run_path(ROOT / "scripts/test-gateway.py")
+prepare, run = gateway["prepare"], gateway["run"]
+PROXY = BIN / "phone-mcp-proxy"
+SERIAL = "synthetic-panel-device"
+
+
+def fake_adb():
+    """Only submit and collect can reach the temporary shell-mode authority."""
+    import json
+    import os
+    import shlex
+    import sys
+    from pathlib import Path
+
+    args = sys.argv[1:]
+    serial = os.environ["MOCK_SERIAL"]
+    if args in (["get-serialno"], ["-s", serial, "get-serialno"]):
+        print(serial)
+        return
+    with Path(os.environ["MOCK_CALLS"]).open("a") as log:
+        log.write("shell\n")
+    if len(args) != 5 or args[:4] != ["-s", serial, "shell", "-T"]:
+        sys.exit(1)
+    outer = shlex.split(args[4])
+    if len(outer) != 3 or outer[:2] != ["su", "-c"]:
+        sys.exit(1)
+    cmd = shlex.split(outer[2])
+    home = "/data/adb/phone_mcpd"
+    if cmd[:6] != [home + "/bin/phone-mcpd", "--mode", "root", "--data-dir", home, "authority"]:
+        sys.exit(1)
+    if len(cmd) != 11 or cmd[6] not in ("submit", "collect") or cmd[7:10] != ["--name", "usb", "--sha384"]:
+        sys.exit(1)
+    daemon = json.loads(os.environ["MOCK_DAEMON"])
+    os.execv(daemon[0], daemon + cmd[5:])
+
+
+def test_usb(root, daemon):
+    pki = root / "usb/pki"
+    profile = pki.parent / "proxy.toml"
+    pending = pki / "usb.pending"
+    calls = root / "calls"
+    os.environ.update(MOCK_SERIAL=SERIAL, MOCK_CALLS=str(calls),
+                      MOCK_DAEMON=json.dumps(list(map(str, daemon))))
+    pair = [BIN / "phone-mcp-ctl", "--pki-dir", pki, "agent", "pair-usb", "--name", "usb"]
+    ready = run(*pair)
+    request = (pki / "request.json").read_bytes()
+    digest = hashlib.sha384(request).hexdigest()
+    require(ready.strip() == f"READY {digest}".encode(), "USB did not return the submitted digest")
+    require((root / "phone/pki/pending/usb.json").read_bytes() == request, "wrong public request")
+    require(pending.stat().st_mode & 0o777 == 0o600, "pending binding is not private")
+    run(*pair, "--collect", expect=False)
+    require(not profile.exists() and pending.is_file(), "unapproved pairing was installed or lost")
+    require(run(*pair, "--serial", SERIAL) == ready, "resubmission changed the request")
+    run(*daemon, "authority", "decide", "--action", "approve", "--name", "usb", "--sha384", digest)
+
+    before = calls.read_bytes()
+    with patch.dict(os.environ, MOCK_SERIAL="other-device"):
+        run(*pair, "--collect", expect=False)
+        run(*pair, expect=False)
+    require(calls.read_bytes() == before, "request or grant sent to a different device")
+    require(not profile.exists() and pending.is_file(), "device mismatch changed the pairing")
+    run(*pair, "--collect")
+    require(not pending.exists() and tomllib.loads(profile.read_text())["adb_serial"] == SERIAL,
+            "approved profile was not bound to its device")
+    require(not (pki / "ca.key").exists(), "phone authority key left the phone")
+    original = profile.read_bytes()
+    run(*pair, "--collect", expect=False)
+    require(profile.read_bytes() == original, "repeated collection overwrote an installed profile")
+    print("USB submission, pending approval, device binding and collection passed")
+
+
+def test_configure(root):
+    uid = os.geteuid()
+    cfg = root / "gateway.toml"
+
+    def configure(op, outcome="Ok", **fields):
+        previous = cfg.read_bytes() if cfg.exists() else None
+        data = json.dumps(dict(op=op, **fields)).encode() + b"\n"
+        result = subprocess.run([PROXY, "configure", "--config", cfg], input=data,
+                                capture_output=True, timeout=15, check=False)
+        require(result.returncode == 0, f"{op} failed to answer")
+        for marker in (str(root), SERIAL, "BEGIN", "invalid-profile", "client-act.key"):
+            require(marker.encode() not in result.stdout + result.stderr, f"{op} leaked owner data")
+        reply = json.loads(result.stdout)
+        require(reply["outcome"] == outcome, f"{op} expected {outcome}, got {reply['outcome']}")
+        if outcome != "Ok":
+            require(reply["routes"] == [] and reply["export"] is None, "error leaked profile details")
+        if outcome != "Ok" or op in ("list", "export"):
+            require((cfg.read_bytes() if cfg.exists() else None) == previous, f"{op} changed config")
+        return reply
+
+    def check_export(route, roles):
+        name = route["name"]
+        export = json.loads(configure("export", route=name)["export"])
+        servers = {f"phone-{name}-{role}": {
+            "command": str(PROXY.resolve()),
+            "args": ["connect", "--owner-uid", str(uid), "--route", name, "--endpoint", role],
+        } for role in roles}
+        require(export == {"mcpServers": servers}, "export leaked details or included wrong roles")
+
+    usb = {"name": "usb", "profile": "usb/proxy.toml", "client_uid": uid + 1,
+           "adb": True, "act": False, "auto_renew": False}
+    other = {"name": "observer", "profile": "observer/proxy.toml", "client_uid": uid,
+             "adb": False, "act": False, "auto_renew": False}
+    require(configure("list")["routes"] == [], "initial list not empty")
+    require(configure("save_route", route=usb)["routes"] == [usb], "could not create USB route")
+    require(cfg.stat().st_mode & 0o777 == 0o600, "gateway config is not private")
+    initial = cfg.read_text().replace('"readonly"', '"readonly" # route permission')
+    cfg.write_text('# keep this comment\n' + initial + f'serial = "{SERIAL}"\n')
+    configure("save_route", route=other)
+    edited = dict(usb, name="paired", act=True, auto_renew=True)
+    configure("save_route", original="usb", route=edited)
+    require(configure("list")["routes"] == [edited, other], "edit lost route details")
+    raw = cfg.read_text()
+    require("# keep this comment" in raw and '"act" # route permission' in raw, "edit lost comments")
+    require(tomllib.loads(raw)["route"][0]["serial"] == SERIAL, "edit lost ADB serial")
+    run(PROXY, "gateway", "--config", cfg, "--check")
+    check_export(edited, ["readonly", "act"])
+    check_export(other, ["readonly"])
+    binding = root / "usb/desktop-client.uid"
+    require(not binding.exists(), "offline edits unexpectedly bound a client UID")
+    binding.write_text(str(uid + 1))
+    binding.chmod(0o600)
+    configure("save_route", "Duplicate", route=edited)
+    configure("save_route", "Duplicate", original="paired", route=dict(edited, name="observer"))
+    configure("save_route", "ProfileRejected", route=dict(edited, name="duplicate-profile"))
+    configure("save_route", "InvalidRoute", original="paired", route=dict(edited, client_uid=0))
+    configure("save_route", "ProfileRejected", original="paired", route=dict(edited, client_uid=uid))
+    configure("save_route", "ProfileRejected", original="paired",
+              route=dict(edited, profile=str(root / "invalid-profile")))
+    configure("save_route", "InvalidRoute", original="paired", route=dict(edited, profile="invalid-profile\n"))
+    configure("export", "UnknownRoute", route="missing")
+    configure("save_route", original="paired", route=dict(edited, adb=False))
+    require("serial" not in tomllib.loads(cfg.read_text())["route"][0], "direct route kept ADB serial")
+    require(configure("remove_route", route="paired")["routes"] == [other], "wrong route removed")
+    configure("remove_route", "UnknownRoute", route="paired")
+    require(configure("remove_route", route="observer")["routes"] == [], "last route not removed")
+    require(configure("save_route", route=usb)["routes"] == [usb], "empty config could not be reused")
+    print("Offline route editing, UID and profile checks, private exports and removal passed")
+
+
+if __name__ == "__main__":
+    require(os.geteuid() != 0, "run as a non-root desktop account")
+    with tempfile.TemporaryDirectory(prefix="prism-panel-") as tmp:
+        root = Path(tmp).resolve()
+        mock = root / "bin"
+        mock.mkdir(mode=0o700)
+        adb = mock / "adb"
+        adb.write_text(f"#!{sys.executable}\n" + inspect.getsource(fake_adb) + "\nfake_adb()\n")
+        adb.chmod(0o700)
+        # No fallback to host tools. All other executables have explicit paths.
+        with patch.dict(os.environ, PATH=str(mock), HOME=str(root)):
+            daemon, _ = prepare(root, "phone", ["observer"], BIN)
+            test_usb(root, daemon)
+            test_configure(root)

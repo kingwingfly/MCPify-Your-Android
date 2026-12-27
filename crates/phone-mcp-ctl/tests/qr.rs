@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
     time::{sleep, timeout},
 };
@@ -34,6 +34,11 @@ impl Drop for Profile {
 #[tokio::test]
 #[ignore = "requires rsvg-convert and zbarimg"]
 async fn enroll_using_qr_over_loopback() -> Result<()> {
+    run_pair(false).await?;
+    run_pair(true).await
+}
+
+async fn run_pair(panel: bool) -> Result<()> {
     let dir = std::env::temp_dir().join(format!(
         "prism-qr-{}",
         hex_encode(random_bytes::<16>()?.as_ref())
@@ -56,10 +61,13 @@ async fn enroll_using_qr_over_loopback() -> Result<()> {
             "--svg",
         ])
         .arg(&svg)
+        .args(panel.then_some("--panel"))
+        .stdout(Stdio::piped())
         .stdin(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
     timeout(Duration::from_secs(20), async {
+        let mut progress = BufReader::new(child.stdout.take().unwrap()).lines();
         while !fs::read(&svg).is_ok_and(|v| v.ends_with(b"</svg>")) {
             ensure!(
                 child.try_wait()?.is_none(),
@@ -81,6 +89,13 @@ async fn enroll_using_qr_over_loopback() -> Result<()> {
             .output()?;
         ensure!(decoded.status.success(), "QR not decodable");
         let ticket = Invitation::parse(std::str::from_utf8(&decoded.stdout)?.trim())?;
+        if panel {
+            ensure!(
+                progress.next_line().await?
+                    == Some(format!("READY {} {}", ticket.digest, ticket.addr)),
+                "missing panel invitation status"
+            );
+        }
         ensure!(ticket.addr.ip().is_loopback() && ticket.name == "office");
         let mut socket = TcpStream::connect(ticket.addr).await?;
         let config = ticket.phone_config(&mut socket).await?;
@@ -105,6 +120,12 @@ async fn enroll_using_qr_over_loopback() -> Result<()> {
             name: req.name,
         };
         write_record(&mut tls, &serde_json::to_vec(&grant)?).await?;
+        if panel {
+            ensure!(
+                progress.next_line().await?.as_deref() == Some("CONFIRM"),
+                "missing panel pin prompt"
+            );
+        }
         let mut stdin = child.stdin.take().unwrap();
         stdin
             .write_all(format!("{}\n", &grant.server_cert_sha384[..16]).as_bytes())

@@ -120,11 +120,11 @@ impl Control {
             return;
         }
         let event = match value["params"]["name"].as_str() {
-            Some("tap" | "input_text" | "swipe" | "press_key" | "read_scroll_feed") => {
+            Some("tap" | "input_text" | "swipe" | "press_key" | "read_scroll_feed" | "batch") => {
                 Event::InputRequested
             }
-            Some("get_screen_tree" | "get_screen_image") => Event::ReadRequested,
-            Some("manage_virtual_display") => Event::DisplayRequested,
+            Some("get_screen_tree" | "get_screen_image" | "wait_for") => Event::ReadRequested,
+            Some("manage_virtual_display" | "handoff") => Event::DisplayRequested,
             Some("launch_app") => Event::LaunchRequested,
             _ => return,
         };

@@ -46,6 +46,19 @@ pub enum Operation {
         listen: std::net::SocketAddrV4,
         #[arg(long)]
         svg: Option<PathBuf>,
+        /// Emit pairing progress over a private pipe to the desktop application.
+        #[arg(long, requires = "svg", hide = true)]
+        panel: bool,
+    },
+    /// Submit a USB pairing request for approval by the unlocked root Manager.
+    /// Repeat with --collect after comparing the digest and approving on the phone.
+    PairUsb {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        serial: Option<String>,
+        #[arg(long)]
+        collect: bool,
     },
     /// Request an owner-preauthorized renewal over the pinned Act channel if due.
     Sync {
@@ -226,6 +239,77 @@ fn verify_digest(raw: &[u8], digest: &str) -> Result<()> {
         sha384(raw) == parse_sha384_hex(digest)?,
         "file digest mismatch"
     );
+    Ok(())
+}
+
+/// Resolve the selected device once. Both steps must target the same ADB
+/// device, and neither is allowed to issue a grant on the owner's behalf.
+fn pair_usb(pki: &Path, name: &str, serial: Option<String>, collect: bool) -> Result<()> {
+    validate_name(name)?;
+    ensure!(
+        !resolve_proxy_config_path(pki, None).try_exists()?,
+        "profile already installed"
+    );
+    let out = Adb {
+        serial: serial.as_deref(),
+    }
+    .base()
+    .arg("get-serialno")
+    .output()?;
+    let target = std::str::from_utf8(&out.stdout)?.trim();
+    ensure!(
+        out.status.success()
+            && !target.is_empty()
+            && target != "unknown"
+            && !target.starts_with('-')
+            && !target.contains(char::is_whitespace),
+        "select one authorized device with --serial"
+    );
+    let phone = Phone {
+        mode: RuntimeMode::Root,
+        serial: Some(target.to_owned()),
+        data_dir: None,
+    };
+    let file = pki.join("request.json");
+    let raw = if !collect && !file.try_exists()? {
+        request(pki, name)?
+    } else {
+        fs::read(&file)?
+    };
+    ensure!(
+        raw.len() <= MAX_REQUEST_BYTES
+            && serde_json::from_slice::<AgentRequest>(&raw)?.name == name,
+        "invalid local pairing request"
+    );
+    let digest = sha384_hex(&raw);
+    let pending = pki.join("usb.pending");
+    let binding = format!("{}\n{digest}", sha384_hex(target.as_bytes()));
+    if collect || pending.try_exists()? {
+        ensure!(
+            fs::read_to_string(&pending)? == binding,
+            "different device or request"
+        );
+    }
+    if !collect {
+        write_secret_file(&pending, binding.as_bytes())?;
+        phone.invoke(&format!("submit --name {name} --sha384 {digest}"), &raw)?;
+        println!("READY {digest}");
+    } else {
+        let response = phone.invoke(&format!("collect --name {name} --sha384 {digest}"), &[])?;
+        let grant: AgentGrant = serde_json::from_str(&response)?;
+        ensure!(
+            grant.name == name && grant.request_sha384 == digest,
+            "unexpected grant"
+        );
+        install(
+            pki,
+            response.as_bytes(),
+            &sha384_hex(response.as_bytes()),
+            phone.serial,
+            false,
+        )?;
+        let _ = fs::remove_file(pending);
+    }
     Ok(())
 }
 
@@ -460,7 +544,17 @@ fn renew_remote(pki: &Path, forwarded_port: Option<std::num::NonZeroU16>) -> Res
 
 pub fn run(pki: &Path, operation: Operation) -> Result<()> {
     match operation {
-        Operation::Pair { name, listen, svg } => qr::run(pki, &name, listen, svg.as_deref())?,
+        Operation::PairUsb {
+            name,
+            serial,
+            collect,
+        } => pair_usb(pki, &name, serial, collect)?,
+        Operation::Pair {
+            name,
+            listen,
+            svg,
+            panel,
+        } => qr::run(pki, &name, listen, svg.as_deref(), panel)?,
         Operation::Sync { forwarded_port } => renew_remote(pki, forwarded_port)?,
         Operation::Policy {
             phone,

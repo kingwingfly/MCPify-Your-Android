@@ -1,6 +1,7 @@
 //! Linux desktop Gateway. Each listener fixes the profile, client UID and
 //! role before accepting input. Only transport and viewer state are shared.
 mod config;
+pub(crate) use config::editor::configure;
 pub(crate) mod control;
 mod observe;
 mod renewal;

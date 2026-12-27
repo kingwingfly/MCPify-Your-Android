@@ -97,6 +97,12 @@ enum Commands {
     /// Serve independent MCP routes to authorized Linux users.
     #[cfg(target_os = "linux")]
     Gateway(gateway::Serve),
+    /// Edit desktop routes offline. Read one owner request from stdin.
+    #[cfg(target_os = "linux")]
+    Configure {
+        #[arg(long)]
+        config: PathBuf,
+    },
     /// Bridge MCP stdio to one route owned by a Linux desktop user.
     #[cfg(target_os = "linux")]
     Connect(gateway::Connect),
@@ -2323,6 +2329,8 @@ async fn run(command: Commands) -> Result<()> {
     match command {
         #[cfg(target_os = "linux")]
         Commands::Gateway(args) => gateway::serve(args).await,
+        #[cfg(target_os = "linux")]
+        Commands::Configure { config } => gateway::configure(&config),
         #[cfg(target_os = "linux")]
         Commands::Connect(args) => gateway::connect(args),
         Commands::Stdio {

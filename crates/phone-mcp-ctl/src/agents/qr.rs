@@ -15,6 +15,7 @@ pub(super) async fn listen(
     name: &str,
     raw: &[u8],
     svg: Option<&Path>,
+    panel: bool,
 ) -> Result<(Vec<u8>, std::net::IpAddr)> {
     let listener = TcpListener::bind(addr).await?;
     let std::net::SocketAddr::V4(endpoint) = listener.local_addr()? else {
@@ -23,10 +24,12 @@ pub(super) async fn listen(
     let ticket = Invitation::create(endpoint, name.into(), sha384_hex(raw))?;
     let qr = qrcodegen::QrCode::encode_text(&ticket.encode(), qrcodegen::QrCodeEcc::Medium)
         .map_err(|_| anyhow::anyhow!("invitation too long"))?;
-    eprintln!(
-        "Scan in a trusted scanner and open Prism Manager. Confirm the name and fingerprint within 3 minutes.\n{name}  {}\n{}",
-        endpoint, ticket.digest
-    );
+    if !panel {
+        eprintln!(
+            "Scan in a trusted scanner and open Prism Manager. Confirm the name and fingerprint within 3 minutes.\n{name}  {}\n{}",
+            endpoint, ticket.digest
+        );
+    }
     if let Some(path) = svg {
         let size = qr.size() + 8;
         let mut doc = format!(
@@ -48,10 +51,15 @@ pub(super) async fn listen(
             file.mode(0o600);
         }
         file.open(path)?.write_all(doc.as_bytes())?;
-        eprintln!(
-            "Private, short-lived QR written to {}. Remove it after scanning.",
-            path.display()
-        );
+        if panel {
+            println!("READY {} {endpoint}", ticket.digest);
+            std::io::stdout().flush()?;
+        } else {
+            eprintln!(
+                "Private, short-lived QR written to {}. Remove it after scanning.",
+                path.display()
+            );
+        }
     } else {
         for y in (-4..qr.size() + 4).step_by(2) {
             let line: String = (-4..qr.size() + 4)
@@ -109,8 +117,15 @@ pub(super) async fn listen(
     }
 }
 
-pub(super) fn run(pki: &Path, name: &str, addr: SocketAddrV4, svg: Option<&Path>) -> Result<()> {
+pub(super) fn run(
+    pki: &Path,
+    name: &str,
+    addr: SocketAddrV4,
+    svg: Option<&Path>,
+    panel: bool,
+) -> Result<()> {
     validate_name(name)?;
+    ensure!(!panel || svg.is_some(), "panel pairing needs a private SVG");
     ensure!(
         !resolve_proxy_config_path(pki, None).exists(),
         "profile already enrolled"
@@ -128,12 +143,21 @@ pub(super) fn run(pki: &Path, name: &str, addr: SocketAddrV4, svg: Option<&Path>
         .enable_all()
         .build()?;
     let (grant, ip) = rt.block_on(async {
-        tokio::time::timeout(Duration::from_secs(180), listen(addr, name, &raw, svg)).await
+        tokio::time::timeout(
+            Duration::from_secs(180),
+            listen(addr, name, &raw, svg, panel),
+        )
+        .await
     })??;
     let parsed: AgentGrant = serde_json::from_slice(&grant)?;
-    eprintln!(
-        "Compare the phone server fingerprint in Prism Manager.\nType its first 16 hex digits to trust this phone:"
-    );
+    if panel {
+        println!("CONFIRM");
+        std::io::stdout().flush()?;
+    } else {
+        eprintln!(
+            "Compare the phone server fingerprint in Prism Manager.\nType its first 16 hex digits to trust this phone:"
+        );
+    }
     let mut confirm = String::new();
     std::io::stdin().read_line(&mut confirm)?;
     parse_sha384_hex(&parsed.server_cert_sha384)?;

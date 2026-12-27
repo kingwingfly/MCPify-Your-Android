@@ -1,10 +1,57 @@
-//! Local Linux desktop control messages. No credentials, MCP bodies, or device
-//! addresses are part of this protocol. The server verifies SO_PEERCRED first.
+//! Local Linux desktop control messages. The live socket verifies SO_PEERCRED
+//! and never accepts paths. Offline edits use a separate owner-only child.
 use serde::{Deserialize, Serialize};
 use std::{io, os::linux::net::SocketAddrExt, os::unix::net::SocketAddr, path::Path};
 
 pub const MAX_REPLY: usize = 1024 * 1024;
 pub const MAX_COMMAND: u64 = 1024;
+
+/// Profile references for the desktop editor, never sent over the live socket.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RouteDraft {
+    pub name: String,
+    pub profile: String,
+    pub client_uid: u32,
+    pub act: bool,
+    pub adb: bool,
+    pub auto_renew: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SetupRequest {
+    List,
+    SaveRoute {
+        original: Option<String>,
+        route: RouteDraft,
+    },
+    RemoveRoute {
+        route: String,
+    },
+    Export {
+        route: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum SetupOutcome {
+    Ok,
+    InvalidConfig,
+    InvalidRoute,
+    Duplicate,
+    UnknownRoute,
+    ProfileRejected,
+    StorageFailure,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SetupReply {
+    pub routes: Vec<RouteDraft>,
+    pub outcome: SetupOutcome,
+    pub export: Option<String>,
+}
 
 pub fn address(owner: u32, file: &Path) -> io::Result<SocketAddr> {
     let hash = crate::pqc::sha384_hex(file.canonicalize()?.as_os_str().as_encoded_bytes());

@@ -1,4 +1,5 @@
 //! Owner-only routing table. The connector cannot supply a path, key or phone address.
+pub(crate) mod editor;
 use super::owner_uid;
 use crate::{BiometricGate, ClientRole, PqcMtlsClient, ProxyConfig, adb};
 use anyhow::{Context, Result, ensure};
@@ -154,7 +155,10 @@ pub(super) fn load(path: &Path) -> Result<Vec<Profile>> {
     let base = path.canonicalize()?;
     let file: FileConfig = toml::from_str(&fs::read_to_string(&base)?)
         .map_err(|_| anyhow::anyhow!("invalid gateway.toml, check [[route]] entries"))?;
-    ensure!(!file.route.is_empty(), "expected at least one [[route]]");
+    validate(&base, file)
+}
+
+fn validate(base: &Path, file: FileConfig) -> Result<Vec<Profile>> {
     let mut names = HashSet::new();
     let mut leaves = HashSet::new();
     let mut routes = Vec::new();
