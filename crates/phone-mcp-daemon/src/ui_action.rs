@@ -125,6 +125,24 @@ pub(crate) struct ActionScreen {
 }
 
 impl ActionScreen {
+    /// Without a selector/eid the tree is only a baseline for optional feedback.
+    /// The helper still has to find a live focused editor on the requested display.
+    pub(crate) fn focused_edit_fallback(error: McpError, targeted: bool) -> Result<Self, McpError> {
+        if !targeted
+            && matches!(
+                error.message.as_ref(),
+                ui_query::TREE_UNAVAILABLE | "SCREEN_TREE_INCOMPLETE"
+            )
+        {
+            Ok(Self {
+                before: None,
+                target: None,
+            })
+        } else {
+            Err(error)
+        }
+    }
+
     pub(crate) async fn prepare(
         state: &DaemonState,
         display: u32,
@@ -286,6 +304,24 @@ fn delta(before: &CachedSnapshot, after: &CachedSnapshot, options: &Feedback) ->
 mod tests {
     use super::*;
     use crate::screen_tree::make_snapshot;
+
+    #[test]
+    fn missing_feedback_never_downgrades_a_target_or_a_policy_failure() {
+        for reason in [ui_query::TREE_UNAVAILABLE, "SCREEN_TREE_INCOMPLETE"] {
+            assert!(ActionScreen::focused_edit_fallback(invalid(reason), true).is_err());
+            let fallback = ActionScreen::focused_edit_fallback(invalid(reason), false).unwrap();
+            assert!(fallback.before.is_none() && fallback.target.is_none());
+        }
+        for reason in [
+            "BLOCKED_SENSITIVE_CONTEXT",
+            "DISPLAY_CHANGED",
+            "SHELL_HELPER_TIMEOUT",
+            "INVALID_FEEDBACK_LIMIT",
+            "SNAPSHOT_FOREGROUND_CHANGED",
+        ] {
+            assert!(ActionScreen::focused_edit_fallback(invalid(reason), false).is_err());
+        }
+    }
 
     fn tree(labels: &[&str]) -> CachedSnapshot {
         let elements = labels

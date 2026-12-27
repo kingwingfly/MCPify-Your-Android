@@ -2,7 +2,13 @@ package android.view.accessibility;
 import android.graphics.Rect;
 import android.os.Bundle;
 public class AccessibilityNodeInfo {
+    public static final class AccessibilityAction {
+        public static final AccessibilityAction ACTION_IME_ENTER = new AccessibilityAction();
+        public int getId() { return 0; }
+    }
     public static final int ACTION_FOCUS = 1;
+    public long getSourceNodeId() { return 0; }
+    public boolean refresh() { return true; }
     public int getWindowId() { return 0; }
     public static final int FOCUS_INPUT = 1;
     public static final int ACTION_SET_SELECTION = 0x00020000;

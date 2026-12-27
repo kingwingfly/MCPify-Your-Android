@@ -203,9 +203,9 @@ pub struct InputTextParams {
     /// Target Android display ID (default 0, or automatically inherited from `snapshot_id` when using `eid`).
     #[serde(default)]
     pub display_id: Option<u32>,
-    /// UTF-8 / CJK / Emoji text to input via unified 3-tier zero-clipboard engine (key_events -> action_set_text -> clip_paste_fallback).
+    /// UTF-8 text for the verified editor via ACTION_SET_TEXT. No clipboard or keystroke fallback.
     pub text: String,
-    /// Optional element ID to tap first for focus.
+    /// Optional editable element ID to focus. Omit both eid and selector to use the focused editor.
     #[serde(default)]
     pub eid: Option<u32>,
     /// Optional snapshot ID for `eid`.
@@ -214,7 +214,7 @@ pub struct InputTextParams {
     /// Replace existing text in the focused field instead of inserting at cursor (default false).
     #[serde(default)]
     pub clear_first: bool,
-    /// Send KEYCODE_ENTER after inputting text (default false).
+    /// Request the same editor’s IME action after writing (default false). Unsupported editors may keep the text without submitting.
     #[serde(default)]
     pub submit: bool,
     /// Optional TOCTOU expected foreground package guard.
@@ -1101,7 +1101,10 @@ impl ActMcpServer {
             p.selector.as_ref(),
             p.feedback.as_ref(),
         )
-        .await?;
+        .await
+        .or_else(|e| {
+            ActionScreen::focused_edit_fallback(e, p.eid.is_some() || p.selector.is_some())
+        })?;
         let focus_el = observation.target.as_ref();
         let risk = editor_risk(focus_el, p.submit, &win_state.foreground_pkg)?;
         if let Some(reason) = risk {
@@ -1195,6 +1198,7 @@ impl ActMcpServer {
         write["editor"] = editor.into();
         write["text"] = p.text.into();
         write["clear_first"] = p.clear_first.into();
+        write["submit"] = p.submit.into();
         self.state
             .android
             .edit_focused_node(write)
@@ -1203,14 +1207,22 @@ impl ActMcpServer {
 
         if p.submit {
             tokio::time::sleep(Duration::from_millis(120)).await;
-            recheck().await?;
+            // Text was already applied. Never advise replaying the edit if
+            // focus changed or the editor did not accept its own IME action.
+            let submit_failed = || {
+                McpError::invalid_request(
+                    "EDITOR_SUBMIT_FAILED: text already written, submission unconfirmed. Inspect before continuing. Do not replay input_text.",
+                    None,
+                )
+            };
+            recheck().await.map_err(|_| submit_failed())?;
             let mut submit = edit("submit");
             submit["editor"] = editor.into();
             self.state
                 .android
                 .edit_focused_node(submit)
                 .await
-                .map_err(map_input_text_error)?;
+                .map_err(|_| submit_failed())?;
         }
 
         let resp = McpActExecResponse {

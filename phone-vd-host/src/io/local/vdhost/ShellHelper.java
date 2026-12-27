@@ -328,6 +328,7 @@ public final class ShellHelper {
                 }
             }
             synchronized (UIA_LOCK) {
+                closeEditorLocked();
                 if (sUiaHt == ht) {
                     sUiaHt = null;
                 }
@@ -1156,96 +1157,118 @@ public final class ShellHelper {
         return null;
     }
 
-    // Bind each remote edit to one live node. No coordinate clicks, clipboard, or
-    // focus-independent key events are permitted when an editor cannot be verified.
-    private static AccessibilityNodeInfo editorAt(AccessibilityNodeInfo node, Map<String, Object> req,
-                                                   int depth, int[] budget) {
-        if (node == null || depth > 50 || --budget[0] < 0) return null;
-        if (node.isEditable() && node.isVisibleToUser() && node.isEnabled() && !node.isPassword()) {
-            Rect b = new Rect();
-            node.getBoundsInScreen(b);
-            String id = MiniJson.getString(req, "res_id");
-            String actual = node.getViewIdResourceName();
-            if (b.left == MiniJson.getInt(req, "left", -1) && b.right == MiniJson.getInt(req, "right", -1)
-                    && b.top == MiniJson.getInt(req, "top", -1) && b.bottom == MiniJson.getInt(req, "bottom", -1)
-                    && (id == null || id.equals(actual) || (actual != null && actual.endsWith(":id/" + id)))) {
-                return node;
+    // Accessibility window IDs can change on every connect. Keep one short-lived
+    // connection while the daemon rechecks policy between focus, write and submit.
+    // Only the exact request can consume it. No cached node is used for an action.
+    private static final java.util.Timer EDIT_TIMEOUT = new java.util.Timer("EditorTimeout", true);
+    private static EditSession sEdit; // guarded by UIA_LOCK
+
+    private static final class EditSession extends java.util.TimerTask {
+        final UiAutomation ua = new UiAutomation(ensureUiaLooperLocked(), new UiAutomationConnection());
+        final String token = java.util.UUID.randomUUID().toString();
+        final int display;
+        final String pkg;
+        EditorTarget target;
+        boolean written;
+        long deadline;
+
+        EditSession(int display, String pkg) {
+            this.display = display;
+            this.pkg = pkg;
+        }
+
+        @Override public void run() {
+            synchronized (UIA_LOCK) {
+                if (sEdit == this) closeEditorLocked();
             }
         }
-        for (int i = 0; i < node.getChildCount() && budget[0] > 0; i++) {
-            AccessibilityNodeInfo child = editorAt(node.getChild(i), req, depth + 1, budget);
-            if (child != null) return child;
+    }
+
+    private static void closeEditorLocked() {
+        EditSession edit = sEdit;
+        if (edit == null) return;
+        sEdit = null;
+        edit.cancel();
+        try { edit.ua.disconnect(); } catch (Throwable ignored) {}
+        try { edit.ua.destroy(); } catch (Throwable ignored) {}
+    }
+
+    private static boolean editorAllowed(int displayId) {
+        if (displayId < 0 || (displayId > 0 && !isActiveVd(displayId))) return false;
+        if (!isDeviceKeyguardLocked()) return true;
+        synchronized (VD_LOCK) {
+            VdEntry vd = sVds.get(Integer.valueOf(displayId));
+            return displayId > 0 && vd != null && vd.allowLockscreen && !vd.closed && !vd.destroying;
         }
-        return null;
     }
 
     private static String agentEdit(Map<String, Object> req) {
         int displayId = MiniJson.getInt(req, "display_id", -1);
         String pkg = MiniJson.getString(req, "package");
         String op = MiniJson.getString(req, "op");
+        boolean focus = "focus".equals(op);
         if (pkg == null || pkg.isEmpty() || displayId < 0 || (displayId > 0 && !isActiveVd(displayId))) {
             return errJson("INVALID_EDIT_TARGET");
         }
-        if (isDeviceKeyguardLocked()) {
-            synchronized (VD_LOCK) {
-                VdEntry vd = sVds.get(Integer.valueOf(displayId));
-                if (displayId == 0 || vd == null || !vd.allowLockscreen || vd.closed || vd.destroying) {
-                    return errJson("LOCKSCREEN_VD_DISABLED");
-                }
-            }
-        }
         synchronized (UIA_LOCK) {
-            UiAutomation ua = new UiAutomation(ensureUiaLooperLocked(), new UiAutomationConnection());
+            if (sEdit != null && SystemClock.uptimeMillis() >= sEdit.deadline) closeEditorLocked();
+            if (focus) {
+                if (sEdit != null) return errJson("EDITOR_BUSY");
+                sEdit = new EditSession(displayId, pkg);
+            } else if (sEdit == null || sEdit.display != displayId || !sEdit.pkg.equals(pkg)
+                    || !sEdit.token.equals(MiniJson.getString(req, "editor"))) {
+                return errJson("EDITOR_CHANGED");
+            }
+            EditSession edit = sEdit;
+            boolean keep = false;
             try {
-                ua.connect();
-                AccessibilityServiceInfo info = ua.getServiceInfo();
-                info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS | 0x10; // FLAG_REPORT_VIEW_IDS
-                ua.setServiceInfo(info);
-                List<AccessibilityWindowInfo> windows = ua.getWindowsOnAllDisplays().get(displayId);
-                if (windows == null) return errJson("NO_FOCUSED_EDITOR");
-                for (AccessibilityWindowInfo window : windows) {
-                    if (window == null || !window.isFocused()) continue;
-                    AccessibilityNodeInfo root = window.getRoot();
-                    if (root == null) continue;
-                    AccessibilityNodeInfo node = "focus".equals(op) && req.containsKey("left")
-                            ? editorAt(root, req, 0, new int[] { 1500 })
-                            : root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-                    if (node == null || !node.isEditable() || !node.isEnabled() || !node.isVisibleToUser()
-                            || node.isPassword() || !pkg.equals(String.valueOf(node.getPackageName()))) {
-                        return errJson("NO_FOCUSED_EDITOR");
-                    }
-                    Rect b = new Rect();
-                    node.getBoundsInScreen(b);
-                    String identity = node.getWindowId() + "/" + node.getViewIdResourceName() + "/"
-                            + node.getClassName() + "/" + b.left + "," + b.top + "," + b.right + "," + b.bottom;
-                    if ("focus".equals(op)) {
-                        if (!node.isFocused() && !node.performAction(AccessibilityNodeInfo.ACTION_FOCUS, null)) {
-                            return errJson("EDITOR_FOCUS_FAILED");
-                        }
-                        return "{\"ok\":true,\"editor\":" + MiniJson.quote(identity) + "}";
-                    }
-                    if (!node.isFocused() || !identity.equals(MiniJson.getString(req, "editor"))) {
-                        return errJson("EDITOR_CHANGED");
-                    }
-                    if ("write".equals(op)) {
-                        String text = MiniJson.getString(req, "text");
-                        if (text == null || text.length() > MAX_COMMIT_TEXT_LEN
-                                || !setEditorText(node, text, MiniJson.getBool(req, "clear_first", false))) {
-                            return errJson("EDITOR_WRITE_FAILED");
-                        }
-                        return "{\"ok\":true,\"method\":\"action_set_text\"}";
-                    }
-                    if ("submit".equals(op) && injectKeyInternal(displayId, KeyEvent.KEYCODE_ENTER)) {
-                        return "{\"ok\":true}";
-                    }
-                    return errJson("EDITOR_SUBMIT_FAILED");
+                if (!editorAllowed(displayId)) return errJson("LOCKSCREEN_VD_DISABLED");
+                if (focus) {
+                    edit.ua.connect();
+                    AccessibilityServiceInfo info = edit.ua.getServiceInfo();
+                    info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS | 0x10;
+                    info.flags &= ~AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
+                    edit.ua.setServiceInfo(info);
+                } else {
+                    refreshAutomation(edit.ua);
                 }
-                return errJson("NO_FOCUSED_EDITOR");
+                AccessibilityNodeInfo root = awaitApplicationRoot(edit.ua, displayId, true);
+                AccessibilityNodeInfo node = EditorTarget.resolve(root, pkg,
+                        focus && req.containsKey("left") ? req : null);
+                if (node == null) return errJson(focus ? "NO_FOCUSED_EDITOR" : "EDITOR_CHANGED");
+                if (!editorAllowed(displayId)) return errJson("LOCKSCREEN_VD_DISABLED");
+                if (focus) {
+                    edit.target = new EditorTarget(node);
+                    if (!node.isFocused() && !node.performAction(AccessibilityNodeInfo.ACTION_FOCUS, null)) {
+                        return errJson("EDITOR_FOCUS_FAILED");
+                    }
+                    edit.deadline = SystemClock.uptimeMillis() + 3000;
+                    EDIT_TIMEOUT.schedule(edit, 3000);
+                    keep = true;
+                    return "{\"ok\":true,\"editor\":" + MiniJson.quote(edit.token) + "}";
+                }
+                if (!edit.target.matches(node) || SystemClock.uptimeMillis() >= edit.deadline) {
+                    return errJson("EDITOR_CHANGED");
+                }
+                if ("write".equals(op) && !edit.written) {
+                    String text = MiniJson.getString(req, "text");
+                    if (text == null || text.length() > MAX_COMMIT_TEXT_LEN
+                            || !setEditorText(node, text, MiniJson.getBool(req, "clear_first", false))) {
+                        return errJson("EDITOR_WRITE_FAILED");
+                    }
+                    edit.written = true;
+                    keep = MiniJson.getBool(req, "submit", false);
+                    return "{\"ok\":true,\"method\":\"action_set_text\"}";
+                }
+                if ("submit".equals(op) && edit.written
+                        && node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId(), null)) {
+                    return "{\"ok\":true}";
+                }
+                return errJson("submit".equals(op) && edit.written ? "EDITOR_SUBMIT_FAILED" : "EDITOR_CHANGED");
             } catch (Throwable ignored) {
                 return errJson("EDITOR_CHECK_FAILED");
             } finally {
-                try { ua.disconnect(); } catch (Throwable ignored) {}
-                try { ua.destroy(); } catch (Throwable ignored) {}
+                if (!keep) closeEditorLocked();
             }
         }
     }
@@ -1299,6 +1322,7 @@ public final class ShellHelper {
     /** Tier 2: Zero-clipboard CJK/Emoji/clearFirst via transient UiAutomation ACTION_SET_TEXT. */
     private static boolean commitTextViaActionSetText(int displayId, String text, boolean clearFirst) {
         synchronized (UIA_LOCK) {
+            closeEditorLocked();
             UiAutomation ua = new UiAutomation(ensureUiaLooperLocked(), new UiAutomationConnection());
             try {
                 ua.connect();
@@ -1402,6 +1426,7 @@ public final class ShellHelper {
 
     private static boolean isFocusedEditableOnDisplay(int displayId) {
         synchronized (UIA_LOCK) {
+            closeEditorLocked();
             UiAutomation ua = new UiAutomation(ensureUiaLooperLocked(), new UiAutomationConnection());
             try {
                 ua.connect();
@@ -3613,36 +3638,42 @@ public final class ShellHelper {
             return errJson("invalid_display_id");
         }
         synchronized (UIA_LOCK) {
+            if (!compressed) closeEditorLocked();
             return runFastDumpLocked(ht, compressed, displayId);
         }
     }
 
-    // Rank windows before requesting a root. A hidden or missing top root must
-    // never make a lower app (including another app's window) the dump target.
-    private static AccessibilityNodeInfo topApplicationRoot(UiAutomation ua, int displayId) {
-        SparseArray<List<AccessibilityWindowInfo>> all = ua.getWindowsOnAllDisplays();
-        List<AccessibilityWindowInfo> windows = all == null ? null : all.get(displayId);
-        if (windows == null) return null;
-        AccessibilityWindowInfo top = null;
-        boolean tied = false;
-        for (AccessibilityWindowInfo window : windows) {
-            if (window == null || window.getDisplayId() != displayId || window.getLayer() < 0) return null;
-            if (top == null || window.getLayer() > top.getLayer()) {
-                top = window;
-                tied = false;
-            } else if (window.getLayer() == top.getLayer()) {
-                tied = true;
+    private static void refreshAutomation(UiAutomation ua) {
+        try {
+            if (ua.clearCache()) return;
+        } catch (NoSuchMethodError unavailable) {}
+        // Older Android versions invalidate the cache on setServiceInfo.
+        ua.setServiceInfo(ua.getServiceInfo());
+    }
+
+    private static AccessibilityNodeInfo awaitApplicationRoot(UiAutomation ua, int displayId,
+                                                               boolean forInput) throws InterruptedException {
+        for (int r = 0; r < 15; r++) {
+            if (r > 0) Thread.sleep(15);
+            if (displayId == 0 && !forInput) {
+                AccessibilityNodeInfo root = ua.getRootInActiveWindow();
+                if (root != null) return root;
+            } else {
+                SparseArray<List<AccessibilityWindowInfo>> all = ua.getWindowsOnAllDisplays();
+                AccessibilityNodeInfo root = EditorTarget.appRoot(
+                        all == null ? null : all.get(displayId), displayId, forInput);
+                if (root != null) return root;
             }
         }
-        if (top == null || tied || top.getType() != AccessibilityWindowInfo.TYPE_APPLICATION
-                || (!top.isFocused() && !top.isActive())) return null;
-        AccessibilityNodeInfo root = top.getRoot();
-        return root != null && root.getWindowId() == top.getId() ? root : null;
+        return null;
     }
 
     private static String runFastDumpLocked(HandlerThread ht, boolean compressed, int displayId) {
         long t0 = System.nanoTime();
-        UiAutomation ua = new UiAutomation(ht.getLooper(), new UiAutomationConnection());
+        // A readonly observation between the two Act calls must not reset the
+        // editor window IDs. Both use the same compressed view and service flags.
+        boolean borrowed = sEdit != null;
+        UiAutomation ua = borrowed ? sEdit.ua : new UiAutomation(ht.getLooper(), new UiAutomationConnection());
         long tConn = 0, tDump = 0, tDisc = 0;
         StringBuilder nodesJson = new StringBuilder(8192);
         int[] count = new int[] { 0 };
@@ -3650,8 +3681,9 @@ public final class ShellHelper {
         String rootPkg = "";
         String err = null;
         try {
-            ua.connect();
-            AccessibilityServiceInfo info = ua.getServiceInfo();
+            if (borrowed) refreshAutomation(ua);
+            else ua.connect();
+            AccessibilityServiceInfo info = borrowed ? null : ua.getServiceInfo();
             if (info != null) {
                 // Selectors and stale-target checks need the same view IDs as agent-edit.
                 info.flags |= 0x10; // FLAG_REPORT_VIEW_IDS
@@ -3667,12 +3699,7 @@ public final class ShellHelper {
             long d0 = System.nanoTime();
             nodesJson.append('[');
 
-            AccessibilityNodeInfo root = null;
-            for (int r = 0; r < 15; r++) {
-                root = displayId == 0 ? ua.getRootInActiveWindow() : topApplicationRoot(ua, displayId);
-                if (root != null) break;
-                Thread.sleep(15);
-            }
+            AccessibilityNodeInfo root = awaitApplicationRoot(ua, displayId, false);
             if (root != null) {
                 CharSequence p = root.getPackageName();
                 rootPkg = p != null ? p.toString() : "";
@@ -3687,8 +3714,10 @@ public final class ShellHelper {
             err = t.getClass().getSimpleName() + ": " + t.getMessage();
         } finally {
             long x0 = System.nanoTime();
-            try { ua.disconnect(); } catch (Throwable ignored) {}
-            try { ua.destroy(); } catch (Throwable ignored) {}
+            if (!borrowed) {
+                try { ua.disconnect(); } catch (Throwable ignored) {}
+                try { ua.destroy(); } catch (Throwable ignored) {}
+            }
             tDisc = (System.nanoTime() - x0) / 1_000_000L;
         }
         long totalMs = (System.nanoTime() - t0) / 1_000_000L;

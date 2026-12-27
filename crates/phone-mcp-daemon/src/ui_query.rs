@@ -23,7 +23,7 @@ use crate::{
 
 const MAX_NODES: usize = 1000;
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
-const TREE_UNAVAILABLE: &str =
+pub(crate) const TREE_UNAVAILABLE: &str =
     "SCREEN_TREE_UNAVAILABLE: use get_screen_image with som_overlay=false";
 
 /// Match all supplied attributes on one visible element. Strings are case-sensitive.

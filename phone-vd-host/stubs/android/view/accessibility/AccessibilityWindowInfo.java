@@ -1,7 +1,8 @@
 package android.view.accessibility;
 import android.graphics.Rect;
-public final class AccessibilityWindowInfo {
+public class AccessibilityWindowInfo {
     public static final int TYPE_APPLICATION = 1;
+    public static final int TYPE_INPUT_METHOD = 2;
     public int getId() { return 0; }
     public int getDisplayId() { return 0; }
     public int getType() { return 0; }

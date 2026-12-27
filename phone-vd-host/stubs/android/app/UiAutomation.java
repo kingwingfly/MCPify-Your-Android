@@ -8,6 +8,7 @@ import java.util.List;
 public final class UiAutomation {
     public UiAutomation(Looper looper, IUiAutomationConnection connection) {}
     public void connect() {}
+    public boolean clearCache() { return true; }
     public void disconnect() {}
     public void destroy() {}
     public AccessibilityServiceInfo getServiceInfo() { return null; }

@@ -1,0 +1,109 @@
+package io.local.vdhost;
+
+import android.graphics.Rect;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+
+/** A window and source node are stable only within one UiAutomation connection.
+ * Never retain the node itself, its text, or the position it occupied before IME layout. */
+final class EditorTarget {
+    private final int window;
+    private final long source;
+    private final String viewId;
+    private final String className;
+
+    EditorTarget(AccessibilityNodeInfo node) {
+        window = node.getWindowId();
+        source = node.getSourceNodeId();
+        viewId = node.getViewIdResourceName();
+        className = String.valueOf(node.getClassName());
+    }
+
+    boolean matches(AccessibilityNodeInfo node) {
+        return window == node.getWindowId() && source == node.getSourceNodeId()
+                && Objects.equals(viewId, node.getViewIdResourceName())
+                && className.equals(String.valueOf(node.getClassName()));
+    }
+
+    // Rank before fetching roots. An input method can cover part of the focused
+    // app. Other overlays, missing roots and ambiguous layers must block access.
+    static AccessibilityNodeInfo appRoot(List<AccessibilityWindowInfo> windows, int display,
+                                          boolean forInput) {
+        if (windows == null) return null;
+        AccessibilityWindowInfo top = null;
+        boolean tied = false;
+        for (AccessibilityWindowInfo w : windows) {
+            if (w == null || w.getDisplayId() != display || w.getLayer() < 0) return null;
+            // The primary display also has non-focused status/navigation bars.
+            if (display == 0 && !w.isFocused()) continue;
+            if (w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD && !w.isFocused()) continue;
+            if (top == null || w.getLayer() > top.getLayer()) {
+                top = w;
+                tied = false;
+            } else if (w.getLayer() == top.getLayer()) {
+                tied = true;
+            }
+        }
+        if (top == null || tied || top.getId() < 0 || top.getType() != AccessibilityWindowInfo.TYPE_APPLICATION
+                || (!top.isFocused() && (forInput || !top.isActive()))) return null;
+        AccessibilityNodeInfo root = top.getRoot();
+        return root != null && root.getWindowId() == top.getId() ? root : null;
+    }
+
+    private static boolean belongs(AccessibilityNodeInfo node, String pkg, int window) {
+        return node != null && node.getWindowId() == window
+                && pkg.equals(String.valueOf(node.getPackageName()));
+    }
+
+    static AccessibilityNodeInfo resolve(AccessibilityNodeInfo root, String pkg,
+                                          Map<String, Object> target) {
+        if (root == null || !belongs(root, pkg, root.getWindowId())) return null;
+        AccessibilityNodeInfo node;
+        if (target == null) {
+            node = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+        } else {
+            Search search = new Search();
+            search.visit(root, root.getWindowId(), pkg, target, 0);
+            node = search.invalid ? null : search.result;
+        }
+        if (!belongs(node, pkg, root.getWindowId()) || !node.refresh()
+                || !belongs(node, pkg, root.getWindowId()) || !node.isVisibleToUser()
+                || !node.isEditable() || !node.isEnabled() || node.isPassword()
+                || (int) node.getSourceNodeId() == Integer.MAX_VALUE) return null;
+        if (target == null ? !node.isFocused() : !at(node, target)) return null;
+        return node;
+    }
+
+    private static boolean at(AccessibilityNodeInfo node, Map<String, Object> req) {
+        Rect b = new Rect();
+        node.getBoundsInScreen(b);
+        String id = MiniJson.getString(req, "res_id");
+        String actual = node.getViewIdResourceName();
+        return b.left == MiniJson.getInt(req, "left", -1) && b.right == MiniJson.getInt(req, "right", -1)
+                && b.top == MiniJson.getInt(req, "top", -1) && b.bottom == MiniJson.getInt(req, "bottom", -1)
+                && (id == null || id.equals(actual) || (actual != null && actual.endsWith(":id/" + id)));
+    }
+
+    private static final class Search {
+        int budget = 2000;
+        boolean invalid;
+        AccessibilityNodeInfo result;
+
+        void visit(AccessibilityNodeInfo node, int window, String pkg, Map<String, Object> req, int depth) {
+            if (--budget < 0 || depth > 48 || !belongs(node, pkg, window)) {
+                invalid = true;
+                return;
+            }
+            if (node.isEditable() && node.isVisibleToUser() && at(node, req)) {
+                if (result != null) invalid = true;
+                result = node;
+            }
+            for (int i = 0; !invalid && i < node.getChildCount(); i++) {
+                visit(node.getChild(i), window, pkg, req, depth + 1);
+            }
+        }
+    }
+}

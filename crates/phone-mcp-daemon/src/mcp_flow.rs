@@ -305,6 +305,7 @@ fn reason(message: &str) -> &'static str {
         "EID_NOT_FOUND",
         "NO_FOCUSED_EDITOR",
         "INVALID_EDIT_TARGET",
+        "EDITOR_BUSY",
         "EDITOR_CHANGED",
         "EDITOR_FOCUS_FAILED",
         "EDITOR_WRITE_FAILED",
