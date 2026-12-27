@@ -5,6 +5,7 @@ import os
 import re
 import secrets
 import signal
+import struct
 import subprocess
 import tempfile
 import time
@@ -92,8 +93,18 @@ def snapshot(guest, report, name):
 
 def screen(guest, width=900):
     # The pinned AOSP image emits a 16-byte header followed by RGBA8888.
-    raw = guest.adb("exec-out", "screencap")
-    require(len(raw) == 16 + 900 * 1860 * 4, "Unexpected screenshot format")
+    # During a surface change screencap can return a short frame or the old
+    # orientation. Only retry the capture, never the gesture preceding it.
+    height = 900 if width == 1860 else 1860
+    for delay in (0, .15, .35):
+        if delay:
+            time.sleep(delay)
+        raw = guest.adb("exec-out", "screencap")
+        if (len(raw) == 16 + width * height * 4
+                and struct.unpack_from("<III", raw) == (width, height, 1)):
+            break
+    else:
+        raise RuntimeError(f"Expected {width}x{height} RGBA8888 screenshot, received {len(raw)} bytes")
 
     def pixel(x, y):
         offset = 16 + 4 * (y * width + x)
@@ -318,13 +329,14 @@ def bubble_control(guest, report, agent, did):
     # tap the lock badge after the six-second toolbar timeout.
     time.sleep(6.4)
     guest.shell("input tap 450 306; sleep .35; input tap 557 336; sleep .5; input tap 340 334; sleep 1.5")
-    require(not display()["human_locked"], "Manual lock did not release")
+    unlocked = display()
+    require(not unlocked["human_locked"], "Manual lock did not release")
     snapshot(guest, report, "pip")
     require("mode=pinned" in guest.shell("dumpsys activity activities"), "Missing picture in picture")
-    time.sleep(display()["human_yield_remaining_ms"] / 1000 + .25)
+    time.sleep(unlocked["human_yield_remaining_ms"] / 1000 + .25)
     agent.tool("tap", **args)
     guest.shell("input swipe 715 1360 450 1700 600; sleep 1")
-    display()
+    return display()
 
 
 def lock_test(guest, agent):
@@ -424,7 +436,9 @@ def sessions(guest, home, report, passed):
         if "SCREEN_TREE_UNAVAILABLE" in json.dumps(tree):
             reader.tool("wait_for", display_id=did, condition="gone", selector={"text": "Clock"},
                         expected_error="SCREEN_TREE_UNAVAILABLE")
-            passed("Private display without a tree never implies a missing control")
+            alpha.tool("input_text", display_id=did, expected_package=CLOCK, text="test",
+                       expected_error="EDITOR_TREE_UNAVAILABLE")
+            passed("Missing private tree proves neither absence nor a writable editor")
         else:
             require(json.loads(tree["result"]["content"][0]["text"])["elements"], "Empty tree reported as valid")
             passed("Private display exposes real controls")
@@ -434,14 +448,15 @@ def sessions(guest, home, report, passed):
         check_batch(alpha, did)
         passed("Foreground wait, private JPEG, action feedback and batch stop before step three")
         bubble(guest, report, did)
-        bubble_control(guest, report, alpha, did)
+        clock = bubble_control(guest, report, alpha, did)
         # A tap in the Bubble temporarily gives the human control. Never
         # resend a destroy request. Wait out the advertised yield interval.
-        clock = alpha.display("list")["virtual_displays"][0]
         require(clock["display_id"] == did and not clock["human_locked"], "Unexpected human lock")
         remaining = clock["human_yield_remaining_ms"]
         require(0 <= remaining <= 5000, "Unexpected human control window")
-        time.sleep(remaining / 1000 + .25)
+        # The handoff test makes several Act calls, including rejected ones.
+        # Let two credits refill (30/min) even if the user has already released.
+        time.sleep(max(remaining / 1000, 4) + .25)
         passed("Clock, Timer, Bubble rotation, touch mapping, manual takeover and PiP")
         did = check_handoff(guest, alpha, beta, reader, did)
         passed("Phone takeover, refusal while active, explicit reopen and stale handoff rejection")
@@ -455,6 +470,8 @@ def sessions(guest, home, report, passed):
             displays = agent.display("list")["virtual_displays"]
             require([d["display_id"] for d in displays] == [own], "Incorrect display scope")
         passed("Two agents, separate same-name displays and scoped readonly access")
+        # Reserve one fresh credit per identity before the single teardown.
+        time.sleep(2.1)
         alpha.display("destroy", display_id=did)
         beta.display("destroy", display_id=second)
         wait(lambda: not has_bubble(guest, did), "Bubble survived display teardown")
