@@ -11,9 +11,10 @@ transport = "adb"
 # Remove the generated usb_serial field to restore the previous selection.
 
 # Optional fixed fallback when the main link is unavailable. Enable LAN
-# access in Prism Manager. Use the phone's private IPv4 on this subnet,
-# without a port. Both discovery switches can stay off.
-# lan_fallback = "192.168.1.42"
+# access in Prism Manager. Use a private IPv4 like 192.168.1.42 or a name
+# mapped to one private IPv4 in /etc/hosts. Omit the port. Both discovery
+# switches can stay off. Gateway never sends this name to DNS.
+# lan_fallback = "my-phone"
 
 # Optional LAN discovery. In Prism Manager choose Settings > Phone service,
 # enable LAN access on a trusted address and select LAN discovery. Disabled

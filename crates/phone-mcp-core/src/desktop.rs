@@ -1,10 +1,67 @@
 //! Local Linux desktop control messages. The live socket verifies SO_PEERCRED
 //! and never accepts paths. Offline edits use a separate owner-only child.
 use serde::{Deserialize, Serialize};
-use std::{io, os::linux::net::SocketAddrExt, os::unix::net::SocketAddr, path::Path};
+use std::{
+    io, net::Ipv4Addr, os::linux::net::SocketAddrExt, os::unix::net::SocketAddr, path::Path,
+};
 
 pub const MAX_REPLY: usize = 1024 * 1024;
 pub const MAX_COMMAND: u64 = 1024;
+
+/// Owner input for the alternate LAN path. A name is a key in /etc/hosts,
+/// never a DNS name to pass to a socket or the TLS server name verifier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LanFallback {
+    Address(Ipv4Addr),
+    Alias(String),
+}
+
+impl LanFallback {
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::Address(ip) => ip.is_private(),
+            Self::Alias(name) => {
+                let name = name.strip_suffix('.').unwrap_or(name);
+                name.len() <= 253
+                    && name.bytes().any(|b| b.is_ascii_alphabetic())
+                    && !name
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(|last| last.eq_ignore_ascii_case("localhost"))
+                    && name.split('.').all(|label| {
+                        (1..=63).contains(&label.len())
+                            && !label.starts_with('-')
+                            && !label.ends_with('-')
+                            && label
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    })
+            }
+        }
+    }
+}
+
+impl std::str::FromStr for LanFallback {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let target = value
+            .parse()
+            .map(Self::Address)
+            .unwrap_or_else(|_| Self::Alias(value.to_owned()));
+        target.valid().then_some(target).ok_or(())
+    }
+}
+
+impl std::fmt::Display for LanFallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Address(ip) => ip.fmt(f),
+            Self::Alias(name) => f.write_str(name),
+        }
+    }
+}
 
 /// Profile references for the desktop editor, never sent over the live socket.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -19,7 +76,7 @@ pub struct RouteDraft {
     pub lan_discovery: bool,
     /// Owner-entered only. Never populated from USB, multicast or a live snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lan_fallback: Option<std::net::Ipv4Addr>,
+    pub lan_fallback: Option<LanFallback>,
     pub auto_renew: bool,
 }
 

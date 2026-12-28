@@ -6,7 +6,10 @@ use http::{Request, StatusCode};
 use http_body_util::Full;
 use hyper::body::Bytes;
 use parking_lot::Mutex;
-use phone_mcp_core::lan::{self, Interface};
+use phone_mcp_core::{
+    desktop::LanFallback,
+    lan::{self, Interface},
+};
 use std::{
     net::{Ipv4Addr, SocketAddr},
     time::Duration,
@@ -17,7 +20,7 @@ use tokio::{net::UdpSocket, time::timeout};
 pub(crate) struct Discovery {
     port: u16,
     automatic: bool,
-    fallback: Option<SocketAddr>,
+    fallback: Option<LanFallback>,
     // Shared only inside one owner route. No credentials, grants or sessions.
     active: watch::Sender<Option<SocketAddr>>,
     // Learned over a verified ADB forward. Never publish it as active until
@@ -60,12 +63,43 @@ async fn advertised(client: &PqcMtlsClient, server: &mut ActiveUpstream) -> Opti
     values.next().is_none().then_some(address)
 }
 
+/// Match canonical names and aliases locally. Never use getaddrinfo here:
+/// the name must stay on this desktop and cannot expand to a set of peers.
+fn hosts_ipv4(contents: &[u8], alias: &str) -> Option<Ipv4Addr> {
+    let alias = alias.strip_suffix('.').unwrap_or(alias);
+    let mut matched = None;
+    for line in contents.split(|&b| b == b'\n') {
+        let record = line.split(|&b| b == b'#').next()?;
+        let Ok(record) = std::str::from_utf8(record) else {
+            continue;
+        };
+        let mut fields = record.split_ascii_whitespace();
+        let Some(ip) = fields
+            .next()
+            .and_then(|value| value.parse::<Ipv4Addr>().ok())
+        else {
+            continue;
+        };
+        if fields.any(|name| {
+            name.strip_suffix('.')
+                .unwrap_or(name)
+                .eq_ignore_ascii_case(alias)
+        }) {
+            if !ip.is_private() || matched.is_some_and(|old| old != ip) {
+                return None;
+            }
+            matched = Some(ip);
+        }
+    }
+    matched
+}
+
 impl Discovery {
-    pub fn new(port: u16, automatic: bool, fallback: Option<Ipv4Addr>) -> Self {
+    pub fn new(port: u16, automatic: bool, fallback: Option<LanFallback>) -> Self {
         Self {
             port,
             automatic,
-            fallback: fallback.map(|ip| SocketAddr::from((ip, port))),
+            fallback,
             active: watch::channel(None).0,
             forwarded_hint: Mutex::new(None),
             search: tokio::sync::Mutex::new(()),
@@ -78,6 +112,16 @@ impl Discovery {
 
     pub fn has_fallback(&self) -> bool {
         self.fallback.is_some()
+    }
+
+    async fn fallback_address(&self) -> Option<SocketAddr> {
+        let ip = match self.fallback.as_ref()? {
+            LanFallback::Address(ip) => *ip,
+            LanFallback::Alias(name) => {
+                hosts_ipv4(&tokio::fs::read("/etc/hosts").await.ok()?, name)?
+            }
+        };
+        Some(SocketAddr::from((ip, self.port)))
     }
 
     pub fn active(&self) -> Option<SocketAddr> {
@@ -142,11 +186,16 @@ impl Discovery {
         preferred: Option<SocketAddr>,
     ) -> Result<ActiveUpstream> {
         let _guard = self.search.lock().await;
+        let fallback = self.fallback_address().await;
         let links = lan::interfaces()?;
         let hint = *self.forwarded_hint.lock();
-        let cached = self.active();
+        // A hosts edit or deletion must take effect on the next dial. An
+        // independently enabled USB hint or fresh announcement can still work.
+        let cached = self
+            .active()
+            .filter(|_| !matches!(self.fallback, Some(LanFallback::Alias(_))));
         let mut tried = Vec::<Ipv4Addr>::new();
-        for addr in [cached, self.fallback, hint].into_iter().flatten() {
+        for addr in [cached, fallback, hint].into_iter().flatten() {
             let SocketAddr::V4(v4) = addr else { continue };
             if Some(addr) == preferred
                 || !on_link(&links, self.port, addr)
@@ -157,7 +206,7 @@ impl Discovery {
             tried.push(*v4.ip());
             // A fixed address is explicit permission to dial just this host.
             // Learned USB hints require continued advertising on the phone.
-            let from_forward = Some(addr) == hint && Some(addr) != self.fallback;
+            let from_forward = Some(addr) == hint && Some(addr) != fallback;
             if let Ok(upstream) = self.try_address(client, addr, from_forward).await {
                 return Ok(upstream);
             }

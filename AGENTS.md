@@ -40,7 +40,7 @@ The stable workspace includes core, daemon, proxy and ctl. Keep both lockfiles c
    - QR links are short-lived credentials. Never log or upload them. The unlocked root Manager must approve the displayed identity, address and request digest. Only authenticated temporary public anchors may precede mutual TLS. Keep requests and grants inside the pinned TLS channel. LAN defaults off on each daemon start. Bind only the selected private IPv4 address and close LAN sessions on stop.
    - LAN discovery requires a separate owner opt-in on the phone and on each Gateway route. Stop the listener, announcements and LAN sessions when the selected interface or address disappears. Send only the generic one-way service announcement. Accept hints only from private on-link addresses at the expected port. Never scan subnets or include identifiers or credentials. Authenticate each new connection with the original pinned profile before use. Never replay ambiguous requests, migrate approvals or persist learned addresses to a profile. Keep verified target updates on owner-only paths for the viewer and renewal.
    - When multicast is unavailable, a discovery-enabled Gateway may ask for the selected address via `HEAD /internal/agent/lan` on a pinned ADB connection. Derive the local socket address from the transport. Require an active discoverable listener and current authorization. Keep the hint in memory per route, verify discovery again on the new pinned connection and never include addresses in MCP, diagnostics or panel replies.
-   - Treat an owner-entered `lan_fallback` on a Gateway route separately from discovery. Validate the private IPv4, current subnet and profile port before dialing. With discovery off, skip address learning and multicast entirely. Keep addresses out of logs, live snapshots and client exports. Manager derives per-Agent LAN presence only from authenticated sockets on the phone LAN listener. Never infer USB from a forwarded connection.
+   - Treat an owner-entered `lan_fallback` on a Gateway route separately from discovery. Resolve aliases only in the desktop's `/etc/hosts` on each fallback attempt. Require one distinct private IPv4. Never query DNS or reuse a stale mapping. Validate the current subnet and profile port before dialing. With discovery off, skip address learning and multicast entirely. Keep addresses and aliases out of logs, live snapshots and client exports. Manager derives per-Agent LAN presence only from authenticated sockets on the phone LAN listener. Never infer USB from a forwarded connection.
    - Keep local HTTP loopback-only with a private bearer token, strict authority checks and rejection of `Origin`. On Linux check the kernel UID on both ends of the desktop socket, bind profiles to one client UID and use polkit and Zenity for local approval. Keep `--no-biometric` confined to isolated tests.
    - The Linux Gateway fixes the desktop UID, client UID, route and role on each listener. Keep credentials and phone addresses with the desktop account. Use a dedicated phone-issued profile for each cross-user route. Isolate TLS, MCP sessions and approval state per connection. Allocate ADB forwards per route, verify the device and port mapping on reconnect and leave unrelated forwards intact. USB preference is opt-in per ADB route. Use only connected, authorized transports for the same handset. Verify each new forward with the existing pinned read-only identity before publishing it. Keep USB identifiers out of client exports and logs.
    - Legacy profiles default to desktop approval. The Linux Gateway may skip desktop prompts only after an affirmative phone approval capability on the same authenticated Act connection. The daemon enforces read-only, explicitly listed apps and per-connection phone sessions. Bind decisions to the current Act leaf and a fresh pending request. Recheck policy, lock state and lifetime before accepting. Never share a viewer grant with MCP or cache a sensitive MCP decision.
@@ -124,8 +124,8 @@ cargo build --locked -p phone-mcp-daemon
 python3 scripts/test-gateway.py --approval-timeout
 # Offline panel edits and USB approval with a fake ADB transport and a real local authority
 python3 scripts/test-panel-setup.py
-# Requires Linux user and network namespaces, iproute2 and the binaries above.
-# Synthetic phones, cold start with a fixed IP, USB fallback, multicast, address loss and renewal.
+# Requires private Linux user, network and mount namespaces, util-linux, iproute2 and the binaries above.
+# Synthetic phones, fixed IP and isolated /etc/hosts, USB fallback, multicast, address loss and renewal.
 python3 scripts/test-lan.py
 # USB preference and wireless fallback with synthetic ADB and independent TLS peers
 python3 scripts/test-adb-preference.py
@@ -137,7 +137,7 @@ python3 scripts/test-gateway.py --soak-seconds 170 --rapid-reconnect
 python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-linux-$(uname -m).tar.gz
 # On Arch x86_64
 ./scripts/package-linux.sh --arch --with-view
-python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-15-x86_64.pkg.tar.zst
+python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-16-x86_64.pkg.tar.zst
 desktop-file-validate packaging/linux/io.local.phonemcp.{Gateway,Viewer}.desktop
 # Local temporary shell daemon with test certificates and the release CLI
 cargo test -p phone-mcp-daemon --locked --test renewal -- --ignored

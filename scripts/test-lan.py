@@ -83,9 +83,9 @@ def fixed_fallback(root, stack, binaries):
     original = profile.read_bytes()
     cfg.touch(mode=0o600)
 
-    def boot(ip):
+    def boot(fallback):
         cfg.write_text('[[route]]\nname="fixed"\nprofile="desktop/proxy.toml"\naccess="act"\n'
-                       f'transport="adb"\nlan_fallback="{ip}"\n')
+                       f'transport="adb"\nlan_fallback="{fallback}"\n')
         service = stack.enter_context(process("env", "PATH=/nonexistent", proxy, "gateway",
                                               "--headless", "--config", cfg))
         for _ in range(100):
@@ -152,10 +152,45 @@ def fixed_fallback(root, stack, binaries):
     start(stack, phone)
     time.sleep(.25)
     require("error" in call(reader, "tools/list", {}, 5), "restart silently reopened the LAN path")
-    Relay(stack, addr, port)  # Owner enables the same listening address again.
+    old = Relay(stack, addr, port)  # Owner enables the same listening address again.
     require("result" in call(reader, "tools/list", {}, 6), "fresh daemon failed to authenticate")
     require(profile.read_bytes() == original, "fallback changed the paired profile")
     print("PASS Wi-Fi reconnect, phone process restart, explicit LAN restoration on the same MCP client")
+
+    # Only this mount namespace sees the synthetic file. Never write to /etc/hosts.
+    stop(service)
+    hosts = root / "hosts"
+    hosts.write_text(f"{addr[0]} lab TEST-PHONE # first address\n")
+    run("mount", "-n", "--bind", hosts, "/etc/hosts")
+    require(hosts.samefile("/etc/hosts"), "isolated hosts bind mount missing")
+    try:
+        service = boot("test-phone")
+        reader = join("readonly")
+        require("test-phone" not in str(panel(cfg)), "hosts alias leaked into live route info")
+        previous = old.connections
+        hosts.write_text("# alias removed\n")
+        join("readonly", False)
+        hosts.write_text(f"{addr[0]} test-phone\n10.96.40.5 test-phone\n")
+        join("readonly", False)
+        require(old.connections == previous, "stale or ambiguous hosts entry reused")
+        hosts.write_text("10.96.40.5 test-phone\n")
+        wrong = Relay(stack, ("10.96.40.5", port), other[1])
+        join("act", False)
+        require(wrong.connections > 0 and old.connections == previous, "alias change ignored")
+        wrong.close()
+        new = Relay(stack, ("10.96.40.5", port), port)
+        join("act")
+        require(new.connections > 0 and old.connections == previous, "did not use the new alias address")
+        require("result" in call(reader, "tools/list", {}, 7), "working session interrupted by alias change")
+        old.close()
+        time.sleep(.25)
+        require("result" in call(reader, "tools/list", {}, 8), "alias reconnect failed")
+        require(profile.read_bytes() == original and 'lan_fallback="test-phone"' in cfg.read_text(),
+                "resolved address persisted")
+        stop(service)
+        print("PASS isolated /etc/hosts cold start, deletion, conflict, wrong peer, change and reconnect")
+    finally:
+        run("umount", "-n", "/etc/hosts")
 
 
 def run_test(root, stack, binaries):
@@ -265,11 +300,14 @@ esac
 
 def main():
     if len(sys.argv) == 1:
-        os.execvp("unshare", ["unshare", "--net", "--map-current-user", "--keep-caps",
-                             sys.executable, "-u", __file__, "--isolated", str(os.stat("/proc/self/ns/net").st_ino)])
-    require(sys.argv[1:2] == ["--isolated"] and len(sys.argv) == 3 and socket.if_nameindex() == [(1, "lo")]
-            and os.stat("/proc/self/ns/net").st_ino != int(sys.argv[2]),
-            "private namespace required")
+        os.execvp("unshare", ["unshare", "--net", "--mount", "--propagation", "private",
+                             "--map-current-user", "--keep-caps", sys.executable, "-u", __file__,
+                             "--isolated", str(os.stat("/proc/self/ns/net").st_ino),
+                             str(os.stat("/proc/self/ns/mnt").st_ino)])
+    require(sys.argv[1:2] == ["--isolated"] and len(sys.argv) == 4 and socket.if_nameindex() == [(1, "lo")]
+            and os.stat("/proc/self/ns/net").st_ino != int(sys.argv[2])
+            and os.stat("/proc/self/ns/mnt").st_ino != int(sys.argv[3]),
+            "private network and mount namespaces required")
     run("ip", "link", "set", "lo", "up")
     run("ip", "link", "add", "prism0", "type", "dummy")
     for i in range(1, 6):

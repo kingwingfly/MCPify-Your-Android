@@ -2,7 +2,7 @@ use super::{Panel, input::Field};
 use crate::panel::setup::{self, Job, Setup, Update};
 use gpui::{App, ClipboardItem, Context, Entity, RenderImage, Window};
 use phone_mcp_core::client_config::{ClientConfig, ClientFormat};
-use phone_mcp_core::desktop::{RouteDraft, SetupOutcome, SetupReply, SetupRequest};
+use phone_mcp_core::desktop::{LanFallback, RouteDraft, SetupOutcome, SetupReply, SetupRequest};
 use std::{collections::BTreeMap, net::Ipv4Addr, sync::Arc};
 use tokio::sync::oneshot;
 
@@ -63,10 +63,10 @@ impl Editor {
             ip: Field::create("", "192.168.1.23", cx),
             fallback: Field::create(
                 &route
-                    .and_then(|r| r.lan_fallback)
-                    .map(|ip| ip.to_string())
+                    .and_then(|r| r.lan_fallback.as_ref())
+                    .map(ToString::to_string)
                     .unwrap_or_default(),
-                "192.168.1.42",
+                "my-phone",
                 cx,
             ),
             prefix: Field::create("", "0123456789abcdef", cx),
@@ -445,14 +445,12 @@ impl Panel {
                 let fallback = form.fallback.read(cx).value.trim();
                 let lan_fallback = if fallback.is_empty() {
                     None
-                } else if let Ok(ip) = fallback.parse::<Ipv4Addr>()
-                    && ip.is_private()
-                {
-                    Some(ip)
+                } else if let Ok(target) = fallback.parse::<LanFallback>() {
+                    Some(target)
                 } else {
                     self.manager.problem = Some(self.tr(
-                        "请输入手机的内网 IPv4 地址，不带端口。留空可关闭备用地址。",
-                        "Use a private IPv4 address without a port, or leave it blank.",
+                        "请输入内网 IPv4 或 /etc/hosts 别名，无需端口。留空可关闭。",
+                        "Use a private IPv4 or /etc/hosts alias without a port, or leave it blank.",
                     ));
                     return;
                 };

@@ -136,12 +136,16 @@ impl Panel {
                     .child(label(k, 15., t.muted))
                     .child(bold(v, 15., t.text).min_w_0().truncate())
             }))
-            .when_some(route.lan_fallback, |s, ip| {
+            .when_some(route.lan_fallback.as_ref(), |s, target| {
                 s.child(
                     row()
                         .justify_between()
-                        .child(label(self.tr("手机备用地址", "Fallback IP"), 15., t.muted))
-                        .child(bold(ip.to_string(), 15., t.text)),
+                        .gap(px(12.))
+                        .child(
+                            label(self.tr("手机备用地址", "Fallback address"), 15., t.muted)
+                                .whitespace_nowrap(),
+                        )
+                        .child(bold(target.to_string(), 15., t.text).min_w_0().truncate()),
                 )
             })
             .child(
@@ -328,8 +332,8 @@ impl Panel {
                     row()
                         .gap(px(16.))
                         .justify_between()
-                        .child(col().flex_1().gap(px(4.)).child(bold(self.tr("手机备用地址（可选）", "Fallback IP (optional)"), 15., t.text)).child(label(
-                            self.tr("手机的内网 IPv4，无需开启发现。", "Use the private IPv4 shown in Manager."),
+                        .child(col().flex_1().gap(px(4.)).child(bold(self.tr("手机备用地址（可选）", "Fallback address (optional)"), 15., t.text)).child(label(
+                            self.tr("内网 IPv4 或 /etc/hosts 中的别名。", "Private IPv4 or alias from /etc/hosts."),
                             14., t.muted,
                         )))
                         .child(div().w(px(165.)).child(f.fallback.clone())),

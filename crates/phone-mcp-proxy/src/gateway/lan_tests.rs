@@ -10,6 +10,62 @@ use std::{fs, os::unix::fs::MetadataExt, path::PathBuf, sync::Arc};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
+#[test]
+fn hosts_matches_whole_names_and_requires_one_private_ipv4() {
+    let records = b"#example\n\
+        ::1 mobile\n\
+        10.0.0.2 mobile-dev # mobile\n\
+        10.0.0.3\tTest.Lan  MOBILE.\tspare#comment\r\n\
+        10.0.0.3 mobile # duplicate\n";
+    for name in ["mobile", "Mobile.", "test.lan", "SPARE"] {
+        assert_eq!(hosts_ipv4(records, name), Some(Ipv4Addr::new(10, 0, 0, 3)));
+    }
+    for name in ["dev", "missing", "comment", "example", "mob"] {
+        assert_eq!(hosts_ipv4(records, name), None);
+    }
+    for records in [
+        "::1 phone",
+        "10.0.0.1 phone\n10.0.0.2 PHONE",
+        "10.0.0.1 phone\n203.0.113.2 phone",
+        "127.0.0.1 phone",
+        "169.254.1.1 phone",
+        "phone 10.0.0.1",
+    ] {
+        assert_eq!(hosts_ipv4(records.as_bytes(), "phone"), None);
+    }
+}
+
+#[test]
+fn owner_fallback_has_one_string_format_in_the_editor_and_gateway() {
+    for value in ["192.168.16.42", "lab-phone", "test_1.lan", "Test.Host."] {
+        let field = value.parse::<LanFallback>().unwrap();
+        assert_eq!(field.to_string(), value);
+        let json = serde_json::json!(value);
+        assert_eq!(serde_json::to_value(&field).unwrap(), json);
+        assert_eq!(serde_json::from_value::<LanFallback>(json).unwrap(), field);
+    }
+    for value in [
+        "",
+        "127.0.0.1",
+        "example.localhost",
+        "localhost.",
+        "::1",
+        "192.168.0.1:8765",
+        "phone:8765",
+        "p/q",
+        "a..b",
+        "10.22",
+        "https://phone",
+        "bad\nname",
+        "-name",
+        "phone#foo",
+        "abc def",
+        &"a".repeat(64),
+    ] {
+        assert!(value.parse::<LanFallback>().is_err());
+    }
+}
+
 // scripts/test-lan.py supplies the two interfaces and a disposable phone PKI.
 // Both sockets speak real pinned mTLS. Nothing sends a multicast packet.
 #[tokio::test]

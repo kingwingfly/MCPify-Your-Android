@@ -639,7 +639,7 @@ impl Panel {
                     if r.has_lan_fallback {
                         self.tr(
                             "检查备用地址和手机的局域网开关",
-                            "Check the fallback IP and LAN access in Manager",
+                            "Check the fallback address and LAN access in Manager",
                         )
                     } else if r.lan_discovery {
                         self.tr(

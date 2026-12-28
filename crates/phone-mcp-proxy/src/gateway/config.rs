@@ -3,7 +3,10 @@ pub(crate) mod editor;
 use super::owner_uid;
 use crate::{BiometricGate, ClientRole, PqcMtlsClient, ProxyConfig, adb};
 use anyhow::{Context, Result, ensure};
-use phone_mcp_core::pqc::{load_certs_pem, sha384};
+use phone_mcp_core::{
+    desktop::LanFallback,
+    pqc::{load_certs_pem, sha384},
+};
 use serde::Deserialize;
 use std::{
     collections::HashSet,
@@ -35,7 +38,7 @@ struct Entry {
     usb_serial: Option<String>,
     #[serde(default)]
     lan_discovery: bool,
-    lan_fallback: Option<std::net::Ipv4Addr>,
+    lan_fallback: Option<LanFallback>,
     #[serde(default)]
     auto_renew: bool,
     #[serde(default)]
@@ -230,8 +233,8 @@ fn validate(base: &Path, file: FileConfig) -> Result<Vec<Profile>> {
             };
             ensure!(port >= 1024, "invalid LAN port");
             ensure!(
-                entry.lan_fallback.is_none_or(|ip| ip.is_private()),
-                "LAN fallback must be a private IPv4 address"
+                entry.lan_fallback.as_ref().is_none_or(LanFallback::valid),
+                "LAN fallback must be a private IPv4 address or an /etc/hosts alias"
             );
             Some(Arc::new(super::lan::Discovery::new(
                 port,

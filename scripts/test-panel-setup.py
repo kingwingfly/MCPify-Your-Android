@@ -165,6 +165,11 @@ def test_configure(root):
     run(PROXY, "gateway", "--config", cfg, "--check")
     check_export(edited, ["readonly", "act"])
     check_export(other, ["readonly"])
+    alias = dict(edited, lan_fallback="test-phone.lab")
+    configure("save_route", original="paired", route=alias)
+    require(configure("list")["routes"] == [alias, other], "owner alias did not round-trip")
+    check_export(alias, ["readonly", "act"])
+    configure("save_route", original="paired", route=edited)
     run(PROXY, "gateway", "--config", cfg, "--client", "agy", expect=False)
     print("All client exports preserved UID, roles, stdio arguments and approval timeouts")
     binding = root / "usb/desktop-client.uid"

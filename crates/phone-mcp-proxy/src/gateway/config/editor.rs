@@ -36,7 +36,7 @@ fn list(file: &FileConfig) -> Edit<Vec<RouteDraft>> {
                 client_uid: entry.client_uid,
                 adb: matches!(entry.transport, Transport::Adb),
                 lan_discovery: entry.lan_discovery,
-                lan_fallback: entry.lan_fallback,
+                lan_fallback: entry.lan_fallback.clone(),
                 act: entry.access.is_some_and(|role| role.allows_act()),
                 auto_renew: entry.auto_renew,
             })
@@ -117,8 +117,8 @@ fn modify(raw: &str, drafts: &[RouteDraft], req: SetupRequest) -> Edit<String> {
             });
             let row = tables.get_mut(index).ok_or(Outcome::InvalidConfig)?;
             route.clear_inherited_fallback(drafts.get(index));
-            if let Some(ip) = route.lan_fallback {
-                set_field(row, "lan_fallback", ip.to_string());
+            if let Some(target) = route.lan_fallback {
+                set_field(row, "lan_fallback", target.to_string());
             } else {
                 row.remove("lan_fallback");
             }
@@ -373,7 +373,7 @@ lan_fallback = "192.168.16.42"
                 },
             )
             .unwrap();
-            parse(&next).unwrap().route[0].lan_fallback
+            parse(&next).unwrap().route[0].lan_fallback.clone()
         };
         let mut draft = drafts[0].clone();
         draft.name = "renamed".into();
