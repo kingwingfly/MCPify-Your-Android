@@ -32,6 +32,7 @@ struct Entry {
     access: Option<ClientRole>,
     transport: Transport,
     serial: Option<String>,
+    usb_serial: Option<String>,
     #[serde(default)]
     auto_renew: bool,
     #[serde(default)]
@@ -96,11 +97,19 @@ fn validate_transport(cfg: &ProxyConfig, entry: &Entry) -> Result<Option<Arc<adb
                     "invalid ADB selection"
                 );
             }
+            if let Some(hardware) = &entry.usb_serial {
+                ensure!(adb::usb::valid_id(hardware), "invalid USB selection");
+                return Ok(Some(Arc::new(adb::Forward::preferred_usb(
+                    hardware.clone(),
+                    serial,
+                    cfg,
+                ))));
+            }
             Ok(Some(Arc::new(adb::Forward::managed(serial, cfg.adb_port))))
         }
         Transport::Direct => {
             ensure!(
-                entry.serial.is_none(),
+                entry.serial.is_none() && entry.usb_serial.is_none(),
                 "direct connections do not take a serial"
             );
             ensure!(

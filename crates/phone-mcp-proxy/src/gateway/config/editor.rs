@@ -117,6 +117,7 @@ fn modify(raw: &str, drafts: &[RouteDraft], req: SetupRequest) -> Edit<String> {
                     .is_some_and(|d| d.profile != route.profile)
             {
                 row.remove("serial");
+                row.remove("usb_serial");
             }
             // A replacement identity must opt in to displaying its screen again.
             if !route.act
@@ -154,6 +155,82 @@ fn lock_directory(path: &Path) -> Edit<fs::File> {
     }
     dir.try_lock().map_err(|_| Outcome::StorageFailure)?;
     Ok(dir)
+}
+
+// Run exclusively as the desktop owner. No device identifiers go through
+// the control socket, the client export or the command line.
+pub(crate) async fn prefer_usb(path: &Path, name: &str) -> Result<()> {
+    ensure!(
+        owner_uid() != 0,
+        "run Gateway as the signed-in desktop user"
+    );
+    trusted(path, true)?;
+    let path = &path.canonicalize()?;
+    let read_config = || {
+        read(path)
+            .ok()
+            .flatten()
+            .ok_or_else(|| anyhow::anyhow!("cannot read private Gateway configuration"))
+    };
+    let original = read_config()?;
+    let parse_config =
+        || parse(&original).map_err(|_| anyhow::anyhow!("invalid Gateway configuration"));
+    let routes = validate(path, parse_config()?)?;
+    let profile = routes
+        .iter()
+        .find(|p| p.name == name)
+        .ok_or_else(|| anyhow::anyhow!("unknown Gateway route"))?;
+    ensure!(
+        profile.forward.is_some(),
+        "USB preference requires an ADB route"
+    );
+    ensure!(
+        !profile.path.with_file_name("desktop-paused").try_exists()?,
+        "resume the route before checking its phone"
+    );
+    let hardware = crate::adb::usb::verify_attached(&profile.config).await?;
+    let _lock =
+        lock_directory(path).map_err(|_| anyhow::anyhow!("Gateway configuration is busy"))?;
+    ensure!(
+        read_config()? == original,
+        "Gateway configuration changed during verification"
+    );
+    let mut file = parse_config()?;
+    let index = file
+        .route
+        .iter()
+        .position(|r| r.name == name)
+        .ok_or_else(|| anyhow::anyhow!("Gateway route changed"))?;
+    file.route[index].usb_serial = Some(hardware.clone());
+    let current = validate(path, file)?;
+    let route = &current[index];
+    ensure!(
+        route.uid == profile.uid
+            && route.path == profile.path
+            && route.config == profile.config
+            && route.access == profile.access
+            && route.forward.is_some()
+            && !route.path.with_file_name("desktop-paused").try_exists()?,
+        "route changed during verification"
+    );
+    let mut doc = original
+        .parse::<DocumentMut>()
+        .map_err(|_| anyhow::anyhow!("invalid Gateway configuration"))?;
+    let table = doc
+        .get_mut("route")
+        .and_then(Item::as_array_of_tables_mut)
+        .and_then(|rows| rows.get_mut(index))
+        .ok_or_else(|| anyhow::anyhow!("missing route table"))?;
+    set_field(table, "usb_serial", hardware);
+    let next = doc.to_string();
+    ensure!(
+        next.len() <= MAX_REPLY && read_config()? == original,
+        "cannot update Gateway configuration"
+    );
+    if original != next {
+        write_secret_file(path, next.as_bytes())?;
+    }
+    Ok(())
 }
 
 // Live control accepts only a boolean. Resolve the route against the current

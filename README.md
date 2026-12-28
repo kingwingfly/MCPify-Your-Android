@@ -156,6 +156,21 @@ transport = "direct"
 
 已连接的会话会在断线后尝试恢复。**如果操作请求发出后连接中断，请先检查手机上的结果。** Gateway 不会自动重发结果未知的写入。手动更换路由、服务端指纹或证书后重启 Gateway 和对应的 MCP 客户端。
 
+#### 同一台手机优先 USB，无线备用
+
+如果常在插线和无线调试之间切换，可以给单条 ADB 路由开启 USB 优先。只接一台已授权的 USB 手机，用持有配对凭据的桌面账号执行下面的命令。把 `desk` 换成路由名。
+
+```bash
+phone-mcp-proxy gateway --config ~/.config/phone-mcp/gateway.toml --prefer-usb desk &&
+  systemctl --user restart phone-mcp-gateway.service
+```
+
+看到 `Phone verified` 表示已用原配对的只读证书通过 USB 验证手机，并把 `usb_serial` 保存到该路由。前台运行的 Gateway 只需执行第一条命令，再重新启动进程。客户端配置和手机授权保持不变。
+
+- 新建或重连时优先走 USB。拔线后，只有同一台手机的无线连接已在 `adb devices -l` 中显示为 `device` 才能接替。无线端口变化也能识别。Gateway 不主动打开无线调试、不自动配对，也不需要开启手机 daemon 的局域网监听。
+- 插回 USB 时，已建立的会话可以继续走无线。下一次建立连接时会重新选路。断线时结果未知的操作不会自动重发。
+- 要恢复原来的选择方式，在该路由删除 `usb_serial` 后重启 Gateway。已有的 `serial` 和配对文件会保留。
+
 ### 客户端配置
 
 在 Prism Gateway 选中路由，点 **MCP 配置**，选择客户端后复制。面板一次导出一条路由。需要该用户的全部路由时，在 Gateway 所在账号运行下面的命令，将 `1001` 换成 Agent 进程的 UID，`agy` 换成表中的选项。

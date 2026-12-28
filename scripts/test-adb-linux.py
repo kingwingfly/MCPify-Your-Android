@@ -175,6 +175,16 @@ def check_gateway(target, profiles, displays=None):
             require(reader.wait(timeout=4) == 0, "connector did not drain")
 
     prior = forwards()
+    # Exercise both selection modes on a single authorized USB phone.
+    rows = [line.split() for line in run("adb", "devices", "-l").splitlines()[1:]]
+    usb = [r[0] for r in rows if len(r) >= 2 and any(v.startswith("usb:") for v in r[2:])]
+    if usb == [serial] and run("adb", "-s", serial, "shell", "-n", "getprop", "ro.serialno") == serial:
+        run(binary, "gateway", "--config", cfg, "--prefer-usb", f"{root}-alpha")
+        routes = {r["name"]: r for r in tomllib.loads(cfg.read_text())["route"]}
+        require(routes[f"{root}-alpha"].get("usb_serial") == serial and
+                "usb_serial" not in routes[f"{root}-beta"], "USB preference crossed routes")
+        require(forwards() == prior, "verification leaked a forward")
+        print("Verified the USB handset using the temporary read-only identity")
     with process(binary, "gateway", "--config", cfg, "--headless") as service:
         for _ in range(80):
             require(service.poll() is None, "Gateway startup failed")

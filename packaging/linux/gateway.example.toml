@@ -5,6 +5,11 @@ name = "desk"
 profile = "agents/workstation-a/proxy.toml"
 transport = "adb"
 
+# Optional USB preference with wireless ADB fallback for this same phone.
+# Attach one authorized USB phone, then run as the desktop owner and restart:
+# phone-mcp-proxy gateway --config ~/.config/phone-mcp/gateway.toml --prefer-usb desk
+# Remove the generated usb_serial field to restore the previous selection.
+
 # Defaults to the desktop account and readonly access. Uncomment only
 # the settings required for this agent. A UID grants access to all its processes.
 # client_uid = 1001

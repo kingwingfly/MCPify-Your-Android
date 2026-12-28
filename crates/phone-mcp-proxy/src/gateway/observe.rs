@@ -86,6 +86,53 @@ async fn rpc(client: &PqcMtlsClient, headers: &mut HeaderMap, body: Value) -> Re
         .context("status response missing")
 }
 
+async fn initialize(client: &PqcMtlsClient, headers: &mut HeaderMap) -> Result<()> {
+    headers.insert("content-type", HeaderValue::from_static("application/json"));
+    headers.insert(
+        "accept",
+        HeaderValue::from_static("application/json, text/event-stream"),
+    );
+    let init = rpc(client, headers, json!({
+        "jsonrpc":"2.0","method":"initialize","id":1,
+        "params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"prism-gateway","version":env!("CARGO_PKG_VERSION")}}
+    })).await?;
+    let version = init["protocolVersion"]
+        .as_str()
+        .context("protocol version missing")?;
+    headers.insert("mcp-protocol-version", HeaderValue::from_str(version)?);
+    rpc(
+        client,
+        headers,
+        json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}),
+    )
+    .await?;
+    Ok(())
+}
+
+// Authenticate a new local forwarding endpoint before publishing it. Dial the
+// supplied loopback port directly, with no ADB selector and no shared session.
+pub(crate) fn verify_forward(
+    mut config: crate::ProxyConfig,
+    port: u16,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
+    Box::pin(async move {
+        config.target_addr = format!("127.0.0.1:{port}");
+        let client = PqcMtlsClient::new(
+            config,
+            ClientRole::Readonly,
+            false,
+            Arc::new(BiometricGate::new(true, Duration::ZERO)),
+        )?;
+        let mut headers = HeaderMap::new();
+        let result =
+            tokio::time::timeout(Duration::from_secs(12), initialize(&client, &mut headers)).await;
+        client.close_readonly_session(&headers).await;
+        result
+            .context("ADB identity check timed out")?
+            .context("USB or wireless device did not authenticate as the paired phone")
+    })
+}
+
 pub(super) async fn probe(route: &Route) -> Result<Phone> {
     let _lease = route.renewal.try_read()?;
     let profile = &route.profile;
@@ -97,19 +144,8 @@ pub(super) async fn probe(route: &Route) -> Result<Phone> {
     )?;
     client.forward = profile.forward.clone();
     let mut headers = HeaderMap::new();
-    headers.insert("content-type", HeaderValue::from_static("application/json"));
-    headers.insert(
-        "accept",
-        HeaderValue::from_static("application/json, text/event-stream"),
-    );
     let response = async {
-        let init = rpc(&client,&mut headers,json!({
-            "jsonrpc":"2.0","method":"initialize","id":1,
-            "params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"prism-panel","version":env!("CARGO_PKG_VERSION")}}
-        })).await?;
-        let version = init["protocolVersion"].as_str().context("protocol version missing")?;
-        headers.insert("mcp-protocol-version",HeaderValue::from_str(version)?);
-        rpc(&client,&mut headers,json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}})).await?;
+        initialize(&client, &mut headers).await?;
         let out=rpc(&client,&mut headers,json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"phone://status"}})).await?;
         let text = out["contents"][0]["text"].as_str().context("status missing")?;
         summary(serde_json::from_str(text)?)

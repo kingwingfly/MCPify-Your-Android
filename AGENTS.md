@@ -38,7 +38,7 @@ The stable workspace includes core, daemon, proxy and ctl. Keep both lockfiles c
    - Gateway renewal is opt-in per route. Run it only while idle via the sibling `phone-mcp-ctl agent sync`. For USB pass the route's verified loopback port. Keep administrative ADB separate. Preserve `pki/renewal.pending` on unknown outcomes to prevent automatic replay across restarts.
    - QR links are short-lived credentials. Never log or upload them. The unlocked root Manager must approve the displayed identity, address and request digest. Only authenticated temporary public anchors may precede mutual TLS. Keep requests and grants inside the pinned TLS channel. LAN defaults off on each daemon start. Bind only the selected private IPv4 address and close LAN sessions on stop.
    - Keep local HTTP loopback-only with a private bearer token, strict authority checks and rejection of `Origin`. On Linux check the kernel UID on both ends of the desktop socket, bind profiles to one client UID and use polkit and Zenity for local approval. Keep `--no-biometric` confined to isolated tests.
-   - The Linux Gateway fixes the desktop UID, client UID, route and role on each listener. Keep credentials and phone addresses with the desktop account. Use a dedicated phone-issued profile for each cross-user route. Isolate TLS, MCP sessions and approval state per connection. Allocate ADB forwards per route, verify the device and port mapping on reconnect and leave unrelated forwards intact.
+   - The Linux Gateway fixes the desktop UID, client UID, route and role on each listener. Keep credentials and phone addresses with the desktop account. Use a dedicated phone-issued profile for each cross-user route. Isolate TLS, MCP sessions and approval state per connection. Allocate ADB forwards per route, verify the device and port mapping on reconnect and leave unrelated forwards intact. USB preference is opt-in per ADB route. Use only connected, authorized transports for the same handset. Verify each new forward with the existing pinned read-only identity before publishing it. Keep USB identifiers out of client exports and logs.
    - Legacy profiles default to desktop approval. The Linux Gateway may skip desktop prompts only after an affirmative phone approval capability on the same authenticated Act connection. The daemon enforces read-only, explicitly listed apps and per-connection phone sessions. Bind decisions to the current Act leaf and a fresh pending request. Recheck policy, lock state and lifetime before accepting. Never share a viewer grant with MCP or cache a sensitive MCP decision.
    - Keep the panel on a separate owner-only Unix socket. Verify the desktop UID on both ends. Only expose typed control messages and bounded summaries from independent, scoped read-only probes. Never log tool arguments or give the panel signing keys. Local pause cancels connections and blocks reconnection across restarts. It must not pause the phone or close another Gateway.
 
@@ -117,6 +117,8 @@ cargo build --locked -p phone-mcp-daemon
 python3 scripts/test-gateway.py --approval-timeout
 # Offline panel edits and USB approval with a fake ADB transport and a real local authority
 python3 scripts/test-panel-setup.py
+# USB preference and wireless fallback with synthetic ADB and independent TLS peers
+python3 scripts/test-adb-preference.py
 # Optional Linux resource sampling with local synthetic traffic and repeated reconnects
 python3 scripts/test-gateway.py --soak-seconds 600
 python3 scripts/test-gateway.py --soak-seconds 170 --rapid-reconnect
@@ -125,7 +127,7 @@ python3 scripts/test-gateway.py --soak-seconds 170 --rapid-reconnect
 python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-linux-$(uname -m).tar.gz
 # On Arch x86_64
 ./scripts/package-linux.sh --arch --with-view
-python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-10-x86_64.pkg.tar.zst
+python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-11-x86_64.pkg.tar.zst
 desktop-file-validate packaging/linux/io.local.phonemcp.{Gateway,Viewer}.desktop
 # Local temporary shell daemon with test certificates and the release CLI
 cargo test -p phone-mcp-daemon --locked --test renewal -- --ignored

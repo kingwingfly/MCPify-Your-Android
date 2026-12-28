@@ -4,6 +4,7 @@ mod config;
 pub(crate) use config::editor::configure;
 pub(crate) mod control;
 mod observe;
+pub(crate) use observe::verify_forward;
 mod renewal;
 
 use crate::{
@@ -44,6 +45,9 @@ pub(crate) struct Serve {
     /// Check profiles and permissions without binding listeners or connecting.
     #[arg(long, conflicts_with = "print_for")]
     check: bool,
+    /// Verify the attached phone over pinned mTLS and save USB preference for one ADB route.
+    #[arg(long, value_name = "ROUTE", conflicts_with_all = ["check", "print_for", "headless", "preview"])]
+    prefer_usb: Option<String>,
     /// Print MCP client configuration only for this Linux UID and exit.
     #[arg(long, value_name = "UID")]
     print_for: Option<u32>,
@@ -300,6 +304,11 @@ impl Route {
 }
 
 pub(crate) async fn serve(args: Serve) -> Result<()> {
+    if let Some(name) = args.prefer_usb {
+        config::editor::prefer_usb(&args.config, &name).await?;
+        println!("Phone verified. Restart the Gateway to prefer USB with wireless ADB fallback.");
+        return Ok(());
+    }
     let profiles = config::load(&args.config)?;
     if let Some(uid) = args.print_for {
         let config = client_config(&profiles, uid)?;

@@ -2,14 +2,19 @@
 //! legacy single-device CLI keeps its fixed port and may reuse a matching one.
 use anyhow::{Context, Result, ensure};
 use phone_mcp_core::config::ProxyConfig;
-use std::{net::SocketAddr, process::Stdio, time::Duration};
+use std::{net::SocketAddr, process::Stdio, sync::Arc, time::Duration};
 use tokio::{process::Command, sync::Mutex};
+
+#[cfg(target_os = "linux")]
+pub(crate) mod usb;
 
 pub(crate) struct Forward {
     remote: u16,
     #[cfg(target_os = "linux")]
     dynamic: bool,
-    state: Mutex<State>,
+    #[cfg(target_os = "linux")]
+    preferred: Option<Arc<usb::Preference>>,
+    state: Arc<Mutex<State>>,
 }
 
 struct State {
@@ -76,10 +81,12 @@ impl Forward {
             remote: cfg.adb_port,
             #[cfg(target_os = "linux")]
             dynamic: false,
-            state: Mutex::new(State {
+            #[cfg(target_os = "linux")]
+            preferred: None,
+            state: Arc::new(Mutex::new(State {
                 serial: cfg.adb_serial.clone(),
                 local: Some(target.port()),
-            }),
+            })),
         })
     }
 
@@ -88,16 +95,36 @@ impl Forward {
         Self {
             remote,
             dynamic: true,
-            state: Mutex::new(State {
+            preferred: None,
+            state: Arc::new(Mutex::new(State {
                 serial,
                 local: None,
-            }),
+            })),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn preferred_usb(
+        hardware: String,
+        fallback: Option<String>,
+        config: &ProxyConfig,
+    ) -> Self {
+        let mut forward = Self::managed(None, config.adb_port);
+        forward.preferred = Some(Arc::new(usb::Preference::new(hardware, fallback, config)));
+        forward
     }
 
     // Serialize only adb operations on this route. Never rebind a listener
     // belonging to another phone, another service, or a different Gateway.
     pub(crate) async fn ensure(&self) -> Result<SocketAddr> {
+        #[cfg(target_os = "linux")]
+        if let Some(preferred) = &self.preferred {
+            // Keep waiting callers cancellable. Only the in-progress update must
+            // finish if a probe disconnects, so it can clean up its new mapping.
+            let mut state = self.state.clone().lock_owned().await;
+            let preferred = preferred.clone();
+            return tokio::spawn(async move { preferred.ensure(&mut state).await }).await?;
+        }
         let mut state = self.state.lock().await;
         if state.serial.is_none() {
             let response = adb(None, &["get-serialno"]).await?;
