@@ -161,6 +161,13 @@ impl UiLocale {
                 ("Phone locked", "Unlock the phone to resume this display.")
             }
             (Self::Zh, StreamBlock::Locked) => ("手机已锁屏", "请解锁手机以恢复此副屏"),
+            (Self::En, StreamBlock::VerifyDesktop(_)) => (
+                "Check the code on your phone",
+                "Only choose Keep casting if the codes match.",
+            ),
+            (Self::Zh, StreamBlock::VerifyDesktop(_)) => {
+                ("请核对手机上的数字", "数字相同才可选择「接手并保持投屏」")
+            }
             (Self::En, StreamBlock::Assistance) => (
                 "Waiting for the phone owner",
                 "Video and input are paused during assistance.",
@@ -412,6 +419,61 @@ pub fn compute_fitted_window_size(
     (vp_w.round(), (vp_h + TOOLBAR_HEIGHT_PX).round())
 }
 
+// The compositor can apply a different size after a configure or a user
+// resize. Use the actual video rectangle, excluding the measured chrome.
+// Preserve the dimension that limits the contained image, never crop pixels.
+fn fit_actual_viewport(
+    window: (f32, f32),
+    viewport: (f32, f32),
+    frame: (u32, u32),
+) -> Option<(f32, f32)> {
+    let (w, h) = viewport;
+    let (fw, fh) = frame;
+    if fw == 0 || fh == 0 || w < 1.0 || h < 1.0 || window.0 < w || window.1 < h {
+        return None;
+    }
+    let ratio = fw as f32 / fh as f32;
+    let dw = (window.0 - w).max(0.0);
+    let dh = (window.1 - h).max(0.0);
+    let width = w
+        .min(h * ratio)
+        .max(MIN_WINDOW_WIDTH_PX - dw)
+        .max((280.0 - dh) * ratio);
+    let next = ((width + dw).round(), (width / ratio + dh).round());
+    // Ignore subpixel rounding and never enlarge beyond the current window
+    // to work around compositor minimums or a constrained display.
+    (next.0 <= window.0 + 1.0
+        && next.1 <= window.1 + 1.0
+        && ((next.0 - window.0).abs() > 1.0 || (next.1 - window.1).abs() > 1.0))
+        .then_some(next)
+}
+
+#[derive(Default)]
+struct SettledViewport {
+    sample: Option<((f32, f32), (f32, f32))>,
+    due: Option<Instant>,
+}
+
+impl SettledViewport {
+    fn observe(&mut self, window: (f32, f32), viewport: (f32, f32), now: Instant) -> bool {
+        if self.sample != Some((window, viewport)) {
+            self.sample = Some((window, viewport));
+            self.due = Some(now + Duration::from_millis(180));
+        }
+        if self.due.is_some_and(|at| now >= at) {
+            self.due = None;
+            return true;
+        }
+        false
+    }
+}
+
+fn floating_window(window: &Window) -> bool {
+    !window.is_maximized()
+        && !window.is_fullscreen()
+        && !matches!(window.window_decorations(), gpui::Decorations::Client { tiling } if tiling.is_tiled())
+}
+
 fn decode_png_to_render_image(png_bytes: &[u8]) -> Option<Arc<RenderImage>> {
     let decoded = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png).ok()?;
     if decoded.width() == 0
@@ -550,9 +612,11 @@ pub struct PhoneViewerApp {
     phone_handoff: Option<VdHandoff>,
     reopen_pending: Option<Instant>,
     stream_block: Option<StreamBlock>,
+    view_only: bool,
     stream_width: u32,
     stream_height: u32,
     last_fitted_ratio: Option<f32>,
+    settled_viewport: SettledViewport,
     current_frame: Option<RenderedFrame>,
     icon_cache: HashMap<String, Arc<RenderImage>>,
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -628,9 +692,11 @@ impl PhoneViewerApp {
             phone_handoff: None,
             reopen_pending: None,
             stream_block: None,
+            view_only: false,
             stream_width: DEFAULT_VD_WIDTH,
             stream_height: DEFAULT_VD_HEIGHT,
-            last_fitted_ratio: Some((DEFAULT_VD_WIDTH as f32) / (DEFAULT_VD_HEIGHT as f32)),
+            last_fitted_ratio: None,
+            settled_viewport: SettledViewport::default(),
             current_frame: None,
             icon_cache: HashMap::new(),
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -675,6 +741,10 @@ impl PhoneViewerApp {
             return;
         }
         self.last_fitted_ratio = Some(ratio);
+        self.settled_viewport = SettledViewport::default();
+        if !floating_window(window) {
+            return;
+        }
         let disp_bounds = window.display(cx).map(|d| {
             let b = d.bounds();
             (f32::from(b.size.width), f32::from(b.size.height))
@@ -761,10 +831,17 @@ impl PhoneViewerApp {
                 ViewerEvent::StreamAccess {
                     display_id,
                     blocked,
+                    view_only,
                 } => {
-                    if self.selected_id == Some(display_id) && self.stream_block != blocked {
+                    if self.selected_id == Some(display_id)
+                        && (self.stream_block != blocked || self.view_only != view_only)
+                    {
                         self.stream_block = blocked;
-                        if blocked.is_some() {
+                        self.view_only = view_only;
+                        if view_only || blocked.is_some() {
+                            self.pending_destroy = None;
+                            self.marked_text.clear();
+                            self.marked_selected_utf16 = 0..0;
                             self.dragging = false;
                             self.replace_frame(None, window);
                         }
@@ -830,6 +907,7 @@ impl PhoneViewerApp {
                         self.marked_selected_utf16 = 0..0;
                         self.selected_id = None;
                         self.stream_block = None;
+                        self.view_only = false;
                         self.replace_frame(None, window);
                         if self.auto_exit_when_empty {
                             self.exit_code.store(EXIT_CODE_AUTO_EMPTY, Ordering::SeqCst);
@@ -846,6 +924,7 @@ impl PhoneViewerApp {
                             {
                                 self.selected_id = Some(fid);
                                 self.stream_block = None;
+                                self.view_only = false;
                                 self.replace_frame(None, window);
                                 self.backend.send(ViewerCommand::SelectDisplay(Some(fid)));
                             }
@@ -860,6 +939,7 @@ impl PhoneViewerApp {
                             let target = focus_valid.or(self.displays[0].display_id);
                             self.selected_id = target;
                             self.stream_block = None;
+                            self.view_only = false;
                             self.replace_frame(None, window);
                             self.backend.send(ViewerCommand::SelectDisplay(target));
                         }
@@ -935,6 +1015,18 @@ impl PhoneViewerApp {
             }
         }
 
+        if self.current_frame.is_some() {
+            let outer = window.viewport_size();
+            let inner = self.viewport_bounds.get().size;
+            let win = (f32::from(outer.width), f32::from(outer.height));
+            let vp = (f32::from(inner.width), f32::from(inner.height));
+            if self.settled_viewport.observe(win, vp, Instant::now())
+                && floating_window(window)
+                && let Some((w, h)) = fit_actual_viewport(win, vp, self.active_frame_dims())
+            {
+                window.resize(size(px(w), px(h)));
+            }
+        }
         if changed {
             cx.notify();
         }
@@ -984,6 +1076,7 @@ impl PhoneViewerApp {
         let display_id = self.selected_id?;
         if self.pending_destroy.is_some()
             || self.act_paused
+            || self.view_only
             || self.stream_block.is_some()
             || self.selected_vd().is_some_and(|v| v.app_exited)
         {
@@ -1031,6 +1124,7 @@ impl PhoneViewerApp {
             MouseButton::Right => {
                 if let Some(display_id) = self.selected_id
                     && !self.act_paused
+                    && !self.view_only
                     && self.stream_block.is_none()
                 {
                     self.backend.send(ViewerCommand::Key {
@@ -1120,6 +1214,7 @@ impl PhoneViewerApp {
             return;
         };
         if self.act_paused
+            || self.view_only
             || self.stream_block.is_some()
             || self.selected_vd().is_some_and(|v| v.app_exited)
         {
@@ -1173,6 +1268,7 @@ impl PhoneViewerApp {
             self.pending_destroy = None;
             self.selected_id = Some(id);
             self.stream_block = None;
+            self.view_only = false;
             self.replace_frame(None, window);
             self.backend.send(ViewerCommand::SelectDisplay(Some(id)));
             cx.notify();
@@ -1240,6 +1336,7 @@ impl EntityInputHandler for PhoneViewerApp {
             && !text.is_empty()
             && let Some(display_id) = self.selected_id
             && !self.act_paused
+            && !self.view_only
             && self.stream_block.is_none()
         {
             self.backend.send(ViewerCommand::CommitText {
@@ -1631,167 +1728,191 @@ impl Render for PhoneViewerApp {
             .border_b_1()
             .border_color(rgb(theme.border_subtle))
             .child(tab_strip)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .flex_shrink_0()
-                    .child(
+            .when(self.view_only, |row| {
+                row.child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(rgb(theme.amber_fg))
+                        .child(match locale {
+                            UiLocale::En => "View only",
+                            UiLocale::Zh => "仅观看",
+                        }),
+                )
+            })
+            .when(
+                !self.view_only
+                    && !matches!(
+                        self.stream_block,
+                        Some(StreamBlock::VerifyDesktop(_) | StreamBlock::Assistance)
+                    ),
+                |row| {
+                    row.child(
                         div()
-                            .id("btn-back")
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded_full()
                             .flex()
                             .items_center()
-                            .justify_center()
+                            .gap(px(4.0))
                             .flex_shrink_0()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(rgb(theme.bg_btn_hover)))
-                            .tooltip(make_tooltip(locale.tip_back(), ff.clone(), theme.is_dark))
-                            .on_click(cx.listener(|this, _, _, _| {
-                                if let Some(id) = this.selected_id {
-                                    this.backend.send(ViewerCommand::Key {
-                                        display_id: id,
-                                        keycode: KEYCODE_BACK,
-                                    });
-                                }
-                            }))
                             .child(
-                                svg()
-                                    .path("icons/back.svg")
-                                    .w(px(15.0))
-                                    .h(px(15.0))
-                                    .text_color(rgb(theme.icon_primary)),
-                            ),
+                                div()
+                                    .id("btn-back")
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(theme.bg_btn_hover)))
+                                    .tooltip(make_tooltip(
+                                        locale.tip_back(),
+                                        ff.clone(),
+                                        theme.is_dark,
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        if let Some(id) = this.selected_id {
+                                            this.backend.send(ViewerCommand::Key {
+                                                display_id: id,
+                                                keycode: KEYCODE_BACK,
+                                            });
+                                        }
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path("icons/back.svg")
+                                            .w(px(15.0))
+                                            .h(px(15.0))
+                                            .text_color(rgb(theme.icon_primary)),
+                                    ),
+                            )
+                            .when(!self.agent_scoped, |row| {
+                                row.child(
+                                    div()
+                                        .id("btn-lock")
+                                        .w(px(28.0))
+                                        .h(px(28.0))
+                                        .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_shrink_0()
+                                        .cursor_pointer()
+                                        .border_1()
+                                        .bg(if selected_locked {
+                                            rgb(theme.amber_bg)
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .border_color(if selected_locked {
+                                            rgb(theme.amber_border)
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .hover(move |s| {
+                                            if selected_locked {
+                                                s.bg(rgb(theme.amber_bg_hover))
+                                            } else {
+                                                s.bg(rgb(theme.bg_btn_hover))
+                                            }
+                                        })
+                                        .tooltip(make_tooltip(
+                                            locale.tip_lock(selected_locked),
+                                            ff.clone(),
+                                            theme.is_dark,
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            if let Some(id) = this.selected_id {
+                                                let currently_locked = this
+                                                    .selected_vd()
+                                                    .map(|v| v.human_locked)
+                                                    .unwrap_or(false);
+                                                this.backend.send(ViewerCommand::SetLock {
+                                                    display_id: id,
+                                                    locked: !currently_locked,
+                                                });
+                                            }
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(if selected_locked {
+                                                    "icons/unlock.svg"
+                                                } else {
+                                                    "icons/lock.svg"
+                                                })
+                                                .w(px(15.0))
+                                                .h(px(15.0))
+                                                .text_color(if selected_locked {
+                                                    rgb(theme.amber_fg)
+                                                } else {
+                                                    rgb(theme.icon_primary)
+                                                }),
+                                        ),
+                                )
+                            })
+                            .when_some(destroyable_id, |row, id| {
+                                row.child(self.destroy_button(id, false, theme, cx))
+                            })
+                            .when(!self.agent_scoped, |row| {
+                                row.child(
+                                    div()
+                                        .id("btn-pause-resume")
+                                        .w(px(28.0))
+                                        .h(px(28.0))
+                                        .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_shrink_0()
+                                        .cursor_pointer()
+                                        .border_1()
+                                        .bg(if act_paused {
+                                            rgb(theme.play_bg)
+                                        } else {
+                                            rgb(theme.stop_bg)
+                                        })
+                                        .border_color(if act_paused {
+                                            rgb(theme.play_border)
+                                        } else {
+                                            rgb(theme.stop_border)
+                                        })
+                                        .hover(move |s| {
+                                            if act_paused {
+                                                s.bg(rgb(theme.play_bg_hover))
+                                            } else {
+                                                s.bg(rgb(theme.stop_bg_hover))
+                                            }
+                                        })
+                                        .tooltip(make_tooltip(
+                                            locale.tip_pause_resume(act_paused),
+                                            ff.clone(),
+                                            theme.is_dark,
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            if this.act_paused {
+                                                this.backend.send(ViewerCommand::EmergencyResume);
+                                            } else {
+                                                this.backend.send(ViewerCommand::EmergencyPause);
+                                            }
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(if act_paused {
+                                                    "icons/play.svg"
+                                                } else {
+                                                    "icons/stop.svg"
+                                                })
+                                                .w(px(14.5))
+                                                .h(px(14.5))
+                                                .text_color(if act_paused {
+                                                    rgb(theme.play_fg)
+                                                } else {
+                                                    rgb(theme.stop_fg)
+                                                }),
+                                        ),
+                                )
+                            }),
                     )
-                    .when(!self.agent_scoped, |row| {
-                        row.child(
-                            div()
-                                .id("btn-lock")
-                                .w(px(28.0))
-                                .h(px(28.0))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .flex_shrink_0()
-                                .cursor_pointer()
-                                .border_1()
-                                .bg(if selected_locked {
-                                    rgb(theme.amber_bg)
-                                } else {
-                                    rgba(0x00000000)
-                                })
-                                .border_color(if selected_locked {
-                                    rgb(theme.amber_border)
-                                } else {
-                                    rgba(0x00000000)
-                                })
-                                .hover(move |s| {
-                                    if selected_locked {
-                                        s.bg(rgb(theme.amber_bg_hover))
-                                    } else {
-                                        s.bg(rgb(theme.bg_btn_hover))
-                                    }
-                                })
-                                .tooltip(make_tooltip(
-                                    locale.tip_lock(selected_locked),
-                                    ff.clone(),
-                                    theme.is_dark,
-                                ))
-                                .on_click(cx.listener(|this, _, _, _| {
-                                    if let Some(id) = this.selected_id {
-                                        let currently_locked = this
-                                            .selected_vd()
-                                            .map(|v| v.human_locked)
-                                            .unwrap_or(false);
-                                        this.backend.send(ViewerCommand::SetLock {
-                                            display_id: id,
-                                            locked: !currently_locked,
-                                        });
-                                    }
-                                }))
-                                .child(
-                                    svg()
-                                        .path(if selected_locked {
-                                            "icons/unlock.svg"
-                                        } else {
-                                            "icons/lock.svg"
-                                        })
-                                        .w(px(15.0))
-                                        .h(px(15.0))
-                                        .text_color(if selected_locked {
-                                            rgb(theme.amber_fg)
-                                        } else {
-                                            rgb(theme.icon_primary)
-                                        }),
-                                ),
-                        )
-                    })
-                    .when_some(destroyable_id, |row, id| {
-                        row.child(self.destroy_button(id, false, theme, cx))
-                    })
-                    .when(!self.agent_scoped, |row| {
-                        row.child(
-                            div()
-                                .id("btn-pause-resume")
-                                .w(px(28.0))
-                                .h(px(28.0))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .flex_shrink_0()
-                                .cursor_pointer()
-                                .border_1()
-                                .bg(if act_paused {
-                                    rgb(theme.play_bg)
-                                } else {
-                                    rgb(theme.stop_bg)
-                                })
-                                .border_color(if act_paused {
-                                    rgb(theme.play_border)
-                                } else {
-                                    rgb(theme.stop_border)
-                                })
-                                .hover(move |s| {
-                                    if act_paused {
-                                        s.bg(rgb(theme.play_bg_hover))
-                                    } else {
-                                        s.bg(rgb(theme.stop_bg_hover))
-                                    }
-                                })
-                                .tooltip(make_tooltip(
-                                    locale.tip_pause_resume(act_paused),
-                                    ff.clone(),
-                                    theme.is_dark,
-                                ))
-                                .on_click(cx.listener(|this, _, _, _| {
-                                    if this.act_paused {
-                                        this.backend.send(ViewerCommand::EmergencyResume);
-                                    } else {
-                                        this.backend.send(ViewerCommand::EmergencyPause);
-                                    }
-                                }))
-                                .child(
-                                    svg()
-                                        .path(if act_paused {
-                                            "icons/play.svg"
-                                        } else {
-                                            "icons/stop.svg"
-                                        })
-                                        .w(px(14.5))
-                                        .h(px(14.5))
-                                        .text_color(if act_paused {
-                                            rgb(theme.play_fg)
-                                        } else {
-                                            rgb(theme.stop_fg)
-                                        }),
-                                ),
-                        )
-                    }),
+                },
             );
 
         // Video viewport + Bounds capture + Native OS IME ElementInputHandler
@@ -1904,6 +2025,19 @@ impl Render for PhoneViewerApp {
                             .text_color(rgb(theme.text_primary))
                             .child(headline),
                     )
+                    .when_some(self.stream_block, |card, block| {
+                        if let StreamBlock::VerifyDesktop(code) = block
+                            && !act_paused
+                        {
+                            return card.child(
+                                div()
+                                    .text_size(px(28.0))
+                                    .text_color(rgb(theme.text_primary))
+                                    .child(format!("{code:06}")),
+                            );
+                        }
+                        card
+                    })
                     .child(
                         div()
                             .text_size(px(12.0))
@@ -2187,6 +2321,30 @@ mod tests {
             StreamBlock::Denied
         );
         assert!(UiLocale::En.control_error(ControlAction::Pause).is_ascii());
+    }
+
+    #[test]
+    fn reconciles_actual_viewport_after_wayland_configure_without_resize_loop() {
+        let mut settled = SettledViewport::default();
+        let now = Instant::now();
+        let win = (372.0, 850.0);
+        let vp = (372.0, 806.0);
+        assert!(!settled.observe(win, vp, now));
+        assert!(settled.observe(win, vp, now + Duration::from_millis(200)));
+        assert!(!settled.observe(win, vp, now + Duration::from_secs(1)));
+        let frame = (992, 1748);
+        let (w, h) = fit_actual_viewport(win, vp, frame).unwrap();
+        assert_eq!((w, h), (372.0, 700.0));
+        assert_eq!(fit_actual_viewport((w, h), (w, h - 44.0), frame), None);
+        assert_eq!(
+            fit_actual_viewport((810.0, 760.0), (810.0, 700.0), (1, 1)),
+            Some((700.0, 760.0))
+        );
+        assert_eq!(
+            fit_actual_viewport((340.0, 500.0), (340.0, 456.0), (1, 3)),
+            None
+        );
+        assert_eq!(fit_actual_viewport(win, (0., 0.), frame), None);
     }
 
     #[test]

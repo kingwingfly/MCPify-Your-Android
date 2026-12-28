@@ -59,6 +59,7 @@ pub enum StreamStopReason {
 }
 
 struct ActiveVdStream {
+    viewer: Option<approval::ConnectionPermit>,
     stream_id: u64,
     cancel: CancellationToken,
     stop_reason: Arc<SyncMutex<Option<StreamStopReason>>>,
@@ -631,6 +632,7 @@ impl DaemonState {
             guard.insert(
                 display_id,
                 ActiveVdStream {
+                    viewer: None,
                     stream_id,
                     cancel: cancel.clone(),
                     stop_reason: stop_reason.clone(),
@@ -754,7 +756,10 @@ impl DaemonState {
         {
             bail!("BLOCKED_SENSITIVE_CONTEXT: stale virtual display gate check");
         }
-        self.record_vd_gate_ok(before.display_id);
+        // A view-only stream cannot prime the remote input cache.
+        if before.input.help.is_none() {
+            self.record_vd_gate_ok(before.display_id);
+        }
         Ok(())
     }
 

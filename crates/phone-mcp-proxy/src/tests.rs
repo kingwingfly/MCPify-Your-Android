@@ -2403,3 +2403,23 @@ fn clean_eof_releases_only_its_own_readonly_session_once() {
     assert_eq!(headers["mcp-protocol-version"], "2025-03-26");
     assert!(take_readonly_session(&mut state, ClientRole::Readonly).is_none());
 }
+
+#[test]
+fn interrupted_post_finishes_only_the_outstanding_call_without_an_automatic_retry() {
+    use serde_json::{Value, json};
+    let mut pending = PendingReply(Some(json!("abc")));
+    pending.observe(&json!({"id":"abc","method":"elicitation/create"}));
+    pending.observe(&json!({"id":"other","result":{}}));
+    let e: Value = serde_json::from_str(&pending.interrupted(ClientRole::Act).unwrap()).unwrap();
+    assert_eq!(e["id"], "abc");
+    assert_eq!(e["error"]["data"]["uncertain"], true);
+    assert_eq!(e["error"]["data"]["auto_retry"], false);
+    let mut sent = PendingReply(Some(json!(1)));
+    sent.observe(&json!({"id":1,"result":{}}));
+    assert!(sent.interrupted(ClientRole::Act).is_none());
+    assert!(
+        PendingReply::default()
+            .interrupted(ClientRole::Readonly)
+            .is_none()
+    );
+}

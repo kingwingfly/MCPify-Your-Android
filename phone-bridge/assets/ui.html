@@ -5119,7 +5119,9 @@
       if (!active && !(seconds >= 1 && seconds <= 56)) return '';
       const badge = active ? localText('你已接手','You have control')
         : `<span class="time-left" data-until="${Date.now()+seconds*1000}">${seconds} s</span>`;
-      const note = active
+      const note = active && op.view_only === true
+        ? localText('已允许原电脑观看。请勿输入密码或验证码。','The approved desktop can watch. Keep passwords and codes off this display.')
+        : active
         ? localText('请在气泡中操作。交还前请离开含有隐私信息的页面。','Use the Bubble. Leave private screens before handing back.')
         : localText('接手期间，Agent 无法查看或操作这个副屏。','While you have control, the Agent cannot see or use this display.');
       return `<div class="rule-card approval-request" data-request="${item.request}" data-pin="${item.sha384}">
@@ -5129,7 +5131,7 @@
         <div class="btn-row">${active ?
           `<button class="btn btn-primary" onclick="decideHelp(this,'return')">${localText('交还副屏','Hand back')}</button>`
           : `<button class="btn btn-tonal" onclick="decideHelp(this,'decline')">${localText('拒绝','Decline')}</button>
-             <button class="btn btn-primary" onclick="decideHelp(this,'take')">${localText('接手','Take over')}</button>`}
+             <button class="btn btn-primary" onclick="decideHelp(this,'take')">${op.viewer_check ? localText('私密接手','Take over privately') : localText('接手','Take over')}</button>`}
         </div></div>`;
     }
     let detail;

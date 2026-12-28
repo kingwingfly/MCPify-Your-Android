@@ -1,5 +1,6 @@
 package io.local.phonebridge;
 
+import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -44,11 +45,10 @@ final class ApprovalNotifications {
     synchronized void update(List<Object> operations) {
         current = operations == null ? null : ApprovalPrompt.parse(operations);
         notifyAll();
-        worker.execute(this::refresh);
+        worker.execute(() -> refresh(null));
     }
 
-    private synchronized void awaitSnapshot() throws InterruptedException {
-        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+    private synchronized void awaitSnapshot(long until) throws InterruptedException {
         while (current == null) {
             long left = until - System.nanoTime();
             if (left <= 0) return;
@@ -56,26 +56,57 @@ final class ApprovalNotifications {
         }
     }
 
+    // SystemUI can consume the one-shot action while Keyguard is still leaving
+    // the screen. Wait on the worker, then submit once. The daemon independently
+    // checks Keyguard, the current request, and the deadline under its own rules.
+    private boolean deliver(BridgeIpcServer ipc, String request, String action, String reply, long until)
+            throws InterruptedException {
+        KeyguardManager lock = (KeyguardManager) context.getSystemService(Context.KEYGUARD_SERVICE);
+        if (lock == null) return false;
+        int unlocked = 0;
+        while (System.nanoTime() < until) {
+            Map<String, ApprovalPrompt> snapshot = current;
+            ApprovalPrompt prompt = snapshot == null ? null : snapshot.get(request);
+            if (prompt == null || prompt.remainingMillis() == 0
+                    || !reply.equals(ApprovalPrompt.decision(snapshot, request, action))) return false;
+            unlocked = lock.isKeyguardLocked() || lock.isDeviceLocked() ? 0 : unlocked + 1;
+            if (unlocked >= 3) {
+                if (!enabled()) return false;
+                String result = ipc.callUiRpc("decide_operation", reply);
+                return Boolean.TRUE.equals(MiniJson.parseObject(result).get("ok"));
+            }
+            Thread.sleep(60);
+        }
+        return false;
+    }
+
     void handle(BridgeIpcServer ipc, String action, String request, BroadcastReceiver.PendingResult pending) {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
         worker.execute(() -> {
+            String rearm = null;
             try {
                 // A cold launch must wait for a signed peer to send the current queue.
-                awaitSnapshot();
+                awaitSnapshot(until);
                 Map<String, ApprovalPrompt> snapshot = current;
                 if (snapshot != null && !ApprovalReceiver.WAKE.equals(action) && request != null && enabled()) {
                     String reply = ApprovalPrompt.decision(snapshot, request, action);
-                    if (reply != null) ipc.callUiRpc("decide_operation", reply);
+                    if (reply != null) {
+                        rearm = request;
+                        if (deliver(ipc, request, action, reply, until)) rearm = null;
+                    }
                 }
-                refresh();
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+            } catch (RuntimeException unavailable) {
+                // A missing response is ambiguous. Never retry the decision.
             } finally {
+                refresh(rearm);
                 pending.finish();
             }
         });
     }
 
-    private void refresh() {
+    private void refresh(String rearm) {
         try {
             if (manager == null) return;
             if (!initialized) {
@@ -95,10 +126,16 @@ final class ApprovalNotifications {
             manager.createNotificationChannel(new NotificationChannel(CHANNEL,
                     zh ? "Agent 授权" : "Agent approvals", NotificationManager.IMPORTANCE_HIGH));
             for (ApprovalPrompt prompt : snapshot.values()) {
-                if (shown.containsKey(prompt.request)) continue;
-                int id;
-                do { id = random.nextInt(); } while (shown.containsValue(id));
-                manager.notify(id, build(prompt, zh, id));
+                Integer id = shown.get(prompt.request);
+                if (id != null && !prompt.request.equals(rearm)) continue;
+                long remaining = prompt.remainingMillis();
+                if (remaining == 0 && prompt.kind != ApprovalPrompt.Kind.ASSISTING) continue;
+                // Keep the notification ID and its original expiry, but replace
+                // the spent PendingIntents if this exact request is still live.
+                if (id == null) {
+                    do { id = random.nextInt(); } while (shown.containsValue(id));
+                }
+                manager.notify(id, build(prompt, zh, id, remaining));
                 shown.put(prompt.request, id);
             }
         } catch (RuntimeException unavailable) {
@@ -119,7 +156,7 @@ final class ApprovalNotifications {
                 .setAuthenticationRequired(true).build();
     }
 
-    private Notification build(ApprovalPrompt prompt, boolean zh, int id) {
+    private Notification build(ApprovalPrompt prompt, boolean zh, int id, long remaining) {
         Intent open = new Intent(context, MainActivity.class).setAction("android.intent.action.MAIN")
                 .putExtra("io.local.phonebridge.REVIEW", true);
         PendingIntent review = PendingIntent.getActivity(context, 0, open, PendingIntent.FLAG_IMMUTABLE);
@@ -145,9 +182,16 @@ final class ApprovalNotifications {
         if (prompt.kind == ApprovalPrompt.Kind.ASSISTING) {
             return notification.addAction(action(zh ? "查看" : "Review", review)).build();
         }
-        notification.setTimeoutAfter(prompt.seconds * 1000L)
+        notification.setTimeoutAfter(remaining)
                 .addAction(action(zh ? "拒绝" : "Deny", button(prompt, ApprovalReceiver.DENY, id)));
         if (prompt.kind == ApprovalPrompt.Kind.HELP) {
+            if (prompt.viewerCheck != null) {
+                notification.setContentText((zh ? "核对电脑上的 " : "Match desktop ") + prompt.viewerCheck + " · " + prompt.name);
+                return notification
+                        .addAction(action(zh ? "私密接手" : "Private", button(prompt, ApprovalReceiver.TAKE, id)))
+                        .addAction(action(zh ? "接手并保持投屏" : "Keep casting", button(prompt, ApprovalReceiver.WATCH, id)))
+                        .build();
+            }
             return notification.addAction(action(zh ? "查看" : "Review", review))
                     .addAction(action(zh ? "接手" : "Take over", button(prompt, ApprovalReceiver.TAKE, id))).build();
         }

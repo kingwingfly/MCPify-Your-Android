@@ -20,6 +20,7 @@ use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
 use crate::gate;
+use crate::state::approval::ConnectionPermit;
 use crate::state::{DaemonState, HUMAN_YIELD_DURATION_MS, StreamStopReason, VdCloseReason};
 
 pub const PMV1_MAGIC: &[u8; 4] = b"PMV1";
@@ -185,10 +186,11 @@ pub fn parse_stream_query(query: Option<&str>) -> Result<StreamQueryParams> {
 /// Evaluate Layer 1 sensitive/bank blacklist + Layer 2 `FLAG_SECURE`/lockscreen gate on `display_id`.
 /// Uses `DaemonState::test_window_states` in unit tests so macOS tests execute the exact same
 /// `gate::evaluate_display_gate` production logic without requiring `/system/bin/dumpsys`.
-async fn check_internal_vd_gate(
+pub(crate) async fn check_internal_vd_gate(
     state: &DaemonState,
     display_id: u32,
     stream: Option<u64>,
+    viewer: Option<&ConnectionPermit>,
 ) -> Result<()> {
     let _layout = state.read_layout(display_id).await;
     let permit = state.act_permit()?;
@@ -198,8 +200,11 @@ async fn check_internal_vd_gate(
     let Some(vd) = state.active_vd(display_id) else {
         bail!("{}", state.format_inactive_vd_error(display_id));
     };
-    if vd.input.help.is_some() {
-        bail!("OWNER_ASSISTANCE");
+    if let Some(help) = &vd.input.help {
+        let Some(viewer) = viewer.filter(|c| help.may_stream(Some(c), &vd)) else {
+            bail!("OWNER_ASSISTANCE");
+        };
+        viewer.check(state)?;
     }
     if let Some(ref fg) = vd.foreground_pkg
         && (safety::is_hard_denied_package(fg) || state.check_app(fg).is_err())
@@ -216,6 +221,9 @@ async fn check_internal_vd_gate(
         .and_then(|m| m.get(&display_id).cloned())
     {
         state.check_window_apps(&mock_win)?;
+        if vd.input.help.is_some() && vd.foreground_pkg.as_ref() != Some(&mock_win.foreground_pkg) {
+            bail!("OWNER_ASSISTANCE");
+        }
         return match gate::evaluate_display_gate(
             &mock_win,
             Some(display_id),
@@ -231,6 +239,9 @@ async fn check_internal_vd_gate(
     let window =
         gate::check_display_context(display_id, Some(display_id), effective_lockscreen).await?;
     state.check_window_apps(&window)?;
+    if vd.input.help.is_some() && vd.foreground_pkg.as_ref() != Some(&window.foreground_pkg) {
+        bail!("OWNER_ASSISTANCE");
+    }
     state.publish_gate_check(&vd, stream, &permit)
 }
 
@@ -259,13 +270,20 @@ pub async fn dispatch_internal_vd_route(
             StatusCode::BAD_REQUEST,
             "INVALID_DISPLAY_ID: display_id must be > 0",
         ),
-        InternalVdRoute::Stream(id) | InternalVdRoute::Input(id) | InternalVdRoute::Icon(id)
-            if state.help_in_progress(id) =>
-        {
+        InternalVdRoute::Input(id) | InternalVdRoute::Icon(id) if state.help_in_progress(id) => {
             json_error(StatusCode::FORBIDDEN, "OWNER_ASSISTANCE")
         }
         InternalVdRoute::Events => handle_vd_events(req, state).await,
-        InternalVdRoute::Stream(display_id) => handle_vd_stream(req, state, display_id).await,
+        InternalVdRoute::Stream(display_id) => {
+            // This header only declares UI capability. Authorization is bound to the
+            // original live connection by the phone, never to a request header.
+            let viewer = req
+                .headers()
+                .get("x-prism-viewer")
+                .is_some_and(|v| v == "1")
+                .then_some(connection);
+            handle_vd_stream(req, state, display_id, viewer).await
+        }
         InternalVdRoute::Input(display_id) => {
             handle_vd_input(req, state, display_id, connection).await
         }
@@ -503,7 +521,12 @@ async fn connect_vd_stream_socket(socket_path: &str) -> Result<UnixStream> {
 /// `GET /internal/vd/{display_id}/stream?codec=h264|hevc&bitrate=6000000&fps=60`
 /// Streams raw `PMV1` packets over CNSA 2.0 PQC mTLS HTTP/2 with single-stream ownership,
 /// per-packet `<= 4 MiB` cap, live Layer 1/2 sensitive-context shielding, and leak-free encoder stop.
-async fn handle_vd_stream(req: Request<Incoming>, state: DaemonState, display_id: u32) -> Response {
+async fn handle_vd_stream(
+    req: Request<Incoming>,
+    state: DaemonState,
+    display_id: u32,
+    viewer: Option<ConnectionPermit>,
+) -> Response {
     if req.method() != http::Method::GET {
         return json_error(StatusCode::METHOD_NOT_ALLOWED, "expected GET");
     }
@@ -518,13 +541,28 @@ async fn handle_vd_stream(req: Request<Incoming>, state: DaemonState, display_id
             "ACT_PAUSED_BY_USER: actuation is paused via kill-switch",
         );
     }
-    if !state.is_active_vd(display_id) {
+    let Some(before) = state.active_vd(display_id) else {
         return json_error(
             StatusCode::NOT_FOUND,
             state.format_inactive_vd_error(display_id),
         );
+    };
+    if let Some(help) = &before.input.help
+        && !help.may_stream(viewer.as_ref(), &before)
+    {
+        let mut response = json_error(StatusCode::FORBIDDEN, "OWNER_ASSISTANCE");
+        if let Some(code) = viewer.as_ref().and_then(|v| help.viewer_check(v, &before))
+            && let Ok(value) = http::HeaderValue::from_str(code)
+        {
+            response.headers_mut().insert("x-prism-viewer-check", value);
+            response.headers_mut().insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("no-store"),
+            );
+        }
+        return response;
     }
-    if let Err(e) = check_internal_vd_gate(&state, display_id, None).await {
+    if let Err(e) = check_internal_vd_gate(&state, display_id, None, viewer.as_ref()).await {
         state.clear_vd_gate_cache(Some(display_id));
         return json_error(StatusCode::FORBIDDEN, e.to_string());
     }
@@ -539,7 +577,20 @@ async fn handle_vd_stream(req: Request<Incoming>, state: DaemonState, display_id
     // Claim single-active-stream slot for this display_id (cancelling any prior viewer cleanly).
     let (stream_id, stream_cancel, stop_reason) = {
         let _layout = state.read_layout(display_id).await;
-        if state.help_in_progress(display_id) {
+        // Recheck after asynchronous window inspection under the same layout
+        // lock used by owner decisions. Never move a stream across a handoff.
+        if !state.active_vd(display_id).is_some_and(|vd| {
+            vd.created_seq == before.created_seq
+                && vd.app_epoch == before.app_epoch
+                && vd.input.layout_id == before.input.layout_id
+                && match (&vd.input.help, &before.input.help) {
+                    (None, None) => true,
+                    (Some(h), Some(old)) => {
+                        Arc::ptr_eq(h, old) && h.may_stream(viewer.as_ref(), &vd)
+                    }
+                    _ => false,
+                }
+        }) {
             return json_error(StatusCode::FORBIDDEN, "OWNER_ASSISTANCE");
         }
         state.register_vd_stream(display_id)
@@ -569,6 +620,8 @@ async fn handle_vd_stream(req: Request<Incoming>, state: DaemonState, display_id
             .stream_cancel(stream_cancel)
             .stop_reason(stop_reason)
             .drop_guard(drop_guard)
+            .maybe_viewer(viewer)
+            .view_only(before.input.help.is_some())
             .gate_recheck_interval(STREAM_GATE_RECHECK_INTERVAL)
             .call()
             .await;
@@ -622,6 +675,8 @@ async fn handle_vd_stream(req: Request<Incoming>, state: DaemonState, display_id
         .stream_cancel(stream_cancel)
         .stop_reason(stop_reason)
         .drop_guard(drop_guard)
+        .maybe_viewer(viewer)
+        .view_only(before.input.help.is_some())
         .gate_recheck_interval(STREAM_GATE_RECHECK_INTERVAL)
         .call()
         .await
@@ -639,6 +694,8 @@ async fn finish_vd_stream_handshake<S>(
     stop_reason: Arc<SyncMutex<Option<StreamStopReason>>>,
     drop_guard: VdStreamDropGuard,
     gate_recheck_interval: Duration,
+    viewer: Option<ConnectionPermit>,
+    #[builder(default)] view_only: bool,
 ) -> Response
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -692,6 +749,9 @@ where
         "started PMV1 video stream forwarding"
     );
 
+    if let Some(c) = &viewer {
+        state.attach_viewer(display_id, stream_id, c);
+    }
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(32);
     let task_state = state.clone();
     tokio::spawn(async move {
@@ -710,7 +770,7 @@ where
                     tokio::select! {
                         _ = watcher_token.cancelled() => break,
                         _ = gate_tick.tick() => {
-                            if let Err(e) = check_internal_vd_gate(&watcher_state, display_id, Some(stream_id)).await {
+                            if let Err(e) = check_internal_vd_gate(&watcher_state, display_id, Some(stream_id), viewer.as_ref()).await {
                                 tracing::info!(
                                     display_id,
                                     reason = %e,
@@ -783,7 +843,11 @@ where
         }
     });
 
-    Response::builder()
+    let mut response = Response::builder();
+    if view_only {
+        response = response.header("x-prism-view-only", "1");
+    }
+    response
         .status(StatusCode::OK)
         .header(http::header::CONTENT_TYPE, "application/octet-stream")
         .header(http::header::CACHE_CONTROL, "no-store")
@@ -1018,7 +1082,7 @@ async fn handle_vd_input(
                     );
                 }
             } else {
-                if let Err(e) = check_internal_vd_gate(&state, display_id, None).await {
+                if let Err(e) = check_internal_vd_gate(&state, display_id, None, None).await {
                     state.clear_vd_gate_cache(Some(display_id));
                     return json_error(StatusCode::FORBIDDEN, e.to_string());
                 }

@@ -1188,7 +1188,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "input_text",
-        description = "Edit a verified, enabled, non-password field via ACTION_SET_TEXT. A unique live selector or eid uses ACTION_FOCUS. The active display, app and editor are checked again before writing and before optional submission. On EDITOR_TREE_UNAVAILABLE stop tapping. If the error includes handoff arguments, use them to request manual input on the phone. Otherwise ask the user. High-risk targets and outbound submissions require confirmation.",
+        description = "Edit a verified, enabled, non-password field via ACTION_SET_TEXT. A unique live selector or eid uses ACTION_FOCUS. The active display, app and editor are checked again before writing and before optional submission. On NO_FOCUSED_EDITOR, only focus a verified field. If none is exposed, use handoff for manual input. On EDITOR_TREE_UNAVAILABLE stop tapping. If the error includes handoff arguments, use them to request manual input on the phone. Otherwise ask the user. High-risk targets and outbound submissions require confirmation.",
         annotations(
             title = "Input Text",
             read_only_hint = false,
@@ -1601,6 +1601,7 @@ mod gesture;
 
 #[path = "mcp_flow.rs"]
 mod flow;
+pub(crate) use flow::observation_error;
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for ActMcpServer {
@@ -1635,9 +1636,17 @@ impl ServerHandler for ActMcpServer {
         // Carry the original policy generation through elicitation and the SQLite queue.
         context.extensions.insert(permit.clone());
         context.extensions.insert(access.clone());
-        let single = matches!(
+        let display_tool = matches!(
             request.name.as_ref(),
-            "tap" | "input_text" | "press_key" | "swipe"
+            "tap"
+                | "input_text"
+                | "press_key"
+                | "swipe"
+                | "batch"
+                | "handoff"
+                | "manage_virtual_display"
+                | "launch_app"
+                | "read_scroll_feed"
         );
         let multi_stage = matches!(request.name.as_ref(), "input_text" | "swipe")
             || (request.name == "tap"
@@ -1691,14 +1700,14 @@ impl ServerHandler for ActMcpServer {
                 }
                 Ok(result)
             } => result,
-        }.map_err(|error| if single { flow::with_recovery(error,multi_stage,target.filter(|_|self.state.supports_help())) } else { error })
+        }.map_err(|error| if display_tool { flow::with_recovery(error,multi_stage,target.filter(|_|self.state.supports_help())) } else { error })
     }
 
     #[allow(deprecated)]
     fn get_info(&self) -> McpServerConfig {
         if self.state.is_agent() {
             return McpServerConfig::new(ServerCapabilities::builder().enable_tools().enable_logging().build())
-                .with_instructions("For chat summaries use the Readonly shared conversation tools. If unavailable, explain that the owner must share conversations in Prism Manager. Do not create displays, open apps or search local files as a fallback. For explicit screen tasks create your own display. Check launch.ready before acting and use wait_for if false. Pass display_id and the latest layout_id for coordinates when present. Use feedback for compact changes. On user takeover stop and refresh after release. Never repeat uncertain writes. Phone-wide actions are reserved for the owner.");
+                .with_instructions("For chat summaries use the Readonly shared conversation tools. If unavailable, explain that the owner must share conversations in Prism Manager. Do not create displays, open apps or search local files as a fallback. For explicit screen tasks create your own display. Check launch.ready before acting and use wait_for if false. Pass display_id and the latest layout_id for coordinates when present. Use feedback for compact changes. On takeover or OWNER_ASSISTANCE stop input and observe handoff status. After return, read the display again. Follow error.data.next. Never repeat uncertain writes or automatically resend a denied or expired request. Phone-wide actions are reserved for the owner.");
         }
         McpServerConfig::new(
             ServerCapabilities::builder()

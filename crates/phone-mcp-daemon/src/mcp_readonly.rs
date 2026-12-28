@@ -675,6 +675,31 @@ impl ReadonlyMcpServer {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for ReadonlyMcpServer {
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, McpError> {
+        let screen = matches!(
+            request.name.as_ref(),
+            "get_screen_tree" | "get_screen_image" | "wait_for"
+        );
+        let display = request
+            .arguments
+            .as_ref()
+            .and_then(|a| a.get("display_id"))
+            .and_then(|n| n.as_u64())
+            .and_then(|n| u32::try_from(n).ok());
+        let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        self.tool_router.call(call).await.map_err(|err| {
+            if screen {
+                crate::mcp_act::observation_error(err, display)
+            } else {
+                err
+            }
+        })
+    }
+
     fn get_info(&self) -> McpServerConfig {
         if self.state.is_agent() {
             let instructions = if self.sharing.is_some() {

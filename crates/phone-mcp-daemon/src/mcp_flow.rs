@@ -341,6 +341,12 @@ fn reason(message: &str) -> &'static str {
         "PHONE_APPROVAL_PENDING",
         "PHONE_APPROVAL_TIMEOUT",
         "PHONE_APPROVAL_UNAVAILABLE",
+        "PHONE_HELP_UNAVAILABLE",
+        "HELP_EXPIRED",
+        "HELP_ALREADY_REQUESTED",
+        "HELP_TARGET_UNAVAILABLE",
+        "FOREGROUND_CONFLICT",
+        "HANDOFF_EXPIRED",
     ];
     let code = message.split(':').next().unwrap_or_default();
     CODES
@@ -350,29 +356,43 @@ fn reason(message: &str) -> &'static str {
         .unwrap_or("STEP_FAILED")
 }
 
+// Advice is metadata only. Never return a continuation, user text, a
+// notification identifier or a suggested write that might already have run.
 fn suggest_help(data: &mut serde_json::Value, id: Option<u32>) {
-    if data["reason"] == "EDITOR_TREE_UNAVAILABLE"
-        && let Some(display_id) = id
-    {
-        data["handoff"] =
-            json!({"op":"request_help", "display_id":display_id, "reason":"manual_input"});
+    let Some(display_id) = id.filter(|d| *d != 0) else {
+        return;
+    };
+    if data["uncertain"] == true {
+        return;
+    }
+    match data["reason"].as_str() {
+        Some("EDITOR_TREE_UNAVAILABLE" | "NO_FOCUSED_EDITOR" | "EDITOR_FOCUS_FAILED") => {
+            data["handoff"] =
+                json!({"op":"request_help", "display_id":display_id, "reason":"manual_input"});
+        }
+        Some(
+            "OWNER_ASSISTANCE"
+            | "VD_HANDED_OFF_TO_USER"
+            | "HELP_ALREADY_REQUESTED"
+            | "HELP_EXPIRED",
+        ) => {
+            data["handoff"] = json!({"op":"status", "display_id":display_id});
+        }
+        _ => {}
     }
 }
 
+pub(crate) fn observation_error(error: McpError, display_id: Option<u32>) -> McpError {
+    let stop = Stop::before(reason(&error.message));
+    stop.annotate(error, display_id)
+}
+
 pub(super) fn with_recovery(
-    mut error: McpError,
+    error: McpError,
     multi_stage: bool,
     help_display: Option<u32>,
 ) -> McpError {
-    let stop = Stop::action_error(error.clone(), multi_stage);
-    if error.data.is_none() && stop.reason != "STEP_FAILED" {
-        let (_, next) = stop.guidance();
-        let mut data =
-            json!({"reason":stop.reason,"uncertain":stop.uncertain,"next":next,"auto_retry":false});
-        suggest_help(&mut data, help_display);
-        error.data = Some(data);
-    }
-    error
+    Stop::action_error(error.clone(), multi_stage).annotate(error, help_display)
 }
 
 struct Stop {
@@ -381,6 +401,17 @@ struct Stop {
 }
 
 impl Stop {
+    fn annotate(&self, mut error: McpError, display: Option<u32>) -> McpError {
+        if error.data.is_none() && self.reason != "STEP_FAILED" {
+            let (resume, next) = self.guidance();
+            let mut data = json!({"reason":self.reason, "uncertain":self.uncertain,
+                "next":next, "can_resume":resume, "auto_retry":false});
+            suggest_help(&mut data, display);
+            error.data = Some(data);
+        }
+        error
+    }
+
     fn action_error(error: McpError, multi_stage: bool) -> Self {
         let reason = reason(&error.message);
         // Even an internal tree-read failure is known to precede the first
@@ -426,7 +457,17 @@ impl Stop {
         match self.reason {
             _ if self.uncertain => (false, "inspect_result_do_not_replay"),
             "HUMAN_ACTIVE_YIELD" | "VD_HUMAN_LOCKED" => (true, "wait_for_user_then_refresh"),
-            "VD_HANDED_OFF_TO_USER" | "OWNER_ASSISTANCE" => (false, "handoff_status"),
+            "VD_HANDED_OFF_TO_USER"
+            | "OWNER_ASSISTANCE"
+            | "HELP_ALREADY_REQUESTED"
+            | "HELP_EXPIRED" => (false, "handoff_status"),
+            "PHONE_APPROVAL_TIMEOUT" => (false, "notify_owner_request_expired"),
+            "PHONE_APPROVAL_PENDING" => (false, "wait_for_pending_approval"),
+            "PHONE_APPROVAL_UNAVAILABLE" => (false, "ask_owner_to_check_manager"),
+            "PHONE_HELP_UNAVAILABLE" => (false, "ask_owner_to_continue_on_phone"),
+            "LOCKSCREEN_VD_DISABLED" => (false, "wait_for_unlock_then_refresh"),
+            "FOREGROUND_CONFLICT" => (false, "wait_for_owner_to_leave_app"),
+            "INVALID_DISPLAY_ID" | "HANDOFF_EXPIRED" => (false, "list_owned_displays"),
             "SCREEN_TREE_INCOMPLETE" | "SCREEN_TREE_UNAVAILABLE" => (true, "get_screen_image"),
             "SCREEN_REFRESH_REQUIRED"
             | "LAYOUT_CHANGED"
@@ -456,7 +497,7 @@ impl Stop {
     fn report_for(self, display_id: u32, completed: usize, can_help: bool) -> CallToolResult {
         let (can_resume, next) = self.guidance();
         let mut report = json!({
-            "display_id": display_id, "completed": completed, "stopped_at": completed + 1,
+            "display_id": display_id, "completed": completed, "stopped_at": completed + 1, "auto_retry": false,
             "reason": self.reason, "can_resume": can_resume, "uncertain": self.uncertain, "next": next
         });
         suggest_help(&mut report, can_help.then_some(display_id));
@@ -701,6 +742,51 @@ pub(super) async fn handoff(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn observations_and_actions_agree_on_recovery_and_keep_existing_details() {
+        for (code, next) in [
+            ("OWNER_ASSISTANCE", "handoff_status"),
+            ("PHONE_APPROVAL_PENDING", "wait_for_pending_approval"),
+            ("PHONE_APPROVAL_TIMEOUT", "notify_owner_request_expired"),
+            ("PHONE_APPROVAL_DECLINED", "stop"),
+            ("LAYOUT_CHANGED", "refresh_screen_before_continuing"),
+        ] {
+            let err = invalid(code);
+            let read = observation_error(err.clone(), Some(7)).data.unwrap();
+            let act = with_recovery(err, false, Some(7)).data.unwrap();
+            assert_eq!(read, act);
+            assert_eq!(act["next"], next);
+            assert_eq!(act["auto_retry"], false);
+            if code == "OWNER_ASSISTANCE" {
+                assert_eq!(act["handoff"], json!({"op":"status","display_id":7}));
+            }
+        }
+        let known = McpError::invalid_request("OWNER_ASSISTANCE", Some(json!({"kept":true})));
+        assert_eq!(
+            observation_error(known, Some(7)).data.unwrap(),
+            json!({"kept":true})
+        );
+        for id in [None, Some(0)] {
+            assert!(
+                with_recovery(invalid("NO_FOCUSED_EDITOR"), true, id)
+                    .data
+                    .unwrap()
+                    .get("handoff")
+                    .is_none()
+            );
+        }
+        let manual = with_recovery(invalid("NO_FOCUSED_EDITOR"), true, Some(7))
+            .data
+            .unwrap();
+        assert_eq!(manual["handoff"]["reason"], "manual_input");
+        let batch = Stop::before("OWNER_ASSISTANCE")
+            .report_for(7, 1, true)
+            .structured_content
+            .unwrap();
+        assert_eq!(batch["handoff"]["op"], "status");
+        assert_eq!(batch["auto_retry"], false);
+    }
+
     #[test]
     fn single_errors_keep_codes_and_never_suggest_replaying_a_write() {
         for (code, next, uncertain) in [

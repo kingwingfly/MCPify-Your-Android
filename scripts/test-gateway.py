@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -244,7 +245,8 @@ transport = "direct"
 def prepare_headless(root, binaries):
     """Create a temporary phone, one identity per approval policy and the matching routes."""
     home = root / "headless"
-    roles = {"limited": "allowed_apps", "owner-check": "phone", "old": "desktop", "off": "read_only"}
+    roles = {"limited": "allowed_apps", "owner-check": "phone", "interruption": "phone",
+             "old": "desktop", "off": "read_only"}
     phone = prepare(root, home.name, roles, binaries)
     phone[0][2] = "root"  # Disposable local data directory. No privileged OS operations.
     cfg = home / "gateway.toml"
@@ -268,7 +270,7 @@ def check_headless(root, binaries, wait_for_expiry=False):
     phone, cfg, prefix = prepare_headless(root, binaries)
     proxy = binaries / "phone-mcp-proxy"
     with ExitStack() as stack:
-        start(stack, phone)
+        daemon = start(stack, phone)
         gateway = stack.enter_context(process("env", "-u", "DISPLAY", "-u", "WAYLAND_DISPLAY", "-u", "PRISM_USER_SERVICE",
                                                proxy, "gateway", "--config", cfg))
         for _ in range(80):
@@ -334,6 +336,28 @@ def check_headless(root, binaries, wait_for_expiry=False):
                     "unanswered phone approval did not expire safely")
             require("result" in call(limited, "tools/call", params, 5), "timeout blocked another route")
             print("Fresh connection after cancellation and real phone approval timeout passed")
+
+        # A transport loss while the phone is waiting for consent must finish the
+        # original RPC promptly, even if the local stdio connection is still open.
+        interrupted = client("interruption")
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            pending = workers.submit(call, interrupted, "tools/call", params, 7, timeout=9)
+            for _ in range(45):
+                route = next(r for r in panel(cfg)["routes"] if r["name"] == prefix + "-interruption")
+                connection = route["connection"]
+                if isinstance(connection, dict) and connection.get("Online", {}).get("approval_pending"):
+                    break
+                time.sleep(.1)
+            else:
+                raise RuntimeError("interrupted call did not reach the phone")
+            daemon.kill()
+            daemon.wait(timeout=3)
+            reply = pending.result(timeout=4)
+            data = reply.get("error", {}).get("data", {})
+            require(reply.get("id") == 7 and data.get("reason") == "UPSTREAM_INTERRUPTED"
+                    and data.get("auto_retry") is False and data.get("uncertain") is True,
+                    "lost Act response did not report an uncertain outcome for the original request")
+        print("Phone disconnect during approval returned a correlated error with no automatic replay")
 
 
 def check_resources(root, binaries, seconds, rapid):

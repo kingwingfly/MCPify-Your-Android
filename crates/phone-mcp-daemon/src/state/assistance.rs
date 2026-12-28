@@ -29,6 +29,7 @@ pub(crate) enum Reason {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Action {
     Take,
+    TakeWithViewer,
     Decline,
     Return,
 }
@@ -39,10 +40,21 @@ pub(crate) struct Decision {
     request: String,
     sha384: String,
     help_action: Action,
+    viewer_check: Option<String>,
+}
+
+// The digits let the owner compare two screens. They never authenticate a
+// connection. Only the live TLS permit that received video before the request
+// can be selected, and a reconnect gets a different permit.
+#[derive(Clone)]
+struct Viewer {
+    connection: ConnectionPermit,
+    check: String,
 }
 
 #[derive(Clone)]
 pub(crate) struct Help {
+    viewer: Option<Viewer>,
     id: String,
     card: String,
     reason: Reason,
@@ -63,6 +75,36 @@ impl std::fmt::Debug for Help {
 }
 
 impl Help {
+    fn viewer(&self) -> Option<&Viewer> {
+        self.viewer
+            .as_ref()
+            .filter(|v| !v.connection.stop.is_cancelled())
+    }
+
+    pub(crate) fn viewer_check(
+        &self,
+        connection: &ConnectionPermit,
+        vd: &ManagedVdEntry,
+    ) -> Option<&str> {
+        self.viewer()
+            .filter(|v| self.valid_pending(vd) && v.connection.same_connection(connection))
+            .map(|v| v.check.as_str())
+    }
+
+    pub(crate) fn may_stream(
+        &self,
+        connection: Option<&ConnectionPermit>,
+        vd: &ManagedVdEntry,
+    ) -> bool {
+        self.until.is_none()
+            && self.epoch == vd.app_epoch
+            && !vd.app_exited
+            && vd.foreground_pkg.as_ref() == Some(&self.package)
+            && self
+                .viewer()
+                .is_some_and(|v| connection.is_some_and(|c| c.same_connection(&v.connection)))
+    }
+
     fn valid_pending(&self, vd: &ManagedVdEntry) -> bool {
         self.until.is_some_and(|until| Instant::now() < until)
             && !self.access.stop.is_cancelled()
@@ -126,6 +168,35 @@ impl DaemonState {
             .is_some_and(|v| self.can_see(&v.owner) && v.input.help.is_some())
     }
 
+    // Called only after the PMV1 handshake. A stream that lost its slot while
+    // negotiating must not replace the current viewer.
+    pub(crate) fn attach_viewer(&self, id: u32, stream_id: u64, viewer: &ConnectionPermit) {
+        if let Some(stream) = self.active_vd_streams.lock().get_mut(&id)
+            && stream.stream_id == stream_id
+            && !stream.cancel.is_cancelled()
+        {
+            stream.viewer = Some(viewer.clone());
+        }
+    }
+
+    fn existing_viewer(&self, id: u32, requester: &ConnectionPermit) -> Option<Viewer> {
+        let streams = self.active_vd_streams.lock();
+        let stream = streams.get(&id)?;
+        let connection = stream.viewer.as_ref()?;
+        if stream.cancel.is_cancelled()
+            || connection.stop.is_cancelled()
+            || connection.same_connection(requester)
+            || connection.client.as_ref()?.sha384 != requester.client.as_ref()?.sha384
+        {
+            return None;
+        }
+        let value = u32::from_be_bytes(*random_bytes::<4>().ok()?);
+        Some(Viewer {
+            connection: connection.clone(),
+            check: format!("{:06}", value % 1_000_000),
+        })
+    }
+
     // Called from the authenticated Manager queue only. The notification and
     // Agent receive independent IDs. Taking control rotates the Manager ID.
     pub(super) fn assistance_cards(&self) -> Vec<Value> {
@@ -139,7 +210,9 @@ impl DaemonState {
                 "request":h.card, "sha384":client.sha384, "name":client.label,
                 "seconds":h.until.map(|t|t.saturating_duration_since(Instant::now()).as_secs()+1),
                 "operation":{"kind":if h.until.is_some() {"help"} else {"assisting"},
-                  "reason":h.reason,"display_id":v.display_id,"package":h.package}
+                  "reason":h.reason,"display_id":v.display_id,"package":h.package,
+                  "viewer_check":h.viewer().filter(|_|h.until.is_some()).map(|v|v.check.as_str()),
+                  "view_only":h.until.is_none() && h.viewer().is_some()}
             }))
         }).collect()
     }
@@ -196,6 +269,7 @@ impl DaemonState {
             let card = nonce()?;
             vd.invalidate_layout();
             let help = Arc::new(Help {
+                viewer: self.existing_viewer(id, &access),
                 id: ticket,
                 card,
                 access: access.clone(),
@@ -341,10 +415,20 @@ impl DaemonState {
                 && (returning || h.valid_pending(&current)),
             "HELP_EXPIRED"
         );
+        let with_viewer = d.help_action == Action::TakeWithViewer;
+        ensure!(with_viewer == d.viewer_check.is_some(), "APPROVAL_MISMATCH");
+        if with_viewer {
+            let viewer = h.viewer().context("VIEWER_DISCONNECTED")?;
+            ensure!(
+                d.viewer_check.as_ref() == Some(&viewer.check),
+                "APPROVAL_MISMATCH"
+            );
+            viewer.connection.check(&agent)?;
+        }
         match d.help_action {
             Action::Decline => self.clear_help(id, h, "declined"),
             Action::Return => self.clear_help(id, h, "returned"),
-            Action::Take => {
+            Action::Take | Action::TakeWithViewer => {
                 let card = nonce()?;
                 h.commit.run(|| {
                     let mut all = self.vds.write();
@@ -357,6 +441,7 @@ impl DaemonState {
                         .context("HELP_EXPIRED")?;
                     v.input.help = Some(Arc::new(Help {
                         card,
+                        viewer: h.viewer.clone().filter(|_| with_viewer),
                         until: None,
                         ..(**h).clone()
                     }));
@@ -443,7 +528,134 @@ mod tests {
             request: card["request"].as_str().unwrap().into(),
             sha384: card["sha384"].as_str().unwrap().into(),
             help_action: action,
+            viewer_check: None,
         }
+    }
+
+    #[tokio::test]
+    async fn owner_can_keep_only_the_previous_live_viewer_and_never_grants_input() {
+        use crate::vd_internal::check_internal_vd_gate;
+        let (_tmp, owner, agent, client) = phone();
+        let viewer =
+            ConnectionPermit::new(CancellationToken::new(), client.client.as_deref().cloned());
+        let other =
+            ConnectionPermit::new(CancellationToken::new(), client.client.as_deref().cloned());
+        let (sid, _, _) = agent.register_vd_stream(7);
+        agent.attach_viewer(7, sid, &viewer);
+        agent.attach_viewer(7, sid + 1, &other);
+        let requested = ask(&agent, &client).await.unwrap();
+        assert!(requested.get("viewer_check").is_none());
+        let card = owner.approval_list().pop().unwrap();
+        let check = card["operation"]["viewer_check"].as_str().unwrap();
+        assert!(check.len() == 6 && check.bytes().all(|b| b.is_ascii_digit()));
+        let vd = agent.active_vd(7).unwrap();
+        let pending = vd.input.help.as_ref().unwrap();
+        assert_eq!(pending.viewer_check(&viewer, &vd), Some(check));
+        assert_eq!(pending.viewer_check(&other, &vd), None);
+        assert_eq!(pending.viewer_check(&client, &vd), None);
+        assert!(
+            check_internal_vd_gate(&agent, 7, None, Some(&viewer))
+                .await
+                .is_err()
+        );
+        let mut wrong = decision(&card, Action::TakeWithViewer);
+        wrong.viewer_check = Some("invalid".into());
+        assert!(owner.decide_help(wrong).await.is_err());
+        assert!(
+            owner
+                .decide_help(decision(&card, Action::TakeWithViewer))
+                .await
+                .is_err()
+        );
+        let mut take = decision(&card, Action::TakeWithViewer);
+        take.viewer_check = Some(check.into());
+        owner.decide_help(take).await.unwrap();
+        let held = owner.approval_list().pop().unwrap();
+        assert_eq!(held["operation"]["view_only"], true);
+        assert!(held["operation"]["viewer_check"].is_null());
+        let (current, _, _) = agent.register_vd_stream(7);
+        check_internal_vd_gate(&agent, 7, Some(current), Some(&viewer))
+            .await
+            .unwrap();
+        assert!(!agent.is_recent_vd_gate_ok(7));
+        assert!(InputIntent::observe(&agent, 7).is_err());
+        assert!(crate::ui_query::begin_capture(&agent, 7).await.is_err());
+        for unauthorized in [None, Some(&client), Some(&other)] {
+            assert!(
+                check_internal_vd_gate(&agent, 7, Some(current), unauthorized)
+                    .await
+                    .is_err()
+            );
+        }
+        owner
+            .test_window_states
+            .lock()
+            .as_mut()
+            .unwrap()
+            .get_mut(&7)
+            .unwrap()
+            .flag_secure = true;
+        assert!(
+            check_internal_vd_gate(&agent, 7, Some(current), Some(&viewer))
+                .await
+                .is_err()
+        );
+        owner
+            .test_window_states
+            .lock()
+            .as_mut()
+            .unwrap()
+            .get_mut(&7)
+            .unwrap()
+            .flag_secure = false;
+        viewer.stop.cancel();
+        assert!(
+            check_internal_vd_gate(&agent, 7, Some(current), Some(&viewer))
+                .await
+                .is_err()
+        );
+        assert!(
+            check_internal_vd_gate(&agent, 7, Some(current), Some(&other))
+                .await
+                .is_err()
+        );
+        assert!(agent.help_in_progress(7));
+        owner
+            .decide_help(decision(&held, Action::Return))
+            .await
+            .unwrap();
+        assert!(!agent.help_in_progress(7));
+        assert!(InputIntent::observe(&agent, 7).is_err());
+    }
+
+    #[tokio::test]
+    async fn ordinary_takeover_stays_private_and_stale_viewer_decisions_fail() {
+        let (_tmp, owner, agent, client) = phone();
+        let viewer =
+            ConnectionPermit::new(CancellationToken::new(), client.client.as_deref().cloned());
+        let (sid, _, _) = agent.register_vd_stream(7);
+        agent.attach_viewer(7, sid, &viewer);
+        ask(&agent, &client).await.unwrap();
+        let card = owner.approval_list().pop().unwrap();
+        let mut take = decision(&card, Action::TakeWithViewer);
+        take.viewer_check = Some(card["operation"]["viewer_check"].as_str().unwrap().into());
+        viewer.stop.cancel();
+        assert!(owner.decide_help(take).await.is_err());
+        owner
+            .decide_help(decision(&card, Action::Take))
+            .await
+            .unwrap();
+        assert_eq!(owner.approval_list()[0]["operation"]["view_only"], false);
+        assert!(
+            agent
+                .active_vd(7)
+                .unwrap()
+                .input
+                .help
+                .unwrap()
+                .viewer
+                .is_none()
+        );
     }
 
     #[tokio::test]

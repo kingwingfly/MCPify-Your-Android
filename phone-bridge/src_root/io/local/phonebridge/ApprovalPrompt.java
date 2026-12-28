@@ -3,6 +3,7 @@ package io.local.phonebridge;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 /** Local projection of an authenticated pending operation. Never copy its payload to Android. */
 final class ApprovalPrompt {
@@ -12,7 +13,9 @@ final class ApprovalPrompt {
     final String pin;
     final String name;
     final Kind kind;
-    final int seconds;
+    private final long deadline;
+    final String viewerCheck;
+    final boolean viewOnly;
     private final String chatPackage;
     private final String detail;
 
@@ -20,14 +23,22 @@ final class ApprovalPrompt {
         this.request = request;
         this.pin = pin;
         this.name = name;
-        this.seconds = seconds;
+        this.deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
         this.chatPackage = MiniJson.getString(op, "package");
         this.kind = classify(op, once);
+        Object check = op.get("viewer_check");
+        this.viewerCheck = this.kind == Kind.HELP && check instanceof String
+                && ((String) check).matches("[0-9]{6}") ? (String) check : null;
+        this.viewOnly = this.kind == Kind.ASSISTING && Boolean.TRUE.equals(op.get("view_only"));
         String type = MiniJson.getString(op, "kind");
         if ("session".equals(type)) this.detail = MiniJson.getString(op, "tool");
         else if ("help".equals(type)) this.detail = MiniJson.getString(op, "reason");
         else if ("tap".equals(type)) this.detail = op.get("long_press_ms") != null ? "long_press" : "tap";
         else this.detail = type;
+    }
+
+    long remainingMillis() {
+        return Math.max(0, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
     }
 
     // A strict subset of the daemon's outbound packages. Commerce apps also
@@ -95,7 +106,9 @@ final class ApprovalPrompt {
                 if ("login".equals(detail)) return zh ? "请在手机上登录" : "Sign-in needed on your phone";
                 if ("verification".equals(detail)) return zh ? "请在手机上完成验证" : "Verify on your phone";
                 return zh ? "请在手机上手动输入" : "Type on your phone";
-            case ASSISTING: return zh ? "你正在接手副屏 · 点此交还" : "You have control · Tap to hand back";
+            case ASSISTING:
+                if (viewOnly) return zh ? "你已接手 · 电脑可观看" : "You have control · Desktop viewing enabled";
+                return zh ? "你正在接手副屏 · 点此交还" : "You have control · Tap to hand back";
             case SESSION: return summary(zh) + (zh ? " · 请求控制 10 分钟" : " · 10 min control");
             case SEND: action = zh ? "发送消息" : "Send message"; break;
             case REPLY: action = zh ? "回复消息" : "Reply to message"; break;
@@ -156,6 +169,11 @@ final class ApprovalPrompt {
         reply.put("request", prompt.request);
         reply.put("sha384", prompt.pin);
         if (prompt.kind == Kind.HELP) {
+            if (ApprovalReceiver.WATCH.equals(action) && prompt.viewerCheck != null) {
+                reply.put("help_action", "take_with_viewer");
+                reply.put("viewer_check", prompt.viewerCheck);
+                return MiniJson.stringify(reply);
+            }
             if (!ApprovalReceiver.TAKE.equals(action) && !ApprovalReceiver.DENY.equals(action)) return null;
             reply.put("help_action", ApprovalReceiver.TAKE.equals(action) ? "take" : "decline");
             return MiniJson.stringify(reply);

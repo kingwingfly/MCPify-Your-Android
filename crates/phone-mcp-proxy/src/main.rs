@@ -1180,6 +1180,44 @@ fn try_extract_vd_state_notification(msg: &str) -> Option<serde_json::Value> {
     )
 }
 
+// One POST can deliver several SSE events, including requests in the other
+// direction. Only the correlated final reply completes the original call.
+#[derive(Default)]
+struct PendingReply(Option<serde_json::Value>);
+
+impl PendingReply {
+    fn observe(&mut self, message: &serde_json::Value) {
+        if self.0.is_some()
+            && message.get("id") == self.0.as_ref()
+            && message.get("method").is_none()
+            && (message.get("result").is_some() || message.get("error").is_some())
+        {
+            self.0 = None;
+        }
+    }
+
+    fn interrupted(self, role: ClientRole) -> Option<String> {
+        let id = self.0?;
+        let (uncertain, next, message) = if role.allows_act() {
+            (
+                true,
+                "inspect_result_do_not_replay",
+                "UPSTREAM_INTERRUPTED: check the phone before continuing. Do not repeat the operation.",
+            )
+        } else {
+            (
+                false,
+                "reconnect_then_refresh",
+                "UPSTREAM_INTERRUPTED: reconnect and read the current state.",
+            )
+        };
+        Some(serde_json::json!({
+            "jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":message,
+            "data":{"reason":"UPSTREAM_INTERRUPTED","uncertain":uncertain,"next":next,"auto_retry":false}}
+        }).to_string())
+    }
+}
+
 async fn handle_upstream_stdio_message<W: tokio::io::AsyncWrite + Unpin>(
     msg: &str,
     client: &Arc<PqcMtlsClient>,
@@ -1187,6 +1225,7 @@ async fn handle_upstream_stdio_message<W: tokio::io::AsyncWrite + Unpin>(
     session_state: &Arc<Mutex<StdioSessionState>>,
     preview: &Option<Arc<NativePreviewManager>>,
     elicitation_mode: ElicitationMode,
+    pending: &mut PendingReply,
 ) -> Result<()> {
     // Consume internal `phone_mcp.vd_state` SSE pushes locally to sync native `phone-mcp-view`
     // without emitting to stdout (zero LLM tokens, zero host noise).
@@ -1203,6 +1242,7 @@ async fn handle_upstream_stdio_message<W: tokio::io::AsyncWrite + Unpin>(
         return Ok(());
     }
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(msg) {
+        pending.observe(&v);
         if let Some(pv) = v
             .get("result")
             .and_then(|r| r.get("protocolVersion"))
@@ -1235,6 +1275,7 @@ async fn forward_sse_response_to_stdout<W: tokio::io::AsyncWrite + Unpin>(
     session_state: Arc<Mutex<StdioSessionState>>,
     preview: Option<Arc<NativePreviewManager>>,
     elicitation_mode: ElicitationMode,
+    pending: &mut PendingReply,
 ) -> Result<()> {
     let mut parser = IncrementalSseParser::default();
     while let Some(frame_res) = body.frame().await {
@@ -1248,6 +1289,7 @@ async fn forward_sse_response_to_stdout<W: tokio::io::AsyncWrite + Unpin>(
                     &session_state,
                     &preview,
                     elicitation_mode,
+                    pending,
                 )
                 .await?;
             }
@@ -1261,6 +1303,7 @@ async fn forward_sse_response_to_stdout<W: tokio::io::AsyncWrite + Unpin>(
             &session_state,
             &preview,
             elicitation_mode,
+            pending,
         )
         .await?;
     }
@@ -1334,6 +1377,7 @@ fn spawn_background_get_sse<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
                             session_state.clone(),
                             preview.clone(),
                             elicitation_mode,
+                            &mut PendingReply::default(),
                         )
                         .await
                         {
@@ -1606,8 +1650,15 @@ async fn dispatch_stdio_line<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
         }
     }
     let line = maybe_inject_elicitation_capability(&line, elicitation_mode);
+    let mut pending = PendingReply::default();
     let mut is_init_req = false;
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+        if v.get("method").is_some() {
+            pending.0 = v
+                .get("id")
+                .filter(|id| id.is_string() || id.is_number())
+                .cloned();
+        }
         match v.get("method").and_then(|m| m.as_str()) {
             Some("initialize") => {
                 is_init_req = true;
@@ -1757,6 +1808,7 @@ async fn dispatch_stdio_line<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
                 session_state.clone(),
                 preview,
                 elicitation_mode,
+                &mut pending,
             )
             .await
             {
@@ -1774,11 +1826,15 @@ async fn dispatch_stdio_line<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
                     &session_state,
                     &preview,
                     elicitation_mode,
+                    &mut pending,
                 )
                 .await
             {
                 warn!(error = %e, "stdout write error in stdio bridge");
             }
+        }
+        if let Some(error) = pending.interrupted(client.role) {
+            let _ = emit_stdout_line(&stdout, &error).await;
         }
         return;
     }

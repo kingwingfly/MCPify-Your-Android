@@ -95,6 +95,7 @@ pub enum ViewerEvent {
     StreamAccess {
         display_id: u32,
         blocked: Option<StreamBlock>,
+        view_only: bool,
     },
     ControlFailed(ControlAction),
     ReopenFailed(VdHandoff, ControlAction),
@@ -116,11 +117,24 @@ pub enum StreamBlock {
     Checking,
     Locked,
     Assistance,
+    VerifyDesktop(u32),
     Sensitive,
     Denied,
 }
 
 impl StreamBlock {
+    fn with_check(self, check: Option<&HeaderValue>) -> Self {
+        if self == Self::Assistance
+            && let Some(code) = check.and_then(|h| h.to_str().ok())
+            && code.len() == 6
+            && code.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(number) = code.parse()
+        {
+            return Self::VerifyDesktop(number);
+        }
+        self
+    }
+
     pub fn from_forbidden(body: &str) -> Self {
         if body.contains("LOCKSCREEN_VD_DISABLED") {
             Self::Locked
@@ -1084,6 +1098,7 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                             http::header::ACCEPT,
                             HeaderValue::from_static("application/octet-stream"),
                         );
+                        hdrs.insert("x-prism-viewer", HeaderValue::from_static("1"));
 
                         let started_at = Instant::now();
                         match stream_client
@@ -1092,6 +1107,7 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                         {
                             Ok(resp) if resp.status() == StatusCode::OK => {
                                 info!(display_id, path = %path, "connected to PMV1 PQC video stream");
+                                let view_only = resp.headers().get("x-prism-view-only").is_some_and(|h| h == "1");
                                 let mut body = resp.into_body();
                                 let mut reader = Pmv1StreamReader::default();
 
@@ -1124,6 +1140,7 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                                                                             let _ = stream_ev_tx.send(ViewerEvent::StreamAccess {
                                                                                 display_id,
                                                                                 blocked: None,
+                                                                                view_only,
                                                                             });
                                                                             let _ = stream_ev_tx.send(ViewerEvent::StreamDimensions {
                                                                                 display_id,
@@ -1144,6 +1161,7 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                                                                                 let _ = stream_ev_tx.send(ViewerEvent::StreamAccess {
                                                                                     display_id,
                                                                                     blocked: Some(StreamBlock::Checking),
+                                                                                    view_only: false,
                                                                                 });
                                                                                 break 'stream;
                                                                             }
@@ -1189,6 +1207,7 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                                 }
                             }
                             Ok(resp) => {
+                                let check = resp.headers().get("x-prism-viewer-check").cloned();
                                 let status = resp.status();
                                 let body = resp
                                     .into_body()
@@ -1201,7 +1220,8 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                                     let _ = stream_dec_tx.send(DecoderTaskMsg::Reset);
                                     let _ = stream_ev_tx.send(ViewerEvent::StreamAccess {
                                         display_id,
-                                        blocked: Some(StreamBlock::from_forbidden(&body)),
+                                        blocked: Some(StreamBlock::from_forbidden(&body).with_check(check.as_ref())),
+                                        view_only: false,
                                     });
                                 } else {
                                     warn!(display_id, %status, "video stream request rejected");
@@ -1544,6 +1564,25 @@ mod tests {
                 "key:66",
             ]
         );
+    }
+
+    #[test]
+    fn only_pending_assistance_accepts_a_six_digit_comparison() {
+        let code = HeaderValue::from_static("012345");
+        assert_eq!(
+            StreamBlock::Assistance.with_check(Some(&code)),
+            StreamBlock::VerifyDesktop(12345)
+        );
+        assert_eq!(
+            StreamBlock::Sensitive.with_check(Some(&code)),
+            StreamBlock::Sensitive
+        );
+        for bad in ["+12345", "12345", "1234567"] {
+            assert_eq!(
+                StreamBlock::Assistance.with_check(Some(&HeaderValue::from_static(bad))),
+                StreamBlock::Assistance
+            );
+        }
     }
 
     #[test]

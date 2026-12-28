@@ -121,6 +121,16 @@ public final class ApprovalPromptTest {
             bad.put(field, "seconds".equals(field) ? 0 : "unknown");
             check(ApprovalPrompt.parse(List.of(bad)).isEmpty());
         }
+        for (Object code : List.of("012345", "123", "1234567", "12abc3", 123456)) {
+            Map<String, ApprovalPrompt> queue = ApprovalPrompt.parse(List.of(row(Map.of("kind", "help",
+                    "display_id", 3, "reason", "manual_input", "viewer_check", code))));
+            String decision = ApprovalPrompt.decision(queue, ID, ApprovalReceiver.WATCH);
+            if ("012345".equals(code)) {
+                check(MiniJson.parseObject(decision).equals(Map.of("request", ID, "sha384", PIN,
+                        "help_action", "take_with_viewer", "viewer_check", code)));
+            } else check(decision == null);
+            check(!ApprovalPrompt.decision(queue, ID, ApprovalReceiver.TAKE).contains("viewer_check"));
+        }
         System.out.println("Approval action scope, localized summaries and stale requests passed");
     }
 }

@@ -13,6 +13,7 @@ public class Notification {
     public int flags;
     public int visibility = VISIBILITY_SECRET;
     public Notification publicVersion;
+    public long timeoutAfter;
     public String getShortcutId() { return null; }
 
     public static abstract class Style {}
@@ -57,7 +58,7 @@ public class Notification {
         public Builder addAction(Action action) { return this; }
         public Builder setVisibility(int visibility) { result.visibility = visibility; return this; }
         public Builder setPublicVersion(Notification value) { result.publicVersion = value; return this; }
-        public Builder setTimeoutAfter(long duration) { return this; }
+        public Builder setTimeoutAfter(long duration) { result.timeoutAfter = duration; return this; }
         public Builder setAllowSystemGeneratedContextualActions(boolean allowed) { return this; }
         public Notification build() { return result; }
     }

@@ -46,13 +46,19 @@ async function check() {
       operation: {kind: 'double_tap', package: 'org.example.test', display_id: 7, x: 123, y: 234, keyword: 'Send'}})
     assert(card.includes(lang === 'zh' ? '双击 (123, 234)' : 'Double tap (123, 234)'))
     const request = '34'.repeat(32)
-    const assistance = kind => methods.operationCard({name:'<img>', request, sha384:pin,
+    const assistance = (kind, extra = {}) => methods.operationCard({name:'<img>', request, sha384:pin,
       seconds:kind === 'help' ? 55 : null,
-      operation:{kind,package:'<script>', display_id:7, reason:'manual_input'}})
+      operation:{kind,package:'<script>', display_id:7, reason:'manual_input', ...extra}})
     const pending = assistance('help'), held = assistance('assisting')
     assert(pending.includes(lang === 'zh' ? '接手' : 'Take over') && !pending.includes('<img>'))
     assert(held.includes(lang === 'zh' ? '交还副屏' : 'Hand back') && !held.includes('<script>'))
     assert(!held.includes('time-left') && !held.includes('decideOperation('))
+    const casting = assistance('help', {viewer_check:'012345'})
+    assert(casting.includes(lang === 'zh' ? '私密接手' : 'Take over privately'))
+    assert(!casting.includes('012345') && !casting.includes('take_with_viewer'))
+    const warning = lang === 'zh' ? '已允许原电脑观看' : 'The approved desktop can watch'
+    assert(assistance('assisting', {view_only:true}).includes(warning))
+    assert(!held.includes(warning))
     const button = {closest:()=>({dataset:{request,pin},querySelector:()=>({textContent:'Agent A'})})}
     await methods.decideHelp(button,'take')
     assert.equal(rpc.args.help_action,'take')
