@@ -486,6 +486,7 @@ javac -encoding UTF-8 --release 11 -cp build/cls_stubs -d build/cls_helper \
   helper/PeerIdentity.java \
   src/io/local/vdhost/MiniJson.java \
   src/io/local/vdhost/EditorTarget.java \
+  src/io/local/vdhost/TaskInset.java \
   src/io/local/vdhost/CaptureGuard.java \
   src/io/local/vdhost/ShellHelper.java >&2
 java -cp r8.jar com.android.tools.r8.D8 --release --min-api 31 \

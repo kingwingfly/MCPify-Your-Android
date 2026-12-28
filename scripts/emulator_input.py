@@ -24,6 +24,7 @@ def build_probe():
     # from all release components and never enter a dist directory.
     sys.path.insert(0, str(ROOT / "phone-vd-host"))
     import build as apk
+    from apk_resources import single_xml_table
 
     archive = io.BytesIO()
     with tarfile.open(fileobj=archive, mode="w") as inputs:
@@ -31,20 +32,22 @@ def build_probe():
         inputs.add(apk.STUBS_DIR, arcname="stubs")
         inputs.add(apk.HOST_DIR / "tests/stubs", arcname="stubs")
         inputs.add(apk.HOST_DIR / "tests/InputProbe.java", arcname="InputProbe.java")
+        inputs.add(apk.HOST_DIR / "tests/KeyboardProbe.java", arcname="KeyboardProbe.java")
         inputs.add(apk.R8_JAR, arcname="r8.jar")
     script = """
         cd /tmp
         tar xf -
         mkdir api app out
         javac --release 11 -d api $(find common stubs -name '*.java') >&2
-        javac --release 11 -cp api -d app InputProbe.java >&2
+        javac --release 11 -cp api -d app InputProbe.java KeyboardProbe.java >&2
         java -cp r8.jar com.android.tools.r8.D8 --release --min-api 31 --output out $(find app -name '*.class') >&2
         cat out/classes.dex
     """
     dex = subprocess.run(["podman", "run", "--rm", "-i", "--network=none", apk.PODMAN_IMAGE,
                           "sh", "-ec", script], input=archive.getvalue(), stdout=subprocess.PIPE, check=True).stdout
     require(dex.startswith(b"dex"), "Invalid input fixture")
-    manifest = apk.AxmlBuilder(apk.MANIFEST_ATTR_RES_IDS)
+    manifest = apk.AxmlBuilder(sorted([*apk.MANIFEST_ATTR_RES_IDS, ("resource", 0x01010025)],
+                                      key=lambda attr: attr[1]))
     ns = apk.ANDROID_NS
     string, number, flag = apk.TYPE_STRING, apk.TYPE_INT_DEC, apk.TYPE_INT_BOOLEAN
     manifest.start_ns("android", ns)
@@ -61,13 +64,58 @@ def build_probe():
     for tag, name in [("action", "android.intent.action.MAIN"), ("category", "android.intent.category.LAUNCHER")]:
         manifest.start_tag(tag, [(ns, "name", string, name)])
         manifest.end_tag(tag)
-    for tag in ("intent-filter", "activity", "application", "manifest"):
+    manifest.end_tag("intent-filter")
+    manifest.end_tag("activity")
+    # Only the system may bind the height-only panel. The fixture never queries editor text.
+    manifest.start_tag("service", [(ns, "name", string, ".KeyboardProbe"),
+                                   (ns, "permission", string, "android.permission.BIND_INPUT_METHOD"),
+                                   (ns, "exported", flag, True)])
+    manifest.start_tag("intent-filter", [])
+    manifest.start_tag("action", [(ns, "name", string, "android.view.InputMethod")])
+    manifest.end_tag("action")
+    manifest.end_tag("intent-filter")
+    manifest.start_tag("meta-data", [(ns, "name", string, "android.view.im"),
+                                     (ns, "resource", apk.TYPE_REFERENCE, 0x7f010000)])
+    for tag in ("meta-data", "service", "application", "manifest"):
         manifest.end_tag(tag)
     manifest.end_ns("android", ns)
-    sections = apk.build_aligned_zip([("AndroidManifest.xml", manifest.build(), False), ("classes.dex", dex, False)])
+    ime = apk.AxmlBuilder([])
+    ime.start_tag("input-method", [])
+    ime.end_tag("input-method")
+    sections = apk.build_aligned_zip([("AndroidManifest.xml", manifest.build(), False),
+                                      ("resources.arsc", single_xml_table(PACKAGE, "ime"), False),
+                                      ("res/xml/ime.xml", ime.build(), False), ("classes.dex", dex, False)])
     with tempfile.TemporaryDirectory() as temp:
         apk.SHARED_CACHE = Path(temp)
         APK.write_bytes(apk.sign_apk_v2_v3(*sections))
+
+
+@contextlib.contextmanager
+def keyboard_panel(guest):
+    """Temporarily show real IME insets only on a verified disposable AOSP guest."""
+    guest.verify()
+    panel = PACKAGE + "/.KeyboardProbe"
+    previous = guest.shell("settings get secure default_input_method")
+    require(previous and previous in guest.shell("ime list -s").splitlines(), "No guest keyboard")
+    require(b"Success" in guest.adb("install", APK), "Keyboard fixture installation failed")
+    try:
+        guest.verify()
+        require(panel in guest.shell("ime list -a -s").splitlines(), "Missing test keyboard")
+        # The rest of this isolated guest runs with animations disabled.
+        guest.shell("settings put global animator_duration_scale 1; "
+                    "settings put global transition_animation_scale 1; "
+                    "settings put global window_animation_scale 1")
+        guest.adb("shell", "ime", "enable", panel)
+        guest.adb("shell", "ime", "set", panel)
+        yield
+    finally:
+        guest.verify()
+        guest.shell("settings put global animator_duration_scale 0; "
+                    "settings put global transition_animation_scale 0; "
+                    "settings put global window_animation_scale 0")
+        guest.adb("shell", "ime", "set", previous)
+        require(b"Success" in guest.adb("uninstall", PACKAGE), "Keyboard fixture removal failed")
+        require(previous == guest.shell("settings get secure default_input_method"), "Guest keyboard changed")
 
 
 def events(guest):

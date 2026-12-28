@@ -342,6 +342,10 @@ pub enum ShellHelperEvent {
     VdHumanInput {
         display_id: u32,
     },
+    VdInsetDetached {
+        display_id: u32,
+        attach_token: i64,
+    },
     VdResized {
         display_id: u32,
         width: u32,
@@ -1162,20 +1166,32 @@ impl AndroidBridge {
     pub(crate) async fn vd_resize(
         &self,
         p: phone_mcp_core::ipc::VdResizePayload,
+        foreground: Option<&str>,
+        detached_only: bool,
         check: impl FnMut() -> Result<()>,
-    ) -> Result<()> {
-        let req = serde_json::json!({
-            "cmd": "vd-resize", "display_id": p.display_id, "attach_token": p.attach_token,
-            "width": p.width, "height": p.height,
-        })
-        .to_string();
+    ) -> Result<bool> {
+        // An older helper must never interpret an inset as a physical resize.
+        let mut req = serde_json::to_value(p)?;
+        if p.ime_bottom.is_some() {
+            req["cmd"] = "vd-inset".into();
+            req["package"] = foreground.into();
+            req["detached_only"] = detached_only.into();
+        } else {
+            req["cmd"] = "vd-resize".into();
+        }
+        let req = req.to_string();
         let line = self.send_worker_line_checked(&req, check).await?;
-        let resp: ShellSimpleOkResponse =
+        #[derive(Deserialize)]
+        struct Reply {
+            ok: bool,
+            changed: Option<bool>,
+        }
+        let resp: Reply =
             serde_json::from_str(line.trim()).context("parse ShellHelper vd-resize response")?;
         if !resp.ok {
             bail!("VD_RESIZE_REJECTED");
         }
-        Ok(())
+        Ok(resp.changed.unwrap_or(true))
     }
 
     /// Query all active VirtualDisplays from the currently running `ShellHelper` worker.
@@ -2161,6 +2177,15 @@ mod tests {
         assert_eq!(
             classify_worker_stdout_line(r#"{"event":"vd_human_input","display_id":7}"#),
             WorkerStdoutLine::Event(ShellHelperEvent::VdHumanInput { display_id: 7 })
+        );
+        assert_eq!(
+            classify_worker_stdout_line(
+                r#"{"event":"vd_inset_detached","display_id":7,"attach_token":123}"#
+            ),
+            WorkerStdoutLine::Event(ShellHelperEvent::VdInsetDetached {
+                display_id: 7,
+                attach_token: 123
+            })
         );
         assert_eq!(
             classify_worker_stdout_line(

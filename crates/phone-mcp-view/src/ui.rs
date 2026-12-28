@@ -161,6 +161,11 @@ impl UiLocale {
                 ("Phone locked", "Unlock the phone to resume this display.")
             }
             (Self::Zh, StreamBlock::Locked) => ("手机已锁屏", "请解锁手机以恢复此副屏"),
+            (Self::En, StreamBlock::Assistance) => (
+                "Waiting for the phone owner",
+                "Video and input are paused during assistance.",
+            ),
+            (Self::Zh, StreamBlock::Assistance) => ("等待机主协助", "协助期间已暂停投屏和远程操作"),
             (Self::En, StreamBlock::Sensitive) => (
                 "Privacy Shield Active",
                 "Protected content. Video and input are paused.",
@@ -2167,6 +2172,12 @@ mod tests {
         assert_eq!(lock, StreamBlock::Locked);
         assert_eq!(UiLocale::En.stream_card(lock).0, "Phone locked");
         assert_eq!(UiLocale::Zh.stream_card(lock).0, "手机已锁屏");
+        let help = StreamBlock::from_forbidden("OWNER_ASSISTANCE");
+        assert_eq!(UiLocale::Zh.stream_card(help).0, "等待机主协助");
+        assert_eq!(
+            UiLocale::En.stream_card(help).0,
+            "Waiting for the phone owner"
+        );
         assert_eq!(
             StreamBlock::from_forbidden("FLAG_SECURE"),
             StreamBlock::Sensitive

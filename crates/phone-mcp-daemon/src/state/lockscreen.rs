@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 fn eligible(entry: &ManagedVdEntry, now: i64) -> bool {
     entry.display_id > 0
+        && entry.input.help.is_none()
         && !entry.app_exited
         && !entry.human_locked
         && now >= entry.human_yield_until_ms

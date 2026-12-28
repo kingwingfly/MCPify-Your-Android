@@ -208,6 +208,8 @@ public final class ShellHelper {
         ImageReader reader;
         Surface attachedSurface = null;
         long currentAttachToken = 0L;
+        TaskInset inset;
+        boolean insetDetached;
         StreamSession activeStream = null;
         String lastReportedPkg = null;
         volatile boolean destroying = false;
@@ -229,9 +231,26 @@ public final class ShellHelper {
             this.reader = reader;
         }
 
+        // Binder callbacks publish a request. Only the daemon orders the
+        // actual removal against gesture cancellation and layout changes.
+        void detachInsetLocked() {
+            if (inset == null || insetDetached || sVdImgHandler == null) return;
+            insetDetached = true;
+            long token = inset.attachment;
+            sVdImgHandler.post(() -> emitEvent("{\"event\":\"vd_inset_detached\",\"display_id\":"
+                    + displayId + ",\"attach_token\":" + token + "}"));
+        }
+
+        void removeInset() throws ReflectiveOperationException {
+            if (inset != null) inset.remove();
+            inset = null;
+            insetDetached = false;
+        }
+
         void closeQuietly() {
             destroying = true;
             closed = true;
+            try { removeInset(); } catch (Exception ignored) {}
             IBinder wl = wakeLockToken;
             wakeLockToken = null;
             if (wl != null) {
@@ -363,6 +382,13 @@ public final class ShellHelper {
                     String name = MiniJson.getString(req, "name");
                     boolean allowLockscreen = MiniJson.getBool(req, "allow_lockscreen", false);
                     return runVdCreate(w, h, dpi, name, allowLockscreen);
+                }
+                if ("vd-inset".equals(c)) {
+                    return runVdInset(MiniJson.getInt(req, "display_id", -1),
+                            MiniJson.getLong(req, "attach_token", 0L),
+                            MiniJson.getInt(req, "width", 0), MiniJson.getInt(req, "height", 0),
+                            MiniJson.getInt(req, "ime_bottom", -1), MiniJson.getString(req, "package"),
+                            MiniJson.getBool(req, "detached_only", false));
                 }
                 if ("vd-resize".equals(c)) {
                     return runVdResize(MiniJson.getInt(req, "display_id", -1),
@@ -661,6 +687,7 @@ public final class ShellHelper {
         Surface oldAttached = entry.attachedSurface;
         ImageReader oldReader = entry.reader;
         entry.attachedSurface = null;
+        entry.detachInsetLocked();
         entry.currentAttachToken = 0L;
         entry.reader = newReader;
         return new Object[] { oldAttached, oldReader };
@@ -730,6 +757,7 @@ public final class ShellHelper {
                             oldAttached = entry.attachedSurface;
                             oldReader = entry.reader;
                             entry.attachedSurface = surface;
+                            if (entry.currentAttachToken != attachToken) entry.detachInsetLocked();
                             entry.currentAttachToken = attachToken;
                             entry.reader = null;
                             if (entry.activeStream != null && !entry.activeStream.stopRequested) {
@@ -1420,6 +1448,7 @@ public final class ShellHelper {
             VdEntry e = sVds.get(Integer.valueOf(displayId));
             if (e != null && !e.closed && !e.destroying) {
                 if (!pkg.equals(e.lastReportedPkg)) {
+                    if (e.inset != null && !pkg.equals(e.inset.pkg)) e.detachInsetLocked();
                     e.lastReportedPkg = pkg;
                     shouldEmit = true;
                 }
@@ -1520,6 +1549,16 @@ public final class ShellHelper {
         }
     }
 
+    private static void checkInsetTask(int taskId, int displayId) {
+        synchronized (VD_LOCK) {
+            for (VdEntry entry : sVds.values()) {
+                if (entry.inset != null && entry.inset.taskId == taskId && entry.displayId != displayId) {
+                    entry.detachInsetLocked();
+                }
+            }
+        }
+    }
+
     private static void registerTaskStackListenerQuietly() {
         if (sTaskStackListener != null) return;
         try {
@@ -1544,6 +1583,7 @@ public final class ShellHelper {
                 @Override
                 public void onTaskDisplayChanged(int taskId, int newDisplayId) {
                     try {
+                        checkInsetTask(taskId, newDisplayId);
                         if (newDisplayId > 0 && isActiveVd(newDisplayId)) {
                             Integer prevVd = sTaskToVd.put(Integer.valueOf(taskId), Integer.valueOf(newDisplayId));
                             if (prevVd != null && prevVd.intValue() != newDisplayId && isActiveVd(prevVd.intValue())) {
@@ -1576,6 +1616,7 @@ public final class ShellHelper {
                         int tid = readIntField(taskInfo, "taskId", -1);
                         int did = readIntField(taskInfo, "displayId", -1);
                         if (tid <= 0) return;
+                        checkInsetTask(tid, did);
                         if (did > 0 && isActiveVd(did)) {
                             Integer prevVd = sTaskToVd.put(Integer.valueOf(tid), Integer.valueOf(did));
                             if (prevVd != null && prevVd.intValue() != did && isActiveVd(prevVd.intValue())) {
@@ -1600,6 +1641,7 @@ public final class ShellHelper {
                 @Override
                 public void onTaskRemoved(int taskId) {
                     try {
+                        checkInsetTask(taskId, -1);
                         Integer prevVd = sTaskToVd.remove(Integer.valueOf(taskId));
                         if (prevVd != null && isActiveVd(prevVd.intValue()) && !sDestroyingVds.contains(prevVd)) {
                             if (getRootTaskIdsOnDisplay(prevVd.intValue()).isEmpty()) {
@@ -2491,6 +2533,65 @@ public final class ShellHelper {
         }
     }
 
+    private static boolean cancelDrag(int id) {
+        synchronized (INPUT_LOCK) {
+            return !sTouchDownTimeMs.containsKey(Integer.valueOf(id))
+                    || injectTouchInternal(id, MotionEvent.ACTION_CANCEL, 0f, 0f);
+        }
+    }
+
+    private static String runVdInset(int id, long token, int w, int h, int bottom, String pkg,
+            boolean detachedOnly) {
+        if (id <= 0 || token <= 0 || bottom < 0) return errJson("invalid_viewport");
+        final String unchanged = "{\"ok\":true,\"changed\":false}";
+        final String changed = "{\"ok\":true,\"changed\":true}";
+        synchronized (VD_LOCK) {
+            VdEntry e = sVds.get(Integer.valueOf(id));
+            if (e == null || e.closed || e.destroying) return errJson("stale_surface");
+            TaskInset old = e.inset;
+            try {
+                if (bottom == 0) {
+                    // A delayed death callback must not clear a replacement
+                    // source, even when the new task reused the same Surface.
+                    if (old == null || old.attachment != token || (detachedOnly && !e.insetDetached)) {
+                        return unchanged;
+                    }
+                    if (!cancelDrag(id)) return errJson("cancel_failed");
+                    e.removeInset();
+                    return changed;
+                }
+                if (detachedOnly || sTaskStackListener == null || e.currentAttachToken != token
+                        || w != e.width || h != e.height || bottom > h - VD_MIN_DIM
+                        || e.attachedSurface == null || !e.attachedSurface.isValid()) {
+                    return errJson("stale_surface");
+                }
+                Object atm = getActivityTaskManagerService();
+                TaskInset next = TaskInset.target(atm, id, pkg, token, bottom);
+                if (next == null) return errJson("stale_task");
+                boolean update = next.sameTask(old) && old.attachment == token && !e.insetDetached;
+                if (update && old.bottom == bottom) return unchanged;
+                if (!cancelDrag(id)) return errJson("cancel_failed");
+                if (update) next = old.withBottom(bottom);
+                else if (old != null) e.removeInset();
+                next.apply(w, h);
+                e.inset = next;
+                e.insetDetached = false;
+                // Android can move tasks independently of VD_LOCK. Remove
+                // only this source if the task migrated during the transaction.
+                boolean valid = false;
+                try {
+                    valid = next.sameTask(TaskInset.target(atm, id, pkg, token, bottom));
+                } finally {
+                    if (!valid) e.detachInsetLocked();
+                }
+                return changed;
+            } catch (Exception unavailable) {
+                // If an earlier source already changed, retire the coordinates.
+                return old != e.inset ? changed : errJson("insets_unavailable");
+            }
+        }
+    }
+
     // Called only on the daemon's command FIFO. Surface callbacks can replace
     // an attachment while a resize waits behind input, including a switch to PiP.
     @SuppressWarnings("deprecation")
@@ -2507,13 +2608,9 @@ public final class ShellHelper {
                 return errJson("stale_surface");
             }
             if (entry.width == w && entry.height == h) return "{\"ok\":true}";
-            synchronized (INPUT_LOCK) {
-                // A manual drag may span several independent daemon requests.
-                if (sTouchDownTimeMs.containsKey(Integer.valueOf(id))
-                        && !injectTouchInternal(id, MotionEvent.ACTION_CANCEL, 0f, 0f)) {
-                    return errJson("cancel_failed");
-                }
-            }
+            if (!cancelDrag(id)) return errJson("cancel_failed");
+            try { entry.removeInset(); }
+            catch (Exception unavailable) { return errJson("insets_unavailable"); }
             vd = entry.vd;
             vd.resize(w, h, entry.dpi);
             entry.width = w;

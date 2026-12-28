@@ -5109,6 +5109,29 @@
     const session = op.kind === 'session' || op.kind === 'viewer';
     const tool = operationLabel(op.tool);
     const packageDisplay = escapeHtml(op.package || '') + ' · #' + Number(op.display_id);
+    if (op.kind === 'help' || op.kind === 'assisting') {
+      const active = op.kind === 'assisting';
+      const reason = op.reason === 'manual_input' ? localText('手动输入','Type on phone')
+        : op.reason === 'verification' ? localText('完成验证','Verify on phone')
+        : op.reason === 'login' ? localText('登录','Sign in') : '';
+      if (!reason || !Number.isInteger(op.display_id) || op.display_id <= 0) return '';
+      const seconds = Number(item.seconds);
+      if (!active && !(seconds >= 1 && seconds <= 56)) return '';
+      const badge = active ? localText('你已接手','You have control')
+        : `<span class="time-left" data-until="${Date.now()+seconds*1000}">${seconds} s</span>`;
+      const note = active
+        ? localText('请在气泡中操作。交还前请离开含有隐私信息的页面。','Use the Bubble. Leave private screens before handing back.')
+        : localText('接手期间，Agent 无法查看或操作这个副屏。','While you have control, the Agent cannot see or use this display.');
+      return `<div class="rule-card approval-request" data-request="${item.request}" data-pin="${item.sha384}">
+        <div class="rule-top"><strong class="agent-name">${escapeHtml(item.name)}</strong>${badge}</div>
+        <div class="rule-summary">${reason} · ${packageDisplay}</div>
+        <div class="rule-summary">${note}</div>
+        <div class="btn-row">${active ?
+          `<button class="btn btn-primary" onclick="decideHelp(this,'return')">${localText('交还副屏','Hand back')}</button>`
+          : `<button class="btn btn-tonal" onclick="decideHelp(this,'decline')">${localText('拒绝','Decline')}</button>
+             <button class="btn btn-primary" onclick="decideHelp(this,'take')">${localText('接手','Take over')}</button>`}
+        </div></div>`;
+    }
     let detail;
     if (op.kind === 'session' && typeof tool === 'string') {
       detail = tool + ' · ' + localText('仅控制自己的副屏，敏感操作需另行确认。','Control own displays only. Sensitive actions need separate approval.');
@@ -5170,17 +5193,30 @@
     }, 1000);
   }
 
-  async function decideOperation(button, allow) {
+  function decideHelp(button, action) {
+    if (action !== 'return') return decideOperation(button, false, action);
+    const name = button.closest('.approval-request').querySelector('.agent-name').textContent;
+    openConfirm(localText('交还副屏？','Hand back this display?'),
+      name + localText(' 将重新看到并操作此副屏。请确认已离开私密页面。',' will regain access to this display. Check that private details are hidden.'),
+      () => decideOperation(button, false, action), '', true);
+  }
+
+  async function decideOperation(button, allow, helpAction) {
     if (agentSaving) return;
     const {request, pin} = button.closest('.approval-request').dataset;
     agentSaving = true;
     ++agentGeneration;
     agentLoading = false;
     try {
-      const res = await callRpc('decide_operation', {request, sha384:pin, allow});
+      const decision = helpAction ? {help_action:helpAction} : {allow};
+      const res = await callRpc('decide_operation', {request, sha384:pin, ...decision});
       if (res.ok) {
         renderOperations(res.data.operations);
-        showToast(allow ? localText('已允许','Approved') : localText('已拒绝','Denied'));
+        showToast(helpAction === 'take' ? localText('已接手，请打开气泡','You have control. Open the Bubble.')
+          : helpAction === 'return' ? localText('副屏已交还','Display handed back')
+          : allow ? localText('已允许','Approved') : localText('已拒绝','Denied'));
+      } else if (helpAction === 'return' && res.error !== 'PHONE_LOCKED') {
+        showToast(localText('未交还。请回到原应用的普通页面再试，或关闭副屏。','Still private. Return to a safe screen in the original app or close the display.'));
       } else {
         showToast(res.error === 'PHONE_LOCKED' ? tr('agent_locked') :
           localText('请求已结束或权限已更改','Request ended or access changed'));

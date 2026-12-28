@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from pathlib import Path
 
-from emulator_input import check_input
+from emulator_input import check_input, keyboard_panel
 from emulator_sdk import CACHE, SHIZUKU, emulator, prepare
 from emulator_timer import CLOCK, benchmark
 from mcp_test import BIN, INIT, ROOT, call, process, require
@@ -354,6 +354,61 @@ def bubble_control(guest, report, agent, reader, did):
         guest.shell("wm user-rotation lock 0; sleep 1.5")
     restored = viewport(False)
     require(restored not in (portrait, wide), "Returning to portrait reused a stale layout")
+
+    def keyboard_transition(seconds):
+        # Sample the actual TaskView while moving. A correct final resolution
+        # alone misses the old 546px-wide letterboxed frame.
+        until = time.monotonic() + seconds
+        while True:
+            pixel = screen(guest)
+            for x in (55, 845):
+                red, green, blue = pixel(x, 420)
+                require(blue > 85 and max(red, green) < 65, "Clock lost a Bubble edge during IME change")
+            require(any(min(pixel(308, y)) > 230 for y in range(385, 400)),
+                    "Clock header moved while the keyboard changed")
+            if time.monotonic() >= until:
+                return pixel
+            time.sleep(.04)
+
+    def check_clock_button(pixel, height):
+        # At full resolution the globe spans 99 rows, with its bottom edge
+        # 34px above the task's usable bottom. Check both edges for clipping.
+        end = 255 + height
+        rows = [y for y in range(end - 165, end)
+                if pixel(433, y)[0] > 150 and pixel(433, y)[2] < 100]
+        require(rows and abs(min(rows) - (end - 132)) <= 3 and abs(max(rows) - (end - 34)) <= 3,
+                "Clock did not move its full bottom action above the keyboard")
+
+    # TaskView starts at y=255. SystemUI clips at the initial IME top
+    # minus the 108px navigation inset. The taller panel overtakes this clip.
+    size = [828, 1342]
+    check_clock_button(screen(guest), size[1])
+    with keyboard_panel(guest):
+        seen = {portrait, wide, restored}
+        for index, height in enumerate((776, 724, 776)):
+            if index:
+                guest.shell("input tap 590 1412")  # change the blank keyboard's height
+            pixel = keyboard_transition(1.15 if index else 1.95)
+            require("mInputShown=true" in guest.shell("dumpsys input_method | grep mInputShown="),
+                    "Test keyboard did not stay open")
+            # Check the actual panel edge independently of the reported insets.
+            # A misplaced keyboard can hide the Clock despite a correct VD size.
+            keyboard_top = 980 if index == 1 else 1140
+            color = bytes.fromhex("258c76" if index == 1 else "27b385")
+            require(pixel(433, keyboard_top - 4) != color and pixel(433, keyboard_top + 4) == color,
+                    "Test keyboard painted at the wrong height")
+            check_clock_button(pixel, height)
+            item = display()
+            require([item["width"], item["height"]] == size and item["layout_id"] not in seen,
+                    "Keyboard reflow resized the display or retained stale coordinates")
+            meta = check_image(reader, "get_screen_image", display_id=did, max_long_edge=480, size=size)
+            require(meta["layout_id"] == item["layout_id"], "Keyboard and MCP layouts diverged")
+            seen.add(item["layout_id"])
+        guest.shell("input keyevent KEYCODE_BACK")
+        check_clock_button(keyboard_transition(1.3), size[1])
+        restored = viewport(False)
+        require(restored not in seen, "Dismissing the keyboard reused an old layout")
+
     guest.shell("input tap 310 295; input tap 310 295; sleep .35; input tap 559 334; sleep .5")
     require(display()["human_locked"], "Manual lock did not engage")
     agent.tool("tap", **args, expected_error="VD_HUMAN_LOCKED")
@@ -464,6 +519,9 @@ def sessions(guest, home, report, passed):
         require(created["launch"]["ready"] and created["launch"]["package"] == CLOCK,
                 "No gated launch confirmation")
         require(did > 0, "Invalid Clock display")
+        alpha.tool("handoff", op="request_help", reason="manual_input", display_id=did,
+                   expected_error="PHONE_HELP_UNAVAILABLE")
+        passed("Shell mode declines phone assistance without changing the display")
         visible = json.loads(reader.tool("wait_for", condition="foreground", package=CLOCK, display_id=did))
         require(visible["matched"], "Clock not visible")
         check_image(reader, "get_screen_image", display_id=did, max_long_edge=480)
@@ -492,7 +550,7 @@ def sessions(guest, home, report, passed):
         # The handoff test makes several Act calls, including rejected ones.
         # Let two credits refill (30/min) even if the user has already released.
         time.sleep(max(remaining / 1000, 4) + .25)
-        passed("Clock, Timer, live Bubble reflow, stale coordinates, manual takeover and PiP")
+        passed("Clock, Timer, Bubble rotation and keyboard reflow, stale coordinates, manual takeover and PiP")
         did = check_handoff(guest, alpha, beta, reader, did)
         passed("Phone takeover, refusal while active, explicit reopen and stale handoff rejection")
         require(not beta.display("list")["virtual_displays"], "Foreign display visible")

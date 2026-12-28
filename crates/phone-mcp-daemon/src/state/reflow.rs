@@ -46,6 +46,7 @@ impl DaemonState {
         } else {
             displays.get(&snapshot.display_id).is_some_and(|vd| {
                 self.can_see(&vd.owner)
+                    && vd.input.help.is_none()
                     && vd.worker_gen == self.android.worker_generation()
                     && vd.input.layout_id == snapshot.layout_id
                     && (vd.width, vd.height) == (snapshot.display_w, snapshot.display_h)
@@ -58,10 +59,10 @@ impl DaemonState {
         Ok(())
     }
 
-    fn check_bubble(&self, expected: &ManagedVdEntry) -> Result<()> {
+    fn check_bubble(&self, expected: &ManagedVdEntry, clearing: bool) -> Result<()> {
         let policy = self.kill_switch();
         ensure!(
-            !policy.act_paused && policy.vd_bubble_enabled,
+            clearing || (!policy.act_paused && policy.vd_bubble_enabled),
             "BUBBLE_DISABLED"
         );
         ensure!(
@@ -74,32 +75,62 @@ impl DaemonState {
         Ok(())
     }
 
-    pub(crate) async fn resize_bubble(&self, mut request: VdResizePayload) -> Result<()> {
+    pub(crate) async fn resize_bubble(&self, request: VdResizePayload) -> Result<()> {
+        self.reflow_bubble(request, false).await
+    }
+
+    pub(super) async fn reflow_bubble(
+        &self,
+        mut request: VdResizePayload,
+        detached_only: bool,
+    ) -> Result<()> {
         let id = request.display_id;
         ensure!(
             !self.is_agent() && id > 0 && request.attach_token > 0,
             "INVALID_DISPLAY_ID"
         );
-        (request.width, request.height) = fit_viewport(request.width, request.height)?;
-        let expected = self.active_vd(id).context("INVALID_DISPLAY_ID")?;
         let lifecycle = self.vd_lifecycle.lock().await;
-        self.check_bubble(&expected)?;
-        if (expected.width, expected.height) == (request.width, request.height) {
-            return Ok(());
+        let expected = self.active_vd(id).context("INVALID_DISPLAY_ID")?;
+        self.check_bubble(&expected, request.ime_bottom == Some(0))?;
+        if let Some(bottom) = request.ime_bottom {
+            // Detach can race a resize. Only the helper can identify the
+            // original attachment and remove the source it actually owns.
+            ensure!(
+                bottom == 0
+                    || (!expected.app_exited
+                        && expected.foreground_pkg.is_some()
+                        && (expected.width, expected.height) == (request.width, request.height)
+                        && bottom <= expected.height.saturating_sub(240)),
+                "INVALID_VIEWPORT"
+            );
+        } else {
+            (request.width, request.height) = fit_viewport(request.width, request.height)?;
+            if (expected.width, expected.height) == (request.width, request.height) {
+                return Ok(());
+            }
         }
         // Interrupt only this display. A gesture's actor holds its turn until
         // Android has acknowledged CANCEL, even when its MCP session is gone.
         let layout = expected.input.layout.write().await;
         let turn = self.human_turn(&expected).await?;
         self.clear_vd_gate_cache(Some(id));
-        self.apply_viewport(&expected, request).await?;
+        if !self
+            .apply_viewport(&expected, request, detached_only)
+            .await?
+        {
+            return Ok(());
+        }
         {
             let mut displays = self.vds.write();
             let current = displays
                 .get_mut(&id)
                 .filter(|vd| Arc::ptr_eq(&vd.input.turn, &expected.input.turn))
                 .context("DISPLAY_CHANGED")?;
-            current.update_layout(request.width, request.height, expected.dpi);
+            if request.ime_bottom.is_some() {
+                current.invalidate_layout();
+            } else {
+                current.update_layout(request.width, request.height, expected.dpi);
+            }
             self.snapshots.clear_display(id);
             self.clear_vd_gate_cache(Some(id));
         }
@@ -115,14 +146,25 @@ impl DaemonState {
         &self,
         expected: &ManagedVdEntry,
         request: VdResizePayload,
-    ) -> Result<()> {
+        detached_only: bool,
+    ) -> Result<bool> {
         #[cfg(test)]
         if let Some(log) = self.test_vd_input_log.lock().as_mut() {
-            log.push((request.display_id, "Resize".into()));
-            return Ok(());
+            let kind = if request.ime_bottom.is_some() {
+                "Inset"
+            } else {
+                "Resize"
+            };
+            log.push((request.display_id, kind.into()));
+            return Ok(true);
         }
         self.android
-            .vd_resize(request, || self.check_bubble(expected))
+            .vd_resize(
+                request,
+                expected.foreground_pkg.as_deref(),
+                detached_only,
+                || self.check_bubble(expected, request.ime_bottom == Some(0)),
+            )
             .await
     }
 }
@@ -130,6 +172,60 @@ impl DaemonState {
 #[cfg(test)]
 mod tests {
     use super::fit_viewport;
+
+    #[tokio::test]
+    async fn keyboard_reflows_retire_coordinates_without_resizing_the_display() {
+        let (_dir, state, display) = crate::actuation::tests::test_display();
+        state.insert_vd_entry(display).unwrap();
+        *state.test_vd_input_log.lock() = Some(Vec::new());
+        let mut request = super::VdResizePayload {
+            display_id: 7,
+            width: 600,
+            height: 960,
+            attach_token: 8,
+            ime_bottom: Some(721),
+        };
+        assert!(state.resize_bubble(request).await.is_err());
+        request.ime_bottom = Some(400);
+        request.height = 962;
+        assert!(state.resize_bubble(request).await.is_err());
+        request.height = 960;
+        request.attach_token = 0;
+        assert!(state.resize_bubble(request).await.is_err());
+        request.attach_token = 8;
+        let original = crate::screen_tree::make_snapshot(
+            "before-ime".into(),
+            0,
+            7,
+            "example.clock".into(),
+            600,
+            960,
+            vec![],
+        );
+        state.publish_snapshot(original.clone()).unwrap();
+        state.record_vd_gate_ok(7);
+        state.resize_bubble(request).await.unwrap();
+        assert!(!state.is_recent_vd_gate_ok(7));
+        assert!(state.snapshots.get("before-ime").is_none());
+        let inset = state.active_vd(7).unwrap();
+        assert!(inset.input.layout_id.is_some());
+        let mut pending = original.clone();
+        pending.layout_id = inset.input.layout_id.clone();
+        state
+            .handle_shell_event(crate::android::ShellHelperEvent::VdInsetDetached {
+                display_id: 7,
+                attach_token: 8,
+            })
+            .await;
+        let restored = state.active_vd(7).unwrap();
+        assert_ne!(inset.input.layout_id, restored.input.layout_id);
+        assert!(state.publish_snapshot(original).is_err());
+        assert!(state.publish_snapshot(pending).is_err());
+        for vd in [inset, restored] {
+            assert_eq!((vd.width, vd.height, vd.dpi), (600, 960, 280));
+        }
+        assert_eq!(state.test_vd_input_log.lock().as_ref().unwrap().len(), 2);
+    }
 
     #[tokio::test]
     async fn returning_to_original_size_cannot_resurrect_an_unpublished_tree() {

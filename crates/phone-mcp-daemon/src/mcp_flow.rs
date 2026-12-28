@@ -301,6 +301,8 @@ fn reason(message: &str) -> &'static str {
         "VD_CLOSED_BY_PAUSE",
         "VD_IDLE_EXPIRED",
         "VD_HUMAN_LOCKED",
+        "OWNER_ASSISTANCE",
+        "SCREEN_REFRESH_REQUIRED",
         "HUMAN_ACTIVE_YIELD",
         "LAYOUT_CHANGED",
         "INPUT_BUSY",
@@ -348,13 +350,27 @@ fn reason(message: &str) -> &'static str {
         .unwrap_or("STEP_FAILED")
 }
 
-pub(super) fn with_recovery(mut error: McpError, multi_stage: bool) -> McpError {
+fn suggest_help(data: &mut serde_json::Value, id: Option<u32>) {
+    if data["reason"] == "EDITOR_TREE_UNAVAILABLE"
+        && let Some(display_id) = id
+    {
+        data["handoff"] =
+            json!({"op":"request_help", "display_id":display_id, "reason":"manual_input"});
+    }
+}
+
+pub(super) fn with_recovery(
+    mut error: McpError,
+    multi_stage: bool,
+    help_display: Option<u32>,
+) -> McpError {
     let stop = Stop::action_error(error.clone(), multi_stage);
     if error.data.is_none() && stop.reason != "STEP_FAILED" {
         let (_, next) = stop.guidance();
-        error.data = Some(
-            json!({"reason":stop.reason,"uncertain":stop.uncertain,"next":next,"auto_retry":false}),
-        );
+        let mut data =
+            json!({"reason":stop.reason,"uncertain":stop.uncertain,"next":next,"auto_retry":false});
+        suggest_help(&mut data, help_display);
+        error.data = Some(data);
     }
     error
 }
@@ -386,6 +402,8 @@ impl Stop {
                 | "EDITOR_FOCUS_FAILED"
                 | "HUMAN_ACTIVE_YIELD"
                 | "VD_HUMAN_LOCKED"
+                | "OWNER_ASSISTANCE"
+                | "SCREEN_REFRESH_REQUIRED"
                 | "LAYOUT_CHANGED"
                 | "INPUT_BUSY"
         ) || reason.starts_with("ELICITATION_")
@@ -408,9 +426,10 @@ impl Stop {
         match self.reason {
             _ if self.uncertain => (false, "inspect_result_do_not_replay"),
             "HUMAN_ACTIVE_YIELD" | "VD_HUMAN_LOCKED" => (true, "wait_for_user_then_refresh"),
-            "VD_HANDED_OFF_TO_USER" => (false, "handoff_status"),
+            "VD_HANDED_OFF_TO_USER" | "OWNER_ASSISTANCE" => (false, "handoff_status"),
             "SCREEN_TREE_INCOMPLETE" | "SCREEN_TREE_UNAVAILABLE" => (true, "get_screen_image"),
-            "LAYOUT_CHANGED"
+            "SCREEN_REFRESH_REQUIRED"
+            | "LAYOUT_CHANGED"
             | "INPUT_BUSY"
             | "DISPLAY_CHANGED"
             | "TOCTOU_PACKAGE_MISMATCH"
@@ -431,11 +450,17 @@ impl Stop {
     }
 
     fn report(self, display_id: u32, completed: usize) -> CallToolResult {
+        self.report_for(display_id, completed, false)
+    }
+
+    fn report_for(self, display_id: u32, completed: usize, can_help: bool) -> CallToolResult {
         let (can_resume, next) = self.guidance();
-        CallToolResult::structured_error(json!({
+        let mut report = json!({
             "display_id": display_id, "completed": completed, "stopped_at": completed + 1,
             "reason": self.reason, "can_resume": can_resume, "uncertain": self.uncertain, "next": next
-        }))
+        });
+        suggest_help(&mut report, can_help.then_some(display_id));
+        CallToolResult::structured_error(report)
     }
 }
 
@@ -525,7 +550,7 @@ pub(super) async fn batch(
         // including the per-action sensitive confirmation where required.
         progress.record(id, i, true);
         if let Err(stop) = step.action.execute(server, ctx).await {
-            return Ok(stop.report(id, i));
+            return Ok(stop.report_for(id, i, state.supports_help()));
         }
         progress.record(id, i + 1, false);
         if i + 1 < n && step.settle_ms > 0 {
@@ -543,28 +568,40 @@ pub(super) async fn batch(
 enum HandoffOp {
     Status,
     Reopen,
+    RequestHelp,
+    CancelHelp,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct HandoffParams {
     op: HandoffOp,
-    /// The old managed display ID. Never use the main display.
+    /// Your own live display for help, or the old display for reopen.
     #[schemars(range(min = 1))]
     display_id: u32,
     /// Required only for reopen. Copy the exact value from a recent status.
     closed_at_ms: Option<i64>,
+    /// Required only for request_help. Never include credentials or message contents.
+    reason: Option<crate::state::assistance::Reason>,
+    /// Required only for cancel_help on the original connection while still pending.
+    request_id: Option<String>,
 }
 
 fn handoff_status(state: &DaemonState, id: u32) -> Result<CallToolResult, McpError> {
-    if state.is_active_vd(id) {
+    if let Some(vd) = state.active_vd(id) {
         let blocked = state
             .check_vd_human_control(id)
             .err()
             .map(|e| reason(&e.to_string()));
         return Ok(CallToolResult::structured(json!({
             "status": if blocked.is_some() { "human_control" } else { "active" },
-            "display_id": id, "reason": blocked, "can_reopen": false
+            "display_id": id, "reason": blocked, "can_reopen": false,
+            "last_help": vd.input.help_result,
+            "next": match vd.input.help_result {
+                Some("declined"|"expired"|"cancelled")=>"stop",
+                _ if blocked.is_some()=>"wait_for_owner",
+                _=>"refresh_screen_before_continuing"
+            }
         })));
     }
     let tomb = state
@@ -594,13 +631,49 @@ pub(super) async fn handoff(
     if p.display_id == 0 {
         return Err(invalid("INVALID_DISPLAY_ID"));
     }
-    let key = match (p.op, p.closed_at_ms) {
-        (HandoffOp::Status, None) => return handoff_status(state, p.display_id),
-        (HandoffOp::Reopen, Some(closed_at_ms)) => VdHandoff {
+    let access = ctx
+        .extensions
+        .get::<ConnectionPermit>()
+        .ok_or_else(|| invalid("MISSING_CONNECTION"))?;
+    let key = match (p.op, p.closed_at_ms, p.reason, p.request_id) {
+        (HandoffOp::Status, None, None, None) => {
+            if let Some(vd) = state.active_vd(p.display_id)
+                && let Some(help) = vd.input.help
+            {
+                return Ok(CallToolResult::structured(
+                    help.status(p.display_id, access),
+                ));
+            }
+            return handoff_status(state, p.display_id);
+        }
+        (HandoffOp::RequestHelp, None, Some(reason), None) => {
+            let result = state
+                .request_help(
+                    p.display_id,
+                    reason,
+                    access.clone(),
+                    ActMcpServer::commit_permit(ctx)?,
+                )
+                .await
+                .map_err(super::input_error)?;
+            return Ok(CallToolResult::structured(result));
+        }
+        (HandoffOp::CancelHelp, None, None, Some(id)) => {
+            state
+                .cancel_help(p.display_id, &id, access)
+                .await
+                .map_err(super::input_error)?;
+            return handoff_status(state, p.display_id);
+        }
+        (HandoffOp::Reopen, Some(closed_at_ms), None, None) => VdHandoff {
             display_id: p.display_id,
             closed_at_ms,
         },
-        _ => return Err(invalid("Only reopen requires closed_at_ms")),
+        _ => {
+            return Err(invalid(
+                "Use reason only for request_help, request_id only for cancel_help, closed_at_ms only for reopen",
+            ));
+        }
     };
     if !state.has_handoff(key) {
         return Err(McpError::invalid_request("HANDOFF_EXPIRED", None));
@@ -643,7 +716,7 @@ mod tests {
             ("OPERATION_CANCELLED", "inspect_result_do_not_replay", true),
             ("SCREEN_TREE_UNAVAILABLE", "get_screen_image", false),
         ] {
-            let error = with_recovery(McpError::invalid_request(code, None), true);
+            let error = with_recovery(McpError::invalid_request(code, None), true, None);
             assert_eq!(error.message, code);
             let data = error.data.unwrap();
             assert_eq!(data["next"], next);

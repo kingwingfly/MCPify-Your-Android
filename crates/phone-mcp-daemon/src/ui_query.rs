@@ -119,6 +119,9 @@ fn instance(state: &DaemonState, display_id: u32) -> Result<Option<DisplayInstan
             None,
         ));
     };
+    if vd.input.help.is_some() {
+        return Err(McpError::invalid_request("OWNER_ASSISTANCE", None));
+    }
     Ok(Some(DisplayInstance {
         owner: vd.owner,
         created_seq: vd.created_seq,

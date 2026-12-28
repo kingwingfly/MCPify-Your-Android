@@ -8,7 +8,6 @@ import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
-import android.graphics.Insets;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Rect;
@@ -80,7 +79,6 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     private static final long MOVE_MIN_INTERVAL_MS = 16L; // <=60Hz coalescing
     private static final long EDITABLE_PROBE_DELAY_MS = 180L;
     private static final long EDITABLE_PROBE_RETRY_MS = 350L;
-
     private static final int ICON_PIP = 1;
     private static final int ICON_DESKTOP = 2;
     private static final int ICON_LOCK = 3;
@@ -107,6 +105,10 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     private volatile boolean mHumanLocked = false;
     private volatile boolean mAppExited = false;
     private volatile boolean mImeVisible = false;
+    private final BubbleInsets mInsets = new BubbleInsets();
+    private long mInsetToken;
+    private int mInsetBottom;
+    private final Runnable mInsetChanged = this::requestInset;
     private volatile long mLastMoveSentMs = 0L;
     private boolean mIsDark = false;
     private boolean mIsZh = true;
@@ -117,7 +119,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     private int mLastAttachedW = 0;
     private int mLastAttachedH = 0;
     private Surface mLastAttachedSurface = null;
-    private long mAttachToken = 0L;
+    private volatile long mAttachToken = 0L;
 
     // Top-edge double-tap & single-tap tracking (zero delay for single taps!)
     private float mDensity = 3.0f;
@@ -155,8 +157,10 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     private TextView mLockBadgeText;
     private OnBackInvokedCallback mBackCallback;
 
+    // Updated on the UI thread. A queued resize can be superseded while local
+    // input is still being delivered to the daemon.
+    private volatile long mViewportGeneration;
     private final Runnable mViewportChanged = this::requestViewport;
-
     private final Runnable mAutoHideBar = new Runnable() {
         @Override
         public void run() {
@@ -262,6 +266,9 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         super.onConfigurationChanged(newConfig);
         detectSystemAppearanceAndLocale(newConfig);
         configureAdaptiveWindow();
+        mInsets.reset();
+        mRootView.requestApplyInsets();
+        scheduleInset();
         applyThemeAndLocale();
         scheduleViewport();
     }
@@ -294,6 +301,8 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         if (oldId > 0 && oldId != mDisplayId) {
             sInstances.remove(Integer.valueOf(oldId), this);
             mLayoutId = null;
+            cancelViewport();
+            clearInset(oldId);
             hideMainIme(true);
             detachSurfaceSync(oldId);
             sendHumanReleaseAsync(oldId);
@@ -332,6 +341,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
             sInstances.put(Integer.valueOf(mDisplayId), this);
         }
         mVisible = true;
+        mRootView.requestApplyInsets();
         synchronized (mSurfaceLock) {
             mLastAttachedSurface = null;
             mLastAttachedW = 0;
@@ -343,7 +353,8 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     @Override
     protected void onPause() {
         mVisible = false;
-        mMain.removeCallbacks(mViewportChanged);
+        cancelViewport();
+        clearInset(mDisplayId);
         cancelPendingEditableProbe();
         mMain.removeCallbacks(mAutoHideBar);
         hideMainIme(true);
@@ -356,7 +367,8 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     @Override
     protected void onStop() {
         mVisible = false;
-        mMain.removeCallbacks(mViewportChanged);
+        cancelViewport();
+        clearInset(mDisplayId);
         cancelPendingEditableProbe();
         hideMainIme(true);
         if (mDisplayId > 0) {
@@ -369,7 +381,8 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     @Override
     protected void onDestroy() {
         mVisible = false;
-        mMain.removeCallbacks(mViewportChanged);
+        cancelViewport();
+        clearInset(mDisplayId);
         cancelPendingEditableProbe();
         unregisterSystemBackInterceptor();
         VdSurfaceProvider.removeReadyListener(mBinderReadyListener);
@@ -463,9 +476,10 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
                             mLastAttachedW = mSurfaceW;
                             mLastAttachedH = mSurfaceH;
                             runOnUiThread(() -> {
-                                if (mDisplayId == targetId && !isDestroyed()) {
+                                if (mVisible && mDisplayId == targetId && mAttachToken == tok && !isDestroyed()) {
                                     setDisplaySize(actual[0], actual[1]);
                                     scheduleViewport();
+                                    if (mInsets.bottom() > 0) scheduleInset();
                                 }
                             });
                             Log.i(TAG, "Attached SurfaceView vd=#" + targetId + " size=" + actual[0] + "x" + actual[1] + " dpi=" + actual[2]);
@@ -543,16 +557,18 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         mImeProxyView = new ImeProxyView(this);
         mRootView.addView(mImeProxyView, new FrameLayout.LayoutParams(1, 1, Gravity.TOP));
 
-        // 1. Edge-to-edge native 60 FPS GPU SurfaceView container (pads bottom dynamically above Display 0 IME)
+        // Like a native Bubble task, keep the host bounds independent of the
+        // keyboard. The keyboard can slide over the last confirmed frame.
         mSurfaceContainer = new FrameLayout(this) {
             @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
                 super.onSizeChanged(w, h, oldW, oldH);
                 scheduleViewport();
+                if (mInsets.bottom() > 0) scheduleInset();
             }
         };
         mSurfaceContainer.setBackgroundColor(mIsDark ? DARK_BG : LIGHT_BG);
-        // Fit the last confirmed frame until the new layout arrives, and
-        // during temporary IME occlusion. Never resize from this inner view.
+        // Fit only against the full host. Applying IME padding here would zoom
+        // out the entire app before the guest has a chance to lay out again.
         mSurfaceView = new SurfaceView(this) {
             @Override protected void onMeasure(int widthSpec, int heightSpec) {
                 int w = MeasureSpec.getSize(widthSpec);
@@ -571,31 +587,29 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
             }
         });
         mSurfaceContainer.addView(mSurfaceView, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL));
         mRootView.addView(mSurfaceContainer, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        mRootView.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
-            @Override
-            public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
-                int imeBottom = 0;
-                boolean imeVisible = false;
-                try {
-                    imeVisible = insets.isVisible(WindowInsets.Type.ime());
-                    if (imeVisible) {
-                        Insets imeInsets = insets.getInsets(WindowInsets.Type.ime());
-                        if (imeInsets != null && imeInsets.bottom > 0) {
-                            imeBottom = imeInsets.bottom;
-                        }
-                    }
-                } catch (Throwable ignored) {}
-                if (mImeVisible && !imeVisible) scheduleViewport();
-                mImeVisible = imeVisible;
-                if (mSurfaceContainer != null) {
-                    mSurfaceContainer.setPadding(0, 0, 0, imeBottom);
-                }
-                return insets;
+        mRootView.setOnApplyWindowInsetsListener((v, insets) -> {
+            boolean visible = insets.isVisible(WindowInsets.Type.ime());
+            int bottom = visible ? insets.getInsets(WindowInsets.Type.ime()).bottom : 0;
+            if (visible != mImeVisible) {
+                mImeVisible = visible;
+                registerSystemBackInterceptor();
             }
+            int nav = 0;
+            int bars = WindowInsets.Type.navigationBars();
+            if (bottom > 0 && mInsets.bottom() == 0) {
+                WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                WindowInsets screen = wm.getMaximumWindowMetrics().getWindowInsets();
+                nav = screen.getInsetsIgnoringVisibility(bars).bottom;
+            }
+            if (mInsets.update(bottom, nav, insets.getInsetsIgnoringVisibility(bars).bottom)) {
+                scheduleInset();
+            }
+            return insets;
         });
 
         mPlaceholderText = new TextView(this);
@@ -823,14 +837,56 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         refreshLockUi();
     }
 
-    private void scheduleViewport() {
+    private void cancelViewport() {
+        mViewportGeneration++;
         mMain.removeCallbacks(mViewportChanged);
+    }
+
+    private void scheduleViewport() {
+        cancelViewport();
         if (mVisible) mMain.postDelayed(mViewportChanged, 180L);
+    }
+
+    // The physical keyboard occludes the host. Pass that overlap to the
+    // guest task without resizing the Surface, display or desktop stream.
+    private void scheduleInset() {
+        mMain.removeCallbacks(mInsetChanged);
+        if (mVisible) mMain.post(mInsetChanged);
+    }
+
+    private void requestInset() {
+        if (!mVisible || isDestroyed()) return;
+        int bottom = mInsets.bottomFor(mVdHeight, mSurfaceContainer.getHeight());
+        long token = mAttachToken;
+        if (token <= 0 || (token == mInsetToken && bottom == mInsetBottom)) return;
+        if (bottom == 0 && token != mInsetToken) return;
+        sendInset(mDisplayId, token, bottom);
+    }
+
+    private void clearInset(int did) {
+        mMain.removeCallbacks(mInsetChanged);
+        mInsets.reset();
+        if (mInsetBottom != 0) sendInset(did, mInsetToken, 0);
+    }
+
+    private void sendInset(int did, long token, int bottom) {
+        mInsetToken = token;
+        mInsetBottom = bottom;
+        int width = mVdWidth;
+        int height = mVdHeight;
+        submitInput(() -> {
+            if (bottom > 0 && (!mVisible || did != mDisplayId || token != mAttachToken
+                    || width != mVdWidth || height != mVdHeight)) return;
+            String payload = "{\"display_id\":" + did + ",\"attach_token\":" + token
+                    + ",\"width\":" + width + ",\"height\":" + height + ",\"ime_bottom\":" + bottom + "}";
+            VdHostApp.ensureIpc(this).callUiRpc("vd_resize", payload, 2500L);
+        });
     }
 
     private void requestViewport() {
         final int did = mDisplayId;
-        if (!mVisible || mImeVisible || did <= 0 || isDestroyed()) return;
+        if (!mVisible || did <= 0 || isDestroyed()) return;
+        final long generation = mViewportGeneration;
         final int w = mSurfaceContainer.getWidth();
         final int h = mSurfaceContainer.getHeight();
         if (w < 240 || h < 240 || ((w & ~1) == mVdWidth && (h & ~1) == mVdHeight)) return;
@@ -839,12 +895,11 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
             if (mAttachToken <= 0L || mLiveSurface == null || !mLiveSurface.isValid()) return;
             token = mAttachToken;
         }
-        // Order the request with local touch messages. Do not hold the Surface
-        // lock across IPC. The daemon publishes the accepted layout to all peers.
+        // Keep local input ordered with this request, then let the daemon
+        // arbitrate against the viewer, Agent and display lifecycle.
         submitInput(() -> {
-            synchronized (mSurfaceLock) {
-                if (!mVisible || mImeVisible || did != mDisplayId || token != mAttachToken) return;
-            }
+            if (!mVisible || generation != mViewportGeneration
+                    || did != mDisplayId || token != mAttachToken) return;
             String payload = "{\"display_id\":" + did + ",\"attach_token\":" + token
                     + ",\"width\":" + w + ",\"height\":" + h + "}";
             VdHostApp.ensureIpc(this).sendUiRpcFireAndForget("vd_resize", payload);
@@ -858,11 +913,15 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
         mVdHeight = height;
         mSurfaceView.getHolder().setFixedSize(width, height);
         mSurfaceView.requestLayout();
+        mInsetToken = 0;
+        if (mInsets.bottom() > 0) scheduleInset();
+        scheduleViewport();
     }
 
     private void applySummary(VdBubbleManager.VdSummary d) {
-        if (d == null) return;
+        if (d == null || d.displayId != mDisplayId) return;
         mLabel = d.displayLabel();
+        if (mLayoutId != null && !mLayoutId.equals(d.layoutId)) mSwallowGesture = true;
         mLayoutId = d.layoutId;
         setDisplaySize(d.width, d.height);
         mHumanLocked = d.humanLocked;
@@ -1197,6 +1256,7 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     }
 
     private void registerSystemBackInterceptor() {
+        unregisterSystemBackInterceptor();
         try {
             OnBackInvokedDispatcher disp = getOnBackInvokedDispatcher();
             if (disp != null) {
@@ -1206,7 +1266,9 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
                         handleSystemBack();
                     }
                 };
-                disp.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, mBackCallback);
+                disp.registerOnBackInvokedCallback(mImeVisible
+                        ? OnBackInvokedDispatcher.PRIORITY_OVERLAY
+                        : OnBackInvokedDispatcher.PRIORITY_DEFAULT, mBackCallback);
             }
         } catch (Throwable ignored) {}
     }

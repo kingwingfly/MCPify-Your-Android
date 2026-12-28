@@ -115,6 +115,7 @@ pub enum ControlAction {
 pub enum StreamBlock {
     Checking,
     Locked,
+    Assistance,
     Sensitive,
     Denied,
 }
@@ -123,6 +124,8 @@ impl StreamBlock {
     pub fn from_forbidden(body: &str) -> Self {
         if body.contains("LOCKSCREEN_VD_DISABLED") {
             Self::Locked
+        } else if body.contains("OWNER_ASSISTANCE") {
+            Self::Assistance
         } else if body.contains("BLOCKED_SENSITIVE_CONTEXT") || body.contains("FLAG_SECURE") {
             Self::Sensitive
         } else {

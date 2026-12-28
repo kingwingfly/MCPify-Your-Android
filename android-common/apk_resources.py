@@ -146,6 +146,16 @@ def build_arsc(package: str) -> bytes:
             color = struct.pack("<HHIHBBI", 8, 0, style_key + 1, 8, 0, 0x1C, argb)
             chunks += _build_res_table_type(color_type, [color], night=night)
 
+    return _resource_table(package, strings, types, keys, chunks)
+
+
+def single_xml_table(package: str, name: str) -> bytes:
+    """A single @xml resource at 0x7f010000 for the test APK."""
+    chunks = _type_spec(1, [0]) + _build_res_table_type(1, [(0, 0)])
+    return _resource_table(package, [f"res/xml/{name}.xml"], ["xml"], [name], chunks)
+
+
+def _resource_table(package: str, strings: list, types: list, keys: list, chunks: bytes | bytearray) -> bytes:
     type_pool = encode_string_pool_utf16(types)
     body = type_pool + encode_string_pool_utf16(keys) + chunks
     header_size = 288

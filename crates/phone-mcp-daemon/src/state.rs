@@ -1,5 +1,6 @@
 mod access;
 pub(crate) mod approval;
+pub(crate) mod assistance;
 mod capture;
 mod lockscreen;
 mod reflow;
@@ -133,6 +134,9 @@ pub(crate) struct InputState {
     pub revision: u64,
     pub layout_id: Option<String>,
     pub layout: Arc<tokio::sync::RwLock<()>>,
+    pub help: Option<Arc<assistance::Help>>,
+    pub help_result: Option<&'static str>,
+    pub needs_observation: bool,
     desktop_until_ms: i64,
 }
 
@@ -166,15 +170,24 @@ impl ManagedVdEntry {
         if (self.width, self.height, self.dpi) == (width, height, dpi) {
             return false;
         }
-        self.input.revision = self.input.revision.wrapping_add(1);
-        self.input.layout_id = Some(format!(
-            "{}-{}-{width}x{height}-{dpi}-{}",
-            self.display_id, self.created_seq, self.input.revision
-        ));
         self.width = width;
         self.height = height;
         self.dpi = dpi;
+        self.invalidate_layout();
         true
+    }
+
+    fn invalidate_layout(&mut self) {
+        self.input.revision = self.input.revision.wrapping_add(1);
+        self.input.layout_id = Some(format!(
+            "{}-{}-{}x{}-{}-{}",
+            self.display_id,
+            self.created_seq,
+            self.width,
+            self.height,
+            self.dpi,
+            self.input.revision
+        ));
     }
 }
 
@@ -828,9 +841,19 @@ impl DaemonState {
         };
         if !stale_ids.is_empty() {
             let mut guard = self.vds.write();
+            let mut close_help = false;
             for id in stale_ids {
-                guard.remove(&id);
-                self.snapshots.clear_display(id);
+                if let Some(entry) = guard.get(&id)
+                    && entry.worker_gen != self.android.worker_generation()
+                {
+                    close_help |= entry.input.help.is_some();
+                    guard.remove(&id);
+                    self.snapshots.clear_display(id);
+                }
+            }
+            drop(guard);
+            if close_help {
+                self.approvals_changed();
             }
         }
         entries.sort_by_key(|e| e.created_seq);
@@ -1204,6 +1227,9 @@ impl DaemonState {
         if vd.worker_gen != self.android.worker_generation() || !self.can_see(&vd.owner) {
             return Ok(None);
         }
+        if vd.input.help.is_some() {
+            bail!("OWNER_ASSISTANCE: use handoff status and wait for the phone owner");
+        }
         if vd.human_locked {
             bail!(
                 "VD_HUMAN_LOCKED: virtual display {display_id} ('{}') is locked by the user for manual takeover; wait until unlocked in the bubble toolbar",
@@ -1448,6 +1474,14 @@ impl DaemonState {
     /// enforcing `!act_paused`, lockscreen / CE policy (`allow_lockscreen_vd`), Layer 1 deny-list,
     /// Display 0 `FOREGROUND_CONFLICT`, and cross-VD `VD_APP_CONFLICT`.
     pub async fn relaunch_vd_app(&self, display_id: u32) -> Result<String> {
+        self.relaunch_checked(display_id, None).await
+    }
+
+    pub(crate) async fn relaunch_checked(
+        &self,
+        display_id: u32,
+        viewer: Option<&ManagedVdEntry>,
+    ) -> Result<String> {
         let _launch = self.launch_lock.lock().await;
         if self.kill_switch().act_paused {
             bail!("ACT_PAUSED_BY_USER: actuation is paused via kill-switch");
@@ -1458,6 +1492,9 @@ impl DaemonState {
         let Some(vd) = self.active_vd(display_id) else {
             bail!("{}", self.format_inactive_vd_error(display_id));
         };
+        if let Some(expected) = viewer {
+            vd.check_viewer_target(expected)?;
+        }
         let pkg = vd
             .foreground_pkg
             .as_deref()
@@ -1681,6 +1718,22 @@ impl DaemonState {
         entry: &ManagedVdEntry,
         foreground_pkg: Option<String>,
     ) -> VirtualDisplayInfo {
+        let mut info = self.local_vd_info(entry, foreground_pkg);
+        if entry.input.help.is_some() {
+            // Do not disclose app changes to the viewer, MCP list or events.
+            info.foreground_pkg = None;
+            info.app_label = None;
+            info.icon_sha256 = None;
+            info.human_locked = true;
+        }
+        info
+    }
+
+    fn local_vd_info(
+        &self,
+        entry: &ManagedVdEntry,
+        foreground_pkg: Option<String>,
+    ) -> VirtualDisplayInfo {
         let allow_lockscreen = self.kill_switch().allow_lockscreen_vd && entry.allow_lockscreen_vd;
         let human_yield_remaining_ms = entry
             .human_yield_until_ms
@@ -1741,7 +1794,7 @@ impl DaemonState {
         let ks = self.kill_switch();
         let active_displays: Vec<VirtualDisplayInfo> = entries
             .iter()
-            .map(|e| self.entry_to_vd_info(e, fg_map.get(&e.display_id).cloned()))
+            .map(|e| self.local_vd_info(e, fg_map.get(&e.display_id).cloned()))
             .collect();
 
         match role {
@@ -1911,6 +1964,9 @@ impl DaemonState {
             .transpose()?;
         let (w, h, d) = resolve_vd_create_dims(same_name, width, height, dpi);
         if let Some(existing_vd) = same_name {
+            if existing_vd.input.help.is_some() {
+                bail!("OWNER_ASSISTANCE");
+            }
             let would_recreate = existing_vd.width != w
                 || existing_vd.height != h
                 || existing_vd.dpi != d
@@ -2120,6 +2176,17 @@ impl DaemonState {
         remove_task: bool,
         reason: VdCloseReason,
     ) -> Result<(bool, Vec<VirtualDisplayInfo>)> {
+        self.destroy_checked(display_id, remove_task, reason, None)
+            .await
+    }
+
+    pub(crate) async fn destroy_checked(
+        &self,
+        display_id: Option<u32>,
+        remove_task: bool,
+        reason: VdCloseReason,
+        viewer: Option<&ManagedVdEntry>,
+    ) -> Result<(bool, Vec<VirtualDisplayInfo>)> {
         let _lifecycle = self.vd_lifecycle.lock().await;
         let target_id = match display_id {
             Some(0) => bail!("INVALID_DISPLAY_ID: cannot destroy primary physical display 0"),
@@ -2145,6 +2212,13 @@ impl DaemonState {
         // Lock order is lifecycle then input. Drain an already submitted
         // operation before removal and reject queued clients after removal.
         let turn = if let Some(vd) = self.active_vd(target_id) {
+            if let Some(expected) = viewer {
+                vd.check_viewer_target(expected)?;
+            }
+            if vd.input.help.is_some() && (self.is_agent() || reason == VdCloseReason::IdleExpired)
+            {
+                bail!("OWNER_ASSISTANCE");
+            }
             let guard = self.interrupt_input(&vd).await?;
             if self.is_agent() && reason == VdCloseReason::ExplicitDestroy {
                 self.check_vd_human_control(target_id)?;
@@ -2172,6 +2246,9 @@ impl DaemonState {
             guard.remove(&target_id)
         };
         if let Some(ref entry) = removed_entry {
+            if entry.input.help.is_some() {
+                self.approvals_changed();
+            }
             self.record_vd_tombstone(entry, reason);
         }
         drop(turn);
@@ -2250,6 +2327,9 @@ impl DaemonState {
             drop(entry.input.turn.lock().await);
         }
         let local_count = removed_entries.len();
+        if removed_entries.iter().any(|v| v.input.help.is_some()) {
+            self.approvals_changed();
+        }
         for entry in &removed_entries {
             self.record_vd_tombstone(entry, reason);
         }
@@ -2320,7 +2400,7 @@ impl DaemonState {
             .into_iter()
             .filter_map(|vd| {
                 let idle_ms = now.saturating_sub(vd.last_used_ms);
-                if idle_ms >= threshold_ms {
+                if idle_ms >= threshold_ms && vd.input.help.is_none() {
                     Some((vd.display_id, idle_ms / 1_000))
                 } else {
                     None
@@ -2408,6 +2488,22 @@ impl DaemonState {
     /// Process a single unsolicited async event pushed from `ShellHelper`'s stdout demux loop.
     pub async fn handle_shell_event(&self, ev: ShellHelperEvent) {
         match ev {
+            ShellHelperEvent::VdInsetDetached {
+                display_id,
+                attach_token,
+            } => {
+                if let Some(vd) = self.active_vd(display_id) {
+                    let request = phone_mcp_core::ipc::VdResizePayload {
+                        display_id,
+                        attach_token,
+                        width: vd.width,
+                        height: vd.height,
+                        ime_bottom: Some(0),
+                    };
+                    // The worker will only clear the exact former attachment.
+                    let _ = self.reflow_bubble(request, true).await;
+                }
+            }
             ShellHelperEvent::VdTaskHandoff {
                 display_id,
                 task_id,

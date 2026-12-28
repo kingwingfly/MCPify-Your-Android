@@ -94,6 +94,27 @@ public final class ApprovalNotificationsTest extends Context {
             alerts.handle(ipc, ApprovalReceiver.ALLOW_ONCE, id, new BroadcastReceiver.PendingResult());
             drain(worker);
             if (app.active != 0 || ipc.decisions != 4) throw new AssertionError("Stale allow once");
+            alerts.update(List.of(ApprovalPromptTest.row(Map.of("kind", "help", "display_id", 3,
+                    "reason", "manual_input"))));
+            alerts.handle(ipc, ApprovalReceiver.ALLOW_ONCE, id, new BroadcastReceiver.PendingResult());
+            alerts.handle(ipc, ApprovalReceiver.TAKE, id, new BroadcastReceiver.PendingResult());
+            drain(worker);
+            if (app.active != 1 || ipc.decisions != 5 || !ipc.last.equals(Map.of("request", id,
+                    "sha384", ApprovalPromptTest.PIN, "help_action", "take"))) throw new AssertionError("Take over");
+            alerts.handle(ipc, ApprovalReceiver.DENY, id, new BroadcastReceiver.PendingResult());
+            drain(worker);
+            if (ipc.decisions != 6 || !"decline".equals(ipc.last.get("help_action")))
+                throw new AssertionError("Decline help");
+            String next = "67".repeat(32);
+            alerts.update(List.of(Map.of("name", "demo", "request", next, "sha384", ApprovalPromptTest.PIN,
+                    "operation", Map.of("kind", "assisting", "display_id", 3, "reason", "manual_input"))));
+            alerts.handle(ipc, ApprovalReceiver.TAKE, id, new BroadcastReceiver.PendingResult());
+            for (String action : List.of(ApprovalReceiver.ALLOW, ApprovalReceiver.ALLOW_ONCE,
+                    ApprovalReceiver.DENY, ApprovalReceiver.TAKE)) {
+                alerts.handle(ipc, action, next, new BroadcastReceiver.PendingResult());
+            }
+            drain(worker);
+            if (ipc.decisions != 6 || app.active != 1) throw new AssertionError("Notification handed back a display");
             System.out.println("Notification permissions, channel, chat callback, stale actions and recovery passed");
         } finally {
             worker.shutdownNow();

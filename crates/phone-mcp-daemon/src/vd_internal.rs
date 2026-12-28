@@ -198,6 +198,9 @@ async fn check_internal_vd_gate(
     let Some(vd) = state.active_vd(display_id) else {
         bail!("{}", state.format_inactive_vd_error(display_id));
     };
+    if vd.input.help.is_some() {
+        bail!("OWNER_ASSISTANCE");
+    }
     if let Some(ref fg) = vd.foreground_pkg
         && (safety::is_hard_denied_package(fg) || state.check_app(fg).is_err())
     {
@@ -256,6 +259,11 @@ pub async fn dispatch_internal_vd_route(
             StatusCode::BAD_REQUEST,
             "INVALID_DISPLAY_ID: display_id must be > 0",
         ),
+        InternalVdRoute::Stream(id) | InternalVdRoute::Input(id) | InternalVdRoute::Icon(id)
+            if state.help_in_progress(id) =>
+        {
+            json_error(StatusCode::FORBIDDEN, "OWNER_ASSISTANCE")
+        }
         InternalVdRoute::Events => handle_vd_events(req, state).await,
         InternalVdRoute::Stream(display_id) => handle_vd_stream(req, state, display_id).await,
         InternalVdRoute::Input(display_id) => {
@@ -278,6 +286,9 @@ async fn handle_vd_icon(req: Request<Incoming>, state: DaemonState, display_id: 
             state.format_inactive_vd_error(display_id),
         );
     };
+    if vd.input.help.is_some() {
+        return json_error(StatusCode::FORBIDDEN, "OWNER_ASSISTANCE");
+    }
     if let Some(ref fg) = vd.foreground_pkg
         && (safety::is_hard_denied_package(fg) || state.check_app(fg).is_err())
     {
@@ -526,7 +537,13 @@ async fn handle_vd_stream(req: Request<Incoming>, state: DaemonState, display_id
     let token_hex = hex_encode(token.as_ref());
 
     // Claim single-active-stream slot for this display_id (cancelling any prior viewer cleanly).
-    let (stream_id, stream_cancel, stop_reason) = state.register_vd_stream(display_id);
+    let (stream_id, stream_cancel, stop_reason) = {
+        let _layout = state.read_layout(display_id).await;
+        if state.help_in_progress(display_id) {
+            return json_error(StatusCode::FORBIDDEN, "OWNER_ASSISTANCE");
+        }
+        state.register_vd_stream(display_id)
+    };
     let drop_guard = VdStreamDropGuard {
         state: state.clone(),
         display_id,
@@ -873,6 +890,9 @@ async fn handle_vd_input(
             );
         }
     };
+    if vd.input.help.is_some() {
+        return json_error(StatusCode::FORBIDDEN, "OWNER_ASSISTANCE");
+    }
 
     if state.is_agent() {
         if matches!(
@@ -890,9 +910,7 @@ async fn handle_vd_input(
             }
             // An approval may take long enough for Android to recycle a display ID.
             if !state.active_vd(display_id).is_some_and(|current| {
-                !current.human_locked
-                    && (current.created_seq, current.worker_gen, current.app_epoch)
-                        == (vd.created_seq, vd.worker_gen, vd.app_epoch)
+                !current.human_locked && current.check_viewer_target(&vd).is_ok()
             }) {
                 return json_error(StatusCode::CONFLICT, "DISPLAY_CHANGED");
             }
@@ -919,9 +937,13 @@ async fn handle_vd_input(
             }))
         }
         InternalVdInputReq::Destroy => {
-            state.cancel_vd_stream(display_id, StreamStopReason::VdDestroyed);
             match state
-                .destroy_vd_by_id(Some(display_id), true, VdCloseReason::DismissedByUser)
+                .destroy_checked(
+                    Some(display_id),
+                    true,
+                    VdCloseReason::DismissedByUser,
+                    Some(&vd),
+                )
                 .await
             {
                 Ok((destroyed, _)) => json_ok(serde_json::json!({
@@ -929,10 +951,18 @@ async fn handle_vd_input(
                     "display_id": display_id,
                     "destroyed": destroyed,
                 })),
+                Err(e)
+                    if matches!(
+                        e.to_string().as_str(),
+                        "OWNER_ASSISTANCE" | "DISPLAY_CHANGED"
+                    ) =>
+                {
+                    json_error(StatusCode::CONFLICT, e.to_string())
+                }
                 Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
             }
         }
-        InternalVdInputReq::Relaunch => match state.relaunch_vd_app(display_id).await {
+        InternalVdInputReq::Relaunch => match state.relaunch_checked(display_id, Some(&vd)).await {
             Ok(pkg) => {
                 let _ = state.record_desktop_input(display_id);
                 json_ok(serde_json::json!({
@@ -951,6 +981,8 @@ async fn handle_vd_input(
                     || msg.contains("VD_APP_CONFLICT")
                 {
                     StatusCode::FORBIDDEN
+                } else if msg.contains("DISPLAY_CHANGED") || msg.contains("OWNER_ASSISTANCE") {
+                    StatusCode::CONFLICT
                 } else if msg.contains("NO_PREVIOUS_APP")
                     || msg.contains("INVALID_DISPLAY_ID")
                     || msg.starts_with("VD_")

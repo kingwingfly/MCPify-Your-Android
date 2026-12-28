@@ -125,7 +125,7 @@ python3 scripts/test-gateway.py --soak-seconds 170 --rapid-reconnect
 python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-linux-$(uname -m).tar.gz
 # On Arch x86_64
 ./scripts/package-linux.sh --arch --with-view
-python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-8-x86_64.pkg.tar.zst
+python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-10-x86_64.pkg.tar.zst
 desktop-file-validate packaging/linux/io.local.phonemcp.{Gateway,Viewer}.desktop
 # Local temporary shell daemon with test certificates and the release CLI
 cargo test -p phone-mcp-daemon --locked --test renewal -- --ignored
@@ -186,9 +186,11 @@ The [emulator test](README.md#模拟器测试) owns its AVD and selects it by se
 
 - Under Android 17 SELinux the shell context cannot bind a filesystem socket under `/data/local/tmp/`. For `vd-stream-start` use `new LocalServerSocket("pmcp_stream_" + pid + "_" + seq)` and return an abstract `@pmcp_stream_...` address. Verify `SO_PEERCRED` (UID 0 or 2000) and compare the 32-byte token in constant time.
 - Retain Tokio with epoll and mimalloc. Linux 4.19 lacks io_uring and newer Android SELinux policies can restrict io_uring_setup.
-- Let the daemon resize a live VD to the settled Bubble viewport. Serialize with lifecycle changes and that display's input. Verify the active attachment token in ShellHelper before resize. Keep resize out of Binder surface callbacks. Preserve the VD identity, DPI, manual controls and ownership. PiP and temporary IME insets scale the confirmed frame.
-- On actual layout changes expire snapshots and cached window checks, publish a fresh `layout_id` even for a return to an earlier size, and reconfigure the desktop stream. Require current layout coordinates for Bubble input and raw MCP taps and swipes, including batch steps. Never replay an interrupted operation.
+- Let the daemon resize a live VD to the settled Bubble viewport. Serialize with lifecycle changes and that display's input. Verify the active attachment token in ShellHelper before resize. Keep resize out of Binder surface callbacks. Preserve the VD identity, DPI, manual controls and ownership. PiP scales the confirmed frame.
+- Keep the full Bubble host, live Surface and VD dimensions during IME transitions. Include SystemUI clipping and navigation space outside the task when mapping the occlusion to display pixels. Use daemon-serialized task insets scoped to the attachment, current package and exact visible task token. Remove the owned inset on dismissal, detachment, migration or teardown. Keep this independent of app names and device models. Test both navigation modes, top and side edges throughout the transition and the bottom action after layout.
+- On actual layout changes expire snapshots and cached window checks and publish a fresh `layout_id` even for a return to an earlier size. Reconfigure the desktop encoder only when geometry changes. Require current layout coordinates for Bubble input and raw MCP taps and swipes, including batch steps. Never replay an interrupted operation.
 - During teardown or handoff, preserve `sDestroyingVds` to suppress spurious `vd_app_exited` events. Keep monotonic per-VD `app_epoch` checks so the 350 ms follow-up after `KEYCODE_BACK` cannot close a relaunched app.
+- Keep `handoff.request_help` scoped to one display and a registered agent on a root phone. Suspend remote input, reads and streaming from the pending state. Use independent Manager and requester tokens. Only the original connection may cancel a pending request. Owner control survives timeout and disconnect. Require an unlocked Manager decision and a safe original app for handback. Require a fresh screen read before new Agent input. Keep manual operation available in the phone Bubble.
 - When the main screen takes an app, stop streaming, remove the Bubble and wait for explicit reopen. Reject reopen while the phone still uses that app. Rebuild eligible displays on lockscreen policy changes, preserving the owner and respecting any concurrent pause.
 - During lockscreen tests, check Keyguard and the wakefulness of the physical and virtual power groups separately. An active virtual display can keep global `mWakefulness` at `Awake` while display 0 is dozing.
 - Escape captured fields with `escapeHtml()`. Guard WebView 157+ HTML-in-Canvas (`<canvas content="drawable">` and `drawElementImage`) with feature detection, try/catch and a DOM fallback watchdog. Unregister `OnBackInvokedCallback` at the root Overview for Android 17 Predictive Back.

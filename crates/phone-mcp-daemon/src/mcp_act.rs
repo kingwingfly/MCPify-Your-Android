@@ -1188,7 +1188,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "input_text",
-        description = "Edit a verified, enabled, non-password field via ACTION_SET_TEXT. A unique live selector or eid uses ACTION_FOCUS. The active display, app and editor are checked again before writing and before optional submission. On EDITOR_TREE_UNAVAILABLE stop and ask the user to enter text. High-risk targets and outbound submissions require confirmation.",
+        description = "Edit a verified, enabled, non-password field via ACTION_SET_TEXT. A unique live selector or eid uses ACTION_FOCUS. The active display, app and editor are checked again before writing and before optional submission. On EDITOR_TREE_UNAVAILABLE stop tapping. If the error includes handoff arguments, use them to request manual input on the phone. Otherwise ask the user. High-risk targets and outbound submissions require confirmation.",
         annotations(
             title = "Input Text",
             read_only_hint = false,
@@ -1578,9 +1578,9 @@ impl ActMcpServer {
 
     #[tool(
         name = "handoff",
-        description = "Use status with your old display_id to check whether the phone user took over. Only after the user releases the app, explicitly request reopen with that display_id and closed_at_ms. Read the new display before continuing. Never automatically resume actions.",
+        description = "On a live display request_help for manual_input, login or verification on a paired root phone. Stop all actions and check status while help_requested or owner_assisting. Only cancel a pending request using cancel_help and its request_id. After return, read the screen again. If status is on_phone, wait for the user to leave the app before explicit reopen with display_id and closed_at_ms. Never repeat an uncertain action.",
         annotations(
-            title = "Check or Reopen a Handed-Off Display",
+            title = "Ask the Phone Owner for Help or Reopen a Display",
             read_only_hint = false,
             destructive_hint = false,
             idempotent_hint = false,
@@ -1652,6 +1652,13 @@ impl ServerHandler for ActMcpServer {
             context.extensions.insert(cursor.clone());
         }
         let cancelled = context.ct.clone();
+        let target = request
+            .arguments
+            .as_ref()
+            .and_then(|args| args.get("display_id"))
+            .and_then(|v| v.as_u64())
+            .and_then(|id| u32::try_from(id).ok())
+            .filter(|id| *id > 0);
         tokio::select! {
             biased;
             _ = connection.cancelled() => Err(McpError::invalid_request("CLIENT_DISCONNECTED", None)),
@@ -1664,10 +1671,8 @@ impl ServerHandler for ActMcpServer {
             _ = cancelled.cancelled() => Err(McpError::invalid_request("OPERATION_CANCELLED", None)),
             result = async {
                 // Capture the intended instance before the initial session prompt as well.
-                let before = if matches!(request.name.as_ref(), "tap" | "swipe" | "input_text" | "press_key" | "batch" | "launch_app" | "read_scroll_feed") {
-                    let target = request.arguments.as_ref().and_then(|args| args.get("display_id"))
-                        .and_then(|v| v.as_u64()).and_then(|id| u32::try_from(id).ok())
-                        .filter(|id| *id > 0);
+                let asking_help = request.name == "handoff" && request.arguments.as_ref().and_then(|a|a.get("op")).and_then(|v|v.as_str()) == Some("request_help");
+                let before = if asking_help || matches!(request.name.as_ref(), "tap" | "swipe" | "input_text" | "press_key" | "batch" | "launch_app" | "read_scroll_feed") {
                     if let Some(id) = target {
                         let _layout = self.state.read_layout(id).await;
                         Some(InputIntent::observe(&self.state, id).map_err(input_error)?)
@@ -1686,7 +1691,7 @@ impl ServerHandler for ActMcpServer {
                 }
                 Ok(result)
             } => result,
-        }.map_err(|error| if single { flow::with_recovery(error,multi_stage) } else { error })
+        }.map_err(|error| if single { flow::with_recovery(error,multi_stage,target.filter(|_|self.state.supports_help())) } else { error })
     }
 
     #[allow(deprecated)]
@@ -1838,8 +1843,14 @@ mod tests {
     fn unavailable_editor_tree_stops_without_retrying_or_suggesting_a_tap() {
         let error = map_input_text_error(anyhow::anyhow!("EDITOR_TREE_UNAVAILABLE"));
         assert!(error.message.contains("No text written"));
-        let error = flow::with_recovery(error, true);
+        let shell = flow::with_recovery(error.clone(), true, None);
+        assert!(shell.data.unwrap().get("handoff").is_none());
+        let error = flow::with_recovery(error, true, Some(7));
         let data = error.data.unwrap();
+        assert_eq!(
+            data["handoff"],
+            serde_json::json!({"op":"request_help","display_id":7,"reason":"manual_input"})
+        );
         assert_eq!(data["reason"], "EDITOR_TREE_UNAVAILABLE");
         assert_eq!(data["uncertain"], false);
         assert_eq!(data["auto_retry"], false);

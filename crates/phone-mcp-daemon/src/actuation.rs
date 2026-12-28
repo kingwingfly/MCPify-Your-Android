@@ -286,9 +286,15 @@ impl InputIntent {
         let turn = if id == 0 {
             state.primary_turn.clone()
         } else {
-            state
-                .input_view(id, |vd| vd.input.turn.clone())?
-                .ok_or_else(|| anyhow::anyhow!("DISPLAY_CHANGED"))?
+            let (turn, refresh) = state
+                .input_view(id, |vd| (vd.input.turn.clone(), vd.input.needs_observation))?
+                .ok_or_else(|| anyhow::anyhow!("DISPLAY_CHANGED"))?;
+            if refresh {
+                bail!(
+                    "SCREEN_REFRESH_REQUIRED: read the returned display with get_screen_tree or get_screen_image"
+                );
+            }
+            turn
         };
         turn.try_lock_owned().map_err(|_| {
             anyhow::anyhow!(

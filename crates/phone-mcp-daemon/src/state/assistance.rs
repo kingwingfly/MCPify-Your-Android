@@ -1,0 +1,698 @@
+//! Phone-owned handoffs on a live, private display. No user-supplied strings,
+//! credentials, or continuations go into a request.
+use super::{
+    ActCommit, DaemonState, ManagedVdEntry, StreamStopReason, approval::ConnectionPermit,
+    now_epoch_ms,
+};
+use anyhow::{Context, Result, ensure};
+use phone_mcp_core::{
+    pqc::{hex_encode, random_bytes},
+    types::RuntimeMode,
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
+use tokio::time::Instant;
+
+const WAIT: Duration = Duration::from_secs(55);
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Reason {
+    ManualInput,
+    Login,
+    Verification,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Action {
+    Take,
+    Decline,
+    Return,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Decision {
+    request: String,
+    sha384: String,
+    help_action: Action,
+}
+
+#[derive(Clone)]
+pub(crate) struct Help {
+    id: String,
+    card: String,
+    reason: Reason,
+    package: String,
+    epoch: u64,
+    layout: Option<String>,
+    access: ConnectionPermit,
+    commit: ActCommit,
+    until: Option<Instant>,
+}
+
+impl std::fmt::Debug for Help {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Help")
+            .field("pending", &self.until.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Help {
+    fn valid_pending(&self, vd: &ManagedVdEntry) -> bool {
+        self.until.is_some_and(|until| Instant::now() < until)
+            && !self.access.stop.is_cancelled()
+            && !self.commit.permit.is_cancelled()
+            && self.layout == vd.input.layout_id
+            && self.epoch == vd.app_epoch
+            && !vd.app_exited
+            && vd.foreground_pkg.as_ref() == Some(&self.package)
+    }
+
+    pub(crate) fn status(&self, id: u32, requester: &ConnectionPermit) -> Value {
+        let pending = self.until.is_some();
+        json!({
+            "display_id": id, "status": if pending {"help_requested"} else {"owner_assisting"},
+            "request_id": (pending && self.access.same_connection(requester)).then_some(&self.id),
+            "can_reopen": false, "next":"wait_for_owner_then_check_status"
+        })
+    }
+}
+
+fn nonce() -> Result<String> {
+    Ok(hex_encode(random_bytes::<32>()?.as_ref()))
+}
+
+impl ManagedVdEntry {
+    // A viewer can spend a long time waiting for approval. Compare again
+    // under the launch or lifecycle lock, even for an owner-routed viewer.
+    pub(crate) fn check_viewer_target(&self, expected: &Self) -> Result<()> {
+        ensure!(self.input.help.is_none(), "OWNER_ASSISTANCE");
+        ensure!(
+            Arc::ptr_eq(&self.input.turn, &expected.input.turn)
+                && self.input.layout_id == expected.input.layout_id
+                && self.app_epoch == expected.app_epoch,
+            "DISPLAY_CHANGED"
+        );
+        Ok(())
+    }
+}
+
+impl DaemonState {
+    pub(crate) fn supports_help(&self) -> bool {
+        self.mode == RuntimeMode::Root && self.is_agent()
+    }
+    // Only an actual read of the current layout completes the handback.
+    // A status query or foreground check cannot authorize a blind action.
+    pub(crate) fn observed_screen(&self, id: u32, layout: Option<&str>) {
+        if let Some(v) = self.vds.write().get_mut(&id)
+            && self.can_see(&v.owner)
+            && v.worker_gen == self.android.worker_generation()
+            && v.input.help.is_none()
+            && v.input.layout_id.as_deref() == layout
+        {
+            v.input.needs_observation = false;
+        }
+    }
+
+    pub(crate) fn help_in_progress(&self, id: u32) -> bool {
+        self.vds
+            .read()
+            .get(&id)
+            .is_some_and(|v| self.can_see(&v.owner) && v.input.help.is_some())
+    }
+
+    // Called from the authenticated Manager queue only. The notification and
+    // Agent receive independent IDs. Taking control rotates the Manager ID.
+    pub(super) fn assistance_cards(&self) -> Vec<Value> {
+        self.vds.read().values().filter_map(|v|{
+            let h=v.input.help.as_ref()?;
+            if v.worker_gen!=self.android.worker_generation() || (h.until.is_some() && !h.valid_pending(v)) {
+                return None;
+            }
+            let client=h.access.client.as_ref()?;
+            Some(json!({
+                "request":h.card, "sha384":client.sha384, "name":client.label,
+                "seconds":h.until.map(|t|t.saturating_duration_since(Instant::now()).as_secs()+1),
+                "operation":{"kind":if h.until.is_some() {"help"} else {"assisting"},
+                  "reason":h.reason,"display_id":v.display_id,"package":h.package}
+            }))
+        }).collect()
+    }
+
+    fn refresh_help(&self, id: u32) {
+        self.clear_vd_gate_cache(Some(id));
+        self.cancel_vd_stream(id, StreamStopReason::SensitiveOrPaused);
+        self.withdraw_display_approvals(id);
+        self.approvals_changed();
+        let state = self.clone();
+        tokio::spawn(async move {
+            state.notify_vd_state_changed().await;
+        });
+    }
+
+    pub(crate) async fn request_help(
+        &self,
+        id: u32,
+        reason: Reason,
+        access: ConnectionPermit,
+        commit: ActCommit,
+    ) -> Result<Value> {
+        ensure!(
+            self.supports_help() && access.client.is_some(),
+            "PHONE_HELP_UNAVAILABLE"
+        );
+        access.check(self)?;
+        let before = self.active_vd(id).context("INVALID_DISPLAY_ID")?;
+        ensure!(before.input.help.is_none(), "HELP_ALREADY_REQUESTED");
+        let package = before.foreground_pkg.clone().context("VD_APP_EXITED")?;
+        ensure!(!before.app_exited, "VD_APP_EXITED");
+        let mut intent = crate::actuation::InputIntent::observe(self, id)?;
+        crate::actuation::preflight_act_on_display(self, id, false, Some(&package))
+            .await
+            .map_err(|_| anyhow::anyhow!("HELP_TARGET_UNAVAILABLE"))?;
+        let _launch = self.launch_lock.lock().await;
+        let _lifecycle = self.vd_lifecycle.lock().await;
+        let _layout = before.input.layout.clone().write_owned().await;
+        let _turn = intent.commit(self)?;
+        access.check(self)?;
+        let help = commit.run(|| {
+            let mut all = self.vds.write();
+            let vd = all
+                .get_mut(&id)
+                .filter(|v| {
+                    Arc::ptr_eq(&v.input.turn, &before.input.turn)
+                        && v.app_epoch == before.app_epoch
+                        && v.input.layout_id == before.input.layout_id
+                        && v.input.help.is_none()
+                        && v.foreground_pkg.as_ref() == Some(&package)
+                })
+                .context("DISPLAY_CHANGED")?;
+            let ticket = nonce()?;
+            let card = nonce()?;
+            vd.invalidate_layout();
+            let help = Arc::new(Help {
+                id: ticket,
+                card,
+                access: access.clone(),
+                commit: commit.clone(),
+                package,
+                reason,
+                epoch: vd.app_epoch,
+                layout: vd.input.layout_id.clone(),
+                until: Some(Instant::now() + WAIT),
+            });
+            vd.input.help = Some(help.clone());
+            vd.input.help_result = None;
+            vd.last_used_ms = now_epoch_ms();
+            self.snapshots.clear_display(id);
+            Ok(help)
+        })?;
+        self.refresh_help(id);
+        self.wake_approval_ui();
+        let state = self.clone();
+        let pending = help.clone();
+        tokio::spawn(async move {
+            state.watch_help(id, pending).await;
+        });
+        Ok(help.status(id, &access))
+    }
+
+    // Pending requests expire. After acceptance only the unlocked owner can
+    // end privacy, even if the requester disconnects or loses authorization.
+    async fn watch_help(self, id: u32, observed: Arc<Help>) {
+        loop {
+            tokio::select! {
+                _ = observed.access.stop.cancelled() => (),
+                _ = observed.commit.policy_changed() => (),
+                _ = tokio::time::sleep(Duration::from_millis(400)) => (),
+            };
+            {
+                let all = self.vds.read();
+                let Some(vd) = all.get(&id) else { return };
+                // Acceptance swaps the Arc. Never expire owner control.
+                if !vd
+                    .input
+                    .help
+                    .as_ref()
+                    .is_some_and(|h| Arc::ptr_eq(h, &observed))
+                {
+                    return;
+                }
+                if vd.worker_gen == self.android.worker_generation() && observed.valid_pending(vd) {
+                    continue;
+                }
+            }
+            let _guard = self.vd_lifecycle.lock().await;
+            let _ = self.clear_help(id, &observed, "expired");
+            return;
+        }
+    }
+
+    fn clear_help(&self, id: u32, expected: &Arc<Help>, result: &'static str) -> Result<()> {
+        {
+            let mut all = self.vds.write();
+            let vd = all
+                .get_mut(&id)
+                .filter(|v| {
+                    v.input
+                        .help
+                        .as_ref()
+                        .is_some_and(|h| Arc::ptr_eq(h, expected))
+                })
+                .context("HELP_EXPIRED")?;
+            vd.input.help = None;
+            vd.input.help_result = Some(result);
+            vd.input.needs_observation = result == "returned";
+            vd.last_used_ms = now_epoch_ms();
+            vd.invalidate_layout();
+            self.snapshots.clear_display(id);
+        }
+        self.refresh_help(id);
+        Ok(())
+    }
+
+    pub(crate) async fn cancel_help(
+        &self,
+        id: u32,
+        request: &str,
+        access: &ConnectionPermit,
+    ) -> Result<()> {
+        let _guard = self.vd_lifecycle.lock().await;
+        access.check(self)?;
+        let vd = self.active_vd(id).context("INVALID_DISPLAY_ID")?;
+        let h = vd.input.help.as_ref().context("HELP_EXPIRED")?;
+        ensure!(
+            h.valid_pending(&vd) && h.id == request && h.access.same_connection(access),
+            "HELP_EXPIRED"
+        );
+        self.clear_help(id, h, "cancelled")
+    }
+
+    pub(crate) async fn decide_help(&self, d: Decision) -> Result<()> {
+        ensure!(
+            self.mode == RuntimeMode::Root && !self.is_agent(),
+            "IPC_CMD_FORBIDDEN"
+        );
+        let _guard = self.vd_lifecycle.lock().await;
+        let vd = self
+            .active_vds()
+            .into_iter()
+            .find(|v| v.input.help.as_ref().is_some_and(|h| h.card == d.request))
+            .context("HELP_EXPIRED")?;
+        let id = vd.display_id;
+        let h = vd.input.help.as_ref().context("HELP_EXPIRED")?;
+        let client = h.access.client.as_ref().context("HELP_EXPIRED")?;
+        ensure!(
+            client.sha384 == d.sha384 && vd.owner.as_deref() == client.scope(),
+            "APPROVAL_MISMATCH"
+        );
+        let returning = d.help_action == Action::Return;
+        ensure!(returning == h.until.is_none(), "HELP_EXPIRED");
+        let _layout = vd.input.layout.clone().write_owned().await;
+        let _turn = vd.input.turn.clone().lock_owned().await;
+        let agent = self.for_agent(vd.owner.clone());
+        if d.help_action != Action::Decline {
+            // Recheck the actual foreground before returning the display. A
+            // help request never grants access to a different app or window.
+            let w = agent.help_window(id).await?;
+            ensure!(
+                w.foreground_pkg == h.package && w.display_id == id,
+                "HELP_TARGET_CHANGED"
+            );
+            agent.check_window_apps(&w)?;
+        }
+        #[cfg(not(test))]
+        ensure!(!crate::gate::probe_keyguard_locked().await, "PHONE_LOCKED");
+        let dir = std::fs::File::open(&self.paths.pki_dir)?;
+        dir.try_lock().context("PKI_BUSY")?;
+        super::approval::current(&self.paths, client)?;
+        let current = self.active_vd(id).context("HELP_EXPIRED")?;
+        ensure!(
+            current
+                .input
+                .help
+                .as_ref()
+                .is_some_and(|v| Arc::ptr_eq(v, h))
+                && (returning || h.valid_pending(&current)),
+            "HELP_EXPIRED"
+        );
+        match d.help_action {
+            Action::Decline => self.clear_help(id, h, "declined"),
+            Action::Return => self.clear_help(id, h, "returned"),
+            Action::Take => {
+                let card = nonce()?;
+                h.commit.run(|| {
+                    let mut all = self.vds.write();
+                    let v = all
+                        .get_mut(&id)
+                        .filter(|v| {
+                            v.input.help.as_ref().is_some_and(|x| Arc::ptr_eq(x, h))
+                                && h.valid_pending(v)
+                        })
+                        .context("HELP_EXPIRED")?;
+                    v.input.help = Some(Arc::new(Help {
+                        card,
+                        until: None,
+                        ..(**h).clone()
+                    }));
+                    self.snapshots.clear_display(id);
+                    Ok(())
+                })?;
+                self.refresh_help(id);
+                Ok(())
+            }
+        }
+    }
+
+    async fn help_window(&self, id: u32) -> Result<crate::gate::DeviceWindowState> {
+        #[cfg(test)]
+        if let Some(w) = self
+            .test_window_states
+            .lock()
+            .as_ref()
+            .and_then(|m| m.get(&id))
+            .cloned()
+        {
+            return match crate::gate::evaluate_display_gate(
+                &w,
+                Some(id),
+                false,
+                phone_mcp_core::safety::is_hard_denied_package,
+                phone_mcp_core::safety::is_sensitive_activity,
+            ) {
+                crate::gate::GateDecision::Allow => Ok(w),
+                crate::gate::GateDecision::Block { .. } => anyhow::bail!("HELP_TARGET_UNAVAILABLE"),
+            };
+        }
+        crate::gate::check_display_context(id, Some(id), false)
+            .await
+            .map_err(|_| anyhow::anyhow!("HELP_TARGET_UNAVAILABLE"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{actuation::InputIntent, gate::DeviceWindowState, state::approval::tests::setup};
+    use phone_mcp_core::config::AgentApproval;
+    use tokio_util::sync::CancellationToken;
+
+    fn phone() -> (
+        tempfile::TempDir,
+        DaemonState,
+        DaemonState,
+        ConnectionPermit,
+    ) {
+        let (tmp, owner, agent, client) = setup(AgentApproval::Phone);
+        let (_, _, mut vd) = crate::actuation::tests::test_display();
+        vd.owner = agent.agent_id.clone();
+        vd.foreground_pkg = Some("org.example.calculator".into());
+        let win = DeviceWindowState {
+            display_id: 7,
+            screen_on: true,
+            locked: false,
+            ce_unlocked: true,
+            flag_secure: false,
+            visible_windows: vec![],
+            foreground_pkg: vd.foreground_pkg.clone().unwrap(),
+            foreground_activity: "Main".into(),
+        };
+        *owner.test_window_states.lock() = Some([(7, win)].into());
+        owner.insert_vd_entry(vd).unwrap();
+        (tmp, owner, agent, client)
+    }
+
+    async fn ask(state: &DaemonState, permit: &ConnectionPermit) -> Result<Value> {
+        state
+            .request_help(
+                7,
+                Reason::ManualInput,
+                permit.clone(),
+                state.act_commit(permit.stop.clone())?,
+            )
+            .await
+    }
+
+    fn decision(card: &Value, action: Action) -> Decision {
+        Decision {
+            request: card["request"].as_str().unwrap().into(),
+            sha384: card["sha384"].as_str().unwrap().into(),
+            help_action: action,
+        }
+    }
+
+    #[tokio::test]
+    async fn private_until_owner_explicitly_returns_and_old_intents_stay_invalid() {
+        let (_tmp, owner, agent, client) = phone();
+        let old = InputIntent::observe(&agent, 7).unwrap();
+        let old_viewer = owner.active_vd(7).unwrap();
+        let (_, stream, _) = agent.register_vd_stream(7);
+        let request = ask(&agent, &client).await.unwrap();
+        assert!(stream.is_cancelled());
+        assert!(ask(&agent, &client).await.is_err());
+        assert_eq!(request["status"], "help_requested");
+        let card = owner.approval_list().pop().unwrap();
+        assert_ne!(request["request_id"], card["request"]);
+        assert_eq!(card["operation"]["kind"], "help");
+        assert!(InputIntent::observe(&agent, 7).is_err());
+        assert!(
+            crate::ui_query::begin_capture(&agent, 7)
+                .await
+                .err()
+                .unwrap()
+                .message
+                .contains("OWNER_ASSISTANCE")
+        );
+        assert!(
+            agent
+                .decide_help(decision(&card, Action::Take))
+                .await
+                .is_err()
+        );
+        let mut bad = decision(&card, Action::Take);
+        bad.sha384 = "00".repeat(48);
+        assert!(owner.decide_help(bad).await.is_err());
+        owner
+            .decide_help(decision(&card, Action::Take))
+            .await
+            .unwrap();
+        let held = owner.approval_list().pop().unwrap();
+        assert_ne!(card["request"], held["request"]);
+        assert_eq!(held["operation"]["kind"], "assisting");
+        assert!(
+            owner
+                .decide_help(decision(&card, Action::Return))
+                .await
+                .is_err()
+        );
+        assert!(
+            agent
+                .cancel_help(7, request["request_id"].as_str().unwrap(), &client)
+                .await
+                .is_err()
+        );
+        client.stop.cancel();
+        tokio::time::sleep(Duration::from_millis(475)).await;
+        assert!(agent.help_in_progress(7));
+        assert!(owner.help_in_progress(7));
+        assert!(owner.relaunch_checked(7, Some(&old_viewer)).await.is_err());
+        assert!(
+            owner
+                .destroy_checked(
+                    Some(7),
+                    true,
+                    crate::state::VdCloseReason::DismissedByUser,
+                    Some(&old_viewer)
+                )
+                .await
+                .is_err()
+        );
+        assert!(!owner.for_agent(Some("other".into())).help_in_progress(7));
+        assert!(
+            agent
+                .create_or_get_vd(Some("test"), None, None, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            agent
+                .destroy_vd_by_id(Some(7), true, crate::state::VdCloseReason::ExplicitDestroy)
+                .await
+                .is_err()
+        );
+        owner
+            .test_window_states
+            .lock()
+            .as_mut()
+            .unwrap()
+            .get_mut(&7)
+            .unwrap()
+            .foreground_pkg = "org.example.other".into();
+        assert!(
+            owner
+                .decide_help(decision(&held, Action::Return))
+                .await
+                .is_err()
+        );
+        owner
+            .test_window_states
+            .lock()
+            .as_mut()
+            .unwrap()
+            .get_mut(&7)
+            .unwrap()
+            .foreground_pkg = "org.example.calculator".into();
+        owner
+            .decide_help(decision(&held, Action::Return))
+            .await
+            .unwrap();
+        assert!(!agent.help_in_progress(7));
+        assert!(owner.relaunch_checked(7, Some(&old_viewer)).await.is_err());
+        assert!(
+            owner
+                .destroy_checked(
+                    Some(7),
+                    true,
+                    crate::state::VdCloseReason::DismissedByUser,
+                    Some(&old_viewer)
+                )
+                .await
+                .is_err()
+        );
+        assert!(old.verify(&agent).is_err());
+        assert!(owner.approval_list().is_empty());
+        assert!(
+            owner
+                .decide_help(decision(&held, Action::Return))
+                .await
+                .is_err()
+        );
+        let current = agent.active_vd(7).unwrap();
+        agent.observed_screen(7, old_viewer.input.layout_id.as_deref());
+        owner
+            .for_agent(Some("other".into()))
+            .observed_screen(7, current.input.layout_id.as_deref());
+        assert!(InputIntent::observe(&agent, 7).is_err());
+        agent.observed_screen(7, current.input.layout_id.as_deref());
+        let fresh = InputIntent::observe(&agent, 7).unwrap();
+        assert!(fresh.coordinates(None).is_err());
+        fresh
+            .coordinates(agent.active_vd(7).unwrap().input.layout_id.as_deref())
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_request_is_scoped_and_expires_on_disconnect_or_reflow() {
+        let (_tmp, owner, agent, client) = phone();
+        let other =
+            ConnectionPermit::new(CancellationToken::new(), client.client.as_deref().cloned());
+        let req = ask(&agent, &client).await.unwrap();
+        let id = req["request_id"].as_str().unwrap();
+        assert!(agent.cancel_help(7, id, &other).await.is_err());
+        assert!(agent.cancel_help(7, "wrong", &client).await.is_err());
+        let initial = owner.approval_list().pop().unwrap();
+        agent.cancel_help(7, id, &client).await.unwrap();
+        assert!(owner.approval_list().is_empty());
+        ask(&agent, &client).await.unwrap();
+        assert!(
+            owner
+                .decide_help(decision(&initial, Action::Take))
+                .await
+                .is_err()
+        );
+        let live = owner.approval_list().pop().unwrap();
+        owner
+            .decide_help(decision(&live, Action::Decline))
+            .await
+            .unwrap();
+        assert_eq!(
+            agent.active_vd(7).unwrap().input.help_result,
+            Some("declined")
+        );
+        ask(&agent, &client).await.unwrap();
+        let live = owner.approval_list().pop().unwrap();
+        owner.update_vd_dimensions(7, 800, 980, 280);
+        assert!(
+            owner
+                .decide_help(decision(&live, Action::Take))
+                .await
+                .is_err()
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!agent.help_in_progress(7));
+        ask(&agent, &client).await.unwrap();
+        client.stop.cancel();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(owner.approval_list().is_empty());
+        assert!(!agent.help_in_progress(7));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_and_pause_retire_unanswered_cards_but_never_hand_back() {
+        let (_tmp, owner, agent, client) = phone();
+        ask(&agent, &client).await.unwrap();
+        let expired = owner.approval_list().pop().unwrap();
+        tokio::time::advance(WAIT).await;
+        assert!(owner.approval_list().is_empty());
+        assert!(
+            owner
+                .decide_help(decision(&expired, Action::Take))
+                .await
+                .is_err()
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            agent.active_vd(7).unwrap().input.help_result,
+            Some("expired")
+        );
+        ask(&agent, &client).await.unwrap();
+        let revoked = owner.approval_list().pop().unwrap();
+        let initial = owner.kill_switch();
+        owner.set_kill_switch(phone_mcp_core::types::KillSwitch {
+            act_paused: true,
+            ..initial
+        });
+        owner.set_kill_switch(initial);
+        assert!(
+            owner
+                .decide_help(decision(&revoked, Action::Take))
+                .await
+                .is_err()
+        );
+        tokio::task::yield_now().await;
+        assert!(!agent.help_in_progress(7));
+        ask(&agent, &client).await.unwrap();
+        let card = owner.approval_list().pop().unwrap();
+        owner
+            .decide_help(decision(&card, Action::Take))
+            .await
+            .unwrap();
+        let active = owner.approval_list().pop().unwrap();
+        tokio::time::advance(WAIT * 2).await;
+        let vd = owner.active_vd(7).unwrap();
+        let info = agent.entry_to_vd_info(&vd, Some("org.example.other".into()));
+        assert!(info.human_locked && info.foreground_pkg.is_none() && info.icon_sha256.is_none());
+        assert!(owner.human_turn(&vd).await.is_ok());
+        owner
+            .test_window_states
+            .lock()
+            .as_mut()
+            .unwrap()
+            .get_mut(&7)
+            .unwrap()
+            .flag_secure = true;
+        assert!(
+            owner
+                .decide_help(decision(&active, Action::Return))
+                .await
+                .is_err()
+        );
+        assert!(agent.help_in_progress(7));
+        assert_eq!(owner.approval_list().len(), 1);
+    }
+}

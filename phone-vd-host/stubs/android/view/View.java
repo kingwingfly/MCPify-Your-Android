@@ -23,6 +23,7 @@ public class View {
     protected void onMeasure(int widthSpec, int heightSpec) {}
     protected final void setMeasuredDimension(int width, int height) {}
     public void requestLayout() {}
+    public void requestApplyInsets() {}
     public void setBackgroundColor(int color) {}
     public void setBackground(Drawable background) {}
     public void setPadding(int left, int top, int right, int bottom) {}

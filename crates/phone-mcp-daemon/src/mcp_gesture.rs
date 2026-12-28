@@ -585,6 +585,7 @@ mod tests {
             width: 600,
             height: 960,
             attach_token: 1,
+            ime_bottom: None,
         };
         state.resize_bubble(p).await.unwrap();
         assert_eq!(log(&state), ["Down"]);
@@ -637,7 +638,9 @@ mod tests {
         assert_eq!(log(&state), ["Down", "Cancel"]);
         let err = task.await.unwrap().unwrap_err();
         assert!(err.message.starts_with("GESTURE_INTERRUPTED"));
-        let data = super::super::flow::with_recovery(err, false).data.unwrap();
+        let data = super::super::flow::with_recovery(err, false, None)
+            .data
+            .unwrap();
         assert_eq!(data["uncertain"], true);
         assert_eq!(data["auto_retry"], false);
     }

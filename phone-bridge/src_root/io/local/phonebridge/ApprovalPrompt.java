@@ -6,7 +6,7 @@ import java.util.Map;
 
 /** Local projection of an authenticated pending operation. Never copy its payload to Android. */
 final class ApprovalPrompt {
-    enum Kind { SESSION, REVIEW, SEND, REPLY, SUBMIT, REPLACE_AND_SUBMIT }
+    enum Kind { SESSION, REVIEW, SEND, REPLY, SUBMIT, REPLACE_AND_SUBMIT, HELP, ASSISTING }
 
     final String request;
     final String pin;
@@ -25,6 +25,7 @@ final class ApprovalPrompt {
         this.kind = classify(op, once);
         String type = MiniJson.getString(op, "kind");
         if ("session".equals(type)) this.detail = MiniJson.getString(op, "tool");
+        else if ("help".equals(type)) this.detail = MiniJson.getString(op, "reason");
         else if ("tap".equals(type)) this.detail = op.get("long_press_ms") != null ? "long_press" : "tap";
         else this.detail = type;
     }
@@ -48,6 +49,8 @@ final class ApprovalPrompt {
     private Kind classify(Map<String, Object> op, boolean once) {
         String type = MiniJson.getString(op, "kind");
         if ("session".equals(type)) return Kind.SESSION;
+        if ("help".equals(type)) return Kind.HELP;
+        if ("assisting".equals(type)) return Kind.ASSISTING;
         if (!once || chatApp(false) == null || MiniJson.getInt(op, "display_id", 0) <= 0) return Kind.REVIEW;
         if ("tap".equals(type) && op.get("long_press_ms") == null) {
             // Only the daemon's matched keyword is available. A blind coordinate
@@ -88,6 +91,11 @@ final class ApprovalPrompt {
     String title(boolean zh) {
         String action;
         switch (kind) {
+            case HELP:
+                if ("login".equals(detail)) return zh ? "请在手机上登录" : "Sign-in needed on your phone";
+                if ("verification".equals(detail)) return zh ? "请在手机上完成验证" : "Verify on your phone";
+                return zh ? "请在手机上手动输入" : "Type on your phone";
+            case ASSISTING: return zh ? "你正在接手副屏 · 点此交还" : "You have control · Tap to hand back";
             case SESSION: return summary(zh) + (zh ? " · 请求控制 10 分钟" : " · 10 min control");
             case SEND: action = zh ? "发送消息" : "Send message"; break;
             case REPLY: action = zh ? "回复消息" : "Reply to message"; break;
@@ -122,10 +130,16 @@ final class ApprovalPrompt {
             Map<String, Object> op = MiniJson.getMap(row, "operation");
             String kind = MiniJson.getString(op, "kind");
             int seconds = MiniJson.getInt(row, "seconds", 0);
+            boolean help = "help".equals(kind), privateDisplay = "assisting".equals(kind);
+            if (help || privateDisplay) {
+                String reason = MiniJson.getString(op, "reason");
+                if (MiniJson.getInt(op, "display_id", 0) <= 0 || !("login".equals(reason)
+                        || "verification".equals(reason) || "manual_input".equals(reason))) continue;
+            }
             if (request == null || !request.matches("[0-9a-f]{64}") ||
                     pin == null || !pin.matches("[0-9a-f]{96}") ||
-                    name == null || name.isEmpty() || seconds < 1 || seconds > 56 ||
-                    !("session".equals(kind) || "viewer".equals(kind) ||
+                    name == null || name.isEmpty() || (!privateDisplay && (seconds < 1 || seconds > 56)) ||
+                    !(help || privateDisplay || "session".equals(kind) || "viewer".equals(kind) ||
                       "tap".equals(kind) || "double_tap".equals(kind) || "swipe".equals(kind) || "input".equals(kind))) continue;
             result.put(request, new ApprovalPrompt(request, pin, name, seconds, op, Boolean.TRUE.equals(row.get("allow_once"))));
         }
@@ -136,11 +150,18 @@ final class ApprovalPrompt {
     static String decision(Map<String, ApprovalPrompt> current, String key, String action) {
         ApprovalPrompt prompt = current.get(key);
         if (prompt == null || action == null) return null;
-        boolean allow = action.equals(prompt.allowAction());
-        if (!allow && !ApprovalReceiver.DENY.equals(action)) return null;
+        // Handing a private display back always requires opening Manager.
+        if (prompt.kind == Kind.ASSISTING) return null;
         Map<String, Object> reply = new LinkedHashMap<>();
         reply.put("request", prompt.request);
         reply.put("sha384", prompt.pin);
+        if (prompt.kind == Kind.HELP) {
+            if (!ApprovalReceiver.TAKE.equals(action) && !ApprovalReceiver.DENY.equals(action)) return null;
+            reply.put("help_action", ApprovalReceiver.TAKE.equals(action) ? "take" : "decline");
+            return MiniJson.stringify(reply);
+        }
+        boolean allow = action.equals(prompt.allowAction());
+        if (!allow && !ApprovalReceiver.DENY.equals(action)) return null;
         reply.put("allow", allow);
         if (ApprovalReceiver.ALLOW_ONCE.equals(action)) reply.put("notification_once", true);
         return MiniJson.stringify(reply);

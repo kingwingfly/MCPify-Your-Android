@@ -838,7 +838,11 @@ async fn handle_ui_rpc(
                         return Ok(serde_json::json!({"entries":rows}));
                     }
                     UiRpcCmd::DecideOperation => {
-                        state.resolve_approval_checked(serde_json::from_value(payload)?,crate::gate::probe_keyguard_locked).await?;
+                        if payload.get("help_action").is_some() {
+                            state.decide_help(serde_json::from_value(payload)?).await?;
+                        } else {
+                            state.resolve_approval_checked(serde_json::from_value(payload)?,crate::gate::probe_keyguard_locked).await?;
+                        }
                         return Ok(serde_json::json!({"operations":state.approval_list()}));
                     }
                     UiRpcCmd::SetAgentPolicy => crate::authority::change_policy(&state.paths,payload).await?,

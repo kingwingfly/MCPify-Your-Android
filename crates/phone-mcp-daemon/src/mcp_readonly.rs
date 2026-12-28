@@ -499,6 +499,8 @@ impl ReadonlyMcpServer {
         self.state.publish_snapshot(snapshot)?;
         let json = serde_json::to_string(&dto)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        self.state
+            .observed_screen(display_id, dto.layout_id.as_deref());
         Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
     }
 
@@ -646,6 +648,7 @@ impl ReadonlyMcpServer {
         } else if let Some(sid) = resolved_snapshot_id.as_deref() {
             ui_query::lookup_snapshot(&self.state, sid, Some(display_id))?;
         }
+        self.state.observed_screen(display_id, capture.layout_id());
         let meta = serde_json::json!({
             "display_id": display_id,
             "foreground_pkg": win_state.foreground_pkg,

@@ -7,6 +7,7 @@ public class Context {
     public static final String NOTIFICATION_SERVICE = "notification";
     public static final String SHORTCUT_SERVICE = "shortcut";
     public static final String INPUT_METHOD_SERVICE = "input_method";
+    public static final String WINDOW_SERVICE = "window";
     public Context getApplicationContext() { return null; }
     public File getFilesDir() { return null; }
     public String getPackageName() { return null; }

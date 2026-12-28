@@ -10,11 +10,12 @@ public final class ApprovalReceiver extends BroadcastReceiver {
     static final String ALLOW = "io.local.phonebridge.ALLOW_SESSION";
     static final String ALLOW_ONCE = "io.local.phonebridge.ALLOW_ONCE";
     static final String DENY = "io.local.phonebridge.DENY";
+    static final String TAKE = "io.local.phonebridge.TAKE_DISPLAY";
 
     @Override public void onReceive(Context context, Intent intent) {
         String action = intent.getAction();
         if (!WAKE.equals(action) && !ALLOW.equals(action)
-                && !ALLOW_ONCE.equals(action) && !DENY.equals(action)) return;
+                && !ALLOW_ONCE.equals(action) && !DENY.equals(action) && !TAKE.equals(action)) return;
         BridgeIpcServer ipc = BridgeApp.ensureIpc(context);
         PendingResult pending = goAsync();
         ipc.approvals.handle(ipc, action, intent.getStringExtra("request"), pending);

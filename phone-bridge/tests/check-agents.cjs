@@ -29,7 +29,7 @@ let confirm, rpc, message
 const methods = vm.runInNewContext(
   part('const APP_LABELS =', 'function showToast(') +
   part('let agentGeneration =', 'function renderRules(') +
-  '({renderAgents, confirmAgent, loadAgents, operationCard, language(v) { resolvedLang = v; lastMeta.ipc_connected = true }})', {
+  '({renderAgents, confirmAgent, loadAgents, operationCard, decideHelp, language(v) { resolvedLang = v; lastMeta.ipc_connected = true }})', {
     window:{}, document: { documentElement:{dataset:{theme:'light'}}, getElementById, querySelector:getElementById },
     updateHeroCopy(){}, renderVdList(){},
     openConfirm(title, description, callback, fingerprint, approving) { confirm = { title, description, callback, fingerprint, approving } },
@@ -45,6 +45,23 @@ async function check() {
     const card = methods.operationCard({name: 'demo', request: '12'.repeat(32), sha384: pin, seconds: 42,
       operation: {kind: 'double_tap', package: 'org.example.test', display_id: 7, x: 123, y: 234, keyword: 'Send'}})
     assert(card.includes(lang === 'zh' ? '双击 (123, 234)' : 'Double tap (123, 234)'))
+    const request = '34'.repeat(32)
+    const assistance = kind => methods.operationCard({name:'<img>', request, sha384:pin,
+      seconds:kind === 'help' ? 55 : null,
+      operation:{kind,package:'<script>', display_id:7, reason:'manual_input'}})
+    const pending = assistance('help'), held = assistance('assisting')
+    assert(pending.includes(lang === 'zh' ? '接手' : 'Take over') && !pending.includes('<img>'))
+    assert(held.includes(lang === 'zh' ? '交还副屏' : 'Hand back') && !held.includes('<script>'))
+    assert(!held.includes('time-left') && !held.includes('decideOperation('))
+    const button = {closest:()=>({dataset:{request,pin},querySelector:()=>({textContent:'Agent A'})})}
+    await methods.decideHelp(button,'take')
+    assert.equal(rpc.args.help_action,'take')
+    assert(!('allow' in rpc.args))
+    methods.decideHelp(button,'return')
+    assert(confirm.description.includes('Agent A') && rpc.args.help_action === 'take')
+    await confirm.callback()
+    assert.equal(rpc.args.help_action,'return')
+    assert.equal(rpc.args.request, request)
     assert(card.includes(lang === 'zh' ? '仅允许这次' : 'Allow once'))
     await methods.loadAgents()
     assert.equal(rpc.method, 'list_agents')

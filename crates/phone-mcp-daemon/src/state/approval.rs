@@ -38,7 +38,7 @@ struct Grant {
 #[derive(Clone)]
 pub(crate) struct ConnectionPermit {
     pub stop: CancellationToken,
-    client: Option<Arc<AllowedClientEntry>>,
+    pub(super) client: Option<Arc<AllowedClientEntry>>,
     mcp_grant: Arc<AsyncMutex<Option<Grant>>>,
     viewer_grant: Arc<AsyncMutex<Option<Grant>>>,
 }
@@ -82,6 +82,15 @@ pub(crate) enum Operation {
 }
 
 impl Operation {
+    fn display(&self) -> Option<u32> {
+        match self {
+            Self::Session { .. } | Self::Viewer => None,
+            Self::Tap { display_id, .. }
+            | Self::DoubleTap { display_id, .. }
+            | Self::Swipe { display_id, .. }
+            | Self::Input { display_id, .. } => Some(*display_id),
+        }
+    }
     fn allow_once(&self) -> bool {
         use crate::actuation::CHAT_PACKAGES;
         match self {
@@ -131,7 +140,7 @@ pub(crate) struct Decision {
     notification_once: bool,
 }
 
-fn current(paths: &ModePaths, client: &AllowedClientEntry) -> Result<()> {
+pub(super) fn current(paths: &ModePaths, client: &AllowedClientEntry) -> Result<()> {
     let clients = AllowedClients::load(&paths.allowed_clients_path)?;
     ensure!(
         client.role == ClientRole::Act
@@ -203,10 +212,17 @@ impl DaemonState {
     }
 
     pub(crate) fn approval_list(&self) -> Vec<serde_json::Value> {
-        Self::snapshot(&self.approvals.0.lock())
+        self.snapshot(&self.approvals.0.lock())
     }
 
-    fn snapshot(queue: &BTreeMap<String, Pending>) -> Vec<serde_json::Value> {
+    pub(super) fn withdraw_display_approvals(&self, id: u32) {
+        self.approvals
+            .0
+            .lock()
+            .retain(|_, p| p.operation.display() != Some(id));
+    }
+
+    fn snapshot(&self, queue: &BTreeMap<String, Pending>) -> Vec<serde_json::Value> {
         let now = Instant::now();
         queue
             .iter()
@@ -218,6 +234,7 @@ impl DaemonState {
                     "operation":p.operation, "allow_once":p.operation.allow_once(),
                 })
             })
+            .chain(self.assistance_cards())
             .collect()
     }
 
@@ -262,12 +279,12 @@ impl DaemonState {
         let queue = self.approvals.0.lock();
         if let Some(tx) = self.bridge_push_tx.read().as_ref() {
             let _ = tx.send(IpcMessage::ApprovalChanged {
-                operations: Self::snapshot(&queue),
+                operations: self.snapshot(&queue),
             });
         }
     }
 
-    fn wake_approval_ui(&self) {
+    pub(super) fn wake_approval_ui(&self) {
         // Manager may be frozen even when its IPC connection is open.
         // The intent carries no data or decision capability.
         if self.config.bridge_package != "io.local.phonebridge"
@@ -325,6 +342,9 @@ impl DaemonState {
         };
         {
             let mut queue = self.approvals.0.lock();
+            if let Some(id) = operation.display() {
+                ensure!(!self.help_in_progress(id), "OWNER_ASSISTANCE");
+            }
             ensure!(
                 queue.len() < 16 && !queue.values().any(|p| p.client.sha384 == client.sha384),
                 "PHONE_APPROVAL_PENDING: check Prism Manager"
@@ -366,6 +386,9 @@ impl DaemonState {
 }
 
 impl ConnectionPermit {
+    pub(super) fn same_connection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.mcp_grant, &other.mcp_grant)
+    }
     pub fn new(stop: CancellationToken, client: Option<AllowedClientEntry>) -> Self {
         Self {
             stop,
@@ -489,13 +512,15 @@ impl ConnectionPermit {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use phone_mcp_core::config::{AgentPolicy, DaemonConfig};
     use tempfile::TempDir;
     use zeroize::Zeroizing;
 
-    fn setup(approval: AgentApproval) -> (TempDir, DaemonState, DaemonState, ConnectionPermit) {
+    pub(in crate::state) fn setup(
+        approval: AgentApproval,
+    ) -> (TempDir, DaemonState, DaemonState, ConnectionPermit) {
         let tmp = tempfile::tempdir().unwrap();
         let paths = ModePaths::for_mode(RuntimeMode::Root, Some(tmp.path()));
         paths.ensure_dirs().unwrap();

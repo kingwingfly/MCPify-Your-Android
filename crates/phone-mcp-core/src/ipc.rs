@@ -242,6 +242,10 @@ pub struct VdResizePayload {
     pub width: u32,
     pub height: u32,
     pub attach_token: i64,
+    /// Present only for keyboard occlusion. Dimensions then describe the
+    /// existing display. Zero removes the inset owned by this attachment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ime_bottom: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

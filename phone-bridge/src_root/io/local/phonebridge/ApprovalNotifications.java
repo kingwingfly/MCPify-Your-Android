@@ -141,9 +141,16 @@ final class ApprovalNotifications {
                 .setOnlyAlertOnce(true)
                 .setAllowSystemGeneratedContextualActions(false)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
-                .setPublicVersion(redacted)
-                .setTimeoutAfter(prompt.seconds * 1000L)
+                .setPublicVersion(redacted);
+        if (prompt.kind == ApprovalPrompt.Kind.ASSISTING) {
+            return notification.addAction(action(zh ? "查看" : "Review", review)).build();
+        }
+        notification.setTimeoutAfter(prompt.seconds * 1000L)
                 .addAction(action(zh ? "拒绝" : "Deny", button(prompt, ApprovalReceiver.DENY, id)));
+        if (prompt.kind == ApprovalPrompt.Kind.HELP) {
+            return notification.addAction(action(zh ? "查看" : "Review", review))
+                    .addAction(action(zh ? "接手" : "Take over", button(prompt, ApprovalReceiver.TAKE, id))).build();
+        }
         if (prompt.kind != ApprovalPrompt.Kind.SESSION) {
             notification.addAction(action(zh ? "查看" : "Review", review));
         }
