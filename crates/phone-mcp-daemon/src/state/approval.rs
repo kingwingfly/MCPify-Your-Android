@@ -61,12 +61,22 @@ enum Verdict {
     },
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum ConnectionUse {
+    #[default]
+    Fresh,
+    Ordinary,
+    AuthenticatingRenewal,
+    Renewing,
+}
+
 /// Created once per authenticated TCP connection. The MCP router survives
 /// reconnects, so grants must never live in the router or be keyed by name.
 #[derive(Clone)]
 pub(crate) struct ConnectionPermit {
     pub stop: CancellationToken,
     pub(super) client: Option<Arc<AllowedClientEntry>>,
+    usage: Arc<Mutex<ConnectionUse>>,
     mcp_grant: Arc<AsyncMutex<Option<Arc<Grant>>>>,
     viewer_grant: Arc<AsyncMutex<Option<Arc<Grant>>>>,
 }
@@ -531,9 +541,51 @@ impl ConnectionPermit {
         Self {
             stop,
             client: client.map(Arc::new),
+            usage: Default::default(),
             mcp_grant: Default::default(),
             viewer_grant: Default::default(),
         }
+    }
+
+    // Shared by all HTTP/2 streams. A renewal occupies a fresh connection
+    // exclusively so no other stream can survive replacement of its pin.
+    pub fn admit_request(&self, renewal: bool) -> bool {
+        use ConnectionUse::*;
+        let mut usage = self.usage.lock();
+        *usage = match (*usage, renewal) {
+            (Fresh, true) => AuthenticatingRenewal,
+            (Fresh | Ordinary, false) => Ordinary,
+            _ => return false,
+        };
+        true
+    }
+
+    pub fn begin_renewal(&self) -> Result<()> {
+        let mut usage = self.usage.lock();
+        ensure!(
+            *usage == ConnectionUse::AuthenticatingRenewal,
+            "not a renewal connection"
+        );
+        *usage = ConnectionUse::Renewing;
+        Ok(())
+    }
+
+    pub fn can_finish_renewal(&self, current: &AllowedClients) -> bool {
+        let Some(old) = self.client.as_deref() else {
+            return false;
+        };
+        *self.usage.lock() == ConnectionUse::Renewing
+            && old.policy.auto_renew
+            && old.is_current()
+            && old.scope().is_some()
+            && current.clients.iter().any(|new| {
+                new.role == ClientRole::Act
+                    && new.enrollment_id.as_deref() == old.scope()
+                    && new.label == old.label
+                    && new.sha384 != old.sha384
+                    && new.is_current()
+                    && new.policy == old.policy
+            })
     }
 
     pub fn approval(&self) -> AgentApproval {
@@ -723,6 +775,36 @@ pub(super) mod tests {
             ConnectionPermit::new(CancellationToken::new(), Some(client)),
         )
     }
+    #[test]
+    fn only_a_dedicated_renewal_can_finish_after_pin_replacement() {
+        let (_tmp, _owner, _scoped, mut permit) = setup(AgentApproval::Phone);
+        let old = Arc::make_mut(permit.client.as_mut().unwrap());
+        old.policy.auto_renew = true;
+        let mut new = old.clone();
+        new.enrollment_id = old.agent_id.clone();
+        new.sha384 = "ab".repeat(48);
+        new.agent_id = Some(new.sha384.clone());
+        let mut current = AllowedClients { clients: vec![new] };
+        let ordinary = ConnectionPermit::new(CancellationToken::new(), Some(old.clone()));
+        assert!(ordinary.admit_request(false) && ordinary.admit_request(false));
+        assert!(!ordinary.admit_request(true));
+        assert!(!ordinary.can_finish_renewal(&current));
+        let other_stream = permit.clone();
+        assert!(permit.admit_request(true));
+        assert!(!other_stream.admit_request(false) && !other_stream.admit_request(true));
+        assert!(!permit.can_finish_renewal(&current));
+        permit.begin_renewal().unwrap();
+        assert!(other_stream.can_finish_renewal(&current));
+        assert!(!other_stream.admit_request(false) && !other_stream.admit_request(true));
+        current.clients[0].policy.auto_renew = false;
+        assert!(!permit.can_finish_renewal(&current));
+        current.clients[0].policy.auto_renew = true;
+        current.clients[0].enrollment_id = None;
+        assert!(!permit.can_finish_renewal(&current));
+        current.clients.clear();
+        assert!(!permit.can_finish_renewal(&current));
+    }
+
     async fn pending(owner: &DaemonState, allow: bool) -> Decision {
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {

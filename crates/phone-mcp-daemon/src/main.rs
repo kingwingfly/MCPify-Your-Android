@@ -519,8 +519,15 @@ async fn dispatch_authed_http(
     act_guard: ActAuthGuard,
     connection: ConnectionPermit,
 ) -> Result<axum::response::Response, std::convert::Infallible> {
-    state.record_request();
     let path = req.uri().path();
+    let renewal = path == "/internal/agent/renew" && req.method() == http::Method::POST;
+    if !connection.admit_request(renewal) {
+        return Ok(axum::response::Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .body(Body::empty())
+            .unwrap());
+    }
+    state.record_request();
     // Gateway transport metadata only. Never put this in a tool, resource
     // or notification. The receiving interface comes from the TCP socket.
     if path == "/internal/agent/lan" && req.method() == http::Method::HEAD {
@@ -550,7 +557,7 @@ async fn dispatch_authed_http(
             .body(Body::empty())
             .unwrap());
     }
-    if path == "/internal/agent/renew" && req.method() == http::Method::POST {
+    if renewal {
         let verified = match act_guard.authenticate_request(req, &auth).await {
             Err(e) => return Ok(e),
             Ok(v) => v,
@@ -576,6 +583,7 @@ async fn dispatch_authed_http(
                         .is_some_and(phone_mcp_core::enrollment::renewal_due),
                 "not due"
             );
+            connection.begin_renewal()?;
             authority::local_command(
                 &state.paths,
                 state.mode,
@@ -989,6 +997,7 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                     let revoked = CancellationToken::new();
                     let permit = ConnectionPermit::new(revoked.clone(),allowlist.find_by_sha384(&pin)
                         .filter(|c| c.scope().is_some() && c.role.allows_act()).cloned());
+                    let connection_use = permit.clone();
                     let svc = tower::service_fn(move |mut req: Request<Incoming>| {
                         if let Some(local) = local_address {
                             req.extensions_mut().insert(local);
@@ -1014,14 +1023,31 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                             _ = revoked.cancelled() => break,
                             _ = lan_cancel.cancelled(), if remote => break,
                             changed = clients.changed() => {
-                                let latest = clients.borrow_and_update();
-                                if changed.is_err()
-                                    || latest.find_by_sha384(&pin).map(|c| &c.policy) != Some(&original_policy)
-                                    || !still_authorized(&latest, &pin, role, agent_id.as_deref())
-                                {
-                                    tracing::info!("closing connection after client authorization change");
-                                    break;
+                                if changed.is_err() { break; }
+                                let finish_renewal = {
+                                    let latest = clients.borrow_and_update();
+                                    if latest.find_by_sha384(&pin).map(|c| &c.policy) == Some(&original_policy)
+                                        && still_authorized(&latest, &pin, role, agent_id.as_deref())
+                                    {
+                                        continue;
+                                    }
+                                    connection_use.can_finish_renewal(&latest)
+                                };
+                                // The authority commits the replacement pins before returning
+                                // the grant. Only its single signed POST may finish draining.
+                                if finish_renewal {
+                                    connection.as_mut().graceful_shutdown();
+                                    tokio::select! {
+                                        biased;
+                                        _ = revoked.cancelled() => (),
+                                        _ = parent.cancelled() => (),
+                                        _ = lan_cancel.cancelled(), if remote => (),
+                                        _ = clients.wait_for(|v| !connection_use.can_finish_renewal(v)) => (),
+                                        _ = tokio::time::timeout(Duration::from_secs(5), &mut connection) => (),
+                                    }
                                 }
+                                tracing::info!("closing connection after client authorization change");
+                                break;
                             }
                             result = &mut connection => {
                                 if let Err(e) = result {
