@@ -973,7 +973,7 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                     let role = session_auth.role;
                     let agent_id = session_auth.agent_id.clone();
                     let conn_state = conn_state.for_agent(agent_id.clone());
-                    let _session = conn_state.session_open();
+                    let _session = conn_state.session_open(remote);
                     let Some(original_policy) = allowlist.find_by_sha384(&pin).map(|c| c.policy.clone()) else { return };
                     // Never reuse a tool catalog or queued notifications from an
                     // earlier policy, even before the next allowlist poll.

@@ -471,7 +471,21 @@ async function exercise(width, theme) {
     await runConfirmAction()
     check(savedLan.name === 'start_lan' && savedLan.args.address === lan.lan_addresses[1] && savedLan.args.discover &&
       !$('#confirmLan input'), 'only explicitly selected LAN starts')
-    renderAgents({...lan,lan:lan.lan_addresses[1],lan_discovery:true})
+    const active = {...lan,lan:lan.lan_addresses[1],lan_discovery:true}
+    selectView('system')
+    renderAgents(active)
+    const emptyHeight = $('#phoneService').offsetHeight
+    check($('.lan-peers').textContent.includes('No LAN connections'), 'no peers on a listening phone')
+    const peers = Array.from({length:12},(_,i) => ({...agent,name:'peer-'+i,online:true,lan_connected:true}))
+    renderAgents({...active,agents:[...peers,{...agent,online:true,lan_connected:false}]})
+    check(emptyHeight > 0 && all('.lan-peers span').length === peers.length && $('#phoneService').offsetHeight === emptyHeight &&
+      $('.lan-peers').scrollWidth > $('.lan-peers').clientWidth, 'only LAN peers in a stable scrollable row')
+    check($('#agentList .agent-state').textContent === 'LAN', 'per-agent LAN indicator')
+    drag($('.lan-peers span'), 148)
+    check(!$('#navDrawer.open'), 'horizontal peer scrolling does not open navigation')
+    renderAgents({...active,agents:[{...agent,online:true}]})
+    check(!$('.lan-peers'), 'older daemons have unknown transport')
+    selectView('agents')
     $('#phoneService button[data-addr]').click()
     await runConfirmAction()
     check(savedLan.name === 'stop_lan', 'stop LAN without changing pairing')

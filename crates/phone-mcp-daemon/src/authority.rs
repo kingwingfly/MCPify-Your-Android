@@ -767,6 +767,64 @@ mod tests {
     }
 
     #[test]
+    fn inventory_tracks_lan_sessions_of_each_agent_until_the_last_disconnect() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = ModePaths::for_mode(RuntimeMode::Root, Some(tmp.path()));
+        paths.ensure_dirs().unwrap();
+        init(&paths).unwrap();
+        let enroll = |name: &str| {
+            let request = public_request(name);
+            let grant = approve(
+                &paths,
+                name,
+                &sha384_hex(request.as_bytes()),
+                request.as_bytes(),
+                AgentApproval::Phone,
+            )
+            .unwrap();
+            leaf_pin(&grant.act_cert_pem).unwrap()
+        };
+        let alpha = enroll("alpha");
+        let beta = enroll("beta");
+        let owner = crate::state::DaemonState::new(
+            RuntimeMode::Root,
+            paths,
+            DaemonConfig::default(),
+            Zeroizing::new([42; 32]),
+            vec![],
+        )
+        .unwrap();
+        let a = owner.for_agent(Some(alpha));
+        let b = owner.for_agent(Some(beta));
+        let status = |name: &str| {
+            let report = owner.agent_inventory(&Default::default()).unwrap();
+            let row = report["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["name"] == name)
+                .unwrap();
+            (
+                row["online"].as_bool().unwrap(),
+                row["lan_connected"].as_bool().unwrap(),
+            )
+        };
+        assert_eq!(status("alpha"), (false, false));
+        let local = a.session_open(false);
+        let first = a.session_open(true);
+        let second = a.session_open(true);
+        let other = b.session_open(true);
+        drop(first);
+        assert_eq!(status("alpha"), (true, true));
+        drop(second);
+        assert_eq!(status("alpha"), (true, false));
+        assert_eq!(status("beta"), (true, true));
+        drop((local, other));
+        assert_eq!(status("alpha"), (false, false));
+        assert_eq!(status("beta"), (false, false));
+    }
+
+    #[test]
     fn server_rotation_keeps_ca_and_policy_changes_bind_both_leaves() {
         let dir = tempfile::tempdir().unwrap();
         let paths = ModePaths::for_mode(RuntimeMode::Root, Some(dir.path()));

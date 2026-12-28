@@ -21,9 +21,11 @@ const later = Math.floor(Date.now()/1000) + 3*86400
 const data = {
   managed: true, pending: [{name: 'workstation', sha384: pin}],
   server_sha384: 'ef'.repeat(48), server_expires_at: later,
-  agents: [{name: '<img onerror=alert(1)>', sha384: 'b2'.repeat(48), expires_at: 1},
-    {name:'active', sha384: 'bb'.repeat(48),online:true},
-    {name:'idle', sha384: 'bc'.repeat(48),online:false}],
+  lan: '192.168.16.1:8765',
+  agents: [{name: 'expired', sha384: 'b2'.repeat(48), expires_at: 1,lan_connected:false},
+    {name:'active', sha384: 'bb'.repeat(48),online:true,lan_connected:false},
+    {name:'lan-peer<img onerror=alert(1)>',sha384:'ab'.repeat(48),online:true,lan_connected:true},
+    {name:'idle', sha384: 'bc'.repeat(48),online:false,lan_connected:false}],
 }
 let confirm, rpc, message
 const methods = vm.runInNewContext(
@@ -79,6 +81,9 @@ async function check() {
     assert(box.innerHTML.includes(lang === 'en' ? 'Idle' : '空闲'))
     assert(boxes.phoneService.innerHTML.includes(lang === 'en' ? 'Expires soon' : '即将到期'))
     assert(!box.innerHTML.includes('<img'))
+    assert(box.innerHTML.includes(lang === 'en' ? '>LAN<' : '>局域网<'))
+    assert(boxes.phoneService.innerHTML.includes('lan-peer&lt;img') && !boxes.phoneService.innerHTML.includes('<img'))
+    assert(!boxes.phoneService.innerHTML.includes('>active<') && !boxes.phoneService.innerHTML.includes('>idle<'))
     assert(boxes.enrollmentList.innerHTML.includes(pin))
     for (const action of ['approve','reject','revoke']) {
       rpc = null

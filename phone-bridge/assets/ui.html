@@ -970,6 +970,11 @@
     font-size: 1.125rem; letter-spacing: -.015em;
   }
   .agent-server .server-line { min-height: 60px; }
+  .lan-peers {
+    display: flex; align-items: center; gap: 10px; height: 44px; margin-top: -8px;
+    overflow-x: auto; white-space: nowrap; color: var(--muted); scrollbar-width: none;
+  }
+  .lan-peers span { flex: none; color: var(--primary); background: var(--surface-tonal); padding: 5px 12px; border-radius: 20px; }
   .server-line > .glyph:first-child { color: var(--primary); }
   .server-line .access-sub { margin: 0; }
   .server-line .btn { padding-inline: 12px; }
@@ -2617,6 +2622,8 @@
     finishPaging?.();
     if (e.touches.length !== 1 ||
         e.target.closest('textarea,select,input:not([type=checkbox],[type=radio]),[contenteditable],.filter-strip,.conv-action,.agent-pin,.inbox-menu')) return;
+    const peers = e.target.closest('.lan-peers');
+    if (peers && peers.scrollWidth > peers.clientWidth) return;
     const {clientX:x, clientY:y} = e.touches[0];
     const samples = [{distance:0, time:e.timeStamp}];
     const scrim = document.querySelector('#confirmSheetScrim.open') || document.querySelector('.sheet-scrim.open');
@@ -4727,7 +4734,8 @@
   function agentConnection(item, expired) {
     if (expired) return `<span class="rule-state agent-state expired">${tr('agent_expired')}</span>`;
     if (typeof item.online !== 'boolean') return '';
-    const label = item.online ? localText('已连接', 'Connected') : localText('空闲', 'Idle');
+    const label = !item.online ? localText('空闲', 'Idle')
+      : item.lan_connected === true ? localText('局域网', 'LAN') : localText('已连接', 'Connected');
     return `<span class="rule-state agent-state${item.online ? '' : ' paused'}">${label}</span>`;
   }
 
@@ -5432,6 +5440,8 @@
     const addresses = choices.filter(a => typeof a === 'string' && /^(?:[0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}$/.test(a));
     const action = data.lan ? localText('关闭','Stop') : canDiscover ? localText('开启','Enable') : localText('恢复','Resume');
     const hint = data.lan ? escapeHtml(data.lan) : !addresses.length && canDiscover ? localText('没有可用的内网地址','No local address available') : localText('已关闭','Off');
+    const peers = data.agents.filter(a => a.online === true && a.lan_connected === true);
+    const showPeers = data.lan && data.agents.every(a => typeof a.lan_connected === 'boolean');
     return `<div class="agent-server">
       <div class="server-line">
         ${accessIcon('lan')}
@@ -5440,6 +5450,9 @@
         ${data.lan || addresses.length ? `<button class="btn btn-tonal btn-sm" data-addr="${escapeHtml(data.lan || addresses.join(','))}"
           onclick="changeLan(this,${!!data.lan},${canDiscover})">${action}</button>` : ''}
       </div>
+      ${showPeers ? `<div class="lan-peers">${peers.length
+        ? localText('已连接','Connected') + peers.map(a => `<span>${escapeHtml(a.name)}</span>`).join('')
+        : localText('暂无局域网连接','No LAN connections')}</div>` : ''}
       <details>
         <summary class="server-line">${accessIcon('shield')}
           <span class="server-copy">${escapeHtml(tr('agent_server'))}
@@ -5996,7 +6009,7 @@
   };
 
   setInterval(() => {
-    if (['overview','agents','displays'].includes(currentView) ||
+    if (['overview','agents','displays','system'].includes(currentView) ||
         document.getElementById('requestsScrim').classList.contains('open')) loadAgents(true);
   }, 5000);
   renderFormSwitches();

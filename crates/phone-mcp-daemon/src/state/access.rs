@@ -10,30 +10,41 @@ use phone_mcp_core::{
 #[derive(Default)]
 pub(super) struct Activity {
     count: usize,
+    lan: usize,
     last_ms: i64,
 }
 
-pub struct LiveSession(DaemonState);
+pub struct LiveSession {
+    state: DaemonState,
+    lan: bool,
+}
 impl Drop for LiveSession {
     fn drop(&mut self) {
-        if let Some(id) = &self.0.agent_id
-            && let Some(row) = self.0.activity.lock().get_mut(id)
+        if let Some(id) = &self.state.agent_id
+            && let Some(row) = self.state.activity.lock().get_mut(id)
         {
             row.count = row.count.saturating_sub(1);
+            row.lan = row.lan.saturating_sub(usize::from(self.lan));
             row.last_ms = now_epoch_ms();
         }
     }
 }
 
 impl DaemonState {
-    pub fn session_open(&self) -> LiveSession {
+    // The listener accepted this socket. A tunnel can be USB, wireless ADB
+    // or another local forward, so only the separate LAN listener is named.
+    pub fn session_open(&self, lan: bool) -> LiveSession {
         if let Some(id) = &self.agent_id {
             let mut activity = self.activity.lock();
             let row = activity.entry(id.clone()).or_default();
             row.count += 1;
+            row.lan += usize::from(lan);
             row.last_ms = now_epoch_ms();
         }
-        LiveSession(self.clone())
+        LiveSession {
+            state: self.clone(),
+            lan,
+        }
     }
     pub fn record_request(&self) {
         if let Some(id) = &self.agent_id
@@ -122,6 +133,7 @@ impl DaemonState {
                 }
                 let entry = activity.get(scope);
                 row["online"] = entry.is_some_and(|r| r.count > 0).into();
+                row["lan_connected"] = entry.is_some_and(|r| r.lan > 0).into();
                 row["last_ms"] = entry.map(|r| r.last_ms).into();
                 row["displays"]=serde_json::json!(displays.iter().filter(|d|d.owner.as_deref()==Some(scope)).map(|d|
                     serde_json::json!({"id":d.display_id,"package":foreground.get(&d.display_id).or(d.foreground_pkg.as_ref()),"exited":d.app_exited})
