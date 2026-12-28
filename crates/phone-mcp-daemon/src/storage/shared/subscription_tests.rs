@@ -79,7 +79,7 @@ impl Lab {
             n,
             Some(Pull {
                 subscription: name.into(),
-                conversation_id: self.id.clone(),
+                conversation_id: Some(self.id.clone()),
                 limit: Some(limit),
             }),
         )
@@ -103,6 +103,118 @@ impl Lab {
         self.db =
             StorageActor::open(&self.paths.db_path, Zeroizing::new([33; 32]), cutoff).unwrap();
     }
+}
+
+#[test]
+fn named_pull_only_resolves_one_visible_conversation_and_preserves_the_receipt() {
+    let mut lab = Lab::new();
+    let named = |lab: &Lab, who, args| lab.read(who, Some(serde_json::from_value(args)?));
+    let args = json!({"subscription":"alerts","limit":1});
+    assert!(named(&lab, 1, args.clone()).is_err());
+    let state = lab.create(0, "alerts", "history");
+    lab.post("second", 11);
+    let batch = named(&lab, 1, args.clone()).unwrap();
+    assert_eq!(batch["conversation_id"], lab.id);
+    assert_eq!(batch["messages"][0]["text"], "first");
+    assert_eq!(batch["has_more"], true);
+    assert_eq!(lab.read(1, None).unwrap()["subscriptions"][0]["pending"], 2);
+    assert_eq!(lab.db.handle_stats().unwrap().unread_events, 2);
+    for invalid in [Value::Null, json!(""), json!("guessed"), json!(9)] {
+        assert!(
+            named(
+                &lab,
+                1,
+                json!({"subscription":"alerts","conversation_id":invalid})
+            )
+            .is_err()
+        );
+    }
+    assert!(named(&lab, 1, json!({"subscription":"alerts","limit":0})).is_err());
+    assert!(named(&lab, 3, args.clone()).is_err());
+    assert!(lab.ack(2, "alerts", &batch).is_err());
+    lab.ack(0, "alerts", &batch).unwrap();
+    let rest = lab.pull(1, "alerts", 10).unwrap();
+    assert_eq!(rest["messages"][0]["text"], "second");
+    lab.ack(0, "alerts", &rest).unwrap();
+    let empty = named(&lab, 1, args.clone()).unwrap();
+    assert_eq!(empty["messages"], json!([]));
+    assert!(empty["receipt"].is_null());
+    lab.admin(
+        0,
+        json!({"op":"pause","name":"alerts","revision":state["subscriptions"][0]["revision"]}),
+    )
+    .unwrap();
+    assert!(named(&lab, 1, args).is_err());
+}
+
+#[test]
+fn named_pull_returns_only_visible_choices_even_with_one_pending_conversation() {
+    let mut lab = Lab::new();
+    let other_pkg = "org.example.second";
+    lab.db
+        .handle_insert(event(other_pkg, true, "other", 11))
+        .unwrap();
+    let other = fixture_id(&lab.db, other_pkg, "r");
+    for leaf in &mut lab.clients.clients[..2] {
+        leaf.policy.shared_threads.push(other.clone());
+    }
+    lab.clients.save(&lab.paths.allowed_clients_path).unwrap();
+    lab.admin(
+        0,
+        json!({"op":"create","name":"alerts","start":"now","threads":[lab.id,other]}),
+    )
+    .unwrap();
+    lab.post("new", 12);
+    let named = |lab: &Lab| {
+        lab.read(
+            1,
+            Some(serde_json::from_value(json!({"subscription":"alerts"}))?),
+        )
+    };
+    let choices = named(&lab).unwrap();
+    assert_eq!(choices["status"], "choose_conversation");
+    assert_eq!(
+        choices["conversations"],
+        lab.read(1, None).unwrap()["subscriptions"][0]["conversations"]
+    );
+    assert_eq!(choices["conversations"].as_array().unwrap().len(), 2);
+    for field in [
+        "messages",
+        "receipt",
+        "conversation_id",
+        "coverage",
+        "revision",
+    ] {
+        assert!(choices.get(field).is_none());
+    }
+    let mut selected = choices["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["pending"] == 1);
+    let id = &selected.next().unwrap()["conversation_id"];
+    assert!(selected.next().is_none());
+    let explicit = serde_json::from_value(
+        json!({"subscription":choices["subscription"],"conversation_id":id}),
+    )
+    .unwrap();
+    let batch = lab.read(1, Some(explicit)).unwrap();
+    assert_eq!(batch["messages"][0]["text"], "new");
+    for leaf in &mut lab.clients.clients[..2] {
+        leaf.policy.packages = Some(vec![PKG.into()]);
+    }
+    lab.clients.save(&lab.paths.allowed_clients_path).unwrap();
+    let only = named(&lab).unwrap();
+    assert_eq!(only["conversation_id"], lab.id);
+    assert!(!only.to_string().contains(&other));
+    let revoked =
+        serde_json::from_value(json!({"subscription":"alerts","conversation_id":other})).unwrap();
+    assert!(lab.read(1, Some(revoked)).is_err());
+    for leaf in &mut lab.clients.clients[..2] {
+        leaf.policy.packages = Some(vec![]);
+    }
+    lab.clients.save(&lab.paths.allowed_clients_path).unwrap();
+    assert!(named(&lab).is_err());
 }
 
 #[test]

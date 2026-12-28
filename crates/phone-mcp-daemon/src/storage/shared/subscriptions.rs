@@ -75,13 +75,23 @@ enum Start {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Pull {
-    /// Exact owner-created subscription from list_message_subscriptions.
+    /// Exact owner-created subscription name. Use list_message_subscriptions if unknown.
     pub subscription: String,
-    /// One conversation in this subscription.
-    pub conversation_id: String,
+    /// Omit for a named subscription. If prompted, copy a returned conversation_id exactly.
+    #[serde(default, deserialize_with = "explicit_conversation")]
+    #[schemars(with = "String", skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
     /// Oldest pending messages first. Defaults to 50.
     #[schemars(range(min = 1, max = 100))]
     pub limit: Option<u32>,
+}
+
+// Only omission requests selection by name. A supplied null must not change
+// an explicitly targeted read into an implicit read.
+fn explicit_conversation<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(value).map(Some)
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -177,6 +187,13 @@ struct Subscription {
     threads: BTreeMap<String, Progress>,
 }
 
+#[derive(Serialize)]
+struct ConversationStatus<'a> {
+    conversation_id: &'a str,
+    pending: i64,
+    gap: bool,
+}
+
 type Entries = BTreeMap<String, Subscription>;
 type Ledger = BTreeMap<String, Entries>;
 
@@ -198,22 +215,18 @@ fn revision() -> Result<String> {
     Ok(hex_encode(random_bytes::<16>()?.as_ref()))
 }
 
-fn lookup<'a>(
-    entries: &'a Entries,
-    name: &str,
-    id: &str,
-    identity: &Identity<'_>,
-) -> Result<(&'a Subscription, &'a Progress)> {
-    let sub = entries
+fn active<'a>(entries: &'a Entries, name: &str) -> Result<&'a Subscription> {
+    entries
         .get(name)
         .filter(|s| !s.paused)
-        .context("SUBSCRIPTION_UNAVAILABLE")?;
-    let progress = sub
-        .threads
+        .context("SUBSCRIPTION_UNAVAILABLE")
+}
+
+fn progress<'a>(sub: &'a Subscription, id: &str, who: &Identity<'_>) -> Result<&'a Progress> {
+    sub.threads
         .get(id)
-        .filter(|p| identity.permits(id, p))
-        .context("SUBSCRIPTION_UNAVAILABLE")?;
-    Ok((sub, progress))
+        .filter(|p| who.permits(id, p))
+        .context("SUBSCRIPTION_UNAVAILABLE")
 }
 
 // Authenticate both ends of a contiguous batch. A competing confirmation
@@ -467,42 +480,54 @@ impl StorageActor {
         Ok(())
     }
 
+    fn conversation_status<'a>(
+        &self,
+        sub: &'a Subscription,
+        who: &Identity<'_>,
+    ) -> Result<Vec<ConversationStatus<'a>>> {
+        let mut count=self.mem.prepare_cached(&format!(
+            "SELECT COUNT(*) {SHARED_ROWS} AND m.package=?4 AND (max(m.id,coalesce(witness.id,m.id)),m.id)>(?5,?6)"
+        ))?;
+        let now = crate::state::now_epoch_ms();
+        let mut threads = Vec::new();
+        for (id, p) in &sub.threads {
+            if !who.permits(id, p) {
+                continue;
+            }
+            let (kind, thread) = id.split_at(2);
+            let pending = count.query_row(
+                params![
+                    thread,
+                    kind,
+                    now,
+                    p.package,
+                    p.position.visible,
+                    p.position.row
+                ],
+                |r| r.get(0),
+            )?;
+            threads.push(ConversationStatus {
+                conversation_id: id,
+                pending,
+                gap: p.gap,
+            });
+        }
+        Ok(threads)
+    }
+
     fn subscription_status(
         &self,
         entries: &Entries,
         who: &Identity<'_>,
         manager: bool,
     ) -> Result<Value> {
-        let mut count=self.mem.prepare_cached(&format!(
-            "SELECT COUNT(*) {SHARED_ROWS} AND m.package=?4 AND (max(m.id,coalesce(witness.id,m.id)),m.id)>(?5,?6)"
-        ))?;
-        let now = crate::state::now_epoch_ms();
         let mut list = Vec::new();
         for (name, sub) in entries {
-            let mut threads = Vec::new();
-            let mut pending = 0i64;
-            for (id, p) in &sub.threads {
-                if !who.permits(id, p) {
-                    continue;
-                }
-                let (kind, thread) = id.split_at(2);
-                let n: i64 = count.query_row(
-                    params![
-                        thread,
-                        kind,
-                        now,
-                        p.package,
-                        p.position.visible,
-                        p.position.row
-                    ],
-                    |r| r.get(0),
-                )?;
-                pending += n;
-                threads.push(json!({"conversation_id":id,"pending":n,"gap":p.gap}));
-            }
+            let threads = self.conversation_status(sub, who)?;
             if !manager && threads.is_empty() {
                 continue;
             }
+            let pending: i64 = threads.iter().map(|t| t.pending).sum();
             let mut item = json!({"subscription":name,"paused":sub.paused,"pending":pending,"last_ack_ms":sub.last_ack_ms,"conversations":threads});
             if manager {
                 item["revision"] = json!(&sub.revision);
@@ -527,12 +552,31 @@ impl StorageActor {
     }
 
     fn pull(&self, entries: &Entries, who: &Identity<'_>, req: Pull) -> Result<Value> {
-        let id = &req.conversation_id;
-        let (sub, progress) = lookup(entries, &req.subscription, id, who)?;
         ensure!(
             (1..=100).contains(&req.limit.unwrap_or(50)),
             "invalid limit"
         );
+        let sub = active(entries, &req.subscription)?;
+        let id = match req.conversation_id.as_deref() {
+            Some(id) => id,
+            None => {
+                // Resolve on the storage actor under the same policy as the
+                // batch. Never pick the first of several visible conversations.
+                let threads = self.conversation_status(sub, who)?;
+                match threads.as_slice() {
+                    [] => bail!("SUBSCRIPTION_UNAVAILABLE"),
+                    [only] => only.conversation_id,
+                    _ => {
+                        return Ok(json!({
+                            "status":"choose_conversation","subscription":req.subscription,
+                            "conversations":threads,
+                            "next":"Call pull_shared_messages with this subscription and each requested pending conversation_id. Report any gaps."
+                        }));
+                    }
+                }
+            }
+        };
+        let progress = progress(sub, id, who)?;
         let codec = Cursors::new(&self.master_key, &who.reader)?;
         // Use the same redaction, membership checks and first-visibility order
         // as a watch. No free-form filters can skip unprocessed rows.
@@ -540,7 +584,7 @@ impl StorageActor {
             &codec,
             who.policy,
             ReadMessages {
-                conversation_id: id.clone(),
+                conversation_id: id.to_owned(),
                 limit: req.limit,
                 after_cursor: Some(codec.encode(id, progress.position)?),
                 ..Default::default()
@@ -562,7 +606,8 @@ impl StorageActor {
 
     fn acknowledge(&self, entries: &mut Entries, who: &Identity<'_>, req: Ack) -> Result<bool> {
         let id = &req.conversation_id;
-        let (sub, p) = lookup(entries, &req.subscription, id, who)?;
+        let sub = active(entries, &req.subscription)?;
+        let p = progress(sub, id, who)?;
         ensure!(req.receipt.len() == 88, "invalid receipt");
         let digest = sha384_hex(req.receipt.as_bytes());
         if p.last_receipt.as_ref() == Some(&digest) {

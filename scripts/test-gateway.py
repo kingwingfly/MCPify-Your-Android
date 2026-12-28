@@ -331,13 +331,22 @@ def check_headless(root, binaries, wait_for_expiry=False):
         require(all(r["auto_preview"] and not r["viewer"] for r in panel(cfg)["routes"]),
                 "desktop-free preview setting must not start a viewer")
 
-        def client(name, role="act", allowed=True, subscription=None, ack=False):
-            extra = ["--default-subscription", subscription] if subscription else []
-            if ack:
-                extra.append("--ack-after-summary")
-            p = stack.enter_context(process(proxy, "connect", "--route", prefix + "-" + name,
-                                             "--endpoint", role, *extra))
+        def client(name, role="act", allowed=True, subscription=None, ack=False, fmt="codex"):
+            route = prefix + "-" + name
             if subscription:
+                # Launch the exported stdio command directly. No model, global client configuration
+                # or observation wrapper that could change an omitted arguments field.
+                exported = run(proxy, "gateway", "--config", cfg, "--print-for", str(os.geteuid()),
+                               "--route", route, "--client", fmt, "--default-subscription", subscription,
+                               *(["--ack-after-summary"] if ack else []))
+                servers = (json.loads(exported)["mcpServers"] if fmt == "agy"
+                           else tomllib.loads(exported.decode())["mcp_servers"])
+                spec = servers[f"phone-{route}-{role}"]
+                require(Path(spec["command"]).samefile(proxy), "unexpected connector in config")
+                p = stack.enter_context(process(spec["command"], *spec["args"]))
+            else:
+                p = stack.enter_context(process(proxy, "connect", "--route", route, "--endpoint", role))
+            if subscription and fmt == "codex":
                 probe = call(p, "server/discover", {}, 0)
                 require(probe["error"]["code"] == -32601, "discovery failed with preferences")
             reply = call(p, "initialize", INIT, 1)
@@ -353,6 +362,15 @@ def check_headless(root, binaries, wait_for_expiry=False):
                         "list_message_subscriptions", "pull_shared_messages"}
                     require({t["name"] for t in tools if subscription in t["description"]} == targets,
                             "client hints missing or attached to unrelated tools")
+                    if role == "readonly":
+                        pull = next(t for t in tools if t["name"] == "pull_shared_messages")
+                        schema = pull["inputSchema"]
+                        field = schema["properties"]["conversation_id"]
+                        require(schema["required"] == ["subscription"] and field["type"] == "string"
+                                and "default" not in field, "invalid optional conversation schema")
+                        example = json.dumps({"subscription": subscription}, separators=(",", ":"))
+                        require(example in pull["description"] and "choose_conversation" in pull["description"],
+                                "named pull instructions missing")
                 else:
                     require("recap_" not in json.dumps([reply, tools]), "preference leaked to another client")
             return p
@@ -361,14 +379,18 @@ def check_headless(root, binaries, wait_for_expiry=False):
         client("off", allowed=False)
         check_message_wait(phone, cfg, client("off", "readonly"))
         first = client("limited", "readonly", subscription="recap_codex", ack=True)
-        second = client("limited", "readonly", subscription="recap_agy")
+        second = client("limited", "readonly", subscription="recap_agy", fmt="agy")
+        direct = call(second, "tools/call", {"name": "pull_shared_messages",
+                      "arguments": {"subscription": "recap_agy"}}, "named")
+        require("SUBSCRIPTION_UNAVAILABLE" in direct.get("error", {}).get("message", ""),
+                "name-only pull must reach the phone and respect missing owner opt-in")
         for reader, expected, other in ((first, "recap_codex", "recap_agy"), (second, "recap_agy", "recap_codex")):
             discovery = json.dumps(call(reader, "tools/list", {}, 3))
             require(expected in discovery and other not in discovery, "preferences crossed clients")
             observed = call(reader, "tools/call", {"name":"list_message_subscriptions","arguments":{}}, 4)
             require(json.loads(observed["result"]["content"][0]["text"]) == {"subscriptions":[]},
                     "client preferences must not create subscriptions or change results")
-        print("Two clients on one route retained independent defaults without creating subscriptions")
+        print("Codex and agy exports launched with independent defaults, named pull respected owner opt-in")
         for seq, fields in enumerate(({}, {"arguments": {}}), 21):
             result = call(second, "tools/call", {"name": "list_message_subscriptions", **fields}, seq)
             require("result" in result and not result["result"].get("isError")
