@@ -6,38 +6,11 @@ use phone_mcp_core::{
     config::AgentApproval,
     enrollment::AgentGrant,
     invitation::{Invitation, PAIR_HOST, read_record, write_record},
-    pqc::{sha384_hex, write_secret_file},
+    pqc::sha384_hex,
 };
 use std::{net::SocketAddrV4, time::Duration};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
-
-pub async fn enable_lan(state: &DaemonState, addr: SocketAddrV4) -> Result<()> {
-    let base: SocketAddrV4 = state.config.listen_addr.parse()?;
-    ensure!(
-        base.ip().is_loopback()
-            && addr.ip().is_private()
-            && addr.port() == base.port()
-            && addr.port() >= 1024,
-        "invalid address"
-    );
-    if let Some(active) = state.lan.borrow().as_ref() {
-        ensure!(
-            active.local_addr()? == addr.into(),
-            "stop existing LAN access first"
-        );
-        return Ok(());
-    }
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .context("LAN_BIND_FAILED")?;
-    write_secret_file(
-        &state.paths.data_dir.join("last-lan.txt"),
-        addr.to_string().as_bytes(),
-    )?;
-    state.lan.send_replace(Some(std::sync::Arc::new(listener)));
-    Ok(())
-}
 
 pub async fn start(state: &DaemonState, payload: serde_json::Value) -> Result<()> {
     let approval: AgentApproval = serde_json::from_value(
@@ -78,7 +51,7 @@ async fn exchange(state: &DaemonState, invite: Invitation, approval: AgentApprov
         let std::net::IpAddr::V4(ip) = local.ip() else {
             anyhow::bail!("IPv4 required")
         };
-        enable_lan(state, SocketAddrV4::new(ip, base.port())).await?;
+        crate::lan::enable(state, SocketAddrV4::new(ip, base.port()), false).await?;
     }
     invite.validate()?;
     ensure!(!crate::gate::probe_keyguard_locked().await, "PHONE_LOCKED");

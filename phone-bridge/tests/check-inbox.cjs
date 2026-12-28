@@ -454,6 +454,40 @@ async function exercise(width, theme) {
     $('#operationList').textContent.includes('120 ms'), 'sensitive operation details are escaped')
   const agent = {name:'workstation',sha384:'bc'.repeat(48),policy:{approval:'phone'}}
   const inventory = {managed:true,phone_approval:true,operations:[],pending:[],agents:[],server_sha384:'ab'.repeat(48)}
+  {
+    const earlier = callRpc
+    let savedLan = null
+    const lan = {...inventory,lan_addresses:['192.168.16.1:8765','10.0.0.8:8765']}
+    callRpc = async (name,args) => { savedLan = {name,args}; return {ok:true,data:inventory} }
+    renderAgents(lan)
+    $('#phoneService button[data-addr]').click()
+    check(!savedLan && !$('#confirmLan input[type=checkbox]').checked && all('#confirmLan input[type=radio]').length === 2,
+      'LAN discovery defaults off with a fresh choice of addresses')
+    $('#confirmLan input[type=checkbox]').click()
+    await runConfirmAction()
+    check(!savedLan && $('#confirmOkBtn').disabled && !$('#confirmLan input[type=radio]:checked'),
+      'switching on discovery cannot pick a network for the owner')
+    all('#confirmLan input[type=radio]')[1].click()
+    await runConfirmAction()
+    check(savedLan.name === 'start_lan' && savedLan.args.address === lan.lan_addresses[1] && savedLan.args.discover &&
+      !$('#confirmLan input'), 'only explicitly selected LAN starts')
+    renderAgents({...lan,lan:lan.lan_addresses[1],lan_discovery:true})
+    $('#phoneService button[data-addr]').click()
+    await runConfirmAction()
+    check(savedLan.name === 'stop_lan', 'stop LAN without changing pairing')
+    renderAgents({...inventory,lan_addresses:[lan.lan_addresses[0]]})
+    $('#phoneService button[data-addr]').click()
+    await runConfirmAction()
+    check(savedLan.name === 'start_lan' && savedLan.args.address === lan.lan_addresses[0] && !savedLan.args.discover,
+      'single address can start without discovery')
+    renderAgents(lan)
+    $('#phoneService button[data-addr]').click()
+    closeConfirm()
+    check(!$('#confirmOkBtn').disabled, 'cancelled LAN choice does not block later confirmations')
+    renderAgents({...inventory,lan_addresses:[],last_lan:'10.0.0.1:8765'})
+    check(!$('#phoneService button[data-addr]'), 'stale last address never offered')
+    callRpc = earlier
+  }
   const many = Array.from({length:32}, (_,i) => ({...agent, name:'device-'+i, online:true}))
   const top = selector => $(selector).getBoundingClientRect().top
   renderAgents(inventory)

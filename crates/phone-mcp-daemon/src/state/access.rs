@@ -133,13 +133,10 @@ impl DaemonState {
             .and_then(|raw| raw.parse::<std::net::SocketAddrV4>().ok())
             .map(|x| x.to_string())
             .into();
-        report["lan"] = self
-            .lan
-            .borrow()
-            .as_ref()
-            .and_then(|l| l.local_addr().ok())
-            .map(|x| x.to_string())
-            .into();
+        report["lan_addresses"] = serde_json::json!(crate::lan::choices(self));
+        let listener = self.lan.borrow();
+        report["lan"] = listener.as_ref().map(|l| l.addr.to_string()).into();
+        report["lan_discovery"] = listener.as_ref().is_some_and(|l| l.discoverable()).into();
         Ok(report)
     }
 }

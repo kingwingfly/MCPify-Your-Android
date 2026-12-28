@@ -1012,6 +1012,10 @@
   }
   .approval-option input:checked { border: 6px solid var(--primary); }
   .access-setting { padding: 16px 2px; }
+  .lan-choices { max-height: 150px; overflow-y: auto; display: grid; gap: 6px; }
+  .lan-choices label { display: flex; padding: 12px; align-items: center; gap: 12px;
+    border-radius: 14px; background: var(--surface-tonal); font-variant-numeric: tabular-nums; }
+  .lan-choices input { margin: 0; accent-color: var(--primary); width: 18px; height: 18px; }
   .access-setting.renewal { border-block: 1px solid var(--border); }
   .access-setting input[type=checkbox] {
     appearance: none; position: relative; width: 48px; height: 28px; border-radius: 24px;
@@ -1801,6 +1805,7 @@
       <div class="sheet-handle"></div>
       <div class="card-title" id="confirmTitle" style="margin-bottom:6px;">--</div>
       <p class="hint" id="confirmDesc">--</p>
+      <div id="confirmLan"></div>
       <div id="confirmIdentity" class="hidden">
         <div class="field-label" data-i18n="access_identity"></div>
         <code class="agent-pin" id="confirmFingerprint"></code>
@@ -4557,11 +4562,14 @@
     syncScrollLock();
   }
   function closeConfirm() {
+    document.getElementById('confirmLan').replaceChildren();
+    document.getElementById('confirmOkBtn').disabled = false;
     document.getElementById('confirmSheetScrim').classList.remove('open');
     pendingConfirmFn = null;
     syncScrollLock();
   }
   async function runConfirmAction() {
+    if (document.getElementById('confirmOkBtn').disabled) return;
     const fn = pendingConfirmFn;
     closeConfirm();
     if (fn) await fn();
@@ -5419,15 +5427,18 @@
 
   function agentServer(data) {
     if (!/^[0-9a-f]{96}$/.test(data.server_sha384 || '')) return '';
-    const addr = data.lan || data.last_lan;
+    const canDiscover = Array.isArray(data.lan_addresses);
+    const choices = canDiscover ? data.lan_addresses : [data.last_lan];
+    const addresses = choices.filter(a => typeof a === 'string' && /^(?:[0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}$/.test(a));
+    const action = data.lan ? localText('关闭','Stop') : canDiscover ? localText('开启','Enable') : localText('恢复','Resume');
+    const hint = data.lan ? escapeHtml(data.lan) : !addresses.length && canDiscover ? localText('没有可用的内网地址','No local address available') : localText('已关闭','Off');
     return `<div class="agent-server">
       <div class="server-line">
         ${accessIcon('lan')}
-        <span class="server-copy">${localText('局域网连接','Local network')}
-          ${data.lan ? `<small>${escapeHtml(data.lan)}</small>` : ''}</span>
-        ${addr ? `<button class="btn btn-tonal btn-sm" data-addr="${escapeHtml(addr)}" onclick="changeLan(this,${!!data.lan})">
-          ${data.lan ? localText('关闭','Stop LAN') : localText('恢复','Resume LAN')}</button>` :
-          `<span class="access-sub">${localText('已关闭','Off')}</span>`}
+        <span class="server-copy">${data.lan_discovery ? localText('局域网 · 可发现','LAN · Discoverable') : localText('局域网连接','Local network')}
+          <small>${hint}</small></span>
+        ${data.lan || addresses.length ? `<button class="btn btn-tonal btn-sm" data-addr="${escapeHtml(data.lan || addresses.join(','))}"
+          onclick="changeLan(this,${!!data.lan},${canDiscover})">${action}</button>` : ''}
       </div>
       <details>
         <summary class="server-line">${accessIcon('shield')}
@@ -5489,11 +5500,35 @@
       groupedFingerprint(sha384), true);
   }
 
-  function changeLan(btn, stop) {
+  function changeLan(btn, stop, canDiscover) {
     const address = btn.dataset.addr;
-    openConfirm(btn.textContent.trim(), (stop ? localText('将断开局域网连接','Disconnect LAN sessions') :
-      localText('仅允许已配对的客户端通过此地址连接','Allow paired clients on this address')) + ' · ' + address,
-      () => saveAccess(stop ? 'stop_lan' : 'start_lan', {address}), '', !stop);
+    if (stop || !canDiscover) {
+      openConfirm(btn.textContent.trim(), (stop ? localText('将断开局域网连接','Disconnect LAN sessions') :
+        localText('仅允许已配对的客户端通过此地址连接','Allow paired clients on this address')) + ' · ' + address,
+        () => saveAccess(stop ? 'stop_lan' : 'start_lan', {address}), '', !stop);
+      return;
+    }
+    const choices = address.split(',');
+    const options = document.createElement('div');
+    options.innerHTML = `<div class="lan-choices">${choices.map(addr =>
+      `<label><input type="radio" name="lan-address" value="${escapeHtml(addr)}" ${choices.length === 1 ? 'checked' : ''}>${escapeHtml(addr)}</label>`
+    ).join('')}</div>
+      <label class="access-setting">
+        <span><strong>${localText('允许局域网发现','LAN discovery')}</strong>
+          <span class="access-sub">${localText('向同一网络通告服务，不含设备名和身份信息。','Announce the service locally without a device name or identity.')}</span></span>
+        <input type="checkbox" role="switch">
+      </label>`;
+    openConfirm(localText('开启局域网连接？','Enable LAN access?'),
+      localText('仅在可信网络开启。只有已配对的客户端可以连接。地址失效或服务重启后关闭。',
+        'Use a trusted network. Only paired clients can connect. Stops on address loss or service restart.'),
+      () => saveAccess('start_lan', {address:options.querySelector('input[type=radio]:checked').value,
+        discover:options.querySelector('input[type=checkbox]').checked}), '', true);
+    document.getElementById('confirmLan').replaceChildren(options);
+    const ok = document.getElementById('confirmOkBtn');
+    ok.disabled = choices.length !== 1;
+    options.addEventListener('change', () => {
+      ok.disabled = !options.querySelector('input[type=radio]:checked');
+    });
   }
 
   function rotateServer(sha384) {

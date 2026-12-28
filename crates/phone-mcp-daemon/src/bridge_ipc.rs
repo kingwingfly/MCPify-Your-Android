@@ -857,13 +857,18 @@ async fn handle_ui_rpc(
                         phone_mcp_core::pqc::parse_sha384_hex(pin)?;
                         crate::authority::local_command(&state.paths,state.mode,&["rotate-server","--sha384",pin],&[]).await?;
                     }
-                    UiRpcCmd::PairAgent=>crate::pairing::start(state,payload).await?,
-                    UiRpcCmd::StartLan=>{
-                        let addr=std::fs::read_to_string(state.paths.data_dir.join("last-lan.txt"))?;
-                        if payload["address"]!=addr {bail!("LAN_ADDRESS_CHANGED")}
-                        crate::pairing::enable_lan(state,addr.parse()?).await?;
+                    UiRpcCmd::PairAgent | UiRpcCmd::StartLan | UiRpcCmd::StopLan => {
+                        let _guard = state.lan_changes.try_lock().context("LAN_BUSY")?;
+                        if cmd == UiRpcCmd::StopLan {
+                            state.lan.send_replace(None);
+                        } else if cmd == UiRpcCmd::PairAgent {
+                            crate::pairing::start(state,payload).await?;
+                        } else {
+                            let addr = payload["address"].as_str().context("LAN_ADDRESS_CHANGED")?.parse()?;
+                            let discover = payload["discover"].as_bool().unwrap_or(false);
+                            crate::lan::enable(state,addr,discover).await?;
+                        }
                     }
-                    UiRpcCmd::StopLan => { state.lan.send_replace(None); },
                     _=>{}
                 }
                 let admin = state.clone();

@@ -5,6 +5,7 @@ mod authority;
 mod bridge_ipc;
 mod gate;
 mod image_som;
+mod lan;
 mod mcp_act;
 mod mcp_readonly;
 mod pairing;
@@ -520,6 +521,35 @@ async fn dispatch_authed_http(
 ) -> Result<axum::response::Response, std::convert::Infallible> {
     state.record_request();
     let path = req.uri().path();
+    // Gateway transport metadata only. Never put this in a tool, resource
+    // or notification. The receiving interface comes from the TCP socket.
+    if path == "/internal/agent/lan" && req.method() == http::Method::HEAD {
+        let mut reply = axum::response::Response::builder().header("cache-control", "no-store");
+        let current = !connection.stop.is_cancelled()
+            && AllowedClients::load(&state.paths.allowed_clients_path).is_ok_and(|clients| {
+                still_authorized(
+                    &clients,
+                    &auth.cert_sha384,
+                    auth.role,
+                    auth.agent_id.as_deref(),
+                )
+            });
+        if !current {
+            return Ok(reply
+                .status(StatusCode::FORBIDDEN)
+                .body(Body::empty())
+                .unwrap());
+        }
+        if let Some(local) = req.extensions().get::<std::net::SocketAddr>()
+            && let Some(addr) = lan::hint(&state, *local)
+        {
+            reply = reply.header("x-prism-lan", addr.to_string());
+        }
+        return Ok(reply
+            .status(StatusCode::NO_CONTENT)
+            .body(Body::empty())
+            .unwrap());
+    }
     if path == "/internal/agent/renew" && req.method() == http::Method::POST {
         let verified = match act_guard.authenticate_request(req, &auth).await {
             Err(e) => return Ok(e),
@@ -804,6 +834,8 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
     let mut lan_rx = state.lan.subscribe();
     let mut lan_listener = lan_rx.borrow_and_update().clone();
     let mut lan_sessions = CancellationToken::new();
+    let mut lan_tick = tokio::time::interval(Duration::from_secs(2));
+    lan_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let allowlist_path = Arc::new(paths.allowed_clients_path.clone());
     let (clients_tx, clients_rx) = tokio::sync::watch::channel(initial_clients);
     let mut reload = tokio::time::interval(Duration::from_millis(500));
@@ -841,18 +873,35 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                 lan_sessions.cancel();
                 lan_sessions = CancellationToken::new();
                 lan_listener = lan_rx.borrow_and_update().clone();
+                lan_tick.reset_immediately();
+            }
+            _ = lan_tick.tick(), if lan_listener.is_some() => {
+                if let Some(current) = &lan_listener {
+                    // A delayed tick must never close or advertise a replacement.
+                    state.lan.send_if_modified(|active| {
+                        if active.as_ref().is_some_and(|v| Arc::ptr_eq(current, v)) && !current.tick() {
+                            *active = None;
+                            return true;
+                        }
+                        false
+                    });
+                }
             }
             (accept_res, remote) = async {
                 tokio::select! {
                     a = listener.accept() => (a, false),
                     b = async {
                         match &lan_listener {
-                            Some(l) => l.accept().await,
+                            Some(l) => l.tcp.accept().await,
                             None => std::future::pending().await,
                         }
                     } => (b, true),
                 }
             } => {
+                if remote && (lan_rx.has_changed().unwrap_or(true)
+                    || !lan_listener.as_ref().is_some_and(|l| l.current())) {
+                    continue;
+                }
                 let lan_cancel = lan_sessions.clone();
                 let (tcp, peer_addr) = match accept_res {
                     Ok(v) => v,
@@ -862,6 +911,7 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                     }
                 };
                 let _ = tcp.set_nodelay(true);
+                let local_address = tcp.local_addr().ok();
                 let acceptor = acceptor.clone();
                 let sessions = sessions.clone();
                 let allowed_hosts = allowed_hosts.clone();
@@ -939,7 +989,10 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                     let revoked = CancellationToken::new();
                     let permit = ConnectionPermit::new(revoked.clone(),allowlist.find_by_sha384(&pin)
                         .filter(|c| c.scope().is_some() && c.role.allows_act()).cloned());
-                    let svc = tower::service_fn(move |req: Request<Incoming>| {
+                    let svc = tower::service_fn(move |mut req: Request<Incoming>| {
+                        if let Some(local) = local_address {
+                            req.extensions_mut().insert(local);
+                        }
                         dispatch_authed_http(
                             req,
                             app.clone(),
