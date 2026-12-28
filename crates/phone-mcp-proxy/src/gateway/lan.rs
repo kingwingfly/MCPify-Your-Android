@@ -16,6 +16,8 @@ use tokio::{net::UdpSocket, time::timeout};
 
 pub(crate) struct Discovery {
     port: u16,
+    automatic: bool,
+    fallback: Option<SocketAddr>,
     // Shared only inside one owner route. No credentials, grants or sessions.
     active: watch::Sender<Option<SocketAddr>>,
     // Learned over a verified ADB forward. Never publish it as active until
@@ -59,13 +61,23 @@ async fn advertised(client: &PqcMtlsClient, server: &mut ActiveUpstream) -> Opti
 }
 
 impl Discovery {
-    pub fn new(port: u16) -> Self {
+    pub fn new(port: u16, automatic: bool, fallback: Option<Ipv4Addr>) -> Self {
         Self {
             port,
+            automatic,
+            fallback: fallback.map(|ip| SocketAddr::from((ip, port))),
             active: watch::channel(None).0,
             forwarded_hint: Mutex::new(None),
             search: tokio::sync::Mutex::new(()),
         }
+    }
+
+    pub fn automatic(&self) -> bool {
+        self.automatic
+    }
+
+    pub fn has_fallback(&self) -> bool {
+        self.fallback.is_some()
     }
 
     pub fn active(&self) -> Option<SocketAddr> {
@@ -93,7 +105,7 @@ impl Discovery {
         )
         .await
         .context("endpoint verification timed out")??;
-        if addr.ip().is_loopback() && client.forward.is_some() {
+        if self.automatic && addr.ip().is_loopback() && client.forward.is_some() {
             let hint = advertised(client, &mut upstream).await.filter(|candidate| {
                 lan::interfaces().is_ok_and(|links| on_link(&links, self.port, *candidate))
             });
@@ -134,7 +146,7 @@ impl Discovery {
         let hint = *self.forwarded_hint.lock();
         let cached = self.active();
         let mut tried = Vec::<Ipv4Addr>::new();
-        for addr in [cached, hint].into_iter().flatten() {
+        for addr in [cached, self.fallback, hint].into_iter().flatten() {
             let SocketAddr::V4(v4) = addr else { continue };
             if Some(addr) == preferred
                 || !on_link(&links, self.port, addr)
@@ -143,9 +155,15 @@ impl Discovery {
                 continue;
             }
             tried.push(*v4.ip());
-            if let Ok(upstream) = self.try_address(client, addr, Some(addr) == hint).await {
+            // A fixed address is explicit permission to dial just this host.
+            // Learned USB hints require continued advertising on the phone.
+            let from_forward = Some(addr) == hint && Some(addr) != self.fallback;
+            if let Ok(upstream) = self.try_address(client, addr, from_forward).await {
                 return Ok(upstream);
             }
+        }
+        if !self.automatic {
+            bail!("paired phone unavailable at the configured LAN fallback");
         }
         let socket = UdpSocket::from_std(lan::receiver(&links)?)?;
         let mut buf = [0_u8; 64];

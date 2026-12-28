@@ -35,6 +35,7 @@ struct Entry {
     usb_serial: Option<String>,
     #[serde(default)]
     lan_discovery: bool,
+    lan_fallback: Option<std::net::Ipv4Addr>,
     #[serde(default)]
     auto_renew: bool,
     #[serde(default)]
@@ -220,15 +221,23 @@ fn validate(base: &Path, file: FileConfig) -> Result<Vec<Profile>> {
                 trusted(&pki.join("request.json"), true)?;
             }
         }
-        let discovery = if entry.lan_discovery {
+        let discovery = if entry.lan_discovery || entry.lan_fallback.is_some() {
             let target: SocketAddr = cfg.target_addr.parse()?;
             let port = if target.ip().is_loopback() {
                 cfg.adb_port
             } else {
                 target.port()
             };
-            ensure!(port >= 1024, "invalid discovery port");
-            Some(Arc::new(super::lan::Discovery::new(port)))
+            ensure!(port >= 1024, "invalid LAN port");
+            ensure!(
+                entry.lan_fallback.is_none_or(|ip| ip.is_private()),
+                "LAN fallback must be a private IPv4 address"
+            );
+            Some(Arc::new(super::lan::Discovery::new(
+                port,
+                entry.lan_discovery,
+                entry.lan_fallback,
+            )))
         } else {
             None
         };

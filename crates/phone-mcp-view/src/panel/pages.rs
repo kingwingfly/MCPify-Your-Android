@@ -93,9 +93,11 @@ impl Panel {
             (
                 self.tr("连接方式", "Transport"),
                 if route.lan_discovery && route.adb {
-                    self.tr("ADB 优先 · 局域网备用", "ADB first · LAN fallback")
+                    self.tr("ADB 优先 · 局域网发现", "ADB first · LAN discovery")
                 } else if route.lan_discovery {
                     self.tr("直连 · 局域网发现", "Direct · LAN discovery")
+                } else if route.adb && route.lan_fallback.is_some() {
+                    self.tr("ADB 优先", "ADB first")
                 } else if route.adb {
                     "USB · ADB"
                 } else {
@@ -134,6 +136,14 @@ impl Panel {
                     .child(label(k, 15., t.muted))
                     .child(bold(v, 15., t.text).min_w_0().truncate())
             }))
+            .when_some(route.lan_fallback, |s, ip| {
+                s.child(
+                    row()
+                        .justify_between()
+                        .child(label(self.tr("手机备用地址", "Fallback IP"), 15., t.muted))
+                        .child(bold(ip.to_string(), 15., t.text)),
+                )
+            })
             .child(
                 col()
                     .pt(px(12.))
@@ -220,7 +230,7 @@ impl Panel {
 
     fn editor(&self, t: Palette, cx: &Context<Self>) -> Div {
         let f = &self.manager.form;
-        let mut form = col().gap(px(19.));
+        let mut form = col().gap(px(16.));
         if f.original.is_none() {
             form = form.child(self.choices(
                 "method",
@@ -318,8 +328,18 @@ impl Panel {
                     row()
                         .gap(px(16.))
                         .justify_between()
+                        .child(col().flex_1().gap(px(4.)).child(bold(self.tr("手机备用地址（可选）", "Fallback IP (optional)"), 15., t.text)).child(label(
+                            self.tr("手机的内网 IPv4，无需开启发现。", "Use the private IPv4 shown in Manager."),
+                            14., t.muted,
+                        )))
+                        .child(div().w(px(165.)).child(f.fallback.clone())),
+                )
+                .child(
+                    row()
+                        .gap(px(16.))
+                        .justify_between()
                         .child(col().flex_1().gap(px(4.)).child(bold(self.tr("局域网发现", "LAN discovery"), 15., t.text)).child(label(
-                            self.tr("原连接不可用时查找已配对的手机。", "Find this paired phone if the usual link fails."),
+                            self.tr("从手机通告或 ADB 获取最新地址。", "Find this phone via ADB or LAN announcements."),
                             14., t.muted,
                         )))
                         .child(div().w(px(165.)).child(discovery)),

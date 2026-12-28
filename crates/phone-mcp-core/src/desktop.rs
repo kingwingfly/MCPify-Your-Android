@@ -17,7 +17,22 @@ pub struct RouteDraft {
     pub adb: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lan_discovery: bool,
+    /// Owner-entered only. Never populated from USB, multicast or a live snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_fallback: Option<std::net::Ipv4Addr>,
     pub auto_renew: bool,
+}
+
+impl RouteDraft {
+    /// A prefilled address belongs to the original phone and desktop account.
+    pub fn clear_inherited_fallback(&mut self, previous: Option<&Self>) {
+        if let Some(old) = previous
+            && (old.profile != self.profile || old.client_uid != self.client_uid)
+            && old.lan_fallback == self.lan_fallback
+        {
+            self.lan_fallback = None;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -100,6 +115,8 @@ pub struct RouteInfo {
     pub adb: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lan_discovery: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_lan_fallback: bool,
     pub auto_renew: bool,
     #[serde(default)]
     pub using_lan: bool,

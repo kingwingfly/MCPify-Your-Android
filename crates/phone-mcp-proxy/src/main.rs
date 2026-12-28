@@ -387,7 +387,6 @@ impl PqcMtlsClient {
             .unwrap_or_else(|| "http/1.1".to_string());
         let exporter_key = export_client_keying_material(conn)?;
         info!(
-            target = %addr,
             role = %self.role,
             alpn = %alpn,
             suite = ?suite,

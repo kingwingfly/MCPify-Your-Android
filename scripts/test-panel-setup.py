@@ -147,12 +147,21 @@ def test_configure(root):
     initial = cfg.read_text().replace('"readonly"', '"readonly" # route permission')
     cfg.write_text('# keep this comment\n' + initial + f'serial = "{SERIAL}"\n')
     configure("save_route", route=other)
-    edited = dict(usb, name="paired", act=True, auto_renew=True, lan_discovery=True)
+    edited = dict(usb, name="paired", act=True, auto_renew=True, lan_discovery=True,
+                  lan_fallback="192.168.16.42")
     configure("save_route", original="usb", route=edited)
     require(configure("list")["routes"] == [edited, other], "edit lost route details")
     raw = cfg.read_text()
     require("# keep this comment" in raw and '"act" # route permission' in raw, "edit lost comments")
     require(tomllib.loads(raw)["route"][0]["serial"] == SERIAL, "edit lost ADB serial")
+    require(tomllib.loads(raw)["route"][0]["lan_fallback"] == edited["lan_fallback"],
+            "owner-entered fallback missing")
+    for bad in ("127.0.0.1", "203.0.113.1", "169.254.1.1", "0.0.0.0"):
+        configure("save_route", "ProfileRejected", original="paired", route=dict(edited, lan_fallback=bad))
+    for bad in ("localhost", "192.168.16.42:8765", "192.168.16.0/24", "::1"):
+        cfg.write_text(raw.replace(edited["lan_fallback"], bad))
+        run(PROXY, "gateway", "--config", cfg, "--check", expect=False)
+    cfg.write_text(raw)
     run(PROXY, "gateway", "--config", cfg, "--check")
     check_export(edited, ["readonly", "act"])
     check_export(other, ["readonly"])
@@ -174,6 +183,8 @@ def test_configure(root):
     configure("save_route", original="paired", route=dict(edited, adb=False))
     require(configure("list")["routes"][0]["lan_discovery"], "direct edit lost LAN fallback")
     require("serial" not in tomllib.loads(cfg.read_text())["route"][0], "direct route kept ADB serial")
+    configure("save_route", original="paired", route=dict(edited, lan_fallback=None))
+    require("lan_fallback" not in tomllib.loads(cfg.read_text())["route"][0], "fallback did not clear")
     require(configure("remove_route", route="paired")["routes"] == [other], "wrong route removed")
     configure("remove_route", "UnknownRoute", route="paired")
     require(configure("remove_route", route="observer")["routes"] == [], "last route not removed")

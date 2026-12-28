@@ -10,6 +10,11 @@ transport = "adb"
 # phone-mcp-proxy gateway --config ~/.config/phone-mcp/gateway.toml --prefer-usb desk
 # Remove the generated usb_serial field to restore the previous selection.
 
+# Optional fixed fallback when the main link is unavailable. Enable LAN
+# access in Prism Manager. Use the phone's private IPv4 on this subnet,
+# without a port. Both discovery switches can stay off.
+# lan_fallback = "192.168.1.42"
+
 # Optional LAN discovery. In Prism Manager choose Settings > Phone service,
 # enable LAN access on a trusted address and select LAN discovery. Disabled
 # by default on both ends. Set transport = "direct" to skip ADB entirely.

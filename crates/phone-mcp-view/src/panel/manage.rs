@@ -31,6 +31,7 @@ pub(super) struct Editor {
     pub path: Entity<Field>,
     pub user: Entity<Field>,
     pub ip: Entity<Field>,
+    pub fallback: Entity<Field>,
     pub prefix: Entity<Field>,
     pub act: bool,
     pub adb: bool,
@@ -60,6 +61,14 @@ impl Editor {
                 cx,
             ),
             ip: Field::create("", "192.168.1.23", cx),
+            fallback: Field::create(
+                &route
+                    .and_then(|r| r.lan_fallback)
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_default(),
+                "192.168.1.42",
+                cx,
+            ),
             prefix: Field::create("", "0123456789abcdef", cx),
             act: route.is_some_and(|r| r.act),
             adb: route.is_none_or(|r| r.adb),
@@ -433,7 +442,21 @@ impl Panel {
                     return;
                 };
                 let path = form.path.read(cx).value.trim().to_owned();
-                self.manager.page = Page::Review(RouteDraft {
+                let fallback = form.fallback.read(cx).value.trim();
+                let lan_fallback = if fallback.is_empty() {
+                    None
+                } else if let Ok(ip) = fallback.parse::<Ipv4Addr>()
+                    && ip.is_private()
+                {
+                    Some(ip)
+                } else {
+                    self.manager.problem = Some(self.tr(
+                        "请输入手机的内网 IPv4 地址，不带端口。留空可关闭备用地址。",
+                        "Use a private IPv4 address without a port, or leave it blank.",
+                    ));
+                    return;
+                };
+                let mut draft = RouteDraft {
                     profile: if path.is_empty() {
                         setup::profile(&name)
                     } else {
@@ -444,8 +467,16 @@ impl Panel {
                     act: form.act,
                     adb: form.adb,
                     lan_discovery: form.discovery,
+                    lan_fallback,
                     auto_renew: form.renew,
-                });
+                };
+                draft.clear_inherited_fallback(
+                    self.manager
+                        .saved
+                        .iter()
+                        .find(|r| Some(&r.name) == form.original.as_ref()),
+                );
+                self.manager.page = Page::Review(draft);
             }
         }
     }

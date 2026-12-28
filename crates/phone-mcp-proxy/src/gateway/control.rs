@@ -230,7 +230,8 @@ impl Route {
             client_uid: profile.uid,
             act: profile.access.allows_act(),
             adb: profile.forward.is_some(),
-            lan_discovery: profile.discovery.is_some(),
+            lan_discovery: profile.discovery.as_ref().is_some_and(|d| d.automatic()),
+            has_lan_fallback: profile.discovery.as_ref().is_some_and(|d| d.has_fallback()),
             using_lan: matches!(local.connection, Connection::Online(_))
                 && profile
                     .discovery

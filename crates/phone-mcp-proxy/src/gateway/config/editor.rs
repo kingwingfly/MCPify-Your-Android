@@ -36,6 +36,7 @@ fn list(file: &FileConfig) -> Edit<Vec<RouteDraft>> {
                 client_uid: entry.client_uid,
                 adb: matches!(entry.transport, Transport::Adb),
                 lan_discovery: entry.lan_discovery,
+                lan_fallback: entry.lan_fallback,
                 act: entry.access.is_some_and(|role| role.allows_act()),
                 auto_renew: entry.auto_renew,
             })
@@ -91,7 +92,10 @@ fn modify(raw: &str, drafts: &[RouteDraft], req: SetupRequest) -> Edit<String> {
         SetupRequest::RemoveRoute { route } => {
             tables.remove(find(&route)?);
         }
-        SetupRequest::SaveRoute { original, route } => {
+        SetupRequest::SaveRoute {
+            original,
+            mut route,
+        } => {
             if !valid_name(&route.name)
                 || route.client_uid == 0
                 || route.profile.trim().is_empty()
@@ -112,6 +116,12 @@ fn modify(raw: &str, drafts: &[RouteDraft], req: SetupRequest) -> Edit<String> {
                 tables.len() - 1
             });
             let row = tables.get_mut(index).ok_or(Outcome::InvalidConfig)?;
+            route.clear_inherited_fallback(drafts.get(index));
+            if let Some(ip) = route.lan_fallback {
+                set_field(row, "lan_fallback", ip.to_string());
+            } else {
+                row.remove("lan_fallback");
+            }
             if !route.adb
                 || drafts
                     .get(index)
@@ -342,6 +352,38 @@ pub(crate) fn configure(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_cannot_follow_a_different_profile_or_uid() {
+        let raw = r#"[[route]]
+name = "office"
+profile = "phone/proxy.toml"
+client_uid = 42
+transport = "adb"
+lan_fallback = "192.168.16.42"
+"#;
+        let drafts = list(&parse(raw).unwrap()).unwrap();
+        let updated = |route| {
+            let next = modify(
+                raw,
+                &drafts,
+                SetupRequest::SaveRoute {
+                    original: Some("office".into()),
+                    route,
+                },
+            )
+            .unwrap();
+            parse(&next).unwrap().route[0].lan_fallback
+        };
+        let mut draft = drafts[0].clone();
+        draft.name = "renamed".into();
+        assert_eq!(updated(draft.clone()), draft.lan_fallback);
+        draft.client_uid += 1;
+        assert_eq!(updated(draft), None);
+        let mut draft = drafts[0].clone();
+        draft.profile = "other/proxy.toml".into();
+        assert_eq!(updated(draft), None);
+    }
 
     #[test]
     fn preview_opt_in_only_survives_edits_to_the_same_act_identity() {

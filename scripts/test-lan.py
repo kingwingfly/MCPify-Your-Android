@@ -70,6 +70,94 @@ def announce(stack, relay, payload=b"Prism-MCP/1"):
     stack.callback(relay.close)
 
 
+def fixed_fallback(root, stack, binaries):
+    """No ADB binary, learned hints or multicast. Each restart uses the same owner files."""
+    phone = prepare(root, "phone", ["desktop"], binaries)
+    other = prepare(root, "other", [], binaries)
+    daemon = start(stack, phone)
+    start(stack, other)
+    proxy = binaries / "phone-mcp-proxy"
+    port = phone[1]
+    cfg = root / "gateway.toml"
+    profile = root / "desktop/proxy.toml"
+    original = profile.read_bytes()
+    cfg.touch(mode=0o600)
+
+    def boot(ip):
+        cfg.write_text('[[route]]\nname="fixed"\nprofile="desktop/proxy.toml"\naccess="act"\n'
+                       f'transport="adb"\nlan_fallback="{ip}"\n')
+        service = stack.enter_context(process("env", "PATH=/nonexistent", proxy, "gateway",
+                                              "--headless", "--config", cfg))
+        for _ in range(100):
+            require(service.poll() is None, "fixed fallback Gateway exited")
+            try:
+                panel(cfg)
+                return service
+            except (ConnectionRefusedError, FileNotFoundError):
+                time.sleep(.05)
+        raise RuntimeError("Gateway cold start timed out")
+
+    def stop(proc):
+        proc.terminate()
+        proc.wait(timeout=8)
+
+    def join(role, expect=True):
+        client = stack.enter_context(process(proxy, "connect", "--route", "fixed", "--endpoint", role))
+        init = call(client, "initialize", INIT, 1)
+        require(("result" in init) == expect, "unexpected fixed fallback authentication")
+        if expect:
+            call(client, "notifications/initialized", {})
+            require("result" in call(client, "tools/list", {}, 2), "tool discovery failed")
+        return client
+
+    # This address accepts TCP on the fixture, but is not on the /24 link.
+    run("ip", "addr", "add", "10.96.41.9/32", "dev", "prism0")
+    try:
+        distant = Relay(stack, ("10.96.41.9", port), port)
+        service = boot("10.96.41.9")
+        join("readonly", False)
+        require(distant.connections == 0, "off-link fallback contacted")
+        stop(service)
+        distant.close()
+    finally:
+        run("ip", "addr", "del", "10.96.41.9/32", "dev", "prism0")
+    addr = ("10.96.40.4", port)
+    wrong = Relay(stack, addr, other[1])
+    service = boot(addr[0])
+    join("readonly", False)
+    require(wrong.connections, "wrong phone was never tested")
+    wrong.close()
+    print("PASS manual fallback rejects off-link addresses and a different phone")
+    relay = Relay(stack, addr, port)
+    join("readonly")
+    stop(service)
+    service = boot(addr[0])
+    reader = join("readonly")
+    join("act")
+    for _ in range(100):
+        status = panel(cfg)["routes"][0]
+        if status["using_lan"]:
+            break
+        time.sleep(.05)
+    require(status["using_lan"] and status["has_lan_fallback"] and not status.get("lan_discovery")
+            and addr[0] not in str(status), "private address or misleading discovery status")
+    print("PASS Gateway cold restart, both roles without USB, ADB or discovery")
+    relay.close()
+    time.sleep(.25)
+    require("error" in call(reader, "tools/list", {}, 3), "disconnected Wi-Fi remained reachable")
+    relay = Relay(stack, addr, port)
+    require("result" in call(reader, "tools/list", {}, 4), "Wi-Fi reconnect failed")
+    relay.close()
+    stop(daemon)
+    start(stack, phone)
+    time.sleep(.25)
+    require("error" in call(reader, "tools/list", {}, 5), "restart silently reopened the LAN path")
+    Relay(stack, addr, port)  # Owner enables the same listening address again.
+    require("result" in call(reader, "tools/list", {}, 6), "fresh daemon failed to authenticate")
+    require(profile.read_bytes() == original, "fallback changed the paired profile")
+    print("PASS Wi-Fi reconnect, phone process restart, explicit LAN restoration on the same MCP client")
+
+
 def run_test(root, stack, binaries):
     first = prepare(root, "phone-a", ["desktop", "direct"], binaries)
     second = prepare(root, "phone-b", [], binaries)
@@ -187,6 +275,8 @@ def main():
     for i in range(1, 6):
         run("ip", "addr", "add", f"10.96.40.{i}/24", "dev", "prism0")
     run("ip", "link", "set", "prism0", "multicast", "on", "up")
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+        fixed_fallback(Path(tmp), stack, Path(os.environ.get("PRISM_BIN", BIN)))
     with tempfile.TemporaryDirectory() as tmp:
         # Close every announcer and relay before the no-multicast test, but
         # retain its disposable phone and client certificates until it exits.

@@ -61,7 +61,7 @@ async fn usb_hint_without_multicast() {
             });
         }
     });
-    let route = Discovery::new(target.port());
+    let route = Discovery::new(target.port(), true, None);
     for role in [ClientRole::Readonly, ClientRole::Act] {
         let mut client = PqcMtlsClient::new(
             config.clone(),

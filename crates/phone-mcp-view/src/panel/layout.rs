@@ -636,7 +636,12 @@ impl Panel {
                 Connection::Offline => (
                     "panel/off.svg",
                     self.tr("手机暂时不可用", "Phone unavailable"),
-                    if r.lan_discovery {
+                    if r.has_lan_fallback {
+                        self.tr(
+                            "检查备用地址和手机的局域网开关",
+                            "Check the fallback IP and LAN access in Manager",
+                        )
+                    } else if r.lan_discovery {
                         self.tr(
                             "请检查原连接或在 Manager 开启局域网发现",
                             "Check the link or enable LAN discovery in Manager",
