@@ -34,6 +34,7 @@ pub(super) struct Editor {
     pub prefix: Entity<Field>,
     pub act: bool,
     pub adb: bool,
+    pub discovery: bool,
     pub renew: bool,
 }
 
@@ -62,6 +63,7 @@ impl Editor {
             prefix: Field::create("", "0123456789abcdef", cx),
             act: route.is_some_and(|r| r.act),
             adb: route.is_none_or(|r| r.adb),
+            discovery: route.is_some_and(|r| r.lan_discovery),
             renew: route.is_some_and(|r| r.auto_renew),
         }
     }
@@ -165,6 +167,7 @@ pub(super) enum Action {
     How(Method),
     Access(bool),
     Adb(bool),
+    Discovery(bool),
     Renew(bool),
     Next,
     Collect,
@@ -440,6 +443,7 @@ impl Panel {
                     client_uid,
                     act: form.act,
                     adb: form.adb,
+                    lan_discovery: form.discovery,
                     auto_renew: form.renew,
                 });
             }
@@ -466,6 +470,7 @@ impl Panel {
             How(m) => self.manager.form.method = m,
             Access(on) => self.manager.form.act = on,
             Adb(on) => self.manager.form.adb = on,
+            Discovery(on) => self.manager.form.discovery = on,
             Renew(on) => self.manager.form.renew = on,
             Next => self.continue_setup(cx),
             Collect => {

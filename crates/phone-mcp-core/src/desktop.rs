@@ -15,6 +15,8 @@ pub struct RouteDraft {
     pub client_uid: u32,
     pub act: bool,
     pub adb: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lan_discovery: bool,
     pub auto_renew: bool,
 }
 
@@ -96,7 +98,11 @@ pub struct RouteInfo {
     pub client_uid: u32,
     pub act: bool,
     pub adb: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lan_discovery: bool,
     pub auto_renew: bool,
+    #[serde(default)]
+    pub using_lan: bool,
     pub expires_at: Option<i64>,
     pub renewal_pending: bool,
     pub paused: bool,

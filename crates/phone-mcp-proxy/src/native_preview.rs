@@ -72,6 +72,7 @@ struct RunningViewer {
 struct GatewaySettings {
     automatic: Arc<std::sync::atomic::AtomicBool>,
     forward: Option<Arc<crate::adb::Forward>>,
+    discovery: Option<Arc<crate::gateway::lan::Discovery>>,
 }
 
 #[derive(Default)]
@@ -183,8 +184,13 @@ impl NativePreviewManager {
         &self,
         automatic: Arc<std::sync::atomic::AtomicBool>,
         forward: Option<Arc<crate::adb::Forward>>,
+        discovery: Option<Arc<crate::gateway::lan::Discovery>>,
     ) {
-        self.state.lock().gateway = Some(GatewaySettings { automatic, forward });
+        self.state.lock().gateway = Some(GatewaySettings {
+            automatic,
+            forward,
+            discovery,
+        });
     }
 
     #[cfg(target_os = "linux")]
@@ -356,27 +362,38 @@ impl NativePreviewManager {
         // Resolve the live ADB mapping only after an authenticated response
         // or owner probe. Never use a profile's placeholder loopback port.
         #[cfg(target_os = "linux")]
-        let spec = {
+        let (spec, targets) = {
             let mut st = self.state.lock();
             st.desktop_unavailable = None;
             if !st.may_open(manual) || (!manual && !st.ready) {
                 return;
             }
             let mut spec = self.launch_spec.clone();
-            if let Some(forward) = st.gateway.as_ref().and_then(|g| g.forward.as_ref()) {
+            let mut targets = None;
+            if let Some(discovery) = st.gateway.as_ref().and_then(|g| g.discovery.as_ref()) {
+                if discovery.active().is_none() {
+                    return;
+                }
+                targets = Some(discovery.subscribe());
+                spec.endpoint_url.clear();
+            } else if let Some(forward) = st.gateway.as_ref().and_then(|g| g.forward.as_ref()) {
                 let Ok(address) = forward.active_address() else {
                     return;
                 };
                 spec.endpoint_url = format!("https://{address}");
             }
-            spec
+            (spec, targets)
         };
         #[cfg(not(target_os = "linux"))]
-        let spec = self.launch_spec.clone();
+        let (spec, targets) = (self.launch_spec.clone(), None);
         let args = build_native_viewer_args(&spec);
         let mut cmd = Command::from(launch);
         cmd.args(&args)
-            .stdin(Stdio::null())
+            .stdin(if targets.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
@@ -403,7 +420,6 @@ impl NativePreviewManager {
                 }
                 info!(
                     bin = %viewer_bin.display(),
-                    endpoint = %spec.endpoint_url,
                     "spawned native PQC phone-mcp-view window"
                 );
 
@@ -411,6 +427,9 @@ impl NativePreviewManager {
                 let pause_on_close = self.pause_on_preview_close;
                 let pause_cb = self.pause_cb.clone();
                 tokio::spawn(async move {
+                    let updates = targets
+                        .zip(child.stdin.take())
+                        .map(|(rx, pipe)| tokio::spawn(send_targets(rx, pipe)));
                     let unexpected_exit = tokio::select! {
                         _ = kill_rx => {
                             let _ = child.kill().await;
@@ -420,6 +439,9 @@ impl NativePreviewManager {
                         res = child.wait() => Some(res),
                     };
 
+                    if let Some(updates) = updates {
+                        updates.abort();
+                    }
                     if let Some(exit_res) = unexpected_exit {
                         let is_auto_empty = matches!(
                             &exit_res,
@@ -506,8 +528,12 @@ pub fn build_native_viewer_args(spec: &NativeViewerLaunchSpec) -> Vec<String> {
         args.push("--config".to_string());
         args.push(cfg.to_string_lossy().into_owned());
     }
-    args.push("--endpoint".to_string());
-    args.push(spec.endpoint_url.clone());
+    if spec.endpoint_url.is_empty() {
+        args.push("--gateway-stdin".to_string());
+    } else {
+        args.push("--endpoint".to_string());
+        args.push(spec.endpoint_url.clone());
+    }
     args.push("--pki-dir".to_string());
     args.push(spec.pki_dir.to_string_lossy().into_owned());
     args.push("--ca-pin".to_string());
@@ -518,6 +544,28 @@ pub fn build_native_viewer_args(spec: &NativeViewerLaunchSpec) -> Vec<String> {
     }
     args.push("--auto-exit-when-empty".to_string());
     args
+}
+
+// Only a sibling process inherits the pipe. A changed address is used on
+// the next dial, without interrupting a healthy viewer or sharing its grant.
+async fn send_targets(
+    mut targets: tokio::sync::watch::Receiver<Option<std::net::SocketAddr>>,
+    mut pipe: impl tokio::io::AsyncWrite + Unpin,
+) {
+    use tokio::io::AsyncWriteExt;
+    loop {
+        let Some(addr) = *targets.borrow_and_update() else {
+            break;
+        };
+        if pipe
+            .write_all(format!("{addr}\n").as_bytes())
+            .await
+            .is_err()
+            || targets.changed().await.is_err()
+        {
+            break;
+        }
+    }
 }
 
 pub fn locate_viewer_binary() -> Option<PathBuf> {
@@ -750,6 +798,29 @@ mod tests {
             .build()
     }
 
+    #[tokio::test]
+    async fn viewer_reconnect_address_is_private_and_follows_the_route() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut spec = sample_spec();
+        spec.endpoint_url.clear();
+        let args = build_native_viewer_args(&spec);
+        assert!(args.iter().any(|v| v == "--gateway-stdin"));
+        assert!(
+            !args
+                .iter()
+                .any(|v| v.contains("127.0.0.1") || v == "--endpoint")
+        );
+        let (tx, rx) = tokio::sync::watch::channel(Some("127.0.0.1:38761".parse().unwrap()));
+        let (writer, reader) = tokio::io::duplex(64);
+        let task = tokio::spawn(send_targets(rx, writer));
+        let mut lines = BufReader::new(reader).lines();
+        assert_eq!(lines.next_line().await.unwrap().unwrap(), "127.0.0.1:38761");
+        tx.send_replace(Some("10.1.1.2:8765".parse().unwrap()));
+        assert_eq!(lines.next_line().await.unwrap().unwrap(), "10.1.1.2:8765");
+        drop(tx);
+        task.await.unwrap();
+    }
+
     #[test]
     fn builds_native_viewer_cli_args_without_adb_or_scrcpy() {
         let args = build_native_viewer_args(&sample_spec());
@@ -900,7 +971,7 @@ mod tests {
             Arc::new(|| Box::pin(async { panic!("unexpected pause") })),
         );
         let enabled = Arc::new(AtomicBool::new(false));
-        mgr.attach_gateway(enabled.clone(), None);
+        mgr.attach_gateway(enabled.clone(), None, None);
         let ready = serde_json::json!({"active_displays":[
             {"active":true, "display_id":45, "foreground_pkg":"org.example.app"}
         ],"act_paused":false});

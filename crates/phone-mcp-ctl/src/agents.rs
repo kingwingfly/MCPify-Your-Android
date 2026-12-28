@@ -3,7 +3,7 @@
 mod qr;
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -65,6 +65,9 @@ pub enum Operation {
         /// Use an existing loopback forward for this call only. Keeps the configured server pin.
         #[arg(long)]
         forwarded_port: Option<std::num::NonZeroU16>,
+        /// Accept a private IPv4 hint from the owner Gateway on stdin (four octets).
+        #[arg(long, hide = true, conflicts_with = "forwarded_port")]
+        lan_ip_stdin: bool,
     },
     /// Replace both leaves' application and renewal permissions as phone owner.
     Policy {
@@ -464,11 +467,27 @@ fn renew(pki: &Path, phone: Phone, if_due: bool) -> Result<()> {
         .context("recover the current grant using agent collect and agent install --renewal")
 }
 
-fn renew_remote(pki: &Path, forwarded_port: Option<std::num::NonZeroU16>) -> Result<()> {
+fn renew_remote(
+    pki: &Path,
+    forwarded_port: Option<std::num::NonZeroU16>,
+    lan_ip_stdin: bool,
+) -> Result<()> {
     let lock = fs::File::open(pki)?;
     lock.lock()?;
     let cfg = ProxyConfig::load(&resolve_proxy_config_path(pki, None))?;
-    let addr = if let Some(port) = forwarded_port {
+    let addr = if lan_ip_stdin {
+        let mut bytes = [0_u8; 4];
+        std::io::stdin().read_exact(&mut bytes)?;
+        let ip = std::net::Ipv4Addr::from(bytes);
+        let target: std::net::SocketAddr = cfg.target_addr.parse()?;
+        let port = if target.ip().is_loopback() {
+            cfg.adb_port
+        } else {
+            target.port()
+        };
+        ensure!(ip.is_private() && port >= 1024, "invalid LAN target");
+        std::net::SocketAddrV4::new(ip, port).to_string()
+    } else if let Some(port) = forwarded_port {
         let configured: std::net::SocketAddr = cfg.target_addr.parse()?;
         ensure!(
             configured.ip().is_loopback(),
@@ -555,7 +574,10 @@ pub fn run(pki: &Path, operation: Operation) -> Result<()> {
             svg,
             panel,
         } => qr::run(pki, &name, listen, svg.as_deref(), panel)?,
-        Operation::Sync { forwarded_port } => renew_remote(pki, forwarded_port)?,
+        Operation::Sync {
+            forwarded_port,
+            lan_ip_stdin,
+        } => renew_remote(pki, forwarded_port, lan_ip_stdin)?,
         Operation::Policy {
             phone,
             name,

@@ -91,7 +91,11 @@ impl Panel {
             ),
             (
                 self.tr("连接方式", "Transport"),
-                if route.adb {
+                if route.lan_discovery && route.adb {
+                    self.tr("ADB 优先 · 局域网备用", "ADB first · LAN fallback")
+                } else if route.lan_discovery {
+                    self.tr("直连 · 局域网发现", "Direct · LAN discovery")
+                } else if route.adb {
                     "USB · ADB"
                 } else {
                     self.tr("直连", "Direct")
@@ -272,6 +276,19 @@ impl Panel {
                 t,
                 cx,
             );
+            let discovery = self.choices(
+                "discovery",
+                [
+                    (
+                        self.tr("关闭", "Off"),
+                        Action::Discovery(false),
+                        !f.discovery,
+                    ),
+                    (self.tr("开启", "On"), Action::Discovery(true), f.discovery),
+                ],
+                t,
+                cx,
+            );
             let renewal = self.choices(
                 "renewal",
                 [
@@ -295,6 +312,16 @@ impl Panel {
                         .gap(px(16.))
                         .child(col().flex_1().gap(px(7.)).child(bold(self.tr("连接方式", "Transport"), 14., t.text)).child(transport))
                         .child(col().flex_1().gap(px(7.)).child(bold(self.tr("访问权限", "Access"), 14., t.text)).child(access)),
+                )
+                .child(
+                    row()
+                        .gap(px(16.))
+                        .justify_between()
+                        .child(col().flex_1().gap(px(4.)).child(bold(self.tr("局域网发现", "LAN discovery"), 15., t.text)).child(label(
+                            self.tr("原连接不可用时查找已配对的手机。", "Find this paired phone if the usual link fails."),
+                            14., t.muted,
+                        )))
+                        .child(div().w(px(165.)).child(discovery)),
                 )
                 .child(
                     row()

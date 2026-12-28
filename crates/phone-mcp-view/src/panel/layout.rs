@@ -525,14 +525,16 @@ impl Panel {
             .and_then(|p| p.battery_pct)
             .map(|p| format!("{p}%"))
             .unwrap_or_else(|| "—".into());
-        let transport = if r.adb {
+        let transport = if r.using_lan {
+            self.tr("局域网", "LAN")
+        } else if r.adb {
             "ADB"
         } else {
             self.tr("直连", "Direct")
         };
         let highlights = [
             (
-                if r.adb {
+                if r.adb && !r.using_lan {
                     "panel/usb.svg"
                 } else {
                     "panel/link.svg"
@@ -634,7 +636,12 @@ impl Panel {
                 Connection::Offline => (
                     "panel/off.svg",
                     self.tr("手机暂时不可用", "Phone unavailable"),
-                    if r.adb {
+                    if r.lan_discovery {
+                        self.tr(
+                            "请检查原连接或在 Manager 开启局域网发现",
+                            "Check the link or enable LAN discovery in Manager",
+                        )
+                    } else if r.adb {
                         self.tr(
                             "检查 ADB 连接和手机授权",
                             "Check the ADB connection and device authorization",

@@ -3,6 +3,7 @@
 mod config;
 pub(crate) use config::editor::configure;
 pub(crate) mod control;
+pub(crate) mod lan;
 mod observe;
 pub(crate) use observe::verify_forward;
 mod renewal;
@@ -201,7 +202,11 @@ impl Route {
                     false,
                     false,
                 )?;
-                manager.attach_gateway(self.auto_preview.clone(), self.profile.forward.clone());
+                manager.attach_gateway(
+                    self.auto_preview.clone(),
+                    self.profile.forward.clone(),
+                    self.profile.discovery.clone(),
+                );
                 Some(manager)
             })
             .await
@@ -246,6 +251,7 @@ impl Route {
         let mut client = PqcMtlsClient::new(profile.config.clone(), role, false, gate)?;
         client.gateway = true;
         client.forward = profile.forward.clone();
+        client.discovery = profile.discovery.clone();
         let client = Arc::new(client);
         // Attach on Act even when the route switch is initially off so existing
         // sessions see owner changes. Never open an ADB forward just for a viewer.

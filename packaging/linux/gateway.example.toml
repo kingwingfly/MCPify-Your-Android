@@ -10,6 +10,11 @@ transport = "adb"
 # phone-mcp-proxy gateway --config ~/.config/phone-mcp/gateway.toml --prefer-usb desk
 # Remove the generated usb_serial field to restore the previous selection.
 
+# Optional LAN discovery. In Prism Manager choose Settings > Phone service,
+# enable LAN access on a trusted address and select LAN discovery. Disabled
+# by default on both ends. Set transport = "direct" to skip ADB entirely.
+# lan_discovery = true
+
 # Defaults to the desktop account and readonly access. Uncomment only
 # the settings required for this agent. A UID grants access to all its processes.
 # client_uid = 1001

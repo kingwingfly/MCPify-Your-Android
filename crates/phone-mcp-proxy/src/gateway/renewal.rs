@@ -12,6 +12,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
+    io::AsyncWriteExt,
     process::Command,
     sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
     time::{Instant, sleep, timeout},
@@ -96,21 +97,51 @@ async fn sync(profile: &Profile) -> Result<()> {
     ensure!(ProxyConfig::load(&profile.path)? == *cfg, "profile changed");
     let mut cmd = Command::new(std::env::current_exe()?.with_file_name("phone-mcp-ctl"));
     cmd.arg("--pki-dir").arg(&pki).args(["agent", "sync"]);
-    if let Some(forward) = &profile.forward {
-        let local = forward.ensure().await?;
-        cmd.arg("--forwarded-port").arg(local.port().to_string());
+    let target = if profile.discovery.is_some() {
+        Some(
+            timeout(
+                Duration::from_secs(20),
+                super::observe::renewal_target(profile),
+            )
+            .await??,
+        )
+    } else if let Some(forward) = &profile.forward {
+        Some(forward.ensure().await?)
+    } else {
+        None
+    };
+    let mut hint = None;
+    if let Some(addr) = target {
+        if addr.ip().is_loopback() && profile.forward.is_some() {
+            cmd.arg("--forwarded-port").arg(addr.port().to_string());
+        } else if let std::net::IpAddr::V4(ip) = addr.ip()
+            && ip.is_private()
+        {
+            cmd.arg("--lan-ip-stdin");
+            hint = Some(ip.octets());
+        }
     }
-    // The helper locks this PKI directory, rechecks eligibility and verifies
-    // both new leaves before installing them. No credentials travel via stdio.
-    let status = timeout(
-        Duration::from_secs(16),
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .status(),
-    )
-    .await??;
+    // Pass only the four address octets through a private pipe. The helper
+    // locks the PKI, checks the configured port and verifies the pinned server.
+    let mut child = cmd
+        .stdin(if hint.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    if let Some(bytes) = hint {
+        child
+            .stdin
+            .take()
+            .context("missing renewal pipe")?
+            .write_all(&bytes)
+            .await?;
+    }
+    let status = timeout(Duration::from_secs(16), child.wait()).await??;
     ensure!(status.success(), "agent sync failed");
     info!(route = %profile.name, "Agent certificate pair synchronized");
     Ok(())

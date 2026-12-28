@@ -45,6 +45,9 @@ struct Cli {
     /// Daemon HTTPS endpoint URL (e.g. https://127.0.0.1:8765)
     #[arg(long)]
     endpoint: Option<String>,
+    #[cfg(target_os = "linux")]
+    #[arg(long, hide = true, conflicts_with_all = ["endpoint","panel"])]
+    gateway_stdin: bool,
     /// Directory containing ca-cert.pem, client-act-cert.pem, and client-act.key
     #[arg(long)]
     pki_dir: Option<PathBuf>,
@@ -85,6 +88,40 @@ fn parse_endpoint_addr(endpoint: &str) -> Result<String> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn next_gateway_address(reader: &mut impl std::io::BufRead) -> Result<String> {
+    use std::io::{BufRead, Read};
+    use std::net::{IpAddr, SocketAddr};
+    let mut line = String::new();
+    reader.take(64).read_line(&mut line)?;
+    let addr: SocketAddr = line
+        .strip_suffix('\n')
+        .context("missing Gateway endpoint")?
+        .parse()?;
+    if addr.port() == 0
+        || !(addr.ip().is_loopback() || matches!(addr.ip(), IpAddr::V4(ip) if ip.is_private()))
+    {
+        bail!("invalid Gateway endpoint")
+    }
+    Ok(addr.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn gateway_addresses() -> Result<tokio::sync::watch::Receiver<String>> {
+    let mut reader = std::io::BufReader::new(std::io::stdin());
+    let (tx, rx) = tokio::sync::watch::channel(next_gateway_address(&mut reader)?);
+    std::thread::Builder::new()
+        .name("gateway-endpoints".into())
+        .spawn(move || {
+            while let Ok(addr) = next_gateway_address(&mut reader) {
+                if tx.send(addr).is_err() {
+                    break;
+                }
+            }
+        })?;
+    Ok(rx)
+}
+
 fn resolve_client_config(cli: &Cli) -> Result<ViewerClientConfig> {
     let base_cfg = match &cli.config {
         Some(path) => Some(ProxyConfig::load(path)?),
@@ -97,6 +134,14 @@ fn resolve_client_config(cli: &Cli) -> Result<ViewerClientConfig> {
             .as_ref()
             .map(|c| c.target_addr.clone())
             .unwrap_or_else(|| "127.0.0.1:8765".to_string()),
+    };
+
+    let target_addr = tokio::sync::watch::channel(target_addr).1;
+    #[cfg(target_os = "linux")]
+    let target_addr = if cli.gateway_stdin {
+        gateway_addresses()?
+    } else {
+        target_addr
     };
 
     let server_name = cli
@@ -382,7 +427,6 @@ fn main() -> Result<()> {
     let auto_exit = cli.auto_exit_when_empty;
 
     info!(
-        target = %cfg.target_addr,
         codec = %cfg.codec,
         bitrate = cfg.bitrate,
         fps = cfg.fps,
@@ -472,6 +516,23 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gateway_pipe_only_accepts_complete_local_addresses() {
+        let mut input = &b"127.0.0.1:45123\n10.20.30.4:8765\n"[..];
+        assert_eq!(next_gateway_address(&mut input).unwrap(), "127.0.0.1:45123");
+        assert_eq!(next_gateway_address(&mut input).unwrap(), "10.20.30.4:8765");
+        for raw in [
+            "",
+            "10.0.0.1:8765",
+            "192.0.2.9:8765\n",
+            "hostname:8765\n",
+            "10.0.0.1:0\n",
+        ] {
+            assert!(next_gateway_address(&mut raw.as_bytes()).is_err());
+        }
+    }
 
     #[test]
     fn parses_endpoint_urls_cleanly() {

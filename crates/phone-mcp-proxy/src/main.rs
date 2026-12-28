@@ -226,6 +226,8 @@ struct PqcMtlsClient {
     act_signer: Option<Arc<ActRequestSigner>>,
     biometric: Arc<BiometricGate>,
     forward: Option<Arc<adb::Forward>>,
+    #[cfg(target_os = "linux")]
+    discovery: Option<Arc<gateway::lan::Discovery>>,
     conn: Mutex<Option<ActiveUpstream>>,
 }
 
@@ -324,6 +326,8 @@ impl PqcMtlsClient {
             act_signer,
             biometric,
             forward,
+            #[cfg(target_os = "linux")]
+            discovery: None,
             conn: Mutex::new(None),
         })
     }
@@ -336,6 +340,10 @@ impl PqcMtlsClient {
     }
 
     async fn dial(&self) -> Result<ActiveUpstream> {
+        #[cfg(target_os = "linux")]
+        if let Some(discovery) = &self.discovery {
+            return discovery.dial(self).await;
+        }
         let addr = if let Some(forward) = &self.forward {
             forward.ensure().await?.to_string()
         } else {

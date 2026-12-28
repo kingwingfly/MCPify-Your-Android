@@ -34,6 +34,8 @@ struct Entry {
     serial: Option<String>,
     usb_serial: Option<String>,
     #[serde(default)]
+    lan_discovery: bool,
+    #[serde(default)]
     auto_renew: bool,
     #[serde(default)]
     auto_preview: bool,
@@ -53,6 +55,7 @@ pub(super) struct Profile {
     pub access: ClientRole,
     pub config: ProxyConfig,
     pub forward: Option<Arc<adb::Forward>>,
+    pub discovery: Option<Arc<super::lan::Discovery>>,
     pub auto_renew: bool,
     pub auto_preview: bool,
     pub gateway_path: PathBuf,
@@ -217,6 +220,18 @@ fn validate(base: &Path, file: FileConfig) -> Result<Vec<Profile>> {
                 trusted(&pki.join("request.json"), true)?;
             }
         }
+        let discovery = if entry.lan_discovery {
+            let target: SocketAddr = cfg.target_addr.parse()?;
+            let port = if target.ip().is_loopback() {
+                cfg.adb_port
+            } else {
+                target.port()
+            };
+            ensure!(port >= 1024, "invalid discovery port");
+            Some(Arc::new(super::lan::Discovery::new(port)))
+        } else {
+            None
+        };
         let profile = Profile {
             name: entry.name,
             uid: entry.client_uid,
@@ -224,6 +239,7 @@ fn validate(base: &Path, file: FileConfig) -> Result<Vec<Profile>> {
             path,
             access,
             forward,
+            discovery,
             auto_renew: entry.auto_renew,
             auto_preview: entry.auto_preview && access.allows_act(),
             gateway_path: base.to_owned(),

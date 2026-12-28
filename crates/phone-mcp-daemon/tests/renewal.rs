@@ -29,6 +29,40 @@ async fn gateway_renews_an_idle_readonly_route_without_exporting_act() -> Result
     run_renewal(true).await
 }
 
+// In scripts/test-lan.py only, relay encrypted bytes from the disposable
+// private link to the loopback daemon. The Gateway must discover the address,
+// pass it privately to the CLI, and leave the saved profile untouched.
+#[cfg(target_os = "linux")]
+async fn advertise_renewal_target(profile: &Path, target: std::net::SocketAddr) -> Result<()> {
+    use phone_mcp_core::{config::ProxyConfig, lan};
+    use std::os::unix::fs::MetadataExt;
+    let parent = std::env::var("PRISM_TEST_PARENT_NET")?;
+    ensure!(parent != fs::metadata("/proc/self/ns/net")?.ino().to_string());
+    let addr = std::net::SocketAddrV4::new("10.96.40.3".parse()?, target.port());
+    let incoming = tokio::net::TcpListener::bind(addr).await?;
+    let announcements = lan::sender(addr)?;
+    let mut config = ProxyConfig::load(profile)?;
+    config.target_addr = "127.0.0.1:1".into();
+    config.save(profile)?;
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(Duration::from_millis(125));
+        loop {
+            tokio::select! {
+                _ = timer.tick() => { let _ = announcements.send_to(lan::ANNOUNCEMENT,lan::GROUP); }
+                result = incoming.accept() => {
+                    let Ok((mut client, _)) = result else {break};
+                    tokio::spawn(async move {
+                        if let Ok(mut daemon) = tokio::net::TcpStream::connect(target).await {
+                            let _ = tokio::io::copy_bidirectional(&mut client, &mut daemon).await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
 async fn run_renewal(gateway: bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let paths = ModePaths::for_mode(RuntimeMode::Shell, Some(&dir.path().join("phone")));
@@ -151,8 +185,17 @@ async fn run_renewal(gateway: bool) -> Result<()> {
     if gateway {
         let cfg = dir.path().join("gateway.toml");
         let route = format!("renew-{}", std::process::id());
+        #[cfg(target_os = "linux")]
+        let discover = std::env::var_os("PRISM_TEST_PARENT_NET").is_some();
+        #[cfg(not(target_os = "linux"))]
+        let discover = false;
+        #[cfg(target_os = "linux")]
+        if discover {
+            advertise_renewal_target(&profile, addr).await?;
+        }
+        let previous = fs::read(&profile)?;
         let toml = format!(
-            "[[route]]\nname = \"{route}\"\nprofile = \"desktop/proxy.toml\"\ntransport = \"direct\"\nauto_renew = true\n"
+            "[[route]]\nname = \"{route}\"\nprofile = \"desktop/proxy.toml\"\ntransport = \"direct\"\nauto_renew = true\nlan_discovery = {discover}\n"
         );
         write_secret_file(&cfg, toml.as_bytes())?;
         let mut command = tokio::process::Command::new(ctl.with_file_name("phone-mcp-proxy"));
@@ -181,6 +224,7 @@ async fn run_renewal(gateway: bool) -> Result<()> {
         })
         .await??;
         gateway.kill().await?;
+        ensure!(previous == fs::read(&profile)?);
     } else {
         // The forwarded endpoint must apply to this call only.
         let mut cfg = phone_mcp_core::config::ProxyConfig::load(&profile)?;

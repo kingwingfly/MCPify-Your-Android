@@ -35,6 +35,7 @@ fn list(file: &FileConfig) -> Edit<Vec<RouteDraft>> {
                     .to_owned(),
                 client_uid: entry.client_uid,
                 adb: matches!(entry.transport, Transport::Adb),
+                lan_discovery: entry.lan_discovery,
                 act: entry.access.is_some_and(|role| role.allows_act()),
                 auto_renew: entry.auto_renew,
             })
@@ -132,6 +133,9 @@ fn modify(raw: &str, drafts: &[RouteDraft], req: SetupRequest) -> Edit<String> {
             set_field(row, "client_uid", i64::from(route.client_uid));
             set_field(row, "access", if route.act { "act" } else { "readonly" });
             set_field(row, "transport", if route.adb { "adb" } else { "direct" });
+            if route.lan_discovery || row.contains_key("lan_discovery") {
+                set_field(row, "lan_discovery", route.lan_discovery);
+            }
             set_field(row, "auto_renew", route.auto_renew);
         }
         _ => return Err(Outcome::InvalidRoute),

@@ -230,6 +230,13 @@ impl Route {
             client_uid: profile.uid,
             act: profile.access.allows_act(),
             adb: profile.forward.is_some(),
+            lan_discovery: profile.discovery.is_some(),
+            using_lan: matches!(local.connection, Connection::Online(_))
+                && profile
+                    .discovery
+                    .as_ref()
+                    .and_then(|d| d.active())
+                    .is_some_and(|a| !a.ip().is_loopback()),
             auto_renew: profile.auto_renew,
             expires_at,
             renewal_pending: profile

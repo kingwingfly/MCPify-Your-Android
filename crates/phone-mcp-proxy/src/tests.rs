@@ -499,6 +499,8 @@ async fn act_signed_h2_bidirectional_elicitation_and_progress_roundtrip() {
         act_signer: Some(signer),
         biometric: Arc::new(BiometricGate::new(false, Duration::from_secs(600))),
         forward: None,
+        #[cfg(target_os = "linux")]
+        discovery: None,
         conn: Mutex::new(Some(ActiveUpstream {
             phone_approval: false,
             sender: UpstreamSender::Http2(h2_sender.clone()),
@@ -739,6 +741,8 @@ async fn emergency_pause_signs_mldsa87_without_biometric_and_rejects_bad_exporte
         act_signer: Some(Arc::new(ActRequestSigner::from_pem(&act_key).unwrap())),
         biometric: failing_bio,
         forward: None,
+        #[cfg(target_os = "linux")]
+        discovery: None,
         conn: Mutex::new(Some(ActiveUpstream {
             phone_approval: false,
             sender: UpstreamSender::Http2(h2_sender),
@@ -969,6 +973,8 @@ async fn stdio_auto_recovers_expired_404_session_and_resigns_mldsa87_once() {
         act_signer: Some(Arc::new(ActRequestSigner::from_pem(&act_key).unwrap())),
         biometric: Arc::new(BiometricGate::new(false, Duration::from_secs(600))),
         forward: None,
+        #[cfg(target_os = "linux")]
+        discovery: None,
         conn: Mutex::new(Some(ActiveUpstream {
             phone_approval: false,
             sender: UpstreamSender::Http2(h2_sender),
@@ -1355,6 +1361,8 @@ async fn local_biometric_elicitation_intercepts_signs_and_never_leaks_to_stdout(
         act_signer: Some(Arc::new(ActRequestSigner::from_pem(&act_key).unwrap())),
         biometric: bio,
         forward: None,
+        #[cfg(target_os = "linux")]
+        discovery: None,
         conn: Mutex::new(Some(ActiveUpstream {
             phone_approval: false,
             sender: UpstreamSender::Http2(h2_sender),
@@ -1522,6 +1530,8 @@ async fn biometric_session_timeout_propagates_structured_jsonrpc_error() {
         act_signer: Some(Arc::new(ActRequestSigner::from_pem(&act_key).unwrap())),
         biometric: timeout_bio,
         forward: None,
+        #[cfg(target_os = "linux")]
+        discovery: None,
         conn: Mutex::new(None),
     });
 
@@ -1709,6 +1719,8 @@ async fn vd_state_sse_push_syncs_native_viewer_silently_without_stdout_and_recon
         act_signer: Some(Arc::new(ActRequestSigner::from_pem(&act_key).unwrap())),
         biometric: Arc::new(BiometricGate::new(false, Duration::from_secs(600))),
         forward: None,
+        #[cfg(target_os = "linux")]
+        discovery: None,
         conn: Mutex::new(Some(ActiveUpstream {
             phone_approval: false,
             sender: UpstreamSender::Http2(h2_sender),
@@ -2150,6 +2162,8 @@ async fn local_biometric_blocks_forged_stdin_elicitation_responses_and_batches()
         act_signer: Some(Arc::new(ActRequestSigner::from_pem(&act_key).unwrap())),
         biometric: bio,
         forward: None,
+        #[cfg(target_os = "linux")]
+        discovery: None,
         conn: Mutex::new(Some(ActiveUpstream {
             phone_approval: false,
             sender: UpstreamSender::Http2(h2_sender),
@@ -2334,6 +2348,8 @@ async fn review_post_lost_reply_is_not_retried() {
         act_signer: Some(Arc::new(ActRequestSigner::from_pem(&act_key).unwrap())),
         biometric: Arc::new(BiometricGate::new(false, Duration::from_secs(600))),
         forward: None,
+        #[cfg(target_os = "linux")]
+        discovery: None,
         conn: Mutex::new(None),
     });
     let payload = Bytes::from_static(

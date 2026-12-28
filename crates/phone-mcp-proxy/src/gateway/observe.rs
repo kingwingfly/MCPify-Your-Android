@@ -133,9 +133,7 @@ pub(crate) fn verify_forward(
     })
 }
 
-pub(super) async fn probe(route: &Route) -> Result<Phone> {
-    let _lease = route.renewal.try_read()?;
-    let profile = &route.profile;
+fn reader(profile: &super::Profile) -> Result<PqcMtlsClient> {
     let mut client = PqcMtlsClient::new(
         profile.config.clone(),
         ClientRole::Readonly,
@@ -143,6 +141,29 @@ pub(super) async fn probe(route: &Route) -> Result<Phone> {
         Arc::new(BiometricGate::new(true, Duration::ZERO)),
     )?;
     client.forward = profile.forward.clone();
+    client.discovery = profile.discovery.clone();
+    Ok(client)
+}
+
+/// Renewal already holds the exclusive route lease. Authenticate a separate
+/// read-only session before handing the sibling CLI a short-lived address.
+pub(super) async fn renewal_target(profile: &super::Profile) -> Result<std::net::SocketAddr> {
+    let client = reader(profile)?;
+    let mut headers = HeaderMap::new();
+    let result = initialize(&client, &mut headers).await;
+    client.close_readonly_session(&headers).await;
+    result?;
+    profile
+        .discovery
+        .as_ref()
+        .and_then(|d| d.active())
+        .context("no verified transport")
+}
+
+pub(super) async fn probe(route: &Route) -> Result<Phone> {
+    let _lease = route.renewal.try_read()?;
+    let profile = &route.profile;
+    let client = reader(profile)?;
     let mut headers = HeaderMap::new();
     let response = async {
         initialize(&client, &mut headers).await?;
@@ -153,6 +174,11 @@ pub(super) async fn probe(route: &Route) -> Result<Phone> {
     client.close_readonly_session(&headers).await;
     let mut status = response?;
     if status.battery_pct.is_none()
+        && !profile
+            .discovery
+            .as_ref()
+            .and_then(|d| d.active())
+            .is_some_and(|a| !a.ip().is_loopback())
         && let Some(forward) = &profile.forward
         && let Ok(Some((level, charging))) =
             tokio::time::timeout(Duration::from_secs(2), forward.battery()).await

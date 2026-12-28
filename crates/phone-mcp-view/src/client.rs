@@ -33,7 +33,7 @@ use crate::decoder::{
 
 #[derive(Debug, Clone, Builder)]
 pub struct ViewerClientConfig {
-    pub target_addr: String,
+    pub target_addr: watch::Receiver<String>,
     pub server_name: String,
     pub server_cert_sha384: String,
     pub ca_cert_path: PathBuf,
@@ -467,9 +467,11 @@ impl PqcViewerClient {
     }
 
     async fn dial(&self) -> Result<ActiveConn> {
-        let tcp = TcpStream::connect(&self.cfg.target_addr)
+        let addr = self.cfg.target_addr.borrow().clone();
+        let tcp = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(addr))
             .await
-            .with_context(|| format!("failed to connect TCP to {}", self.cfg.target_addr))?;
+            .context("viewer connect timeout")?
+            .context("failed to connect to phone")?;
         let _ = tcp.set_nodelay(true);
         let sni = ServerName::try_from(self.cfg.server_name.clone())
             .context("invalid server_name for SNI")?;
