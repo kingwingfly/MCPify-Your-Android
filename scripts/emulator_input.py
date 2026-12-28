@@ -12,7 +12,7 @@ import tempfile
 import time
 
 from emulator_sdk import CACHE
-from emulator_timer import timer_service
+from emulator_agent import agent_service
 from mcp_test import BIN, INIT, ROOT, call, process, require
 
 PACKAGE = "io.local.prisminputprobe"
@@ -140,11 +140,11 @@ def check_input(guest, home):
     guest.verify()
     require(b"Success" in guest.adb("install", APK), "Probe installation failed")
     try:
-        with tempfile.TemporaryDirectory(dir=home) as temp, timer_service(guest, Path(temp)) as cfg:
+        with tempfile.TemporaryDirectory(dir=home) as temp, agent_service(guest, Path(temp)) as cfg:
             with contextlib.ExitStack() as stack:
                 def connect():
                     client = stack.enter_context(process(BIN / "phone-mcp-proxy", "stdio", "--config", cfg,
-                                                         "--endpoint", "act", "--preview", "silent", "--no-biometric"))
+                                                         "--endpoint", "act", "--preview", "silent"))
                     require("result" in call(client, "initialize", INIT, 1), "Input test handshake failed")
                     call(client, "notifications/initialized", {})
                     return client

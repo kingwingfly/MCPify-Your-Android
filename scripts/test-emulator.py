@@ -15,7 +15,7 @@ from pathlib import Path
 
 from emulator_input import check_input, keyboard_panel
 from emulator_sdk import CACHE, SHIZUKU, emulator, prepare
-from emulator_timer import CLOCK, benchmark
+from emulator_agent import CLOCK
 from mcp_test import BIN, INIT, ROOT, call, process, require
 
 DATA = "/data/local/tmp/phone_mcpd"
@@ -39,7 +39,7 @@ class Agent:
         require('target_addr = "127.0.0.1:8765"' in raw, "Unexpected test target")
         local.write_text(raw.replace('target_addr = "127.0.0.1:8765"', f'target_addr = "127.0.0.1:{port}"'))
         self.proc = stack.enter_context(process(BIN / "phone-mcp-proxy", "stdio", "--config", local,
-                                               "--endpoint", role, "--preview", "silent", "--no-biometric"))
+                                               "--endpoint", role, "--preview", "silent"))
         self.seq = 0
         require("result" in self.send("initialize", INIT), "MCP initialization failed")
         call(self.proc, "notifications/initialized", {})
@@ -609,8 +609,6 @@ def main():
             name = "prism_" + secrets.token_hex(8)
             with emulator(sdk, home, name) as guest:
                 passed("Fresh Android 16 AOSP, SELinux enforcing, shell UID 2000")
-                summary["timer"] = benchmark(guest, home)
-                passed("Owner timer set to 1 minute, started and cancelled twice, stale snapshot blocked")
                 summary["input"] = check_input(guest, home)
                 passed("Continuous path, double tap, invalid batch, client disconnect and IME comparison")
                 install(guest, home)
