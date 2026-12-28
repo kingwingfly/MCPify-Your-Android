@@ -10,13 +10,9 @@ const ICON_BACK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24"
 
 const ICON_LOCK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2.5"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>"##;
 
-const ICON_UNLOCK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2.5"/><path d="M8 11V7a4 4 0 0 1 7.4-2.1"/></svg>"##;
-
 const ICON_END_DISPLAY: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 16H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v3M8 16v4M5 20h6"/><path d="M13 13h10m-7 0v-2h4v2m-6 0 .7 8a1 1 0 0 0 1 1h4.6a1 1 0 0 0 1-1l.7-8M18 16v3"/></svg>"##;
 
 const ICON_STOP: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.5v9"/><path d="M18.36 6.64a9 9 0 1 1-12.72 0"/></svg>"##;
-
-const ICON_PLAY: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#ffffff"><path d="M7.5 4.8a1.2 1.2 0 0 1 1.82-1.03l11.2 7.2a1.2 1.2 0 0 1 0 2.06l-11.2 7.2A1.2 1.2 0 0 1 7.5 19.2V4.8z"/></svg>"##;
 
 const ICON_PHONE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2.5" width="12" height="19" rx="2.5"/><path d="M10.5 18.2h3"/></svg>"##;
 
@@ -96,10 +92,8 @@ const ALL_ICONS: &[(&str, &[u8])] = &[
     ),
     ("icons/back.svg", ICON_BACK),
     ("icons/lock.svg", ICON_LOCK),
-    ("icons/unlock.svg", ICON_UNLOCK),
     ("icons/end-display.svg", ICON_END_DISPLAY),
     ("icons/stop.svg", ICON_STOP),
-    ("icons/play.svg", ICON_PLAY),
     ("icons/phone.svg", ICON_PHONE),
     ("icons/refresh.svg", ICON_REFRESH),
 ];
@@ -153,16 +147,14 @@ mod tests {
     fn embedded_svg_assets_load_list_and_rasterize_non_empty_pixels() {
         let assets = ViewerAssets;
         let listed = assets.list("icons").unwrap();
-        assert_eq!(listed.len(), 8);
+        assert_eq!(listed.len(), 6);
 
         let renderer = SvgRenderer::new(Arc::new(ViewerAssets));
         for name in [
             "icons/back.svg",
             "icons/lock.svg",
-            "icons/unlock.svg",
             "icons/end-display.svg",
             "icons/stop.svg",
-            "icons/play.svg",
             "icons/phone.svg",
             "icons/refresh.svg",
         ] {

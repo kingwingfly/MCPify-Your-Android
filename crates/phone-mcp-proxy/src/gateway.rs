@@ -10,13 +10,13 @@ mod renewal;
 mod subscription;
 
 use crate::{
-    BiometricGate, ClientRole, ElicitationMode, NativePreviewManager, PqcMtlsClient, PreviewMode,
-    build_preview_manager, linux_auth, run_session, run_with_signals,
+    ClientRole, NativePreviewManager, PqcMtlsClient, PreviewMode, build_preview_manager,
+    run_session, run_with_signals,
 };
 use anyhow::{Context, Result, ensure};
 use config::Profile;
 use phone_mcp_core::client_config::{ClientConfig, ClientFormat, StdioServer};
-use phone_mcp_core::desktop::{self, Event};
+use phone_mcp_core::desktop;
 use phone_mcp_core::types::SubscriptionName;
 use std::{
     io::{self, BufRead, Read, Write},
@@ -25,7 +25,6 @@ use std::{
     os::unix::net::{SocketAddr, UnixListener as StdListener, UnixStream as StdStream},
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
-    time::Duration,
 };
 use tokio::{
     net::{UnixListener, UnixStream},
@@ -244,7 +243,6 @@ impl Route {
                     &self.profile.path,
                     PreviewMode::Native,
                     false,
-                    false,
                 )?;
                 manager.attach_gateway(
                     self.auto_preview.clone(),
@@ -262,38 +260,8 @@ impl Route {
         // Keep a read lease until this session ends. A renewal replaces both
         // leaves and would otherwise retire a live connection on the phone.
         let _lease = self.renewal.open(self).await;
-        let label = format!("{} · UID {}", profile.name, profile.uid);
-        let confirm = label.clone();
-        let unlock_events = self.control.clone();
-        let confirmation_events = self.control.clone();
-        // Approval state and the TLS connection belong to one MCP client.
-        let gate = Arc::new(BiometricGate::with_verifiers(
-            role == ClientRole::Act,
-            Duration::from_secs(600),
-            Arc::new(move |_| {
-                let result = linux_auth::gateway_unlock(&label);
-                unlock_events.record(if result.is_ok() {
-                    Event::Granted
-                } else {
-                    Event::Denied
-                });
-                result
-            }),
-            Arc::new(move |prompt| {
-                let result = linux_auth::confirm(&format!("{confirm}\n\n{prompt}"));
-                confirmation_events.record(
-                    if matches!(result, Ok(crate::ElicitationDecision::Accept)) {
-                        Event::Confirmed
-                    } else {
-                        Event::Denied
-                    },
-                );
-                result
-            }),
-        ));
-        let _session = self.control.register(role, &gate);
-        let mut client = PqcMtlsClient::new(profile.config.clone(), role, false, gate)?;
-        client.gateway = true;
+        let _session = self.control.register(role);
+        let mut client = PqcMtlsClient::new(profile.config.clone(), role, false)?;
         client.forward = profile.forward.clone();
         client.discovery = profile.discovery.clone();
         let client = Arc::new(client);
@@ -304,13 +272,8 @@ impl Route {
         } else {
             None
         };
-        let mode = if role == ClientRole::Act {
-            ElicitationMode::LocalBiometric
-        } else {
-            ElicitationMode::Passthrough
-        };
         let (reader, writer) = socket.into_split();
-        run_session(reader, writer, client, preview, mode, Some(&self.control)).await
+        run_session(reader, writer, client, preview, Some(&self.control)).await
     }
 
     async fn listen(self: Arc<Self>, listener: UnixListener, role: ClientRole) -> Result<()> {

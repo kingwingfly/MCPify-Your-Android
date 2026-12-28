@@ -40,8 +40,8 @@ use hyper_util::{
 };
 use phone_mcp_core::config::{AllowedClients, DaemonConfig, ModePaths, RulesFile};
 use phone_mcp_core::pqc::{
-    build_server_tls_config, extract_server_session_auth, generate_server_key_and_csr, hex_decode,
-    hex_encode, random_bytes, wrap_master_key_mlkem1024, write_secret_file,
+    build_server_tls_config, extract_server_session_auth, hex_decode, hex_encode, random_bytes,
+    wrap_master_key_mlkem1024, write_secret_file,
 };
 use phone_mcp_core::types::{PeerRole, RuntimeMode, TlsSessionAuth};
 use rmcp::transport::streamable_http_server::{
@@ -97,15 +97,6 @@ enum Commands {
         #[command(subcommand)]
         operation: authority::Operation,
     },
-    /// Generate on-device ML-DSA-87 server private key (0600) and print signed ServerCsr JSON to stdout.
-    InitCsr {
-        /// Server Common Name / primary SAN.
-        #[arg(long, default_value = "cas.phone-mcp.internal")]
-        cn: String,
-        /// Additional SANs (defaults include cn, localhost, 127.0.0.1).
-        #[arg(long = "san")]
-        sans: Vec<String>,
-    },
     /// Import 32-byte (64-hex or base64) noroot IPC secret from stdin or device clipboard into <data_dir>/noroot[_vdhost]_ipc.secret (0600).
     ImportNorootKey {
         /// Target IPC peer: "bridge" (default), "capture" or "vdhost".
@@ -140,7 +131,6 @@ async fn main() -> Result<()> {
             replace,
         } => peer_cert::run(cli.mode, &paths, peer, apk_sha384, replace).await,
         Commands::Authority { operation } => authority::run(&paths, operation),
-        Commands::InitCsr { cn, sans } => cmd_init_csr(&paths, &cn, sans),
         Commands::ImportNorootKey {
             peer,
             from_clipboard,
@@ -164,33 +154,6 @@ fn init_tracing() {
         .with_target(false)
         .with_writer(std::io::stderr)
         .init();
-}
-
-fn cmd_init_csr(paths: &ModePaths, cn: &str, extra_sans: Vec<String>) -> Result<()> {
-    sys_unix::disable_core_dumps()?;
-    paths.ensure_dirs()?;
-
-    let mut sans = vec![
-        cn.to_string(),
-        "localhost".to_string(),
-        "127.0.0.1".to_string(),
-    ];
-    for s in extra_sans {
-        let s = s.trim().to_string();
-        if !s.is_empty() && !sans.contains(&s) {
-            sans.push(s);
-        }
-    }
-
-    let (server_key_pem, csr) = generate_server_key_and_csr(cn, &sans)?;
-    write_secret_file(&paths.server_key_path, server_key_pem.as_bytes())?;
-
-    // Ensure master.key exists during initial provisioning as well
-    let _ = load_or_create_master_key(&paths.master_key_path)?;
-
-    let out = serde_json::to_string(&csr)?;
-    println!("{out}");
-    Ok(())
 }
 
 fn decode_noroot_secret_bytes(raw: &str) -> Result<Zeroizing<[u8; 32]>> {
@@ -416,99 +379,30 @@ fn build_dual_mcp_router(
         .nest_service("/mcp/act", act_svc)
 }
 
-async fn handle_internal_vd_pause(
-    req: Request<Incoming>,
-    state: DaemonState,
-    auth: TlsSessionAuth,
-    act_guard: ActAuthGuard,
-) -> axum::response::Response {
-    if req.method() != http::Method::POST {
-        return axum::response::Response::builder()
-            .status(StatusCode::METHOD_NOT_ALLOWED)
-            .body(Body::empty())
-            .unwrap();
-    }
-    if let Err(err_resp) = act_guard.authenticate_emergency_request(req, &auth).await {
-        return err_resp;
-    }
-
-    let saved = state.update_kill_switch(|mut ks| {
-        ks.act_paused = true;
-        ks
-    });
-    let destroyed_count = state
-        .destroy_all_vds(true, VdCloseReason::ClosedByPause)
-        .await
-        .unwrap_or(0);
-    // Ensure VdStateEvent is pushed even when destroyed_count == 0
-    if destroyed_count == 0 {
-        let _ = state.write_health_file().await;
-        state.notify_vd_state_changed().await;
-    }
-
-    if let Err(e) = saved {
-        tracing::error!(error = %e, "paused in memory only");
-        return axum::response::Response::builder()
-            .status(StatusCode::INTERNAL_SERVER_ERROR)
-            .body(Body::from("PAUSE_NOT_PERSISTED"))
-            .unwrap();
-    }
-    let body = serde_json::json!({
-        "ok": true,
-        "act_paused": true,
-        "destroyed_count": destroyed_count,
-    })
-    .to_string();
-    axum::response::Response::builder()
-        .status(StatusCode::OK)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .header(http::header::CACHE_CONTROL, "no-store")
-        .body(Body::from(body))
-        .unwrap()
-}
-
-async fn handle_internal_vd_resume(
-    req: Request<Incoming>,
-    state: DaemonState,
-    auth: TlsSessionAuth,
-    act_guard: ActAuthGuard,
-) -> axum::response::Response {
-    if req.method() != http::Method::POST {
-        return axum::response::Response::builder()
-            .status(StatusCode::METHOD_NOT_ALLOWED)
-            .body(Body::empty())
-            .unwrap();
-    }
-    if let Err(err_resp) = act_guard.authenticate_emergency_request(req, &auth).await {
-        return err_resp;
-    }
-
-    if state
-        .update_kill_switch(|mut ks| {
-            ks.act_paused = false;
-            ks
+// The panel needs the generic hardware model, never a serial number, account
+// name or user-assigned device name. Missing on non-Android test hosts.
+async fn phone_model() -> Option<&'static str> {
+    static MODEL: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::const_new();
+    MODEL
+        .get_or_init(|| async {
+            let output = tokio::time::timeout(
+                Duration::from_millis(500),
+                tokio::process::Command::new("/system/bin/getprop")
+                    .arg("ro.product.model")
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            let model = std::str::from_utf8(&output.stdout).ok()?.trim();
+            (output.status.success()
+                && (1..=64).contains(&model.len())
+                && model.bytes().all(|b| b.is_ascii_graphic() || b == b' '))
+            .then(|| model.to_owned())
         })
-        .is_err()
-    {
-        return axum::response::Response::builder()
-            .status(StatusCode::INTERNAL_SERVER_ERROR)
-            .body(Body::from("RESUME_NOT_PERSISTED"))
-            .unwrap();
-    }
-    let _ = state.write_health_file().await;
-    state.notify_vd_state_changed().await;
-
-    let body = serde_json::json!({
-        "ok": true,
-        "act_paused": false,
-    })
-    .to_string();
-    axum::response::Response::builder()
-        .status(StatusCode::OK)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .header(http::header::CACHE_CONTROL, "no-store")
-        .body(Body::from(body))
-        .unwrap()
+        .await
+        .as_deref()
 }
 
 async fn dispatch_authed_http(
@@ -521,33 +415,48 @@ async fn dispatch_authed_http(
 ) -> Result<axum::response::Response, std::convert::Infallible> {
     let path = req.uri().path();
     let renewal = path == "/internal/agent/renew" && req.method() == http::Method::POST;
-    if !connection.admit_request(renewal) {
+    if state.identity_scope() != Some(auth.identity_scope.as_str())
+        || !connection.admit_request(renewal)
+    {
         return Ok(axum::response::Response::builder()
             .status(StatusCode::FORBIDDEN)
             .body(Body::empty())
             .unwrap());
     }
     state.record_request();
-    // Gateway transport metadata only. Never put this in a tool, resource
-    // or notification. The receiving interface comes from the TCP socket.
-    if path == "/internal/agent/lan" && req.method() == http::Method::HEAD {
+    // Gateway metadata only. Never put this in a tool, resource or notification.
+    if matches!(path, "/internal/agent/lan" | "/internal/identity")
+        && req.method() == http::Method::HEAD
+    {
         let mut reply = axum::response::Response::builder().header("cache-control", "no-store");
-        let current = !connection.stop.is_cancelled()
-            && AllowedClients::load(&state.paths.allowed_clients_path).is_ok_and(|clients| {
-                still_authorized(
-                    &clients,
-                    &auth.cert_sha384,
-                    auth.role,
-                    auth.agent_id.as_deref(),
-                )
-            });
-        if !current {
+        let identity = path == "/internal/identity";
+        let model = if identity && !auth.role.allows_act() {
+            phone_model().await
+        } else {
+            None
+        };
+        let current = AllowedClients::load(&state.paths.allowed_clients_path).ok();
+        let Some(leaf) = current
+            .as_ref()
+            .and_then(|clients| clients.find_by_sha384(&auth.cert_sha384))
+            .filter(|leaf| {
+                leaf.role == auth.role
+                    && leaf.scope() == auth.identity_scope
+                    && !connection.stop.is_cancelled()
+                    && !(identity && auth.role.allows_act())
+            })
+        else {
             return Ok(reply
                 .status(StatusCode::FORBIDDEN)
                 .body(Body::empty())
                 .unwrap());
-        }
-        if let Some(local) = req.extensions().get::<std::net::SocketAddr>()
+        };
+        if identity {
+            reply = reply.header("x-prism-identity", &leaf.label);
+            if let Some(model) = model {
+                reply = reply.header("x-prism-model", model);
+            }
+        } else if let Some(local) = req.extensions().get::<std::net::SocketAddr>()
             && let Some(addr) = lan::hint(&state, *local)
         {
             reply = reply.header("x-prism-lan", addr.to_string());
@@ -563,10 +472,7 @@ async fn dispatch_authed_http(
             Ok(v) => v,
         };
         let renew = async {
-            anyhow::ensure!(
-                state.is_agent() && !state.kill_switch().act_paused,
-                "renewal disabled"
-            );
+            anyhow::ensure!(!state.kill_switch().act_paused, "renewal disabled");
             let bytes = axum::body::to_bytes(
                 verified.into_body(),
                 3 * phone_mcp_core::enrollment::MAX_REQUEST_BYTES,
@@ -614,8 +520,7 @@ async fn dispatch_authed_http(
         return router.call(req).await;
     }
 
-    // A capability of this authenticated connection only. Legacy clients and
-    // older daemons continue to require local desktop approval.
+    // Advertise the decision path only on this authenticated connection.
     if path == "/internal/agent/approval" && req.method() == http::Method::HEAD {
         let mut reply = axum::response::Response::builder().header("cache-control", "no-store");
         if !auth.role.allows_act() || connection.check(&state).is_err() {
@@ -624,20 +529,23 @@ async fn dispatch_authed_http(
                 .body(Body::empty())
                 .unwrap());
         }
-        if connection.approval().uses_phone() {
-            reply = reply.header("x-prism-approval", "phone-v1");
-        }
+        let mode = if connection.approval(&state).uses_phone() {
+            "phone-v1"
+        } else {
+            "mcp-v1"
+        };
+        reply = reply.header("x-prism-approval", mode);
         return Ok(reply
             .status(StatusCode::NO_CONTENT)
             .body(Body::empty())
             .unwrap());
     }
     if auth.role.allows_act()
-        && state.is_agent()
         && (path == "/mcp/act"
             || path.starts_with("/mcp/act/")
             || path.starts_with("/internal/vd/"))
-        && connection.check(&state).is_err()
+        && (connection.check(&state).is_err()
+            || path.starts_with("/internal/vd/") && !connection.controls_display())
     {
         return Ok(axum::response::Response::builder()
             .status(StatusCode::FORBIDDEN)
@@ -695,20 +603,6 @@ async fn dispatch_authed_http(
         });
     }
 
-    if state.is_agent() && matches!(path, "/internal/vd/pause" | "/internal/vd/resume") {
-        return Ok(axum::response::Response::builder()
-            .status(StatusCode::FORBIDDEN)
-            .body(Body::from("PHONE_OWNER_REQUIRED"))
-            .unwrap());
-    }
-    if path == "/internal/vd/pause" {
-        return Ok(handle_internal_vd_pause(req, state, auth, act_guard).await);
-    }
-
-    if path == "/internal/vd/resume" {
-        return Ok(handle_internal_vd_resume(req, state, auth, act_guard).await);
-    }
-
     if let Some(route) = vd_internal::parse_internal_vd_route(path) {
         return Ok(
             vd_internal::dispatch_internal_vd_route(route, req, state, auth, connection).await,
@@ -728,16 +622,20 @@ fn still_authorized(
     clients: &AllowedClients,
     pin: &[u8; 48],
     role: phone_mcp_core::types::ClientRole,
-    agent_id: Option<&str>,
+    identity_scope: &str,
 ) -> bool {
     clients
         .find_by_sha384(pin)
-        .is_some_and(|client| client.role == role && client.scope() == agent_id)
+        .is_some_and(|client| client.role == role && client.scope() == identity_scope)
 }
 
 async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
     sys_unix::disable_core_dumps()?;
     paths.ensure_dirs()?;
+    anyhow::ensure!(
+        paths.pki_dir.join("authority.json").is_file(),
+        "phone authority required, run phone-mcp-ctl agent init"
+    );
     sys_unix::ensure_dir_0700(&paths.tmp_dir)?;
 
     // Explicit TMPDIR for Android musl (no /tmp on Android) before opening SQLite
@@ -819,11 +717,11 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
     // MCP session IDs and resumable SSE queues are local to one authenticated
     // leaf. A valid client can never resume another client's session.
     type Sessions = std::collections::HashMap<
-        ([u8; 48], phone_mcp_core::types::ClientRole, Option<String>),
+        ([u8; 48], phone_mcp_core::types::ClientRole, String),
         (
             Router,
             CancellationToken,
-            phone_mcp_core::config::AgentPolicy,
+            phone_mcp_core::config::IdentityPolicy,
         ),
     >;
     let sessions = Arc::new(parking_lot::Mutex::new(Sessions::new()));
@@ -867,8 +765,8 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                 }
                 // A handshake can observe a temporary file update between two identical
                 // polls. Revalidate its pin even if this snapshot matches the last poll.
-                sessions.lock().retain(|(pin, role, agent_id), (_, token, policy)| {
-                    let keep = still_authorized(&latest, pin, *role, agent_id.as_deref())
+                sessions.lock().retain(|(pin, role, identity_scope), (_, token, policy)| {
+                    let keep = still_authorized(&latest, pin, *role, identity_scope)
                         && latest.find_by_sha384(pin).is_some_and(|entry| &entry.policy == policy);
                     if !keep {
                         token.cancel();
@@ -971,15 +869,15 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
 
                     let pin = session_auth.cert_sha384;
                     let role = session_auth.role;
-                    let agent_id = session_auth.agent_id.clone();
-                    let conn_state = conn_state.for_agent(agent_id.clone());
-                    let _session = conn_state.session_open(remote);
+                    let identity_scope = session_auth.identity_scope.clone();
+                    let conn_state = conn_state.for_identity(Some(identity_scope.clone()));
+                    let _session = conn_state.session_open(role, remote);
                     let Some(original_policy) = allowlist.find_by_sha384(&pin).map(|c| c.policy.clone()) else { return };
                     // Never reuse a tool catalog or queued notifications from an
                     // earlier policy, even before the next allowlist poll.
                     let app = {
                         let mut sessions = sessions.lock();
-                        let key = (pin, role, agent_id.clone());
+                        let key = (pin, role, identity_scope.clone());
                         if let Some((_, token, policy)) = sessions.get(&key)
                             && *policy != original_policy
                         {
@@ -996,7 +894,7 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                     // newer than the watch channel. Only apply subsequent updates.
                     let revoked = CancellationToken::new();
                     let permit = ConnectionPermit::new(revoked.clone(),allowlist.find_by_sha384(&pin)
-                        .filter(|c| c.scope().is_some() && c.role.allows_act()).cloned());
+                        .filter(|c| c.role.allows_act()).cloned());
                     let connection_use = permit.clone();
                     let svc = tower::service_fn(move |mut req: Request<Incoming>| {
                         if let Some(local) = local_address {
@@ -1027,7 +925,7 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                                 let finish_renewal = {
                                     let latest = clients.borrow_and_update();
                                     if latest.find_by_sha384(&pin).map(|c| &c.policy) == Some(&original_policy)
-                                        && still_authorized(&latest, &pin, role, agent_id.as_deref())
+                                        && still_authorized(&latest, &pin, role, &identity_scope)
                                     {
                                         continue;
                                     }
@@ -1113,25 +1011,48 @@ mod tests {
     use tokio_rustls::TlsConnector;
 
     use crate::storage::NewEvent;
+    use phone_mcp_core::pqc::generate_server_key_and_csr;
 
     #[test]
     fn existing_connection_requires_current_pin_and_role() {
         let mut clients = AllowedClients::default();
         let old = [12; 48];
         let current = [13; 48];
-        clients.add_or_update("one", hex_encode(&old), ClientRole::Act);
-        assert!(still_authorized(&clients, &old, ClientRole::Act, None));
-        clients.add_or_update("one", hex_encode(&old), ClientRole::Readonly);
-        assert!(!still_authorized(&clients, &old, ClientRole::Act, None));
+        let scope = hex_encode(&current);
+        clients.add_pair(
+            "one",
+            &hex_encode(&old),
+            &scope,
+            Default::default(),
+            None,
+            None,
+        );
+        assert!(still_authorized(
+            &clients,
+            &old,
+            ClientRole::Readonly,
+            &scope
+        ));
+        assert!(!still_authorized(&clients, &old, ClientRole::Act, &scope));
+        assert!(!still_authorized(
+            &clients,
+            &current,
+            ClientRole::Act,
+            &hex_encode(&old)
+        ));
+        assert!(still_authorized(
+            &clients,
+            &current,
+            ClientRole::Act,
+            &scope
+        ));
         clients.clients.clear();
-        clients.add_or_update("two", hex_encode(&current), ClientRole::Act);
         assert!(!still_authorized(
             &clients,
             &old,
             ClientRole::Readonly,
-            None
+            &scope
         ));
-        assert!(still_authorized(&clients, &current, ClientRole::Act, None));
     }
 
     #[tokio::test]
@@ -1159,7 +1080,15 @@ mod tests {
         .unwrap();
 
         let mut allowlist = AllowedClients::default();
-        allowlist.add_or_update("mac-readonly", &cli_fp_hex, ClientRole::Readonly);
+        allowlist.add_pair(
+            "test",
+            &cli_fp_hex,
+            &"aa".repeat(48),
+            Default::default(),
+            None,
+            None,
+        );
+        allowlist.save(&paths.allowed_clients_path).unwrap();
 
         let state = DaemonState::new(
             RuntimeMode::Shell,
@@ -1169,6 +1098,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+        let state = state.for_identity(Some(allowlist.clients[1].scope().to_owned()));
         state
             .store
             .insert_event(NewEvent {
@@ -1342,14 +1272,7 @@ mod tests {
                 .to_vec(),
         )
         .unwrap();
-        for expected in [
-            "list_conversations",
-            "query_notifications",
-            "list_capture_rules",
-            "get_screen_tree",
-            "get_screen_image",
-            "wait_for",
-        ] {
+        for expected in ["get_screen_tree", "get_screen_image", "wait_for"] {
             assert!(list_body.contains(expected), "missing tool {expected}");
         }
         assert!(!list_body.contains("consume_inbox"));
@@ -1387,7 +1310,7 @@ mod tests {
                 .to_vec(),
         )
         .unwrap();
-        assert!(call_body.contains("验证后量子只读接口"));
+        assert!(call_body.contains("error") && !call_body.contains("验证后量子只读接口"));
 
         // resources/read phone://rules
         let res_req = Request::builder()
@@ -1412,13 +1335,13 @@ mod tests {
                 .to_vec(),
         )
         .unwrap();
-        assert!(res_body.contains("phone://rules"));
+        assert!(res_body.contains("error"));
 
         // get_screen_tree & get_screen_image on a recently handed-off VD surface VD_HANDED_OFF_TO_USER
         let wgen = state.android.worker_generation();
         state
             .insert_vd_entry(crate::state::ManagedVdEntry {
-                owner: None,
+                owner: state.identity_scope().map(str::to_owned),
                 display_id: 7,
                 name: "bili".into(),
                 width: 1080,
@@ -1523,6 +1446,13 @@ mod tests {
 
     #[tokio::test]
     async fn end_to_end_act_auth_channel_binding_and_fail_closed_elicitation() {
+        let identity_request = || {
+            Request::builder()
+                .method("HEAD")
+                .uri("https://cas.phone-mcp.internal/internal/identity")
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        };
         let dir = tempdir().unwrap();
         let paths = ModePaths::for_mode(RuntimeMode::Shell, Some(dir.path()));
         paths.ensure_dirs().unwrap();
@@ -1547,8 +1477,15 @@ mod tests {
             issue_client_cert("mac-act", ClientRole::Act, &ca.ca_key_pem, &ca.ca_meta, 30).unwrap();
 
         let mut allowlist = AllowedClients::default();
-        allowlist.add_or_update("mac-readonly", &ro_fp_hex, ClientRole::Readonly);
-        allowlist.add_or_update("mac-act", &act_fp_hex, ClientRole::Act);
+        allowlist.add_pair(
+            "test",
+            &ro_fp_hex,
+            &act_fp_hex,
+            Default::default(),
+            None,
+            None,
+        );
+        allowlist.save(&paths.allowed_clients_path).unwrap();
 
         let state = DaemonState::new(
             RuntimeMode::Shell,
@@ -1558,6 +1495,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+        let state = state.for_identity(Some(allowlist.clients[1].scope().to_owned()));
         state
             .store
             .insert_event(NewEvent {
@@ -1614,7 +1552,7 @@ mod tests {
         let act_guard = ActAuthGuard::new(600.0, 60.0);
         let acceptor = TlsAcceptor::from(srv_cfg);
 
-        // --- A. client-readonly MUST get 403 Forbidden on /mcp/act and /internal/vd/pause,
+        // Readonly is forbidden on Act. No global controls exist over TLS.
         //        while GET /internal/vd/active/frame returns 204 when no VD is active ---
         {
             let (srv_io, cli_io) = tokio::io::duplex(256 * 1024);
@@ -1633,7 +1571,12 @@ mod tests {
                         st.clone(),
                         auth.clone(),
                         guard.clone(),
-                        ConnectionPermit::new(CancellationToken::new(), None),
+                        ConnectionPermit::new(
+                            CancellationToken::new(),
+                            al.find_by_sha384(&auth.cert_sha384)
+                                .filter(|c| c.role.allows_act())
+                                .cloned(),
+                        ),
                     )
                 });
                 let _ = AutoServerBuilder::new(TokioExecutor::new())
@@ -1657,6 +1600,12 @@ mod tests {
                 let _ = drv.await;
             });
 
+            let metadata = sender.send_request(identity_request()).await.unwrap();
+            assert_eq!(metadata.status(), StatusCode::NO_CONTENT);
+            assert_eq!(metadata.headers()["x-prism-identity"], "test");
+            assert_eq!(metadata.headers()["cache-control"], "no-store");
+            assert!(!metadata.headers().contains_key("x-prism-lan"));
+
             let req = Request::builder()
                 .method("POST")
                 .uri("https://cas.phone-mcp.internal/mcp/act")
@@ -1665,7 +1614,6 @@ mod tests {
             let resp = sender.send_request(req).await.unwrap();
             assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-            // client-readonly MUST get 403 on POST /internal/vd/pause AND POST /internal/vd/resume
             let pause_ro_req = signed_post(
                 "https://cas.phone-mcp.internal/internal/vd/pause",
                 "",
@@ -1679,7 +1627,7 @@ mod tests {
                 &ro_key_pem,
             );
             let pause_ro_resp = sender.send_request(pause_ro_req).await.unwrap();
-            assert_eq!(pause_ro_resp.status(), StatusCode::FORBIDDEN);
+            assert_eq!(pause_ro_resp.status(), StatusCode::NOT_FOUND);
 
             let resume_ro_req = signed_post(
                 "https://cas.phone-mcp.internal/internal/vd/resume",
@@ -1694,7 +1642,7 @@ mod tests {
                 &ro_key_pem,
             );
             let resume_ro_resp = sender.send_request(resume_ro_req).await.unwrap();
-            assert_eq!(resume_ro_resp.status(), StatusCode::FORBIDDEN);
+            assert_eq!(resume_ro_resp.status(), StatusCode::NOT_FOUND);
             let reopen = signed_post(
                 "https://cas.phone-mcp.internal/internal/vd/reopen",
                 "",
@@ -1723,6 +1671,15 @@ mod tests {
                 assert_eq!(frame_ro_resp.status(), StatusCode::NOT_FOUND);
             }
 
+            // A live connection must stop returning metadata when its pin is removed.
+            let clients_path = &state.paths.allowed_clients_path;
+            AllowedClients::default().save(clients_path).unwrap();
+            let revoked = sender.send_request(identity_request()).await.unwrap();
+            assert_eq!(revoked.status(), StatusCode::FORBIDDEN);
+            assert!(!revoked.headers().contains_key("x-prism-identity"));
+            assert!(!revoked.headers().contains_key("x-prism-model"));
+            allowlist.save(clients_path).unwrap();
+
             drv_h.abort();
             srv.abort();
         }
@@ -1744,7 +1701,12 @@ mod tests {
                     st.clone(),
                     auth.clone(),
                     guard.clone(),
-                    ConnectionPermit::new(CancellationToken::new(), None),
+                    ConnectionPermit::new(
+                        CancellationToken::new(),
+                        al.find_by_sha384(&auth.cert_sha384)
+                            .filter(|c| c.role.allows_act())
+                            .cloned(),
+                    ),
                 )
             });
             let _ = AutoServerBuilder::new(TokioExecutor::new())
@@ -1775,6 +1737,11 @@ mod tests {
                 .as_secs() as i64
         };
         let act_uri = "https://cas.phone-mcp.internal/mcp/act";
+
+        let metadata = sender.send_request(identity_request()).await.unwrap();
+        assert_eq!(metadata.status(), StatusCode::FORBIDDEN);
+        assert!(!metadata.headers().contains_key("x-prism-identity"));
+        assert!(!metadata.headers().contains_key("x-prism-model"));
 
         // 1. Valid signed MCP initialize
         let init_body = serde_json::json!({
@@ -1941,8 +1908,6 @@ mod tests {
         )
         .unwrap();
         for tool_name in [
-            "consume_inbox",
-            "manage_capture_rules",
             "manage_virtual_display",
             "read_scroll_feed",
             "tap",
@@ -2087,7 +2052,7 @@ mod tests {
             "got: {bad_vd_tap_txt}"
         );
 
-        // 7. consume_inbox(action=delete) MUST fail closed (ELICITATION_UNSUPPORTED) and NOT delete event
+        // 7. The removed consume_inbox tool must not delete any event.
         let del_body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 3,
@@ -2118,203 +2083,8 @@ mod tests {
                 .to_vec(),
         )
         .unwrap();
-        assert!(
-            del_text.contains("ELICITATION_UNSUPPORTED"),
-            "got: {del_text}"
-        );
+        assert!(del_text.contains("unknown tool"), "got: {del_text}");
         assert_eq!(state.store.stats().await.unwrap().total_events, 1);
-
-        // 8. consume_inbox(action=mark_read) is auto-allowed without elicitation
-        let mr_body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {
-                "name": "consume_inbox",
-                "arguments": { "up_to_id": 1, "action": "mark_read" }
-            }
-        })
-        .to_string();
-        let mr_req = signed_post(
-            act_uri,
-            &sid,
-            now_ts(),
-            &generate_act_nonce().unwrap(),
-            &cli_exporter,
-            mr_body.as_bytes(),
-            &act_key_pem,
-        );
-        let mr_resp = sender.send_request(mr_req).await.unwrap();
-        let mr_text = String::from_utf8(
-            mr_resp
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .to_vec(),
-        )
-        .unwrap();
-        assert!(mr_text.contains("affected_count"), "got: {mr_text}");
-        assert_eq!(state.store.stats().await.unwrap().unread_events, 0);
-
-        // 8b. manage_capture_rules: Layer 1 bank blocked, capture_and_dismiss fails closed without elicitation, capture_only succeeds
-        let bank_rule_body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 41,
-            "method": "tools/call",
-            "params": {
-                "name": "manage_capture_rules",
-                "arguments": {
-                    "op": "upsert",
-                    "rule": { "package": "com.icbc", "action": "capture_only" }
-                }
-            }
-        })
-        .to_string();
-        let bank_rule_resp = sender
-            .send_request(signed_post(
-                act_uri,
-                &sid,
-                now_ts(),
-                &generate_act_nonce().unwrap(),
-                &cli_exporter,
-                bank_rule_body.as_bytes(),
-                &act_key_pem,
-            ))
-            .await
-            .unwrap();
-        let bank_rule_txt = String::from_utf8(
-            bank_rule_resp
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .to_vec(),
-        )
-        .unwrap();
-        assert!(bank_rule_txt.contains("BLOCKED_SENSITIVE_CONTEXT"));
-
-        let dismiss_rule_body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 42,
-            "method": "tools/call",
-            "params": {
-                "name": "manage_capture_rules",
-                "arguments": {
-                    "op": "upsert",
-                    "rule": { "package": "com.tencent.mm", "title_regex": "技术群", "action": "capture_and_dismiss" }
-                }
-            }
-        })
-        .to_string();
-        let dismiss_rule_resp = sender
-            .send_request(signed_post(
-                act_uri,
-                &sid,
-                now_ts(),
-                &generate_act_nonce().unwrap(),
-                &cli_exporter,
-                dismiss_rule_body.as_bytes(),
-                &act_key_pem,
-            ))
-            .await
-            .unwrap();
-        let dismiss_rule_txt = String::from_utf8(
-            dismiss_rule_resp
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .to_vec(),
-        )
-        .unwrap();
-        assert!(dismiss_rule_txt.contains("ELICITATION_UNSUPPORTED"));
-        assert!(state.list_rules().is_empty());
-
-        let safe_rule_body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 43,
-            "method": "tools/call",
-            "params": {
-                "name": "manage_capture_rules",
-                "arguments": {
-                    "op": "upsert",
-                    "rule": { "package": "com.tencent.mm", "title_regex": "技术群", "action": "capture_only" }
-                }
-            }
-        })
-        .to_string();
-        let safe_rule_resp = sender
-            .send_request(signed_post(
-                act_uri,
-                &sid,
-                now_ts(),
-                &generate_act_nonce().unwrap(),
-                &cli_exporter,
-                safe_rule_body.as_bytes(),
-                &act_key_pem,
-            ))
-            .await
-            .unwrap();
-        let safe_rule_txt = String::from_utf8(
-            safe_rule_resp
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .to_vec(),
-        )
-        .unwrap();
-        assert!(safe_rule_txt.contains("capture_only"));
-        assert_eq!(state.list_rules().len(), 1);
-        let created_rule_id = state.list_rules()[0].id.clone();
-
-        // 8c. Streamlined L2: manage_capture_rules(op=delete) is a reversible L1 rule edit (NO Elicitation required!)
-        let del_rule_body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 44,
-            "method": "tools/call",
-            "params": {
-                "name": "manage_capture_rules",
-                "arguments": {
-                    "op": "delete",
-                    "rule_id": created_rule_id
-                }
-            }
-        })
-        .to_string();
-        let del_rule_resp = sender
-            .send_request(signed_post(
-                act_uri,
-                &sid,
-                now_ts(),
-                &generate_act_nonce().unwrap(),
-                &cli_exporter,
-                del_rule_body.as_bytes(),
-                &act_key_pem,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(del_rule_resp.status(), StatusCode::OK);
-        let del_rule_txt = String::from_utf8(
-            del_rule_resp
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .to_vec(),
-        )
-        .unwrap();
-        assert!(
-            del_rule_txt.contains("\\\"changed\\\": true"),
-            "got: {del_rule_txt}"
-        );
-        assert!(state.list_rules().is_empty());
 
         // 9. launch_app on hard-denied bank package MUST fail with BLOCKED_SENSITIVE_CONTEXT
         let bank_body = serde_json::json!({
@@ -2434,7 +2204,6 @@ mod tests {
 
         // 12. Phase 3C: legacy GET /internal/vd/.../frame removed (404),
         //     human-priority yield & per-VD lock enforced on /mcp/act,
-        //     and POST /internal/vd/{pause,resume} channel-bound ML-DSA-87 signed!
         state.set_kill_switch(KillSwitch {
             capture_paused: false,
             act_paused: false,
@@ -2464,7 +2233,7 @@ mod tests {
         let wgen = state.android.worker_generation();
         state
             .insert_vd_entry(crate::state::ManagedVdEntry {
-                owner: None,
+                owner: state.identity_scope().map(str::to_owned),
                 display_id: 3,
                 name: "qq".into(),
                 width: 1080,
@@ -2487,7 +2256,7 @@ mod tests {
             .unwrap();
         state
             .insert_vd_entry(crate::state::ManagedVdEntry {
-                owner: None,
+                owner: state.identity_scope().map(str::to_owned),
                 display_id: 4,
                 name: "bili".into(),
                 width: 1080,
@@ -2709,7 +2478,7 @@ mod tests {
         // Re-seed VD 4 so pause tears down 2 VDs even when VD 3 is human_locked!
         state
             .insert_vd_entry(crate::state::ManagedVdEntry {
-                owner: None,
+                owner: state.identity_scope().map(str::to_owned),
                 display_id: 4,
                 name: "bili".into(),
                 width: 1080,
@@ -2747,7 +2516,14 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                bad.status(),
+                if ep.ends_with("/reopen") {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    StatusCode::NOT_FOUND
+                }
+            );
         }
         assert!(!state.kill_switch().act_paused);
         assert_eq!(state.active_vd_ids().len(), 2);
@@ -2774,118 +2550,13 @@ mod tests {
             assert_eq!(sender.send_request(req).await.unwrap().status(), status);
         }
 
-        // 12e. POST /internal/vd/pause with valid channel-bound ML-DSA-87 signature -> 200 OK, sets act_paused=true & destroys all VDs
+        // Local phone pause closes even displays under manual control.
         let sample_vd = state.active_vd(4).unwrap();
-        let pause_uri = "https://cas.phone-mcp.internal/internal/vd/pause";
-        let ok_pause_req = signed_post(
-            pause_uri,
-            "",
-            now_ts(),
-            &generate_act_nonce().unwrap(),
-            &cli_exporter,
-            b"",
-            &act_key_pem,
-        );
-        let ok_pause_resp = sender.send_request(ok_pause_req).await.unwrap();
-        assert_eq!(ok_pause_resp.status(), StatusCode::OK);
-        let ok_pause_txt = String::from_utf8(
-            ok_pause_resp
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .to_vec(),
-        )
-        .unwrap();
-        let pause_json: serde_json::Value = serde_json::from_str(&ok_pause_txt).unwrap();
-        assert_eq!(pause_json["ok"], true);
-        assert_eq!(pause_json["act_paused"], true);
-        assert_eq!(pause_json["destroyed_count"], 2);
-        assert!(state.kill_switch().act_paused);
-        assert!(state.active_vd_ids().is_empty());
-
-        // A signed pause must also freeze remote inbox and rule changes.
         state
-            .store
-            .insert_event(
-                NewEvent::builder()
-                    .source(EventSource::ManualNote)
-                    .package("manual".into())
-                    .app_label("Local Note".into())
-                    .conv_key("manual:inbox".into())
-                    .title("Fixture".into())
-                    .sender("self".into())
-                    .text("Unconsumed at pause".into())
-                    .posted_at_ms(now_epoch_ms())
-                    .captured_at_ms(now_epoch_ms())
-                    .build(),
-            )
+            .for_identity(None)
+            .destroy_all_vds(true, VdCloseReason::ClosedByPause)
             .await
             .unwrap();
-        let before_rules = state.list_rules();
-        let before_unread = state.store.stats().await.unwrap().unread_events;
-        let mut denied = Vec::new();
-        for (id, request) in [(724, &mr_body), (725, &safe_rule_body)] {
-            let mut call: serde_json::Value = serde_json::from_str(request).unwrap();
-            call["id"] = serde_json::json!(id);
-            if id == 724 {
-                call["params"]["arguments"]["up_to_id"] = serde_json::json!(i64::MAX);
-            }
-            let req = signed_post(
-                act_uri,
-                &sid,
-                now_ts(),
-                &generate_act_nonce().unwrap(),
-                &cli_exporter,
-                call.to_string().as_bytes(),
-                &act_key_pem,
-            );
-            let resp = sender.send_request(req).await.unwrap();
-            let forbidden = resp.status() == StatusCode::FORBIDDEN;
-            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-            denied
-                .push(forbidden || String::from_utf8_lossy(&bytes).contains("ACT_PAUSED_BY_USER"));
-        }
-        let after = (
-            state.store.stats().await.unwrap().unread_events,
-            state.list_rules().len(),
-        );
-        assert_eq!(
-            (denied, after),
-            (vec![true, true], (before_unread, before_rules.len())),
-            "denial flags, unread count, rule count while paused"
-        );
-        assert_eq!(state.list_rules(), before_rules);
-
-        // 12f. POST /internal/vd/resume MUST succeed while act_paused=true -> 200 OK, sets act_paused=false!
-        let resume_uri = "https://cas.phone-mcp.internal/internal/vd/resume";
-        let ok_resume_req = signed_post(
-            resume_uri,
-            "",
-            now_ts(),
-            &generate_act_nonce().unwrap(),
-            &cli_exporter,
-            b"",
-            &act_key_pem,
-        );
-        let ok_resume_resp = sender.send_request(ok_resume_req).await.unwrap();
-        assert_eq!(ok_resume_resp.status(), StatusCode::OK);
-        let ok_resume_txt = String::from_utf8(
-            ok_resume_resp
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .to_vec(),
-        )
-        .unwrap();
-        let resume_json: serde_json::Value = serde_json::from_str(&ok_resume_txt).unwrap();
-        assert_eq!(resume_json["ok"], true);
-        assert_eq!(resume_json["act_paused"], false);
-        assert!(!state.kill_switch().act_paused);
-
         // 12g. After emergency pause+resume, targeting VD 3 surfaces VD_CLOSED_BY_PAUSE tombstone
         //      on BOTH actuation (tap) AND manage_virtual_display(destroy)!
         for (req_id, tool_name, args) in [
@@ -3134,7 +2805,15 @@ mod tests {
         .unwrap();
 
         let mut allowlist = AllowedClients::default();
-        allowlist.add_or_update("mac-act-sse", &act_fp_hex, ClientRole::Act);
+        allowlist.add_pair(
+            "test",
+            &"ac".repeat(48),
+            &act_fp_hex,
+            Default::default(),
+            None,
+            None,
+        );
+        allowlist.save(&paths.allowed_clients_path).unwrap();
 
         let state = DaemonState::new(
             RuntimeMode::Shell,
@@ -3144,6 +2823,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+        let state = state.for_identity(Some(allowlist.clients[1].scope().to_owned()));
 
         let srv_cfg = build_server_tls_config(
             ca.ca_cert_pem.as_bytes(),
@@ -3189,7 +2869,12 @@ mod tests {
                     st.clone(),
                     auth.clone(),
                     guard.clone(),
-                    ConnectionPermit::new(CancellationToken::new(), None),
+                    ConnectionPermit::new(
+                        CancellationToken::new(),
+                        al.find_by_sha384(&auth.cert_sha384)
+                            .filter(|c| c.role.allows_act())
+                            .cloned(),
+                    ),
                 )
             });
             let _ = AutoServerBuilder::new(TokioExecutor::new())
@@ -3303,7 +2988,7 @@ mod tests {
         let wgen = state.android.worker_generation();
         state
             .insert_vd_entry(crate::state::ManagedVdEntry {
-                owner: None,
+                owner: state.identity_scope().map(str::to_owned),
                 display_id: 84,
                 name: "bili".into(),
                 width: 1080,
@@ -3475,7 +3160,7 @@ mod tests {
         // 7. Re-seed VD 85 and destroy via MCP manage_virtual_display(destroy) -> SSE broadcasts empty!
         state
             .insert_vd_entry(crate::state::ManagedVdEntry {
-                owner: None,
+                owner: state.identity_scope().map(str::to_owned),
                 display_id: 85,
                 name: "settings".into(),
                 width: 1080,
@@ -3535,7 +3220,7 @@ mod tests {
         // 8. Re-seed VD 86, connect a BRAND-NEW session -> on_initialized pushes initial phone_mcp.vd_state!
         state
             .insert_vd_entry(crate::state::ManagedVdEntry {
-                owner: None,
+                owner: state.identity_scope().map(str::to_owned),
                 display_id: 86,
                 name: "reconn".into(),
                 width: 1080,
@@ -3671,8 +3356,15 @@ mod tests {
         .unwrap();
 
         let mut allowlist = AllowedClients::default();
-        allowlist.add_or_update("mac-ro-p4", &ro_fp_hex, ClientRole::Readonly);
-        allowlist.add_or_update("mac-act-p4", &act_fp_hex, ClientRole::Act);
+        allowlist.add_pair(
+            "test",
+            &ro_fp_hex,
+            &act_fp_hex,
+            Default::default(),
+            None,
+            None,
+        );
+        allowlist.save(&paths.allowed_clients_path).unwrap();
 
         let state = DaemonState::new(
             RuntimeMode::Shell,
@@ -3682,6 +3374,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+        let state = state.for_identity(Some(allowlist.clients[1].scope().to_owned()));
         *state.test_vd_input_log.lock() = Some(Vec::new());
         *state.test_destroy_log.lock() = Some(Vec::new());
         *state.test_stream_stop_log.lock() = Some(Vec::new());
@@ -3729,7 +3422,7 @@ mod tests {
 
         state
             .insert_vd_entry(crate::state::ManagedVdEntry {
-                owner: None,
+                owner: state.identity_scope().map(str::to_owned),
                 display_id: 84,
                 name: "settings".into(),
                 width: 1080,
@@ -3752,7 +3445,7 @@ mod tests {
             .unwrap();
         state
             .insert_vd_entry(crate::state::ManagedVdEntry {
-                owner: None,
+                owner: state.identity_scope().map(str::to_owned),
                 display_id: 85,
                 name: "bili".into(),
                 width: 1080,
@@ -3830,7 +3523,12 @@ mod tests {
                         st.clone(),
                         auth.clone(),
                         guard.clone(),
-                        ConnectionPermit::new(CancellationToken::new(), None),
+                        ConnectionPermit::new(
+                            CancellationToken::new(),
+                            al.find_by_sha384(&auth.cert_sha384)
+                                .filter(|c| c.role.allows_act())
+                                .cloned(),
+                        ),
                     )
                 });
                 let _ = AutoServerBuilder::new(TokioExecutor::new())
@@ -3913,7 +3611,12 @@ mod tests {
                     st.clone(),
                     auth.clone(),
                     guard.clone(),
-                    ConnectionPermit::new(CancellationToken::new(), None),
+                    ConnectionPermit::new(
+                        CancellationToken::new(),
+                        al.find_by_sha384(&auth.cert_sha384)
+                            .filter(|c| c.role.allows_act())
+                            .cloned(),
+                    ),
                 )
             });
             let _ = AutoServerBuilder::new(TokioExecutor::new())
@@ -4124,7 +3827,7 @@ mod tests {
             );
         }
 
-        // 4. set_lock toggles human_locked and pushes SSE update
+        // Only local phone control toggles human_locked and pushes SSE updates.
         let lock_resp = sender
             .send_request(
                 Request::builder()
@@ -4137,7 +3840,12 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(lock_resp.status(), StatusCode::OK);
+        assert_eq!(lock_resp.status(), StatusCode::BAD_REQUEST);
+        state
+            .for_identity(None)
+            .set_vd_human_lock(84, true)
+            .unwrap();
+        state.notify_vd_state_changed().await;
         assert!(
             state
                 .check_vd_human_control(84)
@@ -4159,7 +3867,12 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(unlock_resp.status(), StatusCode::OK);
+        assert_eq!(unlock_resp.status(), StatusCode::BAD_REQUEST);
+        state
+            .for_identity(None)
+            .set_vd_human_lock(84, false)
+            .unwrap();
+        state.notify_vd_state_changed().await;
         let _ev_unlocked =
             read_next_sse_json(&mut ev_body, &mut ev_buf, Duration::from_secs(3)).await;
 

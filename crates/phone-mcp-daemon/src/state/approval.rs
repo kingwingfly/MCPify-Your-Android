@@ -220,7 +220,6 @@ pub(super) fn current(paths: &ModePaths, client: &AllowedClientEntry) -> Result<
     let clients = AllowedClients::load(&paths.allowed_clients_path)?;
     ensure!(
         client.role == ClientRole::Act
-            && client.scope().is_some()
             && clients.find_by_sha384(&parse_sha384_hex(&client.sha384)?) == Some(client),
         "AGENT_AUTHORIZATION_CHANGED"
     );
@@ -303,7 +302,7 @@ impl DaemonState {
     /// Pairing, reads, persistent policy and any phone-held display survive.
     pub(crate) fn end_temporary_grants(&self, pin: &str) -> Result<()> {
         ensure!(
-            self.mode == RuntimeMode::Root && !self.is_agent(),
+            self.mode == RuntimeMode::Root && !self.is_identity_scoped(),
             "IPC_CMD_FORBIDDEN"
         );
         let dir = fs::File::open(&self.paths.pki_dir)?;
@@ -315,8 +314,7 @@ impl DaemonState {
         ensure!(
             client.role == ClientRole::Act
                 && client.sha384 == pin
-                && client.scope().is_some()
-                && client.policy.approval.uses_phone(),
+                && client.policy.approval.managed(self.mode).uses_phone(),
             "APPROVAL_MISMATCH"
         );
         let mut live = self.approvals.grants.lock();
@@ -339,7 +337,7 @@ impl DaemonState {
 
     /// A route can see only whether its own agent is awaiting the owner.
     pub(crate) fn approval_pending(&self) -> bool {
-        let Some(scope) = self.agent_id.as_deref() else {
+        let Some(scope) = self.identity_scope.as_deref() else {
             return false;
         };
         let now = Instant::now();
@@ -347,7 +345,7 @@ impl DaemonState {
             .pending
             .lock()
             .values()
-            .any(|p| p.client.scope() == Some(scope) && p.expires > now && !p.response.is_closed())
+            .any(|p| p.client.scope() == scope && p.expires > now && !p.response.is_closed())
     }
 
     pub(crate) fn approval_list(&self) -> Vec<serde_json::Value> {
@@ -392,7 +390,7 @@ impl DaemonState {
         locked: impl AsyncFn() -> bool,
     ) -> Result<()> {
         ensure!(
-            self.mode == RuntimeMode::Root && !self.is_agent(),
+            self.mode == RuntimeMode::Root && !self.is_identity_scoped(),
             "IPC_CMD_FORBIDDEN"
         );
         let dir = fs::File::open(&self.paths.pki_dir)?;
@@ -465,8 +463,8 @@ impl DaemonState {
     ) -> Result<Verdict> {
         ensure!(
             self.mode == RuntimeMode::Root
-                && client.scope() == self.agent_id.as_deref()
-                && client.policy.approval.uses_phone(),
+                && Some(client.scope()) == self.identity_scope.as_deref()
+                && client.policy.approval.managed(self.mode).uses_phone(),
             "PHONE_APPROVAL_UNAVAILABLE"
         );
         current(&self.paths, client)?;
@@ -516,7 +514,7 @@ impl DaemonState {
         if reply.is_err() || Instant::now() >= expires {
             waiting.outcome = Outcome::TimedOut;
             anyhow::bail!(
-                "PHONE_APPROVAL_TIMEOUT: open Prism Manager > Remote > Agents > Requests before trying again"
+                "PHONE_APPROVAL_TIMEOUT: open Prism Manager > Remote > Identities > Requests before trying again"
             );
         }
         let verdict = reply?.context("PHONE_APPROVAL_CANCELLED")?;
@@ -577,10 +575,9 @@ impl ConnectionPermit {
         *self.usage.lock() == ConnectionUse::Renewing
             && old.policy.auto_renew
             && old.is_current()
-            && old.scope().is_some()
             && current.clients.iter().any(|new| {
                 new.role == ClientRole::Act
-                    && new.enrollment_id.as_deref() == old.scope()
+                    && new.enrollment_id.as_deref() == Some(old.scope())
                     && new.label == old.label
                     && new.sha384 != old.sha384
                     && new.is_current()
@@ -592,10 +589,10 @@ impl ConnectionPermit {
         self.client.as_deref()
     }
 
-    pub fn approval(&self) -> AgentApproval {
+    pub fn approval(&self, state: &DaemonState) -> AgentApproval {
         self.client
             .as_ref()
-            .map(|c| c.policy.approval)
+            .map(|c| c.policy.approval.managed(state.mode))
             .unwrap_or_default()
     }
 
@@ -603,20 +600,21 @@ impl ConnectionPermit {
         ensure!(!self.stop.is_cancelled(), "CLIENT_DISCONNECTED");
         if let Some(client) = &self.client {
             ensure!(
-                state.agent_id.as_deref() == client.scope(),
+                state.identity_scope.as_deref() == Some(client.scope()),
                 "AGENT_AUTHORIZATION_CHANGED"
             );
             current(&state.paths, client)?;
             ensure!(
-                self.approval() != AgentApproval::ReadOnly,
+                client.policy.can_control()
+                    || state.mode == RuntimeMode::Root && client.policy.can_ack(),
                 "AGENT_READ_ONLY"
             );
             ensure!(
-                !self.approval().uses_phone() || state.mode == RuntimeMode::Root,
+                !self.approval(state).uses_phone() || state.mode == RuntimeMode::Root,
                 "PHONE_APPROVAL_UNAVAILABLE"
             );
         } else {
-            ensure!(!state.is_agent(), "AGENT_AUTHORIZATION_CHANGED");
+            anyhow::bail!("AGENT_AUTHORIZATION_CHANGED");
         }
         Ok(())
     }
@@ -628,7 +626,17 @@ impl ConnectionPermit {
         tool: &str,
     ) -> Result<()> {
         self.check(state)?;
-        if self.approval() != AgentApproval::Phone {
+        if let Some(c) = &self.client {
+            if tool == "ack_shared_messages" {
+                ensure!(
+                    state.mode == RuntimeMode::Root && c.policy.can_ack(),
+                    "ACK_NOT_ALLOWED"
+                );
+            } else {
+                ensure!(c.policy.can_control(), "DISPLAY_CONTROL_DISABLED");
+            }
+        }
+        if self.approval(state) != AgentApproval::Phone {
             return Ok(());
         }
         let id = session
@@ -644,10 +652,15 @@ impl ConnectionPermit {
         .await
     }
 
+    pub fn controls_display(&self) -> bool {
+        self.client.as_ref().is_some_and(|c| c.policy.can_control())
+    }
+
     /// Raw viewer input cannot claim to be a tool that passed the MCP risk checks.
     pub async fn authorize_viewer(&self, state: &DaemonState) -> Result<()> {
         self.check(state)?;
-        if !self.approval().uses_phone() {
+        ensure!(self.controls_display(), "DISPLAY_CONTROL_DISABLED");
+        if !self.approval(state).uses_phone() {
             return Ok(());
         }
         self.session(state, Session::Viewer, Operation::Viewer)
@@ -729,7 +742,7 @@ impl ConnectionPermit {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use phone_mcp_core::config::{AgentPolicy, DaemonConfig};
+    use phone_mcp_core::config::{DaemonConfig, IdentityPolicy};
     use tempfile::TempDir;
     use zeroize::Zeroizing;
 
@@ -752,14 +765,15 @@ pub(super) mod tests {
             label: "test-agent".into(),
             role: ClientRole::Act,
             sha384: pin.clone(),
-            agent_id: Some(pin.clone()),
+            act_pin: pin.clone(),
             enrollment_id: None,
             expires_at: None,
-            policy: AgentPolicy {
+            policy: IdentityPolicy {
                 approval,
                 packages: Some(vec!["org.example.calculator".into()]),
                 auto_renew: false,
                 shared_threads: vec![],
+                ..Default::default()
             },
         };
         let mut reader = client.clone();
@@ -771,7 +785,7 @@ pub(super) mod tests {
         }
         .save(&owner.paths.allowed_clients_path)
         .unwrap();
-        let scoped = owner.for_agent(Some(pin));
+        let scoped = owner.for_identity(Some(pin));
         (
             tmp,
             owner,
@@ -785,9 +799,9 @@ pub(super) mod tests {
         let old = Arc::make_mut(permit.client.as_mut().unwrap());
         old.policy.auto_renew = true;
         let mut new = old.clone();
-        new.enrollment_id = old.agent_id.clone();
+        new.enrollment_id = Some(old.act_pin.clone());
         new.sha384 = "ab".repeat(48);
-        new.agent_id = Some(new.sha384.clone());
+        new.act_pin = new.sha384.clone();
         let mut current = AllowedClients { clients: vec![new] };
         let ordinary = ConnectionPermit::new(CancellationToken::new(), Some(old.clone()));
         assert!(ordinary.admit_request(false) && ordinary.admit_request(false));
@@ -835,7 +849,11 @@ pub(super) mod tests {
             let mut wrong = pending(&owner, true).await;
             assert!(agent.approval_pending());
             assert!(!owner.approval_pending());
-            assert!(!owner.for_agent(Some("unrelated".into())).approval_pending());
+            assert!(
+                !owner
+                    .for_identity(Some("unrelated".into()))
+                    .approval_pending()
+            );
             wrong.notification_once = true;
             assert!(owner.resolve_approval(wrong).await.is_err());
             let answer = pending(&owner, true).await;
@@ -1298,7 +1316,7 @@ pub(super) mod tests {
         let viewer = ConnectionPermit::new(CancellationToken::new(), Some(client.clone()));
         let mut second = client.clone();
         second.sha384 = "67".repeat(48);
-        second.agent_id = Some(second.sha384.clone());
+        second.act_pin = second.sha384.clone();
         second.label = "other".into();
         let mut clients = AllowedClients::load(&owner.paths.allowed_clients_path).unwrap();
         let mut reader = second.clone();
@@ -1306,7 +1324,7 @@ pub(super) mod tests {
         reader.sha384 = "89".repeat(48);
         clients.clients.extend([second.clone(), reader]);
         clients.save(&owner.paths.allowed_clients_path).unwrap();
-        let other = owner.for_agent(second.agent_id.clone());
+        let other = owner.for_identity(Some(second.scope().to_owned()));
         let second = ConnectionPermit::new(CancellationToken::new(), Some(second));
         let approve = async |duration| {
             let mut answer = pending(&owner, true).await;
@@ -1351,9 +1369,52 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn a_progress_only_grant_cannot_authorize_a_display() {
+        use phone_mcp_core::config::DisplayAccess;
+        let (_tmp, owner, agent, _) = setup(AgentApproval::Client);
+        let mut clients = AllowedClients::load(&owner.paths.allowed_clients_path).unwrap();
+        for c in &mut clients.clients {
+            c.policy.display_access = Some(DisplayAccess::Off);
+            c.policy.acknowledge = Some(true);
+            c.policy.shared_threads = vec![format!("c_{}", "b".repeat(32))];
+        }
+        clients.save(&owner.paths.allowed_clients_path).unwrap();
+        let link =
+            ConnectionPermit::new(CancellationToken::new(), Some(clients.clients[0].clone()));
+        assert_eq!(link.approval(&agent), AgentApproval::Phone);
+        assert!(!agent.can_view_displays());
+        assert!(!link.controls_display());
+        let (allowed, _) = tokio::join!(
+            link.authorize_tool(&agent, Some(b"s"), "ack_shared_messages"),
+            async {
+                let answer = pending(&owner, true).await;
+                owner.resolve_approval(answer).await.unwrap();
+            }
+        );
+        allowed.unwrap();
+        assert!(
+            link.authorize_tool(&agent, Some(b"s"), "tap")
+                .await
+                .is_err()
+        );
+        assert!(link.authorize_viewer(&agent).await.is_err());
+        for c in &mut clients.clients {
+            c.policy.display_access = Some(DisplayAccess::View);
+            c.policy.acknowledge = Some(false);
+        }
+        clients.save(&owner.paths.allowed_clients_path).unwrap();
+        assert!(link.check(&agent).is_err());
+        assert!(agent.can_view_displays());
+        let view =
+            ConnectionPermit::new(CancellationToken::new(), Some(clients.clients[0].clone()));
+        assert!(view.check(&agent).is_err());
+        owner.store.shutdown();
+    }
+
+    #[tokio::test]
     async fn denied_modes_revocation_and_expired_decisions_fail_closed() {
         let (_tmp, owner, agent, connection) = setup(AgentApproval::Phone);
-        let mut no_apps = AgentPolicy {
+        let mut no_apps = IdentityPolicy {
             approval: AgentApproval::AllowedApps,
             ..Default::default()
         };
@@ -1361,8 +1422,10 @@ pub(super) mod tests {
         no_apps.packages = Some(vec![]);
         assert!(no_apps.validate().is_err());
         assert_eq!(
-            serde_json::from_str::<AgentPolicy>("{}").unwrap().approval,
-            AgentApproval::Desktop
+            serde_json::from_str::<IdentityPolicy>("{}")
+                .unwrap()
+                .approval,
+            AgentApproval::Client
         );
         let (result, _) = tokio::join!(connection.authorize_viewer(&agent), async {
             let expired = pending(&owner, true).await;

@@ -1,7 +1,7 @@
 //! Owner-only routing table. The connector cannot supply a path, key or phone address.
 pub(crate) mod editor;
 use super::owner_uid;
-use crate::{BiometricGate, ClientRole, PqcMtlsClient, ProxyConfig, adb};
+use crate::{ClientRole, PqcMtlsClient, ProxyConfig, adb};
 use anyhow::{Context, Result, ensure};
 use phone_mcp_core::{
     desktop::LanFallback,
@@ -16,7 +16,6 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 
 #[derive(Deserialize)]
@@ -206,8 +205,8 @@ fn validate(base: &Path, file: FileConfig) -> Result<Vec<Profile>> {
         let forward = validate_transport(&cfg, &entry)?;
         let access = entry.access.unwrap_or(ClientRole::Readonly);
         let pki = dir.join("pki");
-        if entry.client_uid != owner_uid() || entry.auto_renew {
-            // Do not export a legacy desktop-owner pairing as a delegated agent.
+        {
+            // Every route uses a phone-issued identity, including same-user routes.
             ensure!(
                 path.file_name().is_some_and(|v| v == "proxy.toml")
                     && pki.join("request.json").is_file()
@@ -218,11 +217,9 @@ fn validate(base: &Path, file: FileConfig) -> Result<Vec<Profile>> {
                     && (!(access.allows_act() || entry.auto_renew)
                         || (cfg.act_cert_path.as_ref() == Some(&pki.join("client-act-cert.pem"))
                             && cfg.act_key_path.as_ref() == Some(&pki.join("client-act.key")))),
-                "sharing and renewal require a dedicated phone-issued agent profile"
+                "routes require a dedicated phone-issued identity profile"
             );
-            if entry.auto_renew {
-                trusted(&pki.join("request.json"), true)?;
-            }
+            trusted(&pki.join("request.json"), true)?;
         }
         let discovery = if entry.lan_discovery || entry.lan_fallback.is_some() {
             let target: SocketAddr = cfg.target_addr.parse()?;
@@ -278,17 +275,15 @@ fn validate(base: &Path, file: FileConfig) -> Result<Vec<Profile>> {
             let chain = load_certs_pem(&fs::read(cert)?)?;
             ensure!(
                 leaves.insert(sha384(
-                    chain.first().context("empty agent certificate")?.as_ref()
+                    chain
+                        .first()
+                        .context("empty identity certificate")?
+                        .as_ref()
                 )),
-                "each route needs its own agent profile"
+                "each route needs its own identity profile"
             );
             // Check key material and the server pin before publishing any route.
-            PqcMtlsClient::new(
-                cfg.clone(),
-                role,
-                false,
-                Arc::new(BiometricGate::new(true, Duration::ZERO)),
-            )?;
+            PqcMtlsClient::new(cfg.clone(), role, false)?;
         }
         routes.push(profile);
     }

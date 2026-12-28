@@ -87,7 +87,7 @@ impl Panel {
 
     fn route_card(&self, route: &RouteDraft, t: Palette) -> Div {
         let rows = [
-            (self.tr("接入名称", "Route"), route.name.clone()),
+            (self.tr("路由名称", "Route"), route.name.clone()),
             (
                 self.tr("客户端账号", "Client account"),
                 self.account(route.client_uid),
@@ -108,9 +108,9 @@ impl Panel {
                 .into(),
             ),
             (
-                self.tr("访问权限", "Access"),
+                self.tr("MCP 端点", "MCP endpoints"),
                 if route.act {
-                    self.tr("读取和操作", "Read & control")
+                    self.tr("只读和操作", "Readonly + Act")
                 } else {
                     self.tr("只读", "Read only")
                 }
@@ -263,9 +263,9 @@ impl Panel {
         }
         let name = field(
             if f.method == Method::Existing {
-                self.tr("接入名称", "Route name")
+                self.tr("路由名称", "Route name")
             } else {
-                self.tr("Agent 名称", "Agent name")
+                self.tr("配对身份名称", "Identity name")
             },
             &f.name,
             t,
@@ -276,7 +276,7 @@ impl Panel {
                 [
                     (self.tr("只读", "Read only"), Action::Access(false), !f.act),
                     (
-                        self.tr("读取和操作", "Read & control"),
+                        self.tr("只读和操作", "Readonly + Act"),
                         Action::Access(true),
                         f.act,
                     ),
@@ -328,7 +328,7 @@ impl Panel {
                     row()
                         .gap(px(16.))
                         .child(col().flex_1().gap(px(7.)).child(bold(self.tr("连接方式", "Transport"), 14., t.text)).child(transport))
-                        .child(col().flex_1().gap(px(7.)).child(bold(self.tr("访问权限", "Access"), 14., t.text)).child(access)),
+                        .child(col().flex_1().gap(px(7.)).child(bold(self.tr("MCP 端点", "MCP endpoints"), 14., t.text)).child(access)),
                 )
                 .child(
                     row()
@@ -355,7 +355,7 @@ impl Panel {
                         .gap(px(16.))
                         .justify_between()
                         .child(col().flex_1().gap(px(4.)).child(bold(self.tr("自动续期", "Auto-renewal"), 15., t.text)).child(label(
-                            self.tr("须先在手机上授权此 Agent 自动续期。", "Requires renewal permission in Prism Manager."),
+                            self.tr("须先在手机上允许此身份自动续期。", "Requires renewal permission in Prism Manager."),
                             14.,
                             t.muted,
                         )))
@@ -440,8 +440,8 @@ impl Panel {
         } else {
             instructions = instructions.child(label(
                 self.tr(
-                    "在解锁的 Prism Manager 打开「远程访问 → Agent → 待审批」。",
-                    "On the unlocked phone, open Prism Manager → Remote access → Agents → Pending.",
+                    "在解锁的 Prism Manager 打开「远程访问 → 配对身份 → 待审批」。",
+                    "On the unlocked phone, open Prism Manager → Remote → Identities → Requests.",
                 ),
                 16.,
                 t.text,
@@ -451,13 +451,13 @@ impl Panel {
             .child(label(
                 if m.qr.is_some() {
                     self.tr(
-                        "核对 Agent 名称、地址和完整申请指纹，再在手机上批准。",
-                        "Check the agent, address and full request fingerprint before approving.",
+                        "核对配对身份名称、地址和完整申请指纹，再在手机上批准。",
+                        "Check the identity name, address and full request fingerprint before approving.",
                     )
                 } else {
                     self.tr(
-                        "核对 Agent 名称和完整申请指纹，再在手机上批准。",
-                        "Check the agent name and full request fingerprint before approving.",
+                        "核对配对身份名称和完整申请指纹，再在手机上批准。",
+                        "Check the identity name and full request fingerprint before approving.",
                     )
                 },
                 15.,
@@ -578,8 +578,8 @@ impl Panel {
             }
             list.subscriptions.is_empty().then(|| {
                 self.tr(
-                    "尚无订阅。请在 Manager 的「远程访问」中创建。",
-                    "No subscriptions yet. Create one in Manager → Remote.",
+                    "请在 Manager 的「收件箱 → 订阅」中绑定此身份。",
+                    "Bind this identity in Manager → Inbox → Subscriptions.",
                 )
             })
         } else {
@@ -741,7 +741,7 @@ impl Panel {
             .child(bold(preset(active).1, 16., t.text).font_family("monospace"))
             .child(label(instructions, 14., t.muted).h(px(40.)))
             .child(row().gap(px(8.))
-                .child(bold(self.tr("默认订阅", "Default subscription"), 14., t.text))
+                .child(bold(self.tr("默认绑定", "Default binding"), 14., t.text))
                 .child(div().min_w_0().flex_1().child(draft.subscription.clone()))
                 .child(row().id("choose-subscription").justify_center().size(px(42.)).rounded(px(10.))
                     .cursor_pointer().bg(rgb(t.soft)).hover(move |s|s.bg(rgb(t.hover)))
@@ -761,8 +761,8 @@ impl Panel {
                     .child(match text {
                         Some(text) => label(text, 14., t.text).font_family("monospace"),
                         None => label(self.tr(
-                            "订阅名限 1–32 个英文字母、数字、下划线或短横线，以字母或数字开头。",
-                            "Use 1–32 letters (A–Z, a–z), digits, _ or -. Start with a letter or digit.",
+                            "绑定名限 1–32 个字符，可用汉字、英文字母、数字、_ 和 -，不能以 _ 或 - 开头。",
+                            "Use 1–32 Han characters, English letters, digits, _ or -. Do not start with _ or -.",
                         ), 14., t.red),
                     }),
             ));
@@ -784,7 +784,7 @@ impl Panel {
             ),
             Page::Edit => (
                 if m.form.original.is_some() {
-                    self.tr("编辑接入", "Edit route")
+                    self.tr("编辑路由", "Edit route")
                 } else {
                     self.tr("添加设备", "Add device")
                 },
@@ -817,11 +817,11 @@ impl Panel {
                 )),
             ),
             Page::Remove => (
-                self.tr("移除接入", "Remove route"),
+                self.tr("移除路由", "Remove route"),
                 col().gap(px(14.)).child(bold(m.form.original.clone().unwrap_or_default(), 19., t.text)).child(label(
                     self.tr(
-                        "仅移除此电脑上的接入配置，重启 Gateway 后生效。配对文件将保留。如需撤销授权，请在手机的 Prism Manager 中操作。",
-                        "Removes this route after Gateway restarts. Pairing files remain on this computer. Revoke the agent in Prism Manager to end phone access.",
+                        "仅移除此电脑上的路由配置，重启 Gateway 后生效。配对文件将保留。如需撤销授权，请在手机的 Prism Manager 中操作。",
+                        "Removes this route after Gateway restarts. Pairing files remain on this computer. Revoke the identity in Prism Manager to end phone access.",
                     ),
                     16.,
                     t.text,

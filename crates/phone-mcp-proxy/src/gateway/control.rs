@@ -1,8 +1,7 @@
 //! Desktop-only control plane. No TCP listener, phone credentials, arbitrary
 //! MCP calls or user-provided executable paths are exposed here.
 use super::{
-    BiometricGate, ClientRole, PqcMtlsClient, Route, UnixListener, UnixStream, config, observe,
-    owner_uid,
+    ClientRole, PqcMtlsClient, Route, UnixListener, UnixStream, config, observe, owner_uid,
 };
 use anyhow::{Result, ensure};
 use parking_lot::Mutex;
@@ -37,7 +36,7 @@ struct Local {
     tasks: Vec<Weak<InFlight>>,
     paused: bool,
     stop: CancellationToken,
-    sessions: Vec<(ClientRole, Weak<BiometricGate>)>,
+    sessions: Vec<(ClientRole, Arc<()>)>,
     activity: VecDeque<Activity>,
     checked: Option<Instant>,
     checking: bool,
@@ -83,13 +82,15 @@ pub(crate) struct Control(Mutex<Local>);
 pub(super) struct Session<'a> {
     control: &'a Control,
     role: ClientRole,
-    gate: Weak<BiometricGate>,
+    token: Arc<()>,
 }
 
 impl Drop for Session<'_> {
     fn drop(&mut self) {
         let mut local = self.control.0.lock();
-        local.sessions.retain(|(_, gate)| !gate.ptr_eq(&self.gate));
+        local
+            .sessions
+            .retain(|(_, token)| !Arc::ptr_eq(token, &self.token));
         local.record(if self.role.allows_act() {
             Event::ActClosed
         } else {
@@ -115,10 +116,10 @@ impl Control {
         self.0.lock().record(event)
     }
 
-    pub(super) fn register(&self, role: ClientRole, gate: &Arc<BiometricGate>) -> Session<'_> {
+    pub(super) fn register(&self, role: ClientRole) -> Session<'_> {
         let mut local = self.0.lock();
-        let gate = Arc::downgrade(gate);
-        local.sessions.push((role, gate.clone()));
+        let token = Arc::new(());
+        local.sessions.push((role, token.clone()));
         local.record(if role.allows_act() {
             Event::ActOpened
         } else {
@@ -127,7 +128,7 @@ impl Control {
         Session {
             control: self,
             role,
-            gate,
+            token,
         }
     }
 
@@ -200,7 +201,6 @@ impl Route {
         };
         let mut ro = 0;
         let mut act = 0;
-        let mut authorized = 0;
         let cfg = &profile.config;
         let expires_at = std::iter::once(&cfg.readonly_cert_path)
             .chain(
@@ -216,12 +216,9 @@ impl Route {
             .collect::<Option<Vec<_>>>()
             .and_then(|dates| dates.into_iter().min());
         let local = self.control.0.lock();
-        for (role, gate) in &local.sessions {
+        for (role, _) in &local.sessions {
             if role.allows_act() {
                 act += 1;
-                if gate.upgrade().is_some_and(|g| g.is_unlocked()) {
-                    authorized += 1;
-                }
             } else {
                 ro += 1;
             }
@@ -249,7 +246,6 @@ impl Route {
             paused: local.paused,
             readers: ro,
             controllers: act,
-            authorized,
             viewer,
             auto_preview: self.auto_preview.load(Ordering::Acquire),
             can_set_auto_preview: profile.access.allows_act() && self.preview_override.is_none(),
@@ -267,7 +263,11 @@ impl Route {
             let Connection::Online(phone) = &local.connection else {
                 return Ok(false);
             };
-            if phone.approval == Some(phone_mcp_core::config::AgentApproval::ReadOnly) {
+            if phone.approval == Some(phone_mcp_core::config::AgentApproval::ReadOnly)
+                || phone
+                    .display_access
+                    .is_some_and(|a| a != phone_mcp_core::config::DisplayAccess::Control)
+            {
                 return Ok(false);
             }
             let Some(display) = phone.displays.first() else {
@@ -279,7 +279,6 @@ impl Route {
             self.profile.config.clone(),
             ClientRole::Act,
             false,
-            Arc::new(BiometricGate::new(true, Duration::ZERO)),
         )?);
         let Some(manager) = self.viewer(&client).await else {
             return Ok(false);

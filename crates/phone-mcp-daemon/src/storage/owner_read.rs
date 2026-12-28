@@ -1,4 +1,4 @@
-//! Only the phone owner and the legacy owner endpoint use events.consumed.
+//! Only the phone owner uses events.consumed.
 //! Background prefetch and delegated acknowledgements never change this flag.
 use super::{DbCmd, EventStore, StorageActor};
 use anyhow::{Context, Result, ensure};

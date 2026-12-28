@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use phone_mcp_core::{
-    config::{AgentPolicy, AllowedClients},
+    config::{AllowedClients, IdentityPolicy},
     pqc::{hex_encode, random_bytes},
     safety,
     types::{TlsSessionAuth, UiElement},
@@ -104,11 +104,11 @@ struct DisplayInstance {
 }
 
 fn instance(state: &DaemonState, display_id: u32) -> Result<Option<DisplayInstance>, McpError> {
-    if display_id == 0 && !state.is_agent() {
+    if display_id == 0 && !state.is_identity_scoped() {
         return Ok(None);
     }
     let Some(vd) = state.active_vd(display_id) else {
-        if state.is_agent() && state.recent_vd_tombstone(display_id).is_none() {
+        if state.is_identity_scoped() && state.recent_vd_tombstone(display_id).is_none() {
             return Err(McpError::invalid_request(
                 "INVALID_DISPLAY_ID: select your own virtual display",
                 None,
@@ -190,7 +190,7 @@ pub(crate) async fn begin_capture(
     .await
     .map_err(|e| {
         let reason = e.to_string();
-        if state.is_agent() && reason.starts_with("BLOCKED_SENSITIVE_CONTEXT") {
+        if state.is_identity_scoped() && reason.starts_with("BLOCKED_SENSITIVE_CONTEXT") {
             // The gate may include an activity title outside this agent's app list.
             McpError::invalid_request("BLOCKED_SENSITIVE_CONTEXT", None)
         } else {
@@ -302,7 +302,7 @@ enum Condition {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WaitForParams {
-    /// Managed display ID. Defaults to the baseline's display or display 0 (owner only).
+    /// Managed display ID. Provide this unless using a baseline snapshot.
     display_id: Option<u32>,
     /// present/gone for a selector, changed since a snapshot, or foreground for a package.
     #[serde(default)]
@@ -461,15 +461,16 @@ pub(crate) fn lookup_snapshot(
 
 // A wait spans multiple independent observations. Recheck the exact leaf,
 // including its role, expiry and policy, even if connection teardown is delayed.
-fn current_policy(state: &DaemonState, auth: &TlsSessionAuth) -> Result<AgentPolicy, McpError> {
+fn current_policy(state: &DaemonState, auth: &TlsSessionAuth) -> Result<IdentityPolicy, McpError> {
     let denied = || McpError::invalid_request("AGENT_AUTHORIZATION_CHANGED", None);
     let allowed = AllowedClients::load(&state.paths.allowed_clients_path).map_err(|_| denied())?;
     allowed
         .find_by_sha384(&auth.cert_sha384)
         .filter(|entry| {
             entry.role == auth.role
-                && entry.scope() == auth.agent_id.as_deref()
-                && entry.scope().is_some() == state.is_agent()
+                && entry.scope() == auth.identity_scope
+                && state.identity_scope() == Some(entry.scope())
+                && entry.policy.display() != phone_mcp_core::config::DisplayAccess::Off
         })
         .map(|entry| entry.policy.clone())
         .ok_or_else(denied)
@@ -524,7 +525,10 @@ async fn poll<F: Future<Output = Result<CachedSnapshot, McpError>>>(
     // never move an outstanding wait onto a different display.
     let identity = || -> Result<_, McpError> {
         let vd = instance(state, display_id)?;
-        if auth.agent_id.is_some() && vd.as_ref().is_none_or(|v| v.owner != auth.agent_id) {
+        if vd
+            .as_ref()
+            .is_none_or(|v| v.owner.as_deref() != Some(&auth.identity_scope))
+        {
             return Err(McpError::invalid_request("INVALID_DISPLAY_ID", None));
         }
         Ok(vd.map(|v| (v.created_seq, v.worker_gen)))
@@ -608,29 +612,16 @@ async fn poll<F: Future<Output = Result<CachedSnapshot, McpError>>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use phone_mcp_core::{
-        config::{DaemonConfig, ModePaths},
-        types::{ClientRole, RuntimeMode},
-    };
+    use phone_mcp_core::types::ClientRole;
     use serde_json::{Value, json};
     use std::future::ready;
     use tempfile::TempDir;
     use zeroize::Zeroizing;
 
     fn setup() -> (TempDir, DaemonState, TlsSessionAuth) {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = ModePaths::for_mode(RuntimeMode::Shell, Some(dir.path()));
-        paths.ensure_dirs().unwrap();
-        let state = DaemonState::new(
-            RuntimeMode::Shell,
-            paths,
-            DaemonConfig::default(),
-            Zeroizing::new([0x55; 32]),
-            vec![],
-        )
-        .unwrap();
+        let (dir, state, mut display) = crate::actuation::tests::test_display();
         let auth = TlsSessionAuth {
-            agent_id: None,
+            identity_scope: "08".repeat(48),
             cert_sha384: [7; 48],
             cert_sha384_hex: "07".repeat(48),
             client_cert_der: vec![],
@@ -639,8 +630,20 @@ mod tests {
             exporter_key: Zeroizing::new([0; 32]),
         };
         let mut clients = AllowedClients::default();
-        clients.add_or_update("test", &auth.cert_sha384_hex, auth.role);
+        clients.add_pair(
+            "test",
+            &auth.cert_sha384_hex,
+            &auth.identity_scope,
+            Default::default(),
+            None,
+            None,
+        );
         clients.save(&state.paths.allowed_clients_path).unwrap();
+        let state = state.for_identity(Some(auth.identity_scope.clone()));
+        display.owner = Some(auth.identity_scope.clone());
+        display.width = 720;
+        display.height = 1280;
+        state.insert_vd_entry(display).unwrap();
         (dir, state, auth)
     }
 
@@ -666,7 +669,7 @@ mod tests {
         make_snapshot(
             id.into(),
             now_epoch_ms(),
-            0,
+            7,
             "test.clock".into(),
             720,
             1280,
@@ -806,13 +809,13 @@ mod tests {
     async fn agent_cannot_probe_the_owner_or_read_a_foreign_snapshot() {
         let (_dir, owner, _) = setup();
         owner.snapshots.insert(sample("owner", &["Start"]));
-        let agent = owner.for_agent(Some("example".into()));
+        let agent = owner.for_identity(Some("example".into()));
         let error = preflight(&agent, 0).await.unwrap_err();
         assert!(error.message.starts_with("INVALID_DISPLAY_ID"));
         let error = lookup_snapshot(&agent, "owner", None).unwrap_err();
         assert_eq!(error.message, "SNAPSHOT_EXPIRED_OR_NOT_FOUND");
         assert_eq!(
-            lookup_snapshot(&owner, "owner", Some(7))
+            lookup_snapshot(&owner, "owner", Some(8))
                 .unwrap_err()
                 .message,
             "DISPLAY_ID_MISMATCH"
@@ -824,7 +827,7 @@ mod tests {
     async fn wait_throttles_reads_returns_compact_hits_and_caches_only_the_final_tree() {
         let (_dir, state, auth) = setup();
         state.snapshots.insert(sample("keep", &["older"]));
-        let query = params(json!({"selector":{"text":"Start"},"limit":1}));
+        let query = params(json!({"display_id":7,"selector":{"text":"Start"},"limit":1}));
         let mut probes = 0;
         let reply = poll(&state, query, &auth, &CancellationToken::new(), |_, _| {
             probes += 1;
@@ -867,7 +870,9 @@ mod tests {
         current.elements[0].bounds[2] += 1;
         assert!(changed(&baseline, &current));
         let mut calls = 0;
-        let query = params(json!({"condition":"changed","snapshot_id":"ref","timeout_ms":0}));
+        let query = params(
+            json!({"display_id":7,"condition":"changed","snapshot_id":"ref","timeout_ms":0}),
+        );
         let reply = poll(
             &state,
             query,
@@ -875,7 +880,7 @@ mod tests {
             &CancellationToken::new(),
             |display, options| {
                 calls += 1;
-                assert_eq!(display, 0);
+                assert_eq!(display, 7);
                 let options = options.unwrap();
                 assert!(options.interactive_only);
                 assert_eq!(options.max_nodes, 1);
@@ -895,7 +900,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn wait_fails_closed_on_read_error_cancellation_or_mid_read_revocation() {
         let (_dir, state, auth) = setup();
-        let request = || params(json!({"condition":"gone","selector":{"text":"Cancel"}}));
+        let request =
+            || params(json!({"display_id":7,"condition":"gone","selector":{"text":"Cancel"}}));
         let token = CancellationToken::new();
         let error = poll(&state, request(), &auth, &token, |_, _| {
             ready(Err(McpError::invalid_request("blocked", None)))

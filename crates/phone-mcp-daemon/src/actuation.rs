@@ -157,28 +157,13 @@ pub fn check_act_gate_with_state_for_display(
     win_state: &DeviceWindowState,
     active_vd: Option<u32>,
     allow_lockscreen_vd: bool,
-    allow_screen_off: bool,
     expected_package: Option<&str>,
 ) -> Result<()> {
     if act_paused {
         bail!("ACT_PAUSED_BY_USER: actuation is paused via kill-switch");
     }
 
-    if allow_screen_off && win_state.display_id == 0 {
-        // Only AndroidKey::Wake on display 0 may bypass screen-OFF / Keyguard lock,
-        // while still enforcing FLAG_SECURE & Layer 1
-        if win_state.flag_secure {
-            bail!("BLOCKED_SENSITIVE_CONTEXT: FLAG_SECURE window is on screen");
-        }
-        if safety::is_hard_denied_package(&win_state.foreground_pkg)
-            || safety::is_sensitive_activity(&win_state.foreground_activity)
-        {
-            bail!(
-                "BLOCKED_SENSITIVE_CONTEXT: sensitive foreground '{}'",
-                win_state.foreground_pkg
-            );
-        }
-    } else if let GateDecision::Block { reason } = gate::evaluate_display_gate(
+    if let GateDecision::Block { reason } = gate::evaluate_display_gate(
         win_state,
         active_vd,
         allow_lockscreen_vd,
@@ -201,21 +186,13 @@ pub fn check_act_gate_with_state_for_display(
     Ok(())
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn check_act_gate_with_state(
     act_paused: bool,
     win_state: &DeviceWindowState,
-    allow_screen_off: bool,
     expected_package: Option<&str>,
 ) -> Result<()> {
-    check_act_gate_with_state_for_display(
-        act_paused,
-        win_state,
-        None,
-        false,
-        allow_screen_off,
-        expected_package,
-    )
+    check_act_gate_with_state_for_display(act_paused, win_state, None, false, expected_package)
 }
 
 /// The app and coordinate space must survive both a window probe and any
@@ -248,7 +225,7 @@ pub(crate) fn vd_target(state: &DaemonState, id: u32) -> Result<VdTarget> {
         dpi: vd.dpi,
     })?
     else {
-        if state.is_agent() && state.recent_vd_tombstone(id).is_none() {
+        if state.is_identity_scoped() && state.recent_vd_tombstone(id).is_none() {
             bail!("INVALID_DISPLAY_ID: select a virtual display owned by this agent");
         }
         bail!("{}", state.format_inactive_vd_error(id));
@@ -354,7 +331,6 @@ impl InputIntent {
 pub async fn preflight_act_on_display(
     state: &DaemonState,
     display_id: u32,
-    allow_screen_off: bool,
     expected_package: Option<&str>,
 ) -> Result<DeviceWindowState> {
     let probe = async {
@@ -369,13 +345,12 @@ pub async fn preflight_act_on_display(
         }
         gate::probe_display_window_state(display_id).await
     };
-    preflight_with_probe(state, display_id, allow_screen_off, expected_package, probe).await
+    preflight_with_probe(state, display_id, expected_package, probe).await
 }
 
 async fn preflight_with_probe(
     state: &DaemonState,
     display_id: u32,
-    allow_screen_off: bool,
     expected_package: Option<&str>,
     probe: impl Future<Output = Result<DeviceWindowState>>,
 ) -> Result<DeviceWindowState> {
@@ -383,22 +358,15 @@ async fn preflight_with_probe(
     if ks.act_paused {
         bail!("ACT_PAUSED_BY_USER: actuation is paused via kill-switch");
     }
-    if display_id == 0 && state.is_agent() {
+    if display_id == 0 {
         bail!("INVALID_DISPLAY_ID: select a virtual display owned by this agent");
     }
-    let before = if display_id > 0 {
-        let target = vd_target(state, display_id)?;
-        state.touch_vd(display_id);
-        Some(target)
-    } else {
-        None
-    };
+    let before = vd_target(state, display_id)?;
+    state.touch_vd(display_id);
     let win_state = probe.await?;
     // Reject a recycled display before any window-specific diagnostic can
     // disclose a different owner's foreground package or activity.
-    if win_state.display_id != display_id
-        || (before.is_some() && Some(vd_target(state, display_id)?) != before)
-    {
+    if win_state.display_id != display_id || vd_target(state, display_id)? != before {
         bail!("DISPLAY_CHANGED");
     }
     state.check_window_apps(&win_state)?;
@@ -407,9 +375,8 @@ async fn preflight_with_probe(
     check_act_gate_with_state_for_display(
         ks_now.act_paused,
         &win_state,
-        before.as_ref().map(|_| display_id),
+        Some(display_id),
         effective_lockscreen,
-        allow_screen_off,
         expected_package,
     )?;
     Ok(win_state)
@@ -617,8 +584,7 @@ where
     let deadline = Instant::now() + SCROLL_BUDGET;
 
     let initial_win =
-        preflight_act_on_display(state, display_id, false, params.expected_package.as_deref())
-            .await?;
+        preflight_act_on_display(state, display_id, params.expected_package.as_deref()).await?;
     let locked_pkg = initial_win.foreground_pkg.clone();
     let mut intent = InputIntent::observe(state, display_id)?;
     let (disp_w, disp_h) = resolve_display_dimensions(state, display_id).await;
@@ -630,7 +596,7 @@ where
 
     for page_idx in 0..max_pages {
         // Re-check Layer 2 per-display gate, human-priority yield/lock & foreground package before every capture
-        match preflight_act_on_display(state, display_id, false, Some(&locked_pkg)).await {
+        match preflight_act_on_display(state, display_id, Some(&locked_pkg)).await {
             Ok(_) => {}
             Err(e) => {
                 let msg = e.to_string();
@@ -712,8 +678,7 @@ where
         }
 
         // Mandatory Layer 2 per-display gate, human-priority yield/lock & package check immediately BEFORE injecting swipe!
-        if let Err(e) = preflight_act_on_display(state, display_id, false, Some(&locked_pkg)).await
-        {
+        if let Err(e) = preflight_act_on_display(state, display_id, Some(&locked_pkg)).await {
             let msg = e.to_string();
             stopped_reason = if msg.contains("TOCTOU_PACKAGE_MISMATCH") {
                 "package_changed".to_string()
@@ -919,17 +884,15 @@ pub(crate) mod tests {
             }],
             flag_secure: false,
         };
+        assert!(check_act_gate_with_state(false, &clean, Some("com.android.launcher3")).is_ok());
         assert!(
-            check_act_gate_with_state(false, &clean, false, Some("com.android.launcher3")).is_ok()
-        );
-        assert!(
-            check_act_gate_with_state(true, &clean, false, None)
+            check_act_gate_with_state(true, &clean, None)
                 .unwrap_err()
                 .to_string()
                 .contains("ACT_PAUSED_BY_USER")
         );
         assert!(
-            check_act_gate_with_state(false, &clean, false, Some("com.tencent.mm"))
+            check_act_gate_with_state(false, &clean, Some("com.tencent.mm"))
                 .unwrap_err()
                 .to_string()
                 .contains("TOCTOU_PACKAGE_MISMATCH")
@@ -959,7 +922,6 @@ pub(crate) mod tests {
                 &vd_clean,
                 Some(3),
                 false,
-                false,
                 Some("tv.danmaku.bili")
             )
             .unwrap_err()
@@ -972,19 +934,18 @@ pub(crate) mod tests {
                 &vd_clean,
                 Some(3),
                 true,
-                false,
                 Some("tv.danmaku.bili")
             )
             .is_ok()
         );
         assert!(
-            check_act_gate_with_state_for_display(true, &vd_clean, Some(3), true, false, None)
+            check_act_gate_with_state_for_display(true, &vd_clean, Some(3), true, None)
                 .unwrap_err()
                 .to_string()
                 .contains("ACT_PAUSED_BY_USER")
         );
         assert!(
-            check_act_gate_with_state_for_display(false, &vd_clean, Some(4), true, false, None)
+            check_act_gate_with_state_for_display(false, &vd_clean, Some(4), true, None)
                 .unwrap_err()
                 .to_string()
                 .contains("INVALID_DISPLAY_ID")
@@ -1176,7 +1137,7 @@ pub(crate) mod tests {
         // window itself still describes the original foreground.
         let check = async |change: fn(&DaemonState)| {
             state.insert_vd_entry(display.clone()).unwrap();
-            preflight_with_probe(&state, 7, false, Some("example.clock"), async {
+            preflight_with_probe(&state, 7, Some("example.clock"), async {
                 change(&state);
                 Ok(window.clone())
             })
@@ -1212,7 +1173,7 @@ pub(crate) mod tests {
         .await;
         assert_eq!(removed.as_deref(), Some("INVALID_DISPLAY_ID"));
         state.insert_vd_entry(display).unwrap();
-        let changed = preflight_with_probe(&state, 7, false, Some("example.clock"), async {
+        let changed = preflight_with_probe(&state, 7, Some("example.clock"), async {
             state.vds.write().get_mut(&7).unwrap().owner = Some("other".into());
             Ok(DeviceWindowState {
                 foreground_pkg: "other.package".into(),

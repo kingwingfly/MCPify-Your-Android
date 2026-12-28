@@ -668,7 +668,7 @@ pub fn extract_server_session_auth(
         .map_err(|e| anyhow!("server export_keying_material failed: {e}"))?;
 
     Ok(TlsSessionAuth {
-        agent_id: entry.scope().map(str::to_owned),
+        identity_scope: entry.scope().to_owned(),
         cert_sha384: fp,
         cert_sha384_hex: hex_encode(&fp),
         client_cert_der: leaf.as_ref().to_vec(),
@@ -977,7 +977,14 @@ mod tests {
         .unwrap();
 
         let mut allowlist = AllowedClients::default();
-        allowlist.add_or_update("client-readonly", &cli_fp_hex, ClientRole::Readonly);
+        allowlist.add_pair(
+            "client",
+            &cli_fp_hex,
+            &"aa".repeat(48),
+            Default::default(),
+            None,
+            None,
+        );
 
         let srv_cfg = build_server_tls_config(
             ca.ca_cert_pem.as_bytes(),

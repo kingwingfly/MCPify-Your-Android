@@ -134,7 +134,7 @@ pub(super) fn run(
     let raw = if path.exists() {
         let raw = fs::read(path)?;
         let req: AgentRequest = serde_json::from_slice(&raw)?;
-        ensure!(req.name == name, "profile belongs to another agent");
+        ensure!(req.name == name, "profile belongs to another identity");
         raw
     } else {
         request(pki, name)?

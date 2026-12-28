@@ -143,6 +143,6 @@ async fn sync(profile: &Profile) -> Result<()> {
     }
     let status = timeout(Duration::from_secs(16), child.wait()).await??;
     ensure!(status.success(), "agent sync failed");
-    info!(route = %profile.name, "Agent certificate pair synchronized");
+    info!(route = %profile.name, "Paired identity certificates synchronized");
     Ok(())
 }

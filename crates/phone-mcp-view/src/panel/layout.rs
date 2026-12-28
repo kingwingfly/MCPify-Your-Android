@@ -327,7 +327,7 @@ impl Panel {
                     .mt(px(19.))
                     .mb(px(13.))
                     .justify_between()
-                    .child(bold(self.tr("接入列表", "Connections"), 14., t.muted))
+                    .child(bold(self.tr("路由", "Routes"), 14., t.muted))
                     .child(bold(
                         (routes.len() + pending.len()).to_string(),
                         14.,
@@ -382,9 +382,6 @@ impl Panel {
             ReaderClosed => self.tr("只读客户端已断开", "Read-only client disconnected"),
             ActOpened => self.tr("操作客户端已连接", "Control client connected"),
             ActClosed => self.tr("操作客户端已断开", "Control client disconnected"),
-            Granted => self.tr("桌面授权通过", "Desktop access approved"),
-            Denied => self.tr("授权未通过", "Authorization declined"),
-            Confirmed => self.tr("已确认单次操作", "One-time approval granted"),
             Disconnected => self.tr("已断开客户端", "Clients disconnected"),
             Paused => self.tr("已暂停此路由", "Access paused here"),
             Resumed => self.tr("已允许客户端重新连接", "Client access resumed"),
@@ -448,14 +445,22 @@ impl Panel {
         let count = r.readers + r.controllers;
         let (state, fg, bg) = self.state(r, t);
         let approval = phone.and_then(|p| p.approval);
-        let control = r.act && approval != Some(AgentApproval::ReadOnly);
-        let label_access = if control {
-            self.tr("读取和操作", "Read & control")
-        } else {
-            self.tr("只读", "Read only")
+        let control = r.act
+            && approval != Some(AgentApproval::ReadOnly)
+            && phone
+                .and_then(|p| p.display_access)
+                .is_none_or(|d| d == phone_mcp_core::config::DisplayAccess::Control);
+        let progress = r.act && phone.is_some_and(|p| p.acknowledge);
+        let label_access = match (control, progress) {
+            (true, true) => self.tr("操作副屏和确认进度", "Display control & progress"),
+            (true, false) if phone.is_some() => self.tr("操作副屏", "Display control"),
+            (true, false) => self.tr("只读和操作端点", "Readonly + Act"),
+            (false, true) => self.tr("读取和确认进度", "Read & confirm progress"),
+            (false, false) => self.tr("只读", "Read only"),
         };
         let main_title = row()
             .gap(px(12.))
+            .child(label(self.tr("路由", "Route"), 15., t.muted).flex_shrink_0())
             .child(bold(r.name.clone(), 29., t.text).min_w_0().truncate())
             .child(pill(state, fg, bg));
         let header = row()
@@ -470,20 +475,8 @@ impl Panel {
                     .child(
                         row()
                             .gap(px(7.))
-                            .child(icon("panel/person.svg", 16., t.muted))
-                            .child(
-                                label(
-                                    format!(
-                                        "{}   ·   {}",
-                                        self.account(r.client_uid),
-                                        label_access
-                                    ),
-                                    15.,
-                                    t.muted,
-                                )
-                                .min_w_0()
-                                .truncate(),
-                            ),
+                            .child(icon("panel/shield.svg", 16., t.muted))
+                            .child(label(label_access, 15., t.muted).min_w_0().truncate()),
                     ),
             )
             .when(count > 0, |s| {
@@ -553,7 +546,7 @@ impl Panel {
             ),
             (
                 "panel/link.svg",
-                self.tr("MCP 连接", "MCP clients"),
+                self.tr("MCP 连接", "MCP sessions"),
                 count.to_string(),
             ),
             (
@@ -562,6 +555,42 @@ impl Panel {
                 self.lifetime(r),
             ),
         ];
+        // The local route alias can be renamed without changing the pairing.
+        // Keep the row in place during reconnects and never infer a name from the path.
+        let pairing = [
+            (
+                self.tr("手机型号", "Phone model"),
+                phone
+                    .and_then(|p| p.model.as_deref())
+                    .unwrap_or("—")
+                    .to_owned(),
+            ),
+            (
+                self.tr("配对身份", "Paired identity"),
+                phone
+                    .and_then(|p| p.identity.as_deref())
+                    .unwrap_or("—")
+                    .to_owned(),
+            ),
+            (
+                self.tr("客户端账号", "Client account"),
+                self.account(r.client_uid),
+            ),
+        ];
+        let pairing_row = row()
+            .gap(px(18.))
+            .px(px(16.))
+            .py(px(13.))
+            .bg(rgb(t.rail))
+            .rounded(px(12.))
+            .children(pairing.into_iter().map(|(title, value)| {
+                col()
+                    .min_w_0()
+                    .flex_1()
+                    .gap(px(4.))
+                    .child(label(title, 14., t.muted))
+                    .child(bold(value, 16., t.text).min_w_0().truncate())
+            }));
         let summary = row()
             .bg(rgb(t.surface))
             .rounded(px(15.))
@@ -662,8 +691,8 @@ impl Panel {
                     "panel/screen.svg",
                     self.tr("暂无运行中的副屏", "No active displays"),
                     self.tr(
-                        "此 Agent 创建的副屏将显示在这里",
-                        "Displays created by this agent will appear here",
+                        "此配对身份创建的副屏将显示在这里",
+                        "Displays created under this identity will appear here",
                     ),
                 ),
             };
@@ -788,31 +817,26 @@ impl Panel {
             .children(
                 [
                     (
-                        self.tr("只读连接", "Read-only clients"),
+                        self.tr("只读连接", "Read-only sessions"),
                         r.readers.to_string(),
                     ),
                     (
-                        self.tr("操作连接", "Control clients"),
+                        self.tr("操作连接", "Act sessions"),
                         r.controllers.to_string(),
                     ),
-                    if !control || approval.is_some_and(AgentApproval::uses_phone) {
-                        (
-                            self.tr("操作授权", "Approval"),
-                            match (control, approval) {
-                                (true, Some(AgentApproval::Phone)) => self.tr("手机", "Phone"),
-                                (true, Some(AgentApproval::AllowedApps)) => {
-                                    self.tr("指定应用", "App list")
-                                }
-                                _ => self.tr("只读", "Read only"),
+                    (
+                        self.tr("操作授权", "Approval"),
+                        match (control || progress, approval) {
+                            (false, _) => self.tr("只读", "Read only"),
+                            (true, Some(AgentApproval::Phone)) => self.tr("手机", "Phone"),
+                            (true, Some(AgentApproval::AllowedApps)) => {
+                                self.tr("指定应用", "App list")
                             }
-                            .to_owned(),
-                        )
-                    } else {
-                        (
-                            self.tr("桌面已授权", "Desktop approvals"),
-                            r.authorized.to_string(),
-                        )
-                    },
+                            (true, Some(_)) => self.tr("客户端", "Client"),
+                            _ => "—",
+                        }
+                        .to_owned(),
+                    ),
                     (
                         self.tr("自动续期", "Auto-renewal"),
                         if r.auto_renew {
@@ -846,8 +870,8 @@ impl Panel {
             })
             .children(r.events.iter().map(|entry| {
                 let color = match entry.event {
-                    Event::Online | Event::Granted | Event::Confirmed | Event::Resumed => t.green,
-                    Event::Offline | Event::Denied | Event::Paused => t.red,
+                    Event::Online | Event::Resumed => t.green,
+                    Event::Offline | Event::Paused => t.red,
                     _ => t.accent,
                 };
                 row()
@@ -916,7 +940,13 @@ impl Panel {
             ));
         }
         body = body
-            .child(col().gap(px(6.)).child(summary).child(current))
+            .child(
+                col()
+                    .gap(px(6.))
+                    .child(pairing_row)
+                    .child(summary)
+                    .child(current),
+            )
             .child(col().gap(px(10.)).child(screen_header).child(screen_body))
             .child(footer);
         div()
@@ -954,7 +984,7 @@ impl Render for Panel {
                 bold(
                     format!(
                         "{}   ·   {}",
-                        self.tr("本机网关", "Local Gateway"),
+                        self.tr("网关账号", "Gateway owner"),
                         self.account(unsafe { libc::geteuid() })
                     ),
                     14.,

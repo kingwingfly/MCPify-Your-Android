@@ -1,6 +1,4 @@
-use std::fmt;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -142,10 +140,10 @@ impl ModePaths {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllowedClientEntry {
     #[serde(default)]
-    pub policy: AgentPolicy,
-    /// Present for a delegated pair of readonly and Act certificates.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_id: Option<String>,
+    pub policy: IdentityPolicy,
+    /// Current Act fingerprint on both leaves. Unscoped credentials are invalid.
+    #[serde(rename = "agent_id")]
+    pub act_pin: String,
     /// The original Act pin survives certificate renewal. It never authorizes TLS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrollment_id: Option<String>,
@@ -156,29 +154,52 @@ pub struct AllowedClientEntry {
     pub role: ClientRole,
 }
 
-/// Older pairings keep the desktop approval path until the unlocked owner opts in.
+/// Managed root peers always resolve legacy policies to phone confirmation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentApproval {
     #[default]
-    Desktop,
+    #[serde(alias = "desktop")]
+    Client,
     Phone,
     AllowedApps,
     ReadOnly,
 }
 
 impl AgentApproval {
+    /// Only shell deployments can use client elicitation.
+    pub fn managed(self, mode: RuntimeMode) -> Self {
+        if self == Self::Client && mode == RuntimeMode::Root {
+            Self::Phone
+        } else {
+            self
+        }
+    }
+
     pub fn uses_phone(self) -> bool {
         matches!(self, Self::Phone | Self::AllowedApps)
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayAccess {
+    Off,
+    View,
+    Control,
+}
+
 /// Absent package list inherits the global gates. An explicit empty list allows no apps.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AgentPolicy {
+pub struct IdentityPolicy {
     #[serde(default)]
     pub approval: AgentApproval,
+    /// Missing only on pre-split policies or when enrolling a device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_access: Option<DisplayAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledge: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub packages: Option<Vec<String>>,
     #[serde(default)]
@@ -190,8 +211,41 @@ pub struct AgentPolicy {
     pub shared_threads: Vec<String>,
 }
 
-impl AgentPolicy {
+impl IdentityPolicy {
+    pub fn display(&self) -> DisplayAccess {
+        self.display_access
+            .unwrap_or(if self.approval == AgentApproval::ReadOnly {
+                DisplayAccess::View
+            } else {
+                DisplayAccess::Control
+            })
+    }
+
+    pub fn can_control(&self) -> bool {
+        self.display() == DisplayAccess::Control && self.approval != AgentApproval::ReadOnly
+    }
+
+    pub fn can_ack(&self) -> bool {
+        // Only existing, unsplit message grants inherit the former Act permission.
+        !self.shared_threads.is_empty()
+            && self.approval != AgentApproval::ReadOnly
+            && self.acknowledge.unwrap_or(self.display_access.is_none())
+    }
+
     pub fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.approval != AgentApproval::ReadOnly
+                || (self.display() != DisplayAccess::Control && self.acknowledge != Some(true)),
+            "read-only policy cannot write"
+        );
+        anyhow::ensure!(
+            self.approval != AgentApproval::AllowedApps || self.can_control(),
+            "automatic approval requires display control"
+        );
+        anyhow::ensure!(
+            self.acknowledge != Some(true) || !self.shared_threads.is_empty(),
+            "progress confirmation requires shared conversations"
+        );
         let mut seen = std::collections::HashSet::new();
         anyhow::ensure!(
             self.shared_threads.len() <= 64
@@ -236,8 +290,8 @@ impl AgentPolicy {
 }
 
 impl AllowedClientEntry {
-    pub fn scope(&self) -> Option<&str> {
-        self.enrollment_id.as_deref().or(self.agent_id.as_deref())
+    pub fn scope(&self) -> &str {
+        self.enrollment_id.as_deref().unwrap_or(&self.act_pin)
     }
 
     pub fn is_current(&self) -> bool {
@@ -258,54 +312,46 @@ impl AllowedClients {
             .with_context(|| format!("failed to read allowed_clients from {}", path.display()))?;
         let mut parsed: Self = toml::from_str(&raw)
             .with_context(|| format!("failed to parse TOML in {}", path.display()))?;
-        let managed = path.with_file_name("authority.json").try_exists()?;
         let mut seen = std::collections::HashSet::new();
         let mut scopes = std::collections::HashSet::new();
         let mut labels = std::collections::HashSet::new();
         for c in &mut parsed.clients {
             c.sha384 = c.sha384.trim().to_ascii_lowercase();
-            if managed {
-                c.policy.validate()?;
-                let id = c
-                    .agent_id
-                    .as_deref()
-                    .context("missing agent scope in phone-managed PKI")?;
-                crate::enrollment::validate_name(&c.label)?;
-                crate::pqc::parse_sha384_hex(id)?;
-                if let Some(enrollment) = c.enrollment_id.as_deref() {
-                    crate::pqc::parse_sha384_hex(enrollment)?;
-                    anyhow::ensure!(c.expires_at.is_some(), "renewal missing expiry");
-                }
-                crate::pqc::parse_sha384_hex(&c.sha384)?;
-                anyhow::ensure!(seen.insert(&c.sha384), "duplicate client certificate");
-                if c.role == ClientRole::Act {
-                    anyhow::ensure!(id == c.sha384, "invalid agent identity binding");
-                    anyhow::ensure!(
-                        scopes.insert(c.scope()) && labels.insert(&c.label),
-                        "duplicate agent scope or name"
-                    );
-                }
+            c.policy.validate()?;
+            let id = c.act_pin.as_str();
+            crate::enrollment::validate_name(&c.label)?;
+            crate::pqc::parse_sha384_hex(id)?;
+            if let Some(enrollment) = c.enrollment_id.as_deref() {
+                crate::pqc::parse_sha384_hex(enrollment)?;
+                anyhow::ensure!(c.expires_at.is_some(), "renewal missing expiry");
             }
-        }
-        if managed {
-            for c in &parsed.clients {
-                let sibling = parsed
-                    .clients
-                    .iter()
-                    .filter(|other| {
-                        other.agent_id == c.agent_id
-                            && other.policy == c.policy
-                            && other.enrollment_id == c.enrollment_id
-                            && other.expires_at == c.expires_at
-                            && other.role != c.role
-                            && other.label == c.label
-                    })
-                    .count();
+            crate::pqc::parse_sha384_hex(&c.sha384)?;
+            anyhow::ensure!(seen.insert(&c.sha384), "duplicate client certificate");
+            if c.role == ClientRole::Act {
+                anyhow::ensure!(id == c.sha384, "invalid agent identity binding");
                 anyhow::ensure!(
-                    sibling == 1,
-                    "incomplete or ambiguous agent certificate pair"
+                    scopes.insert(c.scope()) && labels.insert(&c.label),
+                    "duplicate agent scope or name"
                 );
             }
+        }
+        for c in &parsed.clients {
+            let sibling = parsed
+                .clients
+                .iter()
+                .filter(|other| {
+                    other.act_pin == c.act_pin
+                        && other.policy == c.policy
+                        && other.enrollment_id == c.enrollment_id
+                        && other.expires_at == c.expires_at
+                        && other.role != c.role
+                        && other.label == c.label
+                })
+                .count();
+            anyhow::ensure!(
+                sibling == 1,
+                "incomplete or ambiguous agent certificate pair"
+            );
         }
         Ok(parsed)
     }
@@ -322,43 +368,27 @@ impl AllowedClients {
             .find(|c| c.is_current() && c.sha384.eq_ignore_ascii_case(&hex_fp))
     }
 
-    pub fn add_or_update(
+    /// Insert both leaves together. The current Act pin identifies this pair.
+    pub fn add_pair(
         &mut self,
-        label: impl Into<String>,
-        sha384: impl Into<String>,
-        role: ClientRole,
+        label: &str,
+        reader: &str,
+        act: &str,
+        policy: IdentityPolicy,
+        enrollment_id: Option<String>,
+        expires_at: Option<i64>,
     ) {
-        let sha384 = sha384.into().trim().to_ascii_lowercase();
-        let label = label.into();
-        if let Some(existing) = self
-            .clients
-            .iter_mut()
-            .find(|c| c.sha384.eq_ignore_ascii_case(&sha384))
-        {
-            existing.label = label;
-            existing.role = role;
-        } else {
+        for (role, pin) in [(ClientRole::Readonly, reader), (ClientRole::Act, act)] {
             self.clients.push(AllowedClientEntry {
-                policy: Default::default(),
-                agent_id: None,
-                enrollment_id: None,
-                expires_at: None,
-                label,
-                sha384,
+                policy: policy.clone(),
+                label: label.to_owned(),
+                enrollment_id: enrollment_id.clone(),
+                expires_at,
+                act_pin: act.to_owned(),
                 role,
+                sha384: pin.to_owned(),
             });
         }
-    }
-
-    pub fn revoke(&mut self, sha384_or_prefix: &str) -> usize {
-        let needle = sha384_or_prefix.trim().to_ascii_lowercase();
-        if needle.is_empty() {
-            return 0;
-        }
-        let before = self.clients.len();
-        self.clients
-            .retain(|c| !c.sha384.to_ascii_lowercase().starts_with(&needle));
-        before - self.clients.len()
     }
 }
 
@@ -482,53 +512,6 @@ impl DaemonConfig {
     }
 }
 
-/// Controls how `phone-mcp-proxy stdio` handles server-to-client MCP `elicitation/create` requests.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ElicitationMode {
-    /// Intercept `elicitation/create` locally in `phone-mcp-proxy` and require a fresh uncached
-    /// macOS Touch ID / Apple Watch / login password confirmation (zero AppKit, fail-closed).
-    LocalBiometric,
-    /// Forward `elicitation/create` directly to the MCP host over stdio unmodified.
-    Passthrough,
-}
-
-impl ElicitationMode {
-    pub const fn platform_default() -> Self {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        {
-            Self::LocalBiometric
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            Self::Passthrough
-        }
-    }
-}
-
-impl fmt::Display for ElicitationMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::LocalBiometric => f.write_str("local-biometric"),
-            Self::Passthrough => f.write_str("passthrough"),
-        }
-    }
-}
-
-impl FromStr for ElicitationMode {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "local-biometric" | "local_biometric" => Ok(Self::LocalBiometric),
-            "passthrough" => Ok(Self::Passthrough),
-            other => anyhow::bail!(
-                "invalid elicitation mode '{other}' (expected 'local-biometric' or 'passthrough')"
-            ),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyConfig {
     pub target_addr: String,
@@ -545,8 +528,6 @@ pub struct ProxyConfig {
     pub adb_serial: Option<String>,
     #[serde(default = "default_adb_port")]
     pub adb_port: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub elicitation: Option<ElicitationMode>,
 }
 
 fn default_adb_port() -> u16 {
@@ -573,7 +554,74 @@ mod tests {
     use super::*;
 
     #[test]
-    fn proxy_config_elicitation_field_is_optional_and_kebab_case() {
+    fn allowlist_rejects_unscoped_and_unpaired_certificates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("allowed_clients.toml");
+        let mut allowed = AllowedClients::default();
+        allowed.add_pair(
+            "test",
+            &"ab".repeat(48),
+            &"cd".repeat(48),
+            Default::default(),
+            None,
+            None,
+        );
+        allowed.save(&path).unwrap();
+        assert_eq!(
+            AllowedClients::load(&path).unwrap().clients,
+            allowed.clients
+        );
+        let unscoped = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("agent_id"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, unscoped).unwrap();
+        assert!(AllowedClients::load(&path).is_err());
+        allowed.clients.pop();
+        allowed.save(&path).unwrap();
+        assert!(AllowedClients::load(&path).is_err());
+    }
+
+    #[test]
+    fn legacy_access_never_enables_an_extra_capability() {
+        for mode in ["desktop", "phone", "read_only"] {
+            let legacy: IdentityPolicy = serde_json::from_value(serde_json::json!({
+                "approval": mode, "shared_threads":[format!("r_{}", "f".repeat(32))]
+            }))
+            .unwrap();
+            assert_eq!(legacy.can_ack(), mode != "read_only");
+            assert_eq!(legacy.can_control(), mode != "read_only");
+            if mode == "desktop" {
+                assert_eq!(
+                    legacy.approval.managed(RuntimeMode::Root),
+                    AgentApproval::Phone
+                );
+                assert_eq!(
+                    legacy.approval.managed(RuntimeMode::Shell),
+                    AgentApproval::Client
+                );
+            }
+            let split = IdentityPolicy {
+                display_access: Some(DisplayAccess::View),
+                ..legacy
+            };
+            assert!(!split.can_control() && !split.can_ack());
+        }
+        let mut blocked = IdentityPolicy {
+            approval: AgentApproval::ReadOnly,
+            display_access: Some(DisplayAccess::Control),
+            ..Default::default()
+        };
+        assert!(blocked.validate().is_err());
+        blocked.display_access = Some(DisplayAccess::Off);
+        blocked.acknowledge = Some(true);
+        assert!(blocked.validate().is_err());
+    }
+
+    #[test]
+    fn proxy_config_ignores_obsolete_prompt_settings() {
         let legacy_toml = r#"
 target_addr = "127.0.0.1:8765"
 server_name = "cas.phone-mcp.internal"
@@ -583,14 +631,12 @@ readonly_cert_path = "/tmp/ro.pem"
 readonly_key_path = "/tmp/ro.key"
 "#;
         let parsed: ProxyConfig = toml::from_str(legacy_toml).unwrap();
-        assert_eq!(parsed.elicitation, None);
-
         let with_mode = format!("{legacy_toml}elicitation = \"local-biometric\"\n");
         let parsed2: ProxyConfig = toml::from_str(&with_mode).unwrap();
-        assert_eq!(parsed2.elicitation, Some(ElicitationMode::LocalBiometric));
+        assert_eq!(parsed, parsed2);
 
         let with_pass = format!("{legacy_toml}elicitation = \"passthrough\"\n");
         let parsed3: ProxyConfig = toml::from_str(&with_pass).unwrap();
-        assert_eq!(parsed3.elicitation, Some(ElicitationMode::Passthrough));
+        assert_eq!(parsed, parsed3);
     }
 }

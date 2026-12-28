@@ -216,7 +216,7 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 fn pki(cfg: &Path, name: &str) -> Result<PathBuf> {
-    ensure!(valid_name(name), "invalid agent name");
+    ensure!(valid_name(name), "invalid identity name");
     let mut dir = cfg.parent().context("configuration directory")?.to_owned();
     // A pairing may create credentials even when no Gateway is running.
     // Never follow a redirected path below the owner's configuration root.

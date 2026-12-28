@@ -1,4 +1,6 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
+#[cfg(test)]
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::thread;
 
@@ -8,9 +10,7 @@ use crossbeam_channel as cb;
 use phone_mcp_core::pqc::{
     aes256_gcm_open, aes256_gcm_seal, hkdf_sha384_aes256_key, hmac_sha384, random_bytes,
 };
-use phone_mcp_core::types::{
-    ConsumeInboxAction, ConversationSummary, EventSource, McpConsumeInboxResponse, StoredEvent,
-};
+use phone_mcp_core::types::{EventSource, StoredEvent};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot};
@@ -50,6 +50,38 @@ pub struct NewEvent {
     pub pseudonymize: bool,
 }
 
+// Test probes for masked storage projections and retention.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationSummary {
+    pub conv_key: String,
+    pub package: String,
+    pub app_label: String,
+    pub title: String,
+    pub last_sender: String,
+    pub last_preview: String,
+    pub unread_count: u64,
+    pub last_event_id: i64,
+    pub last_ts_ms: i64,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsumeInboxAction {
+    MarkRead,
+    Archive,
+    Delete,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestConsumption {
+    pub affected_count: u64,
+    pub watermark_id: Option<i64>,
+    pub action: ConsumeInboxAction,
+}
+
+#[cfg(test)]
 #[derive(Debug, Clone, Default, Builder)]
 pub struct EventQuery {
     pub after_id: Option<i64>,
@@ -95,6 +127,7 @@ pub struct InboxMutationResult {
     pub unread_events: u64,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct EventQueryResult {
     pub items: Vec<StoredEvent>,
@@ -103,6 +136,7 @@ pub struct EventQueryResult {
     pub latest_id: i64,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct ConsumeInboxRequest {
     pub up_to_id: Option<i64>,
@@ -154,7 +188,7 @@ enum DbCmd {
     },
     Shared {
         pin: [u8; 48],
-        policy: phone_mcp_core::config::AgentPolicy,
+        policy: phone_mcp_core::config::IdentityPolicy,
         read: Option<shared::ReadMessages>,
         reply: oneshot::Sender<Result<serde_json::Value>>,
     },
@@ -172,10 +206,12 @@ enum DbCmd {
         event: NewEvent,
         reply: oneshot::Sender<Result<InsertOutcome>>,
     },
+    #[cfg(test)]
     Query {
         query: EventQuery,
         reply: oneshot::Sender<Result<EventQueryResult>>,
     },
+    #[cfg(test)]
     ListConversations {
         package: Option<String>,
         only_unread: bool,
@@ -183,15 +219,17 @@ enum DbCmd {
         limit: u32,
         reply: oneshot::Sender<Result<Vec<ConversationSummary>>>,
     },
+    #[cfg(test)]
     GetConversation {
         conv_key: String,
         limit: u32,
         reply: oneshot::Sender<Result<Vec<StoredEvent>>>,
     },
+    #[cfg(test)]
     ConsumeInbox {
         permit: crate::state::ActCommit,
         req: ConsumeInboxRequest,
-        reply: oneshot::Sender<Result<McpConsumeInboxResponse>>,
+        reply: oneshot::Sender<Result<TestConsumption>>,
     },
     ListInbox {
         req: InboxListRequest,
@@ -277,6 +315,7 @@ impl EventStore {
         rx.await.context("sqlite actor dropped insert reply")?
     }
 
+    #[cfg(test)]
     pub async fn query_notifications(&self, query: EventQuery) -> Result<EventQueryResult> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -285,6 +324,7 @@ impl EventStore {
         rx.await.context("sqlite actor dropped query reply")?
     }
 
+    #[cfg(test)]
     pub async fn list_conversations(
         &self,
         package: Option<String>,
@@ -306,6 +346,7 @@ impl EventStore {
             .context("sqlite actor dropped list_conversations reply")?
     }
 
+    #[cfg(test)]
     pub async fn get_conversation(&self, conv_key: String, limit: u32) -> Result<Vec<StoredEvent>> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -320,16 +361,17 @@ impl EventStore {
     }
 
     #[cfg(test)]
-    pub async fn consume_inbox(&self, req: ConsumeInboxRequest) -> Result<McpConsumeInboxResponse> {
+    pub async fn consume_inbox(&self, req: ConsumeInboxRequest) -> Result<TestConsumption> {
         self.consume_with_permit(req, crate::state::ActCommit::for_storage_test())
             .await
     }
 
+    #[cfg(test)]
     pub async fn consume_with_permit(
         &self,
         req: ConsumeInboxRequest,
         permit: crate::state::ActCommit,
-    ) -> Result<McpConsumeInboxResponse> {
+    ) -> Result<TestConsumption> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(DbCmd::ConsumeInbox { req, permit, reply })
@@ -679,6 +721,7 @@ impl StorageActor {
                 DbCmd::Insert { event, reply } => {
                     let _ = reply.send(self.handle_insert(event));
                 }
+                #[cfg(test)]
                 DbCmd::Query { query, reply } => {
                     let _ = reply.send(self.handle_query(query));
                 }
@@ -692,6 +735,7 @@ impl StorageActor {
                         let _ = reply.send(self.shared_messages(&pin, &policy, read));
                     }
                 }
+                #[cfg(test)]
                 DbCmd::ListConversations {
                     package,
                     only_unread,
@@ -706,6 +750,7 @@ impl StorageActor {
                         limit,
                     ));
                 }
+                #[cfg(test)]
                 DbCmd::GetConversation {
                     conv_key,
                     limit,
@@ -713,6 +758,7 @@ impl StorageActor {
                 } => {
                     let _ = reply.send(self.handle_get_conversation(&conv_key, limit));
                 }
+                #[cfg(test)]
                 DbCmd::ConsumeInbox { req, permit, reply } => {
                     if reply.is_closed() {
                         continue;
@@ -954,6 +1000,7 @@ impl StorageActor {
         Ok(InsertOutcome::Inserted(id))
     }
 
+    #[cfg(test)]
     fn handle_query(&self, q: EventQuery) -> Result<EventQueryResult> {
         let limit = q.limit.clamp(1, 200) as usize;
         let fetch_limit = (limit + 1) as i64;
@@ -1049,6 +1096,7 @@ impl StorageActor {
         })
     }
 
+    #[cfg(test)]
     fn handle_list_conversations(
         &self,
         package: Option<&str>,
@@ -1118,6 +1166,7 @@ impl StorageActor {
         Ok(out)
     }
 
+    #[cfg(test)]
     fn handle_get_conversation(&self, conv_key: &str, limit: u32) -> Result<Vec<StoredEvent>> {
         let limit = limit.clamp(1, 200) as i64;
         let mut stmt = self.mem.prepare(
@@ -1135,10 +1184,8 @@ impl StorageActor {
         Ok(deque.into_iter().collect())
     }
 
-    fn handle_consume_inbox(
-        &mut self,
-        req: ConsumeInboxRequest,
-    ) -> Result<McpConsumeInboxResponse> {
+    #[cfg(test)]
+    fn handle_consume_inbox(&mut self, req: ConsumeInboxRequest) -> Result<TestConsumption> {
         let has_ids = req.ids.as_ref().is_some_and(|v| !v.is_empty());
         if req.up_to_id.is_none() && !has_ids {
             anyhow::bail!("consume_inbox requires either up_to_id or a non-empty ids list");
@@ -1193,7 +1240,7 @@ impl StorageActor {
         };
 
         if target_ids.is_empty() {
-            return Ok(McpConsumeInboxResponse {
+            return Ok(TestConsumption {
                 affected_count: 0,
                 watermark_id: req.up_to_id,
                 action: req.action,
@@ -1255,7 +1302,7 @@ impl StorageActor {
             let _ = self.disk.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         }
 
-        Ok(McpConsumeInboxResponse {
+        Ok(TestConsumption {
             affected_count: affected,
             watermark_id: Some(req.up_to_id.map_or(max_id, |u| u.max(max_id))),
             action: req.action,
@@ -1893,6 +1940,7 @@ mod tests {
             })
             .await
             .unwrap();
+        assert!(!q3.has_more);
         assert_eq!(q3.items.len(), 1);
         assert_eq!(q3.items[0].id, 1);
 

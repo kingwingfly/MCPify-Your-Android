@@ -17,7 +17,7 @@ pub async fn start(state: &DaemonState, payload: serde_json::Value) -> Result<()
         payload
             .get("approval")
             .cloned()
-            .unwrap_or_else(|| "desktop".into()),
+            .unwrap_or_else(|| "phone".into()),
     )?;
     let invite = Invitation::parse(payload["invite"].as_str().context("missing QR")?)?;
     ensure!(

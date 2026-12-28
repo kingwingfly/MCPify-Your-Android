@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 use phone_mcp_core::{
-    config::{AgentPolicy, ModePaths, ProxyConfig},
+    config::{IdentityPolicy, ModePaths, ProxyConfig},
     enrollment::{
         AgentGrant, AgentRequest, MAX_REQUEST_BYTES, RenewalRequest, certificate_expiry,
         renewal_due, validate_name,
@@ -147,7 +147,7 @@ pub enum Operation {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Renew this trusted computer's active Agent certificate pair over administrative ADB.
+    /// Renew this computer's paired identity certificates over administrative ADB.
     Renew {
         #[command(flatten)]
         phone: Phone,
@@ -172,12 +172,12 @@ pub enum Operation {
         #[arg(long)]
         name: String,
     },
-    /// List only agent names and their roles, using local phone administration.
+    /// List only paired identity names and their roles, using local phone administration.
     List {
         #[command(flatten)]
         phone: Phone,
     },
-    /// Revoke both certificates of one agent without affecting the others.
+    /// Revoke both certificates of one paired identity without affecting the others.
     Revoke {
         #[command(flatten)]
         phone: Phone,
@@ -327,7 +327,7 @@ fn request(pki: &Path, name: &str) -> Result<Vec<u8>> {
     lock.try_lock().context("another enrollment is running")?;
     ensure!(
         fs::read_dir(pki)?.next().is_none(),
-        "use a new empty PKI directory for each agent"
+        "use a new empty PKI directory for each identity"
     );
     let (ro_key, readonly) = generate_client_csr(name, ClientRole::Readonly)?;
     let (act_key, act) = generate_client_csr(name, ClientRole::Act)?;
@@ -410,7 +410,7 @@ fn install_locked(
         // Both new leaves have been installed, including after manual grant recovery.
         let _ = fs::remove_file(pki.join("renewal.pending"));
         println!(
-            "Renewed restricted agent {}. Reconnect any open clients.",
+            "Renewed certificates for identity {}. Reconnect any open clients.",
             grant.name
         );
         return Ok(());
@@ -426,11 +426,10 @@ fn install_locked(
         act_key_path: Some(pki.join("client-act.key")),
         adb_serial: serial,
         adb_port: grant.port,
-        elicitation: None,
     }
     .save(&config)?;
     println!(
-        "Installed restricted agent {} in {}",
+        "Installed paired identity {} in {}",
         grant.name,
         config.display()
     );
@@ -449,7 +448,7 @@ fn renew(pki: &Path, phone: Phone, if_due: bool) -> Result<()> {
     let expires = certificate_expiry(renewal.readonly_cert_pem.as_bytes())?
         .min(certificate_expiry(renewal.act_cert_pem.as_bytes())?);
     if if_due && !renewal_due(expires) {
-        println!("Agent certificates are valid for more than seven days.");
+        println!("Identity certificates are valid for more than seven days.");
         return Ok(());
     }
     let ca = fs::read(&config.ca_cert_path)?;
@@ -589,7 +588,7 @@ pub fn run(pki: &Path, operation: Operation) -> Result<()> {
         } => {
             validate_name(&name)?;
             let pin = phone_mcp_core::pqc::hex_encode(&parse_sha384_hex(&sha384)?);
-            let policy = AgentPolicy {
+            let policy = IdentityPolicy {
                 packages: (!all_apps).then_some(packages),
                 auto_renew,
                 ..Default::default()
@@ -716,7 +715,7 @@ pub fn run(pki: &Path, operation: Operation) -> Result<()> {
                 let old: AgentRequest = serde_json::from_slice(&raw)?;
                 ensure!(
                     old.name == name,
-                    "existing request belongs to a different agent"
+                    "existing request belongs to a different identity"
                 );
                 raw
             } else {

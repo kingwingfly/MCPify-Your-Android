@@ -1,5 +1,5 @@
 use super::*;
-use crate::{BiometricGate, ClientRole, ProxyConfig, adb};
+use crate::{ClientRole, ProxyConfig, adb};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use phone_mcp_core::{
     config::{AllowedClients, ModePaths},
@@ -99,13 +99,22 @@ async fn usb_hint_without_multicast() {
                 r = wifi.accept() => r.unwrap(),
             };
             let peer = tls.accept(tcp).await.unwrap();
-            extract_server_session_auth(peer.get_ref().1, &clients).unwrap();
+            let auth = extract_server_session_auth(peer.get_ref().1, &clients).unwrap();
             let advertised = advertised.clone();
             tokio::spawn(async move {
+                let ready = std::sync::atomic::AtomicBool::new(!auth.role.allows_act());
                 let service = hyper::service::service_fn(move |req| {
                     assert_eq!(req.method(), http::Method::HEAD);
-                    assert_eq!(req.uri().path(), "/internal/agent/lan");
                     let mut reply = http::Response::builder().status(StatusCode::NO_CONTENT);
+                    if !ready.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        assert_eq!(req.uri().path(), "/internal/agent/approval");
+                        return std::future::ready(
+                            reply
+                                .header("x-prism-approval", "mcp-v1")
+                                .body(Full::new(Bytes::new())),
+                        );
+                    }
+                    assert_eq!(req.uri().path(), "/internal/agent/lan");
                     if let Some(addr) = *advertised.borrow() {
                         reply = reply.header("x-prism-lan", addr.to_string());
                     }
@@ -119,13 +128,7 @@ async fn usb_hint_without_multicast() {
     });
     let route = Discovery::new(target.port(), true, None);
     for role in [ClientRole::Readonly, ClientRole::Act] {
-        let mut client = PqcMtlsClient::new(
-            config.clone(),
-            role,
-            false,
-            Arc::new(BiometricGate::new(true, Duration::ZERO)),
-        )
-        .unwrap();
+        let mut client = PqcMtlsClient::new(config.clone(), role, false).unwrap();
         client.forward = Some(Arc::new(adb::Forward::managed(None, target.port())));
         hint.send_replace(Some(target));
         route.try_address(&client, local, false).await.unwrap();

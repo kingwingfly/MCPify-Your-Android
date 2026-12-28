@@ -170,7 +170,9 @@ transport = "direct"
             time.sleep(.05)
         else:
             raise RuntimeError("panel could not read scoped phone status")
-        require((a["readers"], a["controllers"], a["authorized"]) == (1, 1, 0), "wrong session counts")
+        require((a["readers"], a["controllers"]) == (1, 1), "wrong session counts")
+        require(a["connection"]["Online"].get("identity") == "alpha" and a["name"] != "alpha",
+                "panel confused the local route alias with the paired identity")
         require(not any(term in json.dumps(state) for term in ["pki/", "token", "proxy.toml", "session_id",
                                                                 "127.0.0.1", "sha384", "request.json"]), "unsafe panel data")
         require(panel(cfg, "open_viewer", name + "-observer")["outcome"] == "ReadOnly", "readonly viewer allowed")
@@ -252,7 +254,7 @@ transport = "direct"
 def prepare_headless(root, binaries):
     """Create a temporary phone, one identity per approval policy and the matching routes."""
     home = root / "headless"
-    roles = {"limited": "allowed_apps", "owner-check": "phone", "interruption": "phone",
+    roles = {"limited": "allowed_apps", "report": "phone", "screen": "allowed_apps", "interruption": "phone",
              "old": "desktop", "off": "read_only"}
     phone = prepare(root, home.name, roles, binaries)
     phone[0][2] = "root"  # Disposable local data directory. No privileged OS operations.
@@ -263,8 +265,12 @@ def prepare_headless(root, binaries):
     clients = tomllib.loads((home / "pki/allowed_clients.toml").read_text())["clients"]
     for name, mode in roles.items():
         identity = next(c for c in clients if c["label"] == name and c["role"] == "act")
-        policy = json.dumps({"approval": mode, "packages": ["org.example.calculator"],
-                             "shared_threads": [TEST_THREAD] if name in ("off", "limited") else []}).encode()
+        fields = {"approval": mode, "packages": ["org.example.calculator"],
+                  "shared_threads": [TEST_THREAD] if name in ("off", "limited", "screen", "report") else []}
+        if name != "old":
+            fields.update(display_access={"off":"view","report":"off"}.get(name, "control"),
+                          acknowledge=name in ("limited", "report"))
+        policy = json.dumps(fields).encode()
         run(*phone[0], "authority", "policy", "--name", name, "--sha384", identity["sha384"],
             "--set-approval", "--set-shared-threads", data=policy)
         routes.append(f'[[route]]\nname="{prefix}-{name}"\nprofile="../{name}/proxy.toml"\n'
@@ -368,7 +374,9 @@ def check_headless(root, binaries, wait_for_expiry=False):
                         field = schema["properties"]["conversation_id"]
                         require(schema["required"] == ["subscription"] and field["type"] == "string"
                                 and "default" not in field, "invalid optional conversation schema")
-                        example = json.dumps({"subscription": subscription}, separators=(",", ":"))
+                        require(schema["properties"]["conversation_ids"]["maxItems"] == 8 and
+                                "conversation_ids" in pull["description"], "missing multi-chat pull guidance")
+                        example = json.dumps({"subscription": subscription}, ensure_ascii=False, separators=(",", ":"))
                         require(example in pull["description"] and "choose_conversation" in pull["description"],
                                 "named pull instructions missing")
                 else:
@@ -378,14 +386,14 @@ def check_headless(root, binaries, wait_for_expiry=False):
         params = {"name": "manage_virtual_display", "arguments": {"op": "list"}}
         client("off", allowed=False)
         check_message_wait(phone, cfg, client("off", "readonly"))
-        first = client("limited", "readonly", subscription="recap_codex", ack=True)
-        second = client("limited", "readonly", subscription="recap_agy", fmt="agy")
+        first = client("limited", "readonly", subscription="recap_项目日报", ack=True)
+        second = client("limited", "readonly", subscription="recap_每日提醒", fmt="agy")
         direct = call(second, "tools/call", {"name": "pull_shared_messages",
-                      "arguments": {"subscription": "recap_agy"}}, "named")
+                      "arguments": {"subscription": "recap_每日提醒"}}, "named")
         require("SUBSCRIPTION_UNAVAILABLE" in direct.get("error", {}).get("message", ""),
                 "name-only pull must reach the phone and respect missing owner opt-in")
-        for reader, expected, other in ((first, "recap_codex", "recap_agy"), (second, "recap_agy", "recap_codex")):
-            discovery = json.dumps(call(reader, "tools/list", {}, 3))
+        for reader, expected, other in ((first, "recap_项目日报", "recap_每日提醒"), (second, "recap_每日提醒", "recap_项目日报")):
+            discovery = json.dumps(call(reader, "tools/list", {}, 3), ensure_ascii=False)
             require(expected in discovery and other not in discovery, "preferences crossed clients")
             observed = call(reader, "tools/call", {"name":"list_message_subscriptions","arguments":{}}, 4)
             require(json.loads(observed["result"]["content"][0]["text"]) == {"subscriptions":[]},
@@ -413,22 +421,30 @@ def check_headless(root, binaries, wait_for_expiry=False):
         require(panel(cfg, "resume", route)["outcome"] == "Ok", "resume failed")
         require(browse() == {"subscriptions":[]}, "resume did not restore the catalog")
         print("Scoped on-demand subscriptions, UID and local pause passed")
-        limited = client("limited", subscription="recap_codex", ack=True)
+        limited = client("limited", subscription="recap_项目日报", ack=True)
         require("result" in call(limited, "tools/call", params, 3), "limited app access blocked")
-        old = client("old")
-        require("DESKTOP_UNAVAILABLE" in json.dumps(call(old, "tools/call", params, 3)),
-                "legacy pairing lost desktop protection")
-        waiting = client("owner-check")
+        report = client("report")
+        def names(p):
+            return {t["name"] for t in call(p, "tools/list", {}, 8)["result"]["tools"]}
+        require(names(report) == {"ack_shared_messages"}, "message-only Act leaked screen control")
+        require(names(client("report", "readonly")) == {"list_message_subscriptions", "pull_shared_messages",
+                "list_shared_conversations", "read_shared_messages"}, "message-only reader leaked screen access")
+        require("error" in call(report, "tools/call", params, 9), "direct screen call bypassed permission")
+        screen = names(client("screen"))
+        require("tap" in screen and "ack_shared_messages" not in screen, "control implied progress")
+        print("Independent conversation, progress and display permissions passed")
+        # Legacy computer policies must now trigger phone confirmation on root.
+        waiting = client("old")
         waiting.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "tools/call", "id": 3,
                                             "params": params}).encode() + b"\n")
         time.sleep(.4)
-        other = client("owner-check")
+        other = client("old")
         reply = call(other, "tools/call", params, 4, timeout=5)
         require("PHONE_APPROVAL_PENDING" in json.dumps(reply), "unanswered request did not wait on the phone")
         require("result" in call(limited, "tools/call", params, 4), "phone prompt blocked unrelated route")
         for _ in range(80):
             state = panel(cfg)
-            route = next(r for r in state["routes"] if r["name"] == prefix + "-owner-check")
+            route = next(r for r in state["routes"] if r["name"] == prefix + "-old")
             require(all(not r["current"] for r in state["routes"] if r is not route),
                     "in-flight request crossed routes")
             if (route["current"] and route["current"]["action"] == "Display"
@@ -438,16 +454,16 @@ def check_headless(root, binaries, wait_for_expiry=False):
             time.sleep(.1)
         else:
             raise RuntimeError("panel did not reflect pending phone approval")
-        require(panel(cfg, "pause", prefix + "-owner-check")["outcome"] == "Ok", "pause failed")
+        require(panel(cfg, "pause", prefix + "-old")["outcome"] == "Ok", "pause failed")
         require(all(not r["current"] for r in panel(cfg)["routes"]), "cancelled task survived")
         require(waiting.wait(timeout=4) == 0, "pending access not cancelled")
         print("No desktop: delegated control, phone approval, read-only and legacy limits passed")
         if wait_for_expiry:
-            require(panel(cfg, "resume", prefix + "-owner-check")["outcome"] == "Ok", "resume failed")
+            require(panel(cfg, "resume", prefix + "-old")["outcome"] == "Ok", "resume failed")
             # Two clients just used this certificate's burst. Allow five signed
             # requests for initialize, the SSE stream, initialized, list and call.
             time.sleep(10.5)
-            fresh = client("owner-check")
+            fresh = client("old")
             before = time.monotonic()
             reply = call(fresh, "tools/call", params, 3, timeout=70)
             require("PHONE_APPROVAL_TIMEOUT" in json.dumps(reply) and time.monotonic() - before >= 54,
@@ -561,7 +577,6 @@ def check_package(archive, root):
         "usr/bin/phone-mcp-ctl": BIN / "phone-mcp-ctl",
         "usr/bin/phone-mcp-proxy": BIN / "phone-mcp-proxy",
         f"usr/lib/systemd/user/{unit}": ROOT / "packaging/linux" / unit,
-        "usr/share/polkit-1/actions/io.local.phonemcp.policy": ROOT / "scripts/io.local.phonemcp.policy",
         "usr/share/doc/phone-mcp-gateway/gateway.example.toml": ROOT / "packaging/linux/gateway.example.toml",
     }
     if (stage / "usr/bin/phone-mcp-view").exists():

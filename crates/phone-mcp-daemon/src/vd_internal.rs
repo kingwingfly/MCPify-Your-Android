@@ -388,10 +388,10 @@ async fn handle_vd_events(req: Request<Incoming>, state: DaemonState) -> Respons
                 }
                 recv = sub.recv() => {
                     match recv {
-                        Ok(json) => {
+                        Ok(_) => {
                             // Broadcast data belongs to the phone. Recompute only the
                             // authorized view before sending an update to an agent.
-                            let json = if state.is_agent() { state.current_vd_events_json().await } else { json };
+                            let json = state.current_vd_events_json().await;
                             let frame = format!("event: vd_state\ndata: {json}\n\n");
                             if tx.send(Ok(Frame::data(Bytes::from(frame)))).await.is_err() {
                                 break;
@@ -875,9 +875,6 @@ enum InternalVdInputReq {
     CommitText {
         text: String,
     },
-    SetLock {
-        locked: bool,
-    },
     Destroy,
     Relaunch,
 }
@@ -899,7 +896,7 @@ pub fn validate_and_clamp_vd_xy(x: f32, y: f32, width: u32, height: u32) -> Resu
 }
 
 /// `POST /internal/vd/{display_id}/input` — low-latency human input & per-VD controls for `phone-mcp-view`.
-/// - `set_lock` / `destroy`: always allowed for active managed VD (`destroy` uses `remove_task=true` + `DismissedByUser`).
+/// - Only the phone can change the human lock. Destroy affects an owned, unlocked display.
 /// - `touch` / `scroll` / `key` / `commit_text`: enforces `!act_paused` + Layer 1/2 sensitive-app/FLAG_SECURE gate,
 ///   strictly allowlists keycodes, and calls `state.record_desktop_input(display_id)` (5s `HUMAN_ACTIVE_YIELD` + snapshot invalidation).
 async fn handle_vd_input(
@@ -958,48 +955,24 @@ async fn handle_vd_input(
         return json_error(StatusCode::FORBIDDEN, "OWNER_ASSISTANCE");
     }
 
-    if state.is_agent() {
-        if matches!(
-            cmd,
-            InternalVdInputReq::SetLock { .. } | InternalVdInputReq::Key { keycode: 3 }
-        ) {
-            return json_error(StatusCode::FORBIDDEN, "PHONE_OWNER_REQUIRED");
+    if matches!(cmd, InternalVdInputReq::Key { keycode: 3 }) {
+        return json_error(StatusCode::FORBIDDEN, "PHONE_OWNER_REQUIRED");
+    }
+    if vd.human_locked {
+        return json_error(StatusCode::FORBIDDEN, "VD_HUMAN_LOCKED");
+    }
+    if connection.approval(&state).uses_phone() {
+        if connection.authorize_viewer(&state).await.is_err() {
+            return json_error(StatusCode::FORBIDDEN, "PHONE_APPROVAL_REQUIRED");
         }
-        if vd.human_locked {
-            return json_error(StatusCode::FORBIDDEN, "VD_HUMAN_LOCKED");
-        }
-        if connection.approval().uses_phone() {
-            if connection.authorize_viewer(&state).await.is_err() {
-                return json_error(StatusCode::FORBIDDEN, "PHONE_APPROVAL_REQUIRED");
-            }
-            // An approval may take long enough for Android to recycle a display ID.
-            if !state.active_vd(display_id).is_some_and(|current| {
-                !current.human_locked && current.check_viewer_target(&vd).is_ok()
-            }) {
-                return json_error(StatusCode::CONFLICT, "DISPLAY_CHANGED");
-            }
+        // An approval may take long enough for Android to recycle a display ID.
+        if !state.active_vd(display_id).is_some_and(|current| {
+            !current.human_locked && current.check_viewer_target(&vd).is_ok()
+        }) {
+            return json_error(StatusCode::CONFLICT, "DISPLAY_CHANGED");
         }
     }
     match cmd {
-        InternalVdInputReq::SetLock { locked } => {
-            let Ok(turn) = state.human_turn(&vd).await else {
-                return json_error(StatusCode::CONFLICT, "DISPLAY_CHANGED");
-            };
-            let changed = match state.set_vd_human_lock(display_id, locked) {
-                Ok(c) => c,
-                Err(e) => return json_error(StatusCode::NOT_FOUND, e.to_string()),
-            };
-            drop(turn);
-            if changed {
-                let _ = state.write_health_file().await;
-                state.notify_vd_state_changed().await;
-            }
-            json_ok(serde_json::json!({
-                "ok": true,
-                "display_id": display_id,
-                "human_locked": locked,
-            }))
-        }
         InternalVdInputReq::Destroy => {
             match state
                 .destroy_checked(
@@ -1141,9 +1114,7 @@ async fn handle_vd_input(
                     }
                     ValidatedInput::CommitText { text }
                 }
-                InternalVdInputReq::SetLock { .. }
-                | InternalVdInputReq::Destroy
-                | InternalVdInputReq::Relaunch => unreachable!(),
+                InternalVdInputReq::Destroy | InternalVdInputReq::Relaunch => unreachable!(),
             };
 
             let Ok(turn) = state.human_turn(&vd).await else {

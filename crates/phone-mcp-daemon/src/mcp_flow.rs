@@ -141,20 +141,12 @@ impl BatchParams {
                     (&mut p.display_id, &mut p.expected_package, &p.feedback)
                 }
                 Action::PressKey(p) => {
-                    match p.key {
-                        AndroidKey::Enter
-                            if input_text_requires_elicitation(true, package).is_some() =>
-                        {
-                            return Err(invalid(
-                                "Use input_text with submit=true for an approved submission",
-                            ));
-                        }
-                        AndroidKey::Back | AndroidKey::Enter | AndroidKey::Delete => {}
-                        _ => {
-                            return Err(invalid(
-                                "Only back, enter and delete are allowed in a batch",
-                            ));
-                        }
+                    if p.key == AndroidKey::Enter
+                        && input_text_requires_elicitation(true, package).is_some()
+                    {
+                        return Err(invalid(
+                            "Use input_text with submit=true for an approved submission",
+                        ));
                     }
                     (&mut p.display_id, &mut p.expected_package, &p.feedback)
                 }
@@ -903,6 +895,11 @@ mod tests {
 
     #[test]
     fn malformed_later_steps_fail_before_dispatch() {
+        for blocked in ["home", "recents", "wake", "volume_up", "volume_down"] {
+            let key = json!({"op":"press_key", "key":blocked});
+            assert!(serde_json::from_value::<Step>(key.clone()).is_err());
+            assert!(serde_json::from_value::<AndroidKey>(json!(blocked)).is_err());
+        }
         let key = json!({"op":"press_key","key":"back"});
         for invalid in [
             json!({"op":"tap","x":1,"y":2,"display_id":0}),
@@ -915,7 +912,6 @@ mod tests {
             json!({"op":"tap","x":1,"y":2,"count":2,"long_press_ms":250}),
             json!({"op":"tap","selector":{}}),
             json!({"op":"input_text","text":"a","feedback":{}}),
-            json!({"op":"press_key","key":"home"}),
             json!({"op":"press_key","key":"back","settle_ms":1001}),
         ] {
             assert!(plan(json!([key, invalid])).prepare().is_err());
@@ -1010,8 +1006,8 @@ mod tests {
             vec![],
         )
         .unwrap();
-        let a = phone.for_agent(Some("a".into()));
-        let b = phone.for_agent(Some("b".into()));
+        let a = phone.for_identity(Some("a".into()));
+        let b = phone.for_identity(Some("b".into()));
         a.insert_vd_entry(ManagedVdEntry {
             owner: Some("a".into()),
             display_id: 7,

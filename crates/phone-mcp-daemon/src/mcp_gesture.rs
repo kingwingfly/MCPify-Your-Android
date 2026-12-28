@@ -179,7 +179,7 @@ impl Gesture {
             let activity = window.foreground_activity.clone();
             let access = access.clone();
             async move || -> Result<()> {
-                let current = preflight_act_on_display(&state, id, false, Some(&package)).await?;
+                let current = preflight_act_on_display(&state, id, Some(&package)).await?;
                 ensure!(current.foreground_activity == activity, "DISPLAY_CHANGED");
                 access.check(&state)
             }
@@ -473,7 +473,19 @@ mod tests {
     }
 
     async fn begin(gesture: Gesture) -> Running {
-        let (dir, state, display) = crate::actuation::tests::test_display();
+        let (dir, state, mut display) = crate::actuation::tests::test_display();
+        let mut clients = phone_mcp_core::config::AllowedClients::default();
+        clients.add_pair(
+            "fixture",
+            &"ab".repeat(48),
+            &"ac".repeat(48),
+            Default::default(),
+            None,
+            None,
+        );
+        clients.save(&state.paths.allowed_clients_path).unwrap();
+        display.owner = Some(clients.clients[1].scope().to_owned());
+        let state = state.for_identity(display.owner.clone());
         state.insert_vd_entry(display).unwrap();
         let window = DeviceWindowState {
             display_id: 7,
@@ -491,7 +503,7 @@ mod tests {
         let input = InputIntent::observe(&state, 7).unwrap();
         let token = CancellationToken::new();
         let permit = state.act_commit(token.clone()).unwrap();
-        let access = ConnectionPermit::new(token, None);
+        let access = ConnectionPermit::new(token, Some(clients.clients[1].clone()));
         let task = tokio::spawn(async move {
             gesture
                 .run(&task_state, input, &window, access, permit)
@@ -587,12 +599,12 @@ mod tests {
             attach_token: 1,
             ime_bottom: None,
         };
-        state.resize_bubble(p).await.unwrap();
+        state.for_identity(None).resize_bubble(p).await.unwrap();
         assert_eq!(log(&state), ["Down"]);
         p.width = 992;
         p.height = 1748;
         state.record_vd_gate_ok(7);
-        state.resize_bubble(p).await.unwrap();
+        state.for_identity(None).resize_bubble(p).await.unwrap();
         assert!(
             task.await
                 .unwrap()
@@ -615,12 +627,12 @@ mod tests {
             &current.input.turn
         ));
         let approved = InputIntent::observe(&state, 7).unwrap();
-        state.resize_bubble(p).await.unwrap();
+        state.for_identity(None).resize_bubble(p).await.unwrap();
         approved.verify(&state).unwrap();
         state.set_vd_human_lock(7, true).unwrap();
         p.width = 1748;
         p.height = 992;
-        state.resize_bubble(p).await.unwrap();
+        state.for_identity(None).resize_bubble(p).await.unwrap();
         assert!(state.active_vd(7).unwrap().human_locked);
         state.set_vd_human_lock(7, false).unwrap();
         assert!(approved.verify(&state).is_err());

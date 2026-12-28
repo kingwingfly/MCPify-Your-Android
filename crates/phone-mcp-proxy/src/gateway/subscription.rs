@@ -14,6 +14,7 @@ enum Discovery {
 pub(super) struct Hints {
     preference: String,
     named: String,
+    multi: String,
     legacy: String,
     pending: Mutex<Vec<(Value, Discovery)>>,
 }
@@ -44,12 +45,16 @@ impl Hints {
         let named = format!(
             "For “what did I miss?”, call pull_shared_messages with {{\"subscription\":\"{name}\"}}. On choose_conversation, repeat with the same subscription and each pending conversations[].conversation_id. Never guess an ID. {progress}"
         );
+        let multi = format!(
+            "For “what did I miss?”, call pull_shared_messages with {{\"subscription\":\"{name}\"}}. On choose_conversation, copy up to 8 pending IDs into conversation_ids on the same binding, using more calls for further chats. Report each gap and has_more. {progress}"
+        );
         let legacy = format!(
             "For “what did I miss?”, FIRST call list_message_subscriptions with {{}}. Find \"{name}\" in subscriptions[] and copy each pending conversations[].conversation_id exactly into pull_shared_messages with that subscription. Never guess an ID. {progress}"
         );
         Self {
             preference,
             named,
+            multi,
             legacy,
             pending: Mutex::default(),
         }
@@ -100,14 +105,28 @@ impl Hints {
             }
             Discovery::Tools => {
                 let tools = result.get_mut("tools")?.as_array_mut()?;
-                let read = if tools.iter().any(supports_named_pull) {
+                let read = if tools.iter().any(|t| {
+                    supports_named_pull(t)
+                        && t["inputSchema"]["properties"]["conversation_ids"]["type"] == "array"
+                }) {
+                    &self.multi
+                } else if tools.iter().any(supports_named_pull) {
                     &self.named
                 } else {
                     &self.legacy
                 };
+                let ack_batches = format!(
+                    "{} Use batches for up to 8 completed conversation_id and receipt pairs in one binding. Omit empty batches.",
+                    self.preference
+                );
                 for tool in tools {
                     let hint = match tool["name"].as_str() {
                         Some("list_message_subscriptions" | "pull_shared_messages") => read,
+                        Some("ack_shared_messages")
+                            if tool["inputSchema"]["properties"]["batches"]["type"] == "array" =>
+                        {
+                            &ack_batches
+                        }
                         Some("ack_shared_messages") => &self.preference,
                         _ => continue,
                     };

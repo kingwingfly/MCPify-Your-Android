@@ -51,8 +51,6 @@ pub struct VdEventsSnapshot {
     #[serde(default)]
     pub act_paused: bool,
     #[serde(default)]
-    pub agent_scoped: bool,
-    #[serde(default)]
     pub phone_handoff: Option<VdHandoff>,
     #[serde(default)]
     #[allow(dead_code)]
@@ -103,13 +101,10 @@ pub enum ViewerEvent {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlAction {
-    Lock,
     Close,
     Relaunch,
     PhoneInUse,
     Reopen,
-    Pause,
-    Resume,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,10 +167,6 @@ pub enum ViewerCommand {
         display_id: u32,
         text: String,
     },
-    SetLock {
-        display_id: u32,
-        locked: bool,
-    },
     DestroyVd {
         display_id: u32,
     },
@@ -183,8 +174,6 @@ pub enum ViewerCommand {
         display_id: u32,
     },
     ReopenHandoff(VdHandoff),
-    EmergencyPause,
-    EmergencyResume,
     Shutdown,
 }
 
@@ -1379,21 +1368,6 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                                 text,
                             });
                         }
-                        ViewerCommand::SetLock { display_id, locked } => {
-                            let c = client.clone();
-                            let ev_tx = event_tx.clone();
-                            tokio::spawn(async move {
-                                let path = format!("/internal/vd/{display_id}/input");
-                                let body = serde_json::json!({
-                                    "action": "set_lock",
-                                    "locked": locked
-                                });
-                                if let Err(e) = c.post_json(&path, body, false).await {
-                                    warn!(error = %e, "viewer control failed (Lock)");
-                                    let _ = ev_tx.send(ViewerEvent::ControlFailed(ControlAction::Lock));
-                                }
-                            });
-                        }
                         ViewerCommand::DestroyVd { display_id } => {
                             let c = client.clone();
                             let ev_tx = event_tx.clone();
@@ -1432,31 +1406,6 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                                         ControlAction::Reopen
                                     };
                                     let _ = ev_tx.send(ViewerEvent::ReopenFailed(key, action));
-                                }
-                            });
-                        }
-                        ViewerCommand::EmergencyPause => {
-                            let c = client.clone();
-                            let ev_tx = event_tx.clone();
-                            tokio::spawn(async move {
-                                if let Err(e) =
-                                    c.post_json("/internal/vd/pause", serde_json::json!({}), true).await
-                                {
-                                    warn!(error = %e, "viewer control failed (Pause)");
-                                    let _ = ev_tx.send(ViewerEvent::ControlFailed(ControlAction::Pause));
-                                }
-                            });
-                        }
-                        ViewerCommand::EmergencyResume => {
-                            let c = client.clone();
-                            let ev_tx = event_tx.clone();
-                            tokio::spawn(async move {
-                                if let Err(e) = c
-                                    .post_json("/internal/vd/resume", serde_json::json!({}), true)
-                                    .await
-                                {
-                                    warn!(error = %e, "viewer control failed (Resume)");
-                                    let _ = ev_tx.send(ViewerEvent::ControlFailed(ControlAction::Resume));
                                 }
                             });
                         }

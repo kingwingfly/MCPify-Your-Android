@@ -5,8 +5,8 @@ use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use phone_mcp_core::{
     config::{
-        AgentApproval, AgentPolicy, AllowedClientEntry, AllowedClients, DEFAULT_SERVER_NAME,
-        DaemonConfig, ModePaths,
+        AgentApproval, AllowedClientEntry, AllowedClients, DEFAULT_SERVER_NAME, DaemonConfig,
+        IdentityPolicy, ModePaths,
     },
     enrollment::{
         AgentGrant, AgentRequest, MAX_REQUEST_BYTES, RenewalRequest, certificate_expiry,
@@ -27,7 +27,7 @@ pub enum Operation {
     Init,
     /// Approve the exact public request supplied on stdin for a virtual-display-only agent.
     Approve {
-        #[arg(long, default_value = "desktop", value_parser = parse_approval)]
+        #[arg(long, default_value = "client", value_parser = parse_approval)]
         approval: AgentApproval,
         #[arg(long)]
         name: String,
@@ -43,7 +43,7 @@ pub enum Operation {
     },
     /// Decide the exact request or current certificate selected by the owner.
     Decide {
-        #[arg(long, default_value = "desktop", value_parser = parse_approval)]
+        #[arg(long, default_value = "client", value_parser = parse_approval)]
         approval: AgentApproval,
         #[arg(long)]
         name: String,
@@ -118,7 +118,7 @@ pub(crate) fn approval_arg(mode: AgentApproval) -> &'static str {
         AgentApproval::Phone => "phone",
         AgentApproval::AllowedApps => "allowed_apps",
         AgentApproval::ReadOnly => "read_only",
-        AgentApproval::Desktop => "desktop",
+        AgentApproval::Client => "client",
     }
 }
 
@@ -208,9 +208,9 @@ pub fn run(paths: &ModePaths, operation: Operation) -> Result<()> {
             set_approval,
             set_shared_threads,
         } => {
-            let mut policy: AgentPolicy = serde_json::from_slice(&input(32768)?)?;
-            // Older Managers and the app-policy CLI do not edit message grants.
-            if !set_approval || !set_shared_threads {
+            let mut policy: IdentityPolicy = serde_json::from_slice(&input(32768)?)?;
+            // An old Manager or app-policy CLI cannot reset split permissions.
+            {
                 let clients = AllowedClients::load(&paths.allowed_clients_path)?;
                 let current = &active(&clients, &name, ClientRole::Act)?.policy;
                 if !set_approval {
@@ -218,6 +218,16 @@ pub fn run(paths: &ModePaths, operation: Operation) -> Result<()> {
                 }
                 if !set_shared_threads {
                     policy.shared_threads.clone_from(&current.shared_threads);
+                }
+                if policy.display_access.is_none() && policy.acknowledge.is_none() {
+                    policy.display_access = current.display_access;
+                    if current.acknowledge.is_some() || current.shared_threads.is_empty() {
+                        policy.acknowledge = Some(
+                            current.can_ack()
+                                && !policy.shared_threads.is_empty()
+                                && policy.approval != AgentApproval::ReadOnly,
+                        );
+                    }
                 }
             }
             update_policy(paths, &name, &sha384, policy)
@@ -230,7 +240,7 @@ pub fn run(paths: &ModePaths, operation: Operation) -> Result<()> {
         }
         Operation::List => {
             let clients = AllowedClients::load(&paths.allowed_clients_path)?;
-            for entry in clients.clients.iter().filter(|c| c.agent_id.is_some()) {
+            for entry in &clients.clients {
                 println!("{} {}", entry.label, entry.role);
             }
             Ok(())
@@ -243,7 +253,7 @@ pub fn server_pin(paths: &ModePaths) -> Result<String> {
     leaf_pin(&fs::read_to_string(&paths.server_cert_path)?)
 }
 
-fn update_policy(paths: &ModePaths, name: &str, pin: &str, policy: AgentPolicy) -> Result<()> {
+fn update_policy(paths: &ModePaths, name: &str, pin: &str, policy: IdentityPolicy) -> Result<()> {
     policy.validate()?;
     let mut clients = AllowedClients::load(&paths.allowed_clients_path)?;
     ensure!(
@@ -345,12 +355,25 @@ pub async fn local_command(
 struct PolicyChange {
     name: String,
     sha384: String,
-    policy: AgentPolicy,
+    policy: IdentityPolicy,
 }
 
 pub async fn change_policy(paths: &ModePaths, value: serde_json::Value) -> Result<()> {
     let change_approval = value["policy"].get("approval").is_some();
     let change_sharing = value["policy"].get("shared_threads").is_some();
+    // A split editor must submit a complete snapshot. Legacy callers may
+    // update app scope without replacing either independent permission.
+    if value["policy"].get("display_access").is_some()
+        || value["policy"].get("acknowledge").is_some()
+    {
+        ensure!(
+            change_approval
+                && change_sharing
+                && value["policy"]["acknowledge"].is_boolean()
+                && value["policy"]["display_access"].is_string(),
+            "incomplete access policy"
+        );
+    }
     let p: PolicyChange = serde_json::from_value(value)?;
     validate_name(&p.name)?;
     parse_sha384_hex(&p.sha384)?;
@@ -458,7 +481,7 @@ fn active<'a>(
     clients
         .clients
         .iter()
-        .find(|c| c.label == name && c.agent_id.is_some() && c.role == role)
+        .find(|c| c.label == name && c.role == role)
         .context("unknown agent")
 }
 
@@ -515,9 +538,10 @@ fn decide(
 
 /// Metadata only. No certificate, key, or arbitrary request text reaches the WebView.
 pub fn inventory(paths: &ModePaths) -> Result<serde_json::Value> {
-    if !paths.pki_dir.join("authority.json").try_exists()? {
-        return Ok(serde_json::json!({"managed": false}));
-    }
+    ensure!(
+        paths.pki_dir.join("authority.json").is_file(),
+        "phone authority required"
+    );
     let clients = AllowedClients::load(&paths.allowed_clients_path)?;
     let mut agents = vec![];
     let mut pending = vec![];
@@ -567,7 +591,7 @@ fn approve(
     if file.try_exists()? {
         ensure!(fs::read(&file)? == raw, "different pending request");
     }
-    let policy = AgentPolicy {
+    let policy = IdentityPolicy {
         approval,
         ..Default::default()
     };
@@ -605,7 +629,7 @@ fn renew(paths: &ModePaths, renewal: RenewalRequest) -> Result<AgentGrant> {
             "renewal cannot change keys"
         );
     }
-    let scope = act.scope().context("missing agent scope")?.to_owned();
+    let scope = act.scope().to_owned();
     let policy = act.policy.clone();
     let old = grant_path(paths, &act.sha384)?;
     clients.clients.retain(|c| c.label != request.name);
@@ -620,7 +644,7 @@ fn issue(
     raw: &[u8],
     mut clients: AllowedClients,
     enrollment_id: Option<String>,
-    policy: AgentPolicy,
+    policy: IdentityPolicy,
 ) -> Result<AgentGrant> {
     let name = &request.name;
     let key = Zeroizing::new(fs::read_to_string(paths.pki_dir.join("authority.key"))?);
@@ -655,21 +679,7 @@ fn issue(
     );
     // Save the public result first. Collect only serves the pin in the atomic allowlist.
     write_secret_file(&grant_path(paths, &act_pin)?, &serde_json::to_vec(&grant)?)?;
-    // Re-enrolling a name must never inherit the old agent's live VDs.
-    for (role, pin) in [
-        (ClientRole::Readonly, ro_pin),
-        (ClientRole::Act, act_pin.clone()),
-    ] {
-        clients.clients.push(AllowedClientEntry {
-            policy: policy.clone(),
-            label: name.to_owned(),
-            enrollment_id: enrollment_id.clone(),
-            expires_at,
-            agent_id: Some(act_pin.clone()),
-            role,
-            sha384: pin,
-        });
-    }
+    clients.add_pair(name, &ro_pin, &act_pin, policy, enrollment_id, expires_at);
     clients.save(&paths.allowed_clients_path)?;
     Ok(grant)
 }
@@ -679,9 +689,7 @@ fn revoke(paths: &ModePaths, name: &str) -> Result<()> {
     let mut clients = AllowedClients::load(&paths.allowed_clients_path)?;
     let old = grant_path(paths, &active(&clients, name, ClientRole::Act)?.sha384)?;
     let before = clients.clients.len();
-    clients
-        .clients
-        .retain(|c| c.agent_id.is_none() || c.label != name);
+    clients.clients.retain(|c| c.label != name);
     ensure!(clients.clients.len() < before, "unknown agent");
     clients.save(&paths.allowed_clients_path)?;
     let _ = fs::remove_file(old);
@@ -710,17 +718,8 @@ mod tests {
             };
             let bytes = serde_json::to_vec(&req).unwrap();
             let pin = sha384_hex(&bytes);
-            assert!(approve(&paths, "other", &pin, &bytes, AgentApproval::Desktop).is_err());
-            assert!(
-                approve(
-                    &paths,
-                    name,
-                    &"0".repeat(96),
-                    &bytes,
-                    AgentApproval::Desktop
-                )
-                .is_err()
-            );
+            assert!(approve(&paths, "other", &pin, &bytes, AgentApproval::Client).is_err());
+            assert!(approve(&paths, name, &"0".repeat(96), &bytes, AgentApproval::Client).is_err());
             req.act.role = ClientRole::Readonly;
             let wrong = serde_json::to_vec(&req).unwrap();
             assert!(
@@ -729,24 +728,24 @@ mod tests {
                     name,
                     &sha384_hex(&wrong),
                     &wrong,
-                    AgentApproval::Desktop
+                    AgentApproval::Client
                 )
                 .is_err()
             );
-            let grant = approve(&paths, name, &pin, &bytes, AgentApproval::Desktop).unwrap();
+            let grant = approve(&paths, name, &pin, &bytes, AgentApproval::Client).unwrap();
             assert!(
                 !serde_json::to_string(&grant)
                     .unwrap()
                     .contains("PRIVATE KEY")
             );
-            assert!(approve(&paths, name, &pin, &bytes, AgentApproval::Desktop).is_err());
+            assert!(approve(&paths, name, &pin, &bytes, AgentApproval::Client).is_err());
         }
         let list = AllowedClients::load(&paths.allowed_clients_path)
             .unwrap()
             .clients;
         assert_eq!(list.len(), 4);
-        assert_eq!(list[0].agent_id, list[1].agent_id);
-        assert_ne!(list[0].agent_id, list[2].agent_id);
+        assert_eq!(list[0].act_pin, list[1].act_pin);
+        assert_ne!(list[0].act_pin, list[2].act_pin);
         revoke(&paths, "alpha").unwrap();
         assert_eq!(
             AllowedClients::load(&paths.allowed_clients_path)
@@ -767,7 +766,7 @@ mod tests {
     }
 
     #[test]
-    fn inventory_tracks_lan_sessions_of_each_agent_until_the_last_disconnect() {
+    fn inventory_counts_connections_by_paired_identity_and_role_until_disconnect() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = ModePaths::for_mode(RuntimeMode::Root, Some(tmp.path()));
         paths.ensure_dirs().unwrap();
@@ -794,10 +793,10 @@ mod tests {
             vec![],
         )
         .unwrap();
-        let a = owner.for_agent(Some(alpha));
-        let b = owner.for_agent(Some(beta));
+        let a = owner.for_identity(Some(alpha));
+        let b = owner.for_identity(Some(beta));
         let status = |name: &str| {
-            let report = owner.agent_inventory(&Default::default()).unwrap();
+            let report = owner.identity_inventory(&Default::default()).unwrap();
             let row = report["agents"]
                 .as_array()
                 .unwrap()
@@ -807,21 +806,24 @@ mod tests {
             (
                 row["online"].as_bool().unwrap(),
                 row["lan_connected"].as_bool().unwrap(),
+                row["connections"]["readonly"].as_u64().unwrap(),
+                row["connections"]["act"].as_u64().unwrap(),
             )
         };
-        assert_eq!(status("alpha"), (false, false));
-        let local = a.session_open(false);
-        let first = a.session_open(true);
-        let second = a.session_open(true);
-        let other = b.session_open(true);
+        assert_eq!(status("alpha"), (false, false, 0, 0));
+        let local = a.session_open(ClientRole::Readonly, false);
+        let first = a.session_open(ClientRole::Act, true);
+        let second = a.session_open(ClientRole::Act, true);
+        let other = b.session_open(ClientRole::Readonly, true);
+        assert_eq!(status("alpha"), (true, true, 1, 2));
         drop(first);
-        assert_eq!(status("alpha"), (true, true));
+        assert_eq!(status("alpha"), (true, true, 1, 1));
         drop(second);
-        assert_eq!(status("alpha"), (true, false));
-        assert_eq!(status("beta"), (true, true));
+        assert_eq!(status("alpha"), (true, false, 1, 0));
+        assert_eq!(status("beta"), (true, true, 1, 0));
         drop((local, other));
-        assert_eq!(status("alpha"), (false, false));
-        assert_eq!(status("beta"), (false, false));
+        assert_eq!(status("alpha"), (false, false, 0, 0));
+        assert_eq!(status("beta"), (false, false, 0, 0));
     }
 
     #[test]
@@ -833,20 +835,14 @@ mod tests {
         let name = "laptop";
         let req = public_request(name);
         let digest = sha384_hex(req.as_bytes());
-        let grant = approve(
-            &paths,
-            name,
-            &digest,
-            req.as_bytes(),
-            AgentApproval::Desktop,
-        )
-        .unwrap();
+        let grant = approve(&paths, name, &digest, req.as_bytes(), AgentApproval::Client).unwrap();
         let act = leaf_pin(&grant.act_cert_pem).unwrap();
-        let policy = AgentPolicy {
+        let policy = IdentityPolicy {
             approval: AgentApproval::AllowedApps,
             packages: Some(vec!["org.example.chat".into()]),
             auto_renew: true,
             shared_threads: vec![format!("g_{}", "01".repeat(16))],
+            ..Default::default()
         };
         assert!(update_policy(&paths, name, &"00".repeat(48), policy.clone()).is_err());
         assert!(
@@ -854,11 +850,12 @@ mod tests {
                 &paths,
                 name,
                 &act,
-                AgentPolicy {
-                    approval: AgentApproval::Desktop,
+                IdentityPolicy {
+                    approval: AgentApproval::Client,
                     packages: Some(vec!["*".into()]),
                     auto_renew: true,
                     shared_threads: vec![],
+                    ..Default::default()
                 }
             )
             .is_err()
@@ -891,7 +888,7 @@ mod tests {
             c.expires_at = Some(crate::state::now_epoch_ms() / 1000 + 120);
         }
         due.save(&paths.allowed_clients_path).unwrap();
-        update_policy(&paths, name, &act, AgentPolicy::default()).unwrap();
+        update_policy(&paths, name, &act, IdentityPolicy::default()).unwrap();
         assert!(renew_due(&paths, &act, renewal()).is_err());
         update_policy(&paths, name, &act, policy.clone()).unwrap();
         renew_due(&paths, &act, renewal()).unwrap();
@@ -901,7 +898,7 @@ mod tests {
                 .unwrap()
                 .clients
                 .iter()
-                .all(|c| c.policy == policy && c.scope() == Some(act.as_str()))
+                .all(|c| c.policy == policy && c.scope() == act.as_str())
         );
     }
 
@@ -910,7 +907,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = ModePaths::for_mode(RuntimeMode::Root, Some(dir.path()));
         paths.ensure_dirs().unwrap();
-        assert_eq!(inventory(&paths).unwrap()["managed"], false);
+        assert!(inventory(&paths).is_err());
         init(&paths).unwrap();
         let name = "desktop";
         let first = public_request(name);
@@ -920,19 +917,10 @@ mod tests {
         submit(&paths, name, &old, first.as_bytes()).unwrap();
         assert!(submit(&paths, name, &digest, second.as_bytes()).is_err());
         assert!(collect(&paths, name, &old).is_err());
-        decide(&paths, name, &old, Decision::Reject, AgentApproval::Desktop).unwrap();
+        decide(&paths, name, &old, Decision::Reject, AgentApproval::Client).unwrap();
         submit(&paths, name, &digest, second.as_bytes()).unwrap();
-        assert!(
-            decide(
-                &paths,
-                name,
-                &old,
-                Decision::Approve,
-                AgentApproval::Desktop
-            )
-            .is_err()
-        );
-        assert!(decide(&paths, name, &old, Decision::Reject, AgentApproval::Desktop).is_err());
+        assert!(decide(&paths, name, &old, Decision::Approve, AgentApproval::Client).is_err());
+        assert!(decide(&paths, name, &old, Decision::Reject, AgentApproval::Client).is_err());
         let view = inventory(&paths).unwrap();
         assert_eq!(view["pending"][0]["sha384"], digest);
         assert!(!view.to_string().contains("public_key"));
@@ -941,7 +929,7 @@ mod tests {
             name,
             &digest,
             Decision::Approve,
-            AgentApproval::Desktop,
+            AgentApproval::Client,
         )
         .unwrap();
         assert!(
@@ -950,7 +938,7 @@ mod tests {
                 name,
                 &digest,
                 Decision::Approve,
-                AgentApproval::Desktop
+                AgentApproval::Client
             )
             .is_err()
         );
@@ -962,10 +950,10 @@ mod tests {
         assert_eq!(view["agents"][0]["sha384"], pin);
         assert!(view["agents"][0]["expires_at"].is_number());
         assert!(!view.to_string().contains("CERTIFICATE"));
-        decide(&paths, name, &pin, Decision::Revoke, AgentApproval::Desktop).unwrap();
+        decide(&paths, name, &pin, Decision::Revoke, AgentApproval::Client).unwrap();
         assert!(collect(&paths, name, &digest).is_err());
-        approve(&paths, name, &old, first.as_bytes(), AgentApproval::Desktop).unwrap();
-        assert!(decide(&paths, name, &pin, Decision::Revoke, AgentApproval::Desktop).is_err());
+        approve(&paths, name, &old, first.as_bytes(), AgentApproval::Client).unwrap();
+        assert!(decide(&paths, name, &pin, Decision::Revoke, AgentApproval::Client).is_err());
         assert!(pending_path(&paths, "../bad").is_err());
     }
 
@@ -983,7 +971,7 @@ mod tests {
             name,
             &digest,
             original.as_bytes(),
-            AgentApproval::Desktop,
+            AgentApproval::Client,
         )
         .unwrap();
         let old_act = leaf_pin(&grant.act_cert_pem).unwrap();
@@ -1008,7 +996,7 @@ mod tests {
                 name,
                 &old_act,
                 Decision::Revoke,
-                AgentApproval::Desktop
+                AgentApproval::Client
             )
             .is_err()
         );
@@ -1024,7 +1012,7 @@ mod tests {
         let again = renew(&paths, make(original.clone(), &fresh)).unwrap();
         let mut clients = AllowedClients::load(&paths.allowed_clients_path).unwrap();
         for c in &clients.clients {
-            assert_eq!(c.scope(), Some(old_act.as_str()));
+            assert_eq!(c.scope(), old_act.as_str());
             assert!(c.is_current());
             assert!(!phone_mcp_core::enrollment::renewal_due(
                 c.expires_at.unwrap()

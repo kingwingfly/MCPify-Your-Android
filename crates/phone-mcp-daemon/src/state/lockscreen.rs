@@ -25,7 +25,7 @@ impl DaemonState {
             clients.clients.iter().any(|client| {
                 client.role == ClientRole::Act
                     && client.is_current()
-                    && client.scope() == self.agent_id.as_deref()
+                    && Some(client.scope()) == self.identity_scope.as_deref()
             })
         })
     }
@@ -60,7 +60,7 @@ impl DaemonState {
         entry: &ManagedVdEntry,
         permit: &CancellationToken,
     ) -> Result<u32> {
-        let scoped = self.for_agent(entry.owner.clone());
+        let scoped = self.for_identity(entry.owner.clone());
         let valid = || {
             !permit.is_cancelled()
                 && entry.worker_gen == scoped.android.worker_generation()
@@ -114,7 +114,7 @@ mod tests {
     use super::*;
     use crate::state::VdCloseReason;
     use phone_mcp_core::{
-        config::{AllowedClientEntry, DaemonConfig, ModePaths},
+        config::{DaemonConfig, ModePaths},
         types::RuntimeMode,
     };
     use zeroize::Zeroizing;
@@ -135,19 +135,16 @@ mod tests {
             vec![],
         )
         .unwrap();
-        AllowedClients {
-            clients: vec![AllowedClientEntry {
-                policy: Default::default(),
-                label: "alpha".into(),
-                role: ClientRole::Act,
-                sha384: "ab".repeat(48),
-                agent_id: Some("ab".repeat(48)),
-                enrollment_id: None,
-                expires_at: None,
-            }],
-        }
-        .save(&phone.paths.allowed_clients_path)
-        .unwrap();
+        let mut clients = AllowedClients::default();
+        clients.add_pair(
+            "alpha",
+            &"ba".repeat(48),
+            &"ab".repeat(48),
+            Default::default(),
+            None,
+            None,
+        );
+        clients.save(&phone.paths.allowed_clients_path).unwrap();
         (dir, phone)
     }
 
@@ -192,10 +189,10 @@ mod tests {
     #[tokio::test]
     async fn restore_checks_current_act_pin_and_cancels_on_pause() {
         let (_dir, state) = phone();
-        let alpha = state.for_agent(Some("ab".repeat(48)));
+        let alpha = state.for_identity(Some("ab".repeat(48)));
         assert!(alpha.owner_authorized());
         assert!(!state.owner_authorized());
-        assert!(!state.for_agent(Some("cd".repeat(48))).owner_authorized());
+        assert!(!state.for_identity(Some("cd".repeat(48))).owner_authorized());
         AllowedClients::default()
             .save(&state.paths.allowed_clients_path)
             .unwrap();
@@ -213,7 +210,7 @@ mod tests {
     #[ignore = "requires unlocked Android, standalone sibling DEX and Calculator; replaces temporary displays"]
     async fn android_rebuilds_calculator_on_both_policy_changes() {
         let (_dir, state) = phone();
-        let agent = state.for_agent(Some("ab".repeat(48)));
+        let agent = state.for_identity(Some("ab".repeat(48)));
         let cancel = CancellationToken::new();
         state.spawn_shell_event_consumer(cancel.clone());
         let result: Result<()> = async {
@@ -255,7 +252,7 @@ mod tests {
                 ensure!(vd.allow_lockscreen_vd == allow);
                 ensure!(
                     !state
-                        .for_agent(Some("cd".repeat(48)))
+                        .for_identity(Some("cd".repeat(48)))
                         .can_access_display(id)
                 );
             }

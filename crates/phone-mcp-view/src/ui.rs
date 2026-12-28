@@ -24,8 +24,7 @@ use crate::decoder::SendablePixelBuffer;
 use crate::decoder::{DecodedFrame, map_window_point_to_vd, rgba_to_bgra_in_place};
 
 /// Dedicated process exit code when `--auto-exit-when-empty` closes cleanly on an empty VD list.
-/// Distinct from exit `0` (manual window close) so `phone-mcp-proxy --pause-on-preview-close`
-/// never fires a false emergency pause or silences future sessions during SSE race windows.
+/// A manual close alone should silence auto-preview for the current displays.
 pub const EXIT_CODE_AUTO_EMPTY: i32 = 42;
 
 /// Fixed top toolbar height in logical pixels so viewport height = `window_content_h - TOOLBAR_HEIGHT_PX`.
@@ -70,15 +69,6 @@ impl UiLocale {
         }
     }
 
-    fn tip_lock(self, locked: bool) -> &'static str {
-        match (self, locked) {
-            (Self::Zh, true) => "解锁副屏",
-            (Self::Zh, false) => "锁定副屏",
-            (Self::En, true) => "Unlock Display",
-            (Self::En, false) => "Lock Display",
-        }
-    }
-
     fn end_display(self) -> &'static str {
         match self {
             Self::Zh => "销毁副屏",
@@ -98,15 +88,6 @@ impl UiLocale {
                 "This closes the app on this display and removes its Bubble. Unsaved changes may be lost. MCP stays connected.",
                 "Cancel",
             ),
-        }
-    }
-
-    fn tip_pause_resume(self, paused: bool) -> &'static str {
-        match (self, paused) {
-            (Self::Zh, true) => "恢复远程操控",
-            (Self::Zh, false) => "紧急熔断",
-            (Self::En, true) => "Resume Control",
-            (Self::En, false) => "Emergency Stop",
         }
     }
 
@@ -131,25 +112,13 @@ impl UiLocale {
         }
     }
 
-    fn paused_card(self, agent_scoped: bool) -> (&'static str, &'static str) {
-        if agent_scoped {
-            return match self {
-                Self::En => (
-                    "Remote Control Paused",
-                    "The phone owner can resume control in Prism.",
-                ),
-                Self::Zh => ("远程操控已熔断暂停", "手机主人可在棱镜中恢复操控"),
-            };
-        }
+    fn paused_card(self) -> (&'static str, &'static str) {
         match self {
-            Self::Zh => (
-                "远程操控已熔断暂停",
-                "所有后台副屏已销毁，点击右上角恢复图标重新启用",
-            ),
             Self::En => (
                 "Remote Control Paused",
-                "All virtual displays were closed. Click Resume in the toolbar.",
+                "The phone owner can resume control in Prism.",
             ),
+            Self::Zh => ("远程操控已熔断暂停", "手机主人可在棱镜中恢复操控"),
         }
     }
 
@@ -189,8 +158,6 @@ impl UiLocale {
 
     fn control_error(self, action: ControlAction) -> &'static str {
         match (self, action) {
-            (Self::En, ControlAction::Lock) => "Could not change the display lock",
-            (Self::Zh, ControlAction::Lock) => "锁定切换失败",
             (Self::En, ControlAction::Close) => "Could not end the display",
             (Self::Zh, ControlAction::Close) => "销毁副屏失败",
             (Self::En, ControlAction::Relaunch) => "Could not relaunch the app",
@@ -199,10 +166,6 @@ impl UiLocale {
             (Self::Zh, ControlAction::PhoneInUse) => "请先在手机主屏切走这个应用",
             (Self::En, ControlAction::Reopen) => "Can't reopen now. Check your phone.",
             (Self::Zh, ControlAction::Reopen) => "暂时无法重新打开，请检查手机状态",
-            (Self::En, ControlAction::Pause) => "Emergency stop failed",
-            (Self::Zh, ControlAction::Pause) => "熔断失败",
-            (Self::En, ControlAction::Resume) => "Could not resume remote control",
-            (Self::Zh, ControlAction::Resume) => "恢复失败",
         }
     }
 
@@ -261,13 +224,7 @@ struct ThemePalette {
     rose_bg_hover: u32,
     rose_fg: u32,
     stop_bg: u32,
-    stop_bg_hover: u32,
-    stop_border: u32,
     stop_fg: u32,
-    play_bg: u32,
-    play_bg_hover: u32,
-    play_border: u32,
-    play_fg: u32,
     icon_primary: u32,
     text_primary: u32,
     text_muted: u32,
@@ -296,13 +253,7 @@ impl ThemePalette {
                 rose_bg_hover: 0xFEE2E2,
                 rose_fg: 0xDC2626,
                 stop_bg: 0xFEE2E2,
-                stop_bg_hover: 0xFECACA,
-                stop_border: 0xFCA5A5,
                 stop_fg: 0xDC2626,
-                play_bg: 0xDCFCE7,
-                play_bg_hover: 0xBBF7D0,
-                play_border: 0x86EFAC,
-                play_fg: 0x15803D,
                 icon_primary: 0x1E293B,
                 text_primary: 0x0F172A,
                 text_muted: 0x64748B,
@@ -327,13 +278,7 @@ impl ThemePalette {
                 rose_bg_hover: 0x331B23,
                 rose_fg: 0xFCA5A5,
                 stop_bg: 0x3B181E,
-                stop_bg_hover: 0x4F1D24,
-                stop_border: 0x7F1D1D,
                 stop_fg: 0xF87171,
-                play_bg: 0x123326,
-                play_bg_hover: 0x164634,
-                play_border: 0x059669,
-                play_fg: 0x34D399,
                 icon_primary: 0xE2E8F0,
                 text_primary: 0xF1F5F9,
                 text_muted: 0x94A3B8,
@@ -608,7 +553,6 @@ pub struct PhoneViewerApp {
     seen_first_vd_state: bool,
     last_preview_open_seq: u64,
     act_paused: bool,
-    agent_scoped: bool,
     phone_handoff: Option<VdHandoff>,
     reopen_pending: Option<Instant>,
     stream_block: Option<StreamBlock>,
@@ -688,7 +632,6 @@ impl PhoneViewerApp {
             seen_first_vd_state: false,
             last_preview_open_seq: 0,
             act_paused: false,
-            agent_scoped: true,
             phone_handoff: None,
             reopen_pending: None,
             stream_block: None,
@@ -864,7 +807,6 @@ impl PhoneViewerApp {
                     changed = true;
                     self.error_banner = None;
                     self.act_paused = snap.act_paused;
-                    self.agent_scoped = snap.agent_scoped;
                     self.displays = snap
                         .active_displays
                         .into_iter()
@@ -1039,9 +981,7 @@ impl PhoneViewerApp {
 
     fn destroyable_vd(&self) -> Option<&VirtualDisplayInfo> {
         self.selected_vd().filter(|vd| {
-            self.conn_state == ConnState::Connected
-                && !self.act_paused
-                && !(self.agent_scoped && vd.human_locked)
+            self.conn_state == ConnState::Connected && !self.act_paused && !vd.human_locked
         })
     }
 
@@ -1544,7 +1484,6 @@ impl Render for PhoneViewerApp {
         let ff = self.font_family.clone();
         let selected_id = self.selected_id;
         let destroyable_id = self.destroyable_vd().and_then(|v| v.display_id);
-        let selected_locked = self.selected_vd().map(|v| v.human_locked).unwrap_or(false);
         let act_paused = self.act_paused;
 
         // Top toolbar: adaptive Day/Night Google Material 3 + Apple pure-icon toolbar
@@ -1785,131 +1724,8 @@ impl Render for PhoneViewerApp {
                                             .text_color(rgb(theme.icon_primary)),
                                     ),
                             )
-                            .when(!self.agent_scoped, |row| {
-                                row.child(
-                                    div()
-                                        .id("btn-lock")
-                                        .w(px(28.0))
-                                        .h(px(28.0))
-                                        .rounded_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .flex_shrink_0()
-                                        .cursor_pointer()
-                                        .border_1()
-                                        .bg(if selected_locked {
-                                            rgb(theme.amber_bg)
-                                        } else {
-                                            rgba(0x00000000)
-                                        })
-                                        .border_color(if selected_locked {
-                                            rgb(theme.amber_border)
-                                        } else {
-                                            rgba(0x00000000)
-                                        })
-                                        .hover(move |s| {
-                                            if selected_locked {
-                                                s.bg(rgb(theme.amber_bg_hover))
-                                            } else {
-                                                s.bg(rgb(theme.bg_btn_hover))
-                                            }
-                                        })
-                                        .tooltip(make_tooltip(
-                                            locale.tip_lock(selected_locked),
-                                            ff.clone(),
-                                            theme.is_dark,
-                                        ))
-                                        .on_click(cx.listener(|this, _, _, _| {
-                                            if let Some(id) = this.selected_id {
-                                                let currently_locked = this
-                                                    .selected_vd()
-                                                    .map(|v| v.human_locked)
-                                                    .unwrap_or(false);
-                                                this.backend.send(ViewerCommand::SetLock {
-                                                    display_id: id,
-                                                    locked: !currently_locked,
-                                                });
-                                            }
-                                        }))
-                                        .child(
-                                            svg()
-                                                .path(if selected_locked {
-                                                    "icons/unlock.svg"
-                                                } else {
-                                                    "icons/lock.svg"
-                                                })
-                                                .w(px(15.0))
-                                                .h(px(15.0))
-                                                .text_color(if selected_locked {
-                                                    rgb(theme.amber_fg)
-                                                } else {
-                                                    rgb(theme.icon_primary)
-                                                }),
-                                        ),
-                                )
-                            })
                             .when_some(destroyable_id, |row, id| {
                                 row.child(self.destroy_button(id, false, theme, cx))
-                            })
-                            .when(!self.agent_scoped, |row| {
-                                row.child(
-                                    div()
-                                        .id("btn-pause-resume")
-                                        .w(px(28.0))
-                                        .h(px(28.0))
-                                        .rounded_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .flex_shrink_0()
-                                        .cursor_pointer()
-                                        .border_1()
-                                        .bg(if act_paused {
-                                            rgb(theme.play_bg)
-                                        } else {
-                                            rgb(theme.stop_bg)
-                                        })
-                                        .border_color(if act_paused {
-                                            rgb(theme.play_border)
-                                        } else {
-                                            rgb(theme.stop_border)
-                                        })
-                                        .hover(move |s| {
-                                            if act_paused {
-                                                s.bg(rgb(theme.play_bg_hover))
-                                            } else {
-                                                s.bg(rgb(theme.stop_bg_hover))
-                                            }
-                                        })
-                                        .tooltip(make_tooltip(
-                                            locale.tip_pause_resume(act_paused),
-                                            ff.clone(),
-                                            theme.is_dark,
-                                        ))
-                                        .on_click(cx.listener(|this, _, _, _| {
-                                            if this.act_paused {
-                                                this.backend.send(ViewerCommand::EmergencyResume);
-                                            } else {
-                                                this.backend.send(ViewerCommand::EmergencyPause);
-                                            }
-                                        }))
-                                        .child(
-                                            svg()
-                                                .path(if act_paused {
-                                                    "icons/play.svg"
-                                                } else {
-                                                    "icons/stop.svg"
-                                                })
-                                                .w(px(14.5))
-                                                .h(px(14.5))
-                                                .text_color(if act_paused {
-                                                    rgb(theme.play_fg)
-                                                } else {
-                                                    rgb(theme.stop_fg)
-                                                }),
-                                        ),
-                                )
                             }),
                     )
                 },
@@ -1972,7 +1788,7 @@ impl Render for PhoneViewerApp {
             .and_then(|sha| self.icon_cache.get(sha).cloned());
 
         let card = if act_paused {
-            Some(locale.paused_card(self.agent_scoped))
+            Some(locale.paused_card())
         } else {
             self.stream_block.map(|block| locale.stream_card(block))
         };
@@ -2320,7 +2136,6 @@ mod tests {
             StreamBlock::from_forbidden("unrecognized"),
             StreamBlock::Denied
         );
-        assert!(UiLocale::En.control_error(ControlAction::Pause).is_ascii());
     }
 
     #[test]

@@ -15,7 +15,7 @@ pub fn validate_name(name: &str) -> Result<()> {
                 .bytes()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
             && !name.ends_with('-'),
-        "choose a 1-32 character agent name with lowercase letters, digits and internal hyphens"
+        "choose a 1-32 character identity name with lowercase letters, digits and internal hyphens"
     );
     Ok(())
 }

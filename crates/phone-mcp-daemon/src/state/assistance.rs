@@ -147,7 +147,7 @@ impl ManagedVdEntry {
 
 impl DaemonState {
     pub(crate) fn supports_help(&self) -> bool {
-        self.mode == RuntimeMode::Root && self.is_agent()
+        self.mode == RuntimeMode::Root && self.is_identity_scoped()
     }
     // Only an actual read of the current layout completes the handback.
     // A status query or foreground check cannot authorize a blind action.
@@ -288,7 +288,7 @@ impl DaemonState {
         let package = before.foreground_pkg.clone().context("VD_APP_EXITED")?;
         ensure!(!before.app_exited, "VD_APP_EXITED");
         let mut intent = crate::actuation::InputIntent::observe(self, id)?;
-        crate::actuation::preflight_act_on_display(self, id, false, Some(&package))
+        crate::actuation::preflight_act_on_display(self, id, Some(&package))
             .await
             .map_err(|_| anyhow::anyhow!("HELP_TARGET_UNAVAILABLE"))?;
         let _launch = self.launch_lock.lock().await;
@@ -412,7 +412,7 @@ impl DaemonState {
 
     pub(crate) async fn decide_help(&self, d: Decision) -> Result<()> {
         ensure!(
-            self.mode == RuntimeMode::Root && !self.is_agent(),
+            self.mode == RuntimeMode::Root && !self.is_identity_scoped(),
             "IPC_CMD_FORBIDDEN"
         );
         let _guard = self.vd_lifecycle.lock().await;
@@ -425,14 +425,14 @@ impl DaemonState {
         let h = vd.input.help.as_ref().context("HELP_EXPIRED")?;
         let client = h.access.client.as_ref().context("HELP_EXPIRED")?;
         ensure!(
-            client.sha384 == d.sha384 && vd.owner.as_deref() == client.scope(),
+            client.sha384 == d.sha384 && vd.owner.as_deref() == Some(client.scope()),
             "APPROVAL_MISMATCH"
         );
         let returning = d.help_action == Action::Return;
         ensure!(returning == h.until.is_none(), "HELP_EXPIRED");
         let _layout = vd.input.layout.clone().write_owned().await;
         let _turn = vd.input.turn.clone().lock_owned().await;
-        let agent = self.for_agent(vd.owner.clone());
+        let agent = self.for_identity(vd.owner.clone());
         if d.help_action != Action::Decline {
             // Recheck the actual foreground before returning the display. A
             // help request never grants access to a different app or window.
@@ -538,7 +538,7 @@ mod tests {
     ) {
         let (tmp, owner, agent, client) = setup(AgentApproval::Phone);
         let (_, _, mut vd) = crate::actuation::tests::test_display();
-        vd.owner = agent.agent_id.clone();
+        vd.owner = agent.identity_scope.clone();
         vd.foreground_pkg = Some("org.example.calculator".into());
         let win = DeviceWindowState {
             display_id: 7,
@@ -840,7 +840,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(!owner.for_agent(Some("other".into())).help_in_progress(7));
+        assert!(!owner.for_identity(Some("other".into())).help_in_progress(7));
         assert!(
             agent
                 .create_or_get_vd(Some("test"), None, None, None)
@@ -903,7 +903,7 @@ mod tests {
         let current = agent.active_vd(7).unwrap();
         agent.observed_screen(7, old_viewer.input.layout_id.as_deref());
         owner
-            .for_agent(Some("other".into()))
+            .for_identity(Some("other".into()))
             .observed_screen(7, current.input.layout_id.as_deref());
         assert!(InputIntent::observe(&agent, 7).is_err());
         agent.observed_screen(7, current.input.layout_id.as_deref());

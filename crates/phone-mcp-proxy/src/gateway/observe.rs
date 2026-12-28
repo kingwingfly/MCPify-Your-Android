@@ -1,6 +1,6 @@
 //! Short-lived, read-only MCP probe for the signed-in desktop. Run on demand
 //! while the panel is open, with no connection to an agent's session state.
-use super::{BiometricGate, ClientRole, PqcMtlsClient, Route};
+use super::{ClientRole, PqcMtlsClient, Route};
 use anyhow::{Context, Result, ensure};
 use http::{HeaderMap, HeaderValue, Method};
 use http_body_util::{BodyExt, Limited};
@@ -9,7 +9,7 @@ use phone_mcp_core::{
     types::VirtualDisplayInfo,
 };
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 fn label(text: &str) -> String {
     text.chars()
@@ -39,8 +39,12 @@ fn summary(status: Value) -> Result<Phone> {
         .take(3)
         .collect();
     Ok(Phone {
+        identity: None,
+        model: None,
         approval_pending: status["approval_pending"].as_bool().unwrap_or(false),
         approval: serde_json::from_value(status["approval"].clone()).ok(),
+        display_access: serde_json::from_value(status["display_access"].clone()).ok(),
+        acknowledge: status["acknowledge"].as_bool().unwrap_or(false),
         battery_pct: status["battery_pct"]
             .as_u64()
             .filter(|p| *p <= 100)
@@ -49,6 +53,22 @@ fn summary(status: Value) -> Result<Phone> {
         act_paused: status["act_paused"].as_bool().unwrap_or(false),
         displays,
     })
+}
+
+fn attach_identity(phone: &mut Phone, headers: &HeaderMap) {
+    let Some(identity) = headers
+        .get("x-prism-identity")
+        .and_then(|v| v.to_str().ok())
+        .filter(|name| phone_mcp_core::enrollment::validate_name(name).is_ok())
+    else {
+        return;
+    };
+    phone.identity = Some(identity.to_owned());
+    phone.model = headers
+        .get("x-prism-model")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| (1..=64).contains(&s.len()) && s.trim() == *s && !s.contains(char::is_control))
+        .map(str::to_owned);
 }
 
 async fn rpc(client: &PqcMtlsClient, headers: &mut HeaderMap, body: Value) -> Result<Value> {
@@ -117,12 +137,7 @@ pub(crate) fn verify_forward(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
     Box::pin(async move {
         config.target_addr = format!("127.0.0.1:{port}");
-        let client = PqcMtlsClient::new(
-            config,
-            ClientRole::Readonly,
-            false,
-            Arc::new(BiometricGate::new(true, Duration::ZERO)),
-        )?;
+        let client = PqcMtlsClient::new(config, ClientRole::Readonly, false)?;
         let mut headers = HeaderMap::new();
         let result =
             tokio::time::timeout(Duration::from_secs(12), initialize(&client, &mut headers)).await;
@@ -134,12 +149,7 @@ pub(crate) fn verify_forward(
 }
 
 fn reader(profile: &super::Profile) -> Result<PqcMtlsClient> {
-    let mut client = PqcMtlsClient::new(
-        profile.config.clone(),
-        ClientRole::Readonly,
-        false,
-        Arc::new(BiometricGate::new(true, Duration::ZERO)),
-    )?;
+    let mut client = PqcMtlsClient::new(profile.config.clone(), ClientRole::Readonly, false)?;
     client.forward = profile.forward.clone();
     client.discovery = profile.discovery.clone();
     Ok(client)
@@ -245,6 +255,21 @@ pub(super) async fn probe(route: &Route) -> Result<Phone> {
     }.await;
     client.close_readonly_session(&headers).await;
     let mut status = response?;
+    // Keep owner metadata out of MCP. Older phones can still supply display status.
+    if let Ok(Ok(res)) = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.send_streaming(
+            Method::HEAD,
+            "/internal/identity",
+            &HeaderMap::new(),
+            Default::default(),
+        ),
+    )
+    .await
+        && res.status() == http::StatusCode::NO_CONTENT
+    {
+        attach_identity(&mut status, res.headers());
+    }
     if status.battery_pct.is_none()
         && !profile
             .discovery
@@ -264,6 +289,24 @@ pub(super) async fn probe(route: &Route) -> Result<Phone> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_metadata_requires_a_bounded_identity_from_the_probe() {
+        let mut phone =
+            summary(json!({"identity":"ignored","model":"ignored","virtual_displays":[]})).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-prism-model", "Phone 1".parse().unwrap());
+        headers.insert("x-prism-identity", "invalid/label".parse().unwrap());
+        attach_identity(&mut phone, &headers);
+        assert!(phone.identity.is_none() && phone.model.is_none());
+        headers.insert("x-prism-identity", "laptop-1".parse().unwrap());
+        attach_identity(&mut phone, &headers);
+        assert_eq!(phone.identity.as_deref(), Some("laptop-1"));
+        assert_eq!(phone.model.as_deref(), Some("Phone 1"));
+        headers.insert("x-prism-model", "X".repeat(65).parse().unwrap());
+        attach_identity(&mut phone, &headers);
+        assert!(phone.model.is_none());
+    }
 
     #[test]
     fn panel_subscriptions_only_expose_owner_progress_summaries() {

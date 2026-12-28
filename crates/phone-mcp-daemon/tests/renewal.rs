@@ -2,7 +2,7 @@
 //! enrollment. The test never needs ADB, a phone or any existing profile.
 use anyhow::{Result, ensure};
 use phone_mcp_core::{
-    config::{AgentPolicy, AllowedClientEntry, AllowedClients, DEFAULT_SERVER_NAME, ModePaths},
+    config::{AllowedClientEntry, AllowedClients, DEFAULT_SERVER_NAME, IdentityPolicy, ModePaths},
     enrollment::{AgentGrant, AgentRequest, certificate_expiry, renewal_due},
     pqc::{approve_client_csr, load_certs_pem, sha384_hex, write_secret_file},
     types::{ClientRole, RuntimeMode},
@@ -107,17 +107,18 @@ async fn run_renewal(gateway: bool) -> Result<()> {
     let mut allowed = AllowedClients::default();
     for (role, sha384) in [(ClientRole::Act, act.clone()), (ClientRole::Readonly, read)] {
         allowed.clients.push(AllowedClientEntry {
-            agent_id: Some(act.clone()),
+            act_pin: act.clone(),
             enrollment_id: None,
             label: name.into(),
             role,
             sha384,
             expires_at,
-            policy: AgentPolicy {
+            policy: IdentityPolicy {
                 approval: Default::default(),
                 packages: Some(vec!["org.example.chat".into()]),
                 auto_renew: false,
                 shared_threads: vec![],
+                ..Default::default()
             },
         });
     }
@@ -247,7 +248,7 @@ async fn run_renewal(gateway: bool) -> Result<()> {
             && current
                 .clients
                 .iter()
-                .all(|e| e.scope() == Some(act.as_str()) && e.policy == allowed.clients[0].policy)
+                .all(|e| e.scope() == act.as_str() && e.policy == allowed.clients[0].policy)
     );
     ensure!(client(&["sync"])?.status.success() && new == fs::read(&cert)?);
     srv.kill().await?;

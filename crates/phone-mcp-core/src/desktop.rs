@@ -231,7 +231,6 @@ pub struct RouteInfo {
     pub paused: bool,
     pub readers: u8,
     pub controllers: u8,
-    pub authorized: u8,
     pub viewer: bool,
     #[serde(default)]
     pub auto_preview: bool,
@@ -279,10 +278,19 @@ pub enum Connection {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Phone {
+    /// Only from the paired phone's authenticated panel probe. Never a route alias.
+    #[serde(default)]
+    pub identity: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
     #[serde(default)]
     pub approval_pending: bool,
     #[serde(default)]
     pub approval: Option<crate::config::AgentApproval>,
+    #[serde(default)]
+    pub display_access: Option<crate::config::DisplayAccess>,
+    #[serde(default)]
+    pub acknowledge: bool,
     pub battery_pct: Option<u8>,
     pub charging: Option<bool>,
     pub act_paused: bool,
@@ -313,9 +321,6 @@ pub enum Event {
     ReaderClosed,
     ActOpened,
     ActClosed,
-    Granted,
-    Denied,
-    Confirmed,
     Disconnected,
     Paused,
     Resumed,

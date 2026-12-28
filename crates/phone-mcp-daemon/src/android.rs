@@ -465,12 +465,6 @@ pub struct AppIconData {
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
-pub struct BatteryStatus {
-    pub battery_pct: Option<u8>,
-    pub charging: bool,
-}
-
-#[derive(Debug, Clone, Copy, Serialize)]
 pub struct DisplayMetrics {
     pub width_px: u32,
     pub height_px: u32,
@@ -1596,12 +1590,6 @@ impl AndroidBridge {
         parse_uiautomator_xml(&stdout, opts)
     }
 
-    /// Read clipboard via warm ShellHelper `clip-get` (UID 2000 `com.android.shell`).
-    /// Never requests `EXTRA_IS_SENSITIVE` clipboard contents for MCP endpoints.
-    pub async fn read_clipboard(&self) -> Result<ClipboardSnapshot> {
-        self.read_clipboard_raw(false).await
-    }
-
     /// Read clipboard via warm ShellHelper `clip-get`, optionally allowing sensitive entries
     /// (strictly for local CLI `import-noroot-key --from-clipboard` pairing, NEVER exposed to MCP).
     pub async fn read_clipboard_raw(&self, include_sensitive: bool) -> Result<ClipboardSnapshot> {
@@ -1871,21 +1859,6 @@ impl AndroidBridge {
         Ok(out.stdout)
     }
 
-    pub async fn read_battery(&self) -> BatteryStatus {
-        let Ok(Ok(out)) = tokio::time::timeout(
-            Duration::from_secs(2),
-            Command::new("/system/bin/dumpsys").arg("battery").output(),
-        )
-        .await
-        else {
-            return BatteryStatus {
-                battery_pct: None,
-                charging: false,
-            };
-        };
-        parse_battery_dumpsys(&String::from_utf8_lossy(&out.stdout))
-    }
-
     pub async fn read_display_metrics(&self) -> DisplayMetrics {
         let size_out = tokio::time::timeout(
             Duration::from_secs(2),
@@ -1937,33 +1910,6 @@ pub fn is_safe_android_identifier(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'$'))
 }
 
-pub fn parse_battery_dumpsys(text: &str) -> BatteryStatus {
-    let mut level: Option<u8> = None;
-    let mut charging = false;
-    for line in text.lines() {
-        let l = line.trim();
-        if let Some(v) = l.strip_prefix("level:") {
-            level = v.trim().parse::<u8>().ok();
-        } else if let Some(v) = l.strip_prefix("AC powered:")
-            && v.trim() == "true"
-        {
-            charging = true;
-        } else if let Some(v) = l.strip_prefix("USB powered:")
-            && v.trim() == "true"
-        {
-            charging = true;
-        } else if let Some(v) = l.strip_prefix("Wireless powered:")
-            && v.trim() == "true"
-        {
-            charging = true;
-        }
-    }
-    BatteryStatus {
-        battery_pct: level,
-        charging,
-    }
-}
-
 pub fn parse_wm_size(text: &str) -> Option<(u32, u32)> {
     // Prefer Override size over Physical size if present
     let mut found = None;
@@ -1995,13 +1941,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_battery_and_wm_outputs() {
-        let bat = parse_battery_dumpsys(
-            "Current Battery Service state:\n  AC powered: false\n  USB powered: true\n  level: 87\n",
-        );
-        assert_eq!(bat.battery_pct, Some(87));
-        assert!(bat.charging);
-
+    fn parses_wm_outputs() {
         assert_eq!(
             parse_wm_size("Physical size: 1080x2340\n"),
             Some((1080, 2340))

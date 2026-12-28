@@ -14,22 +14,18 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use phone_mcp_core::{
     client_config::{ClientConfig, ClientFormat, StdioServer},
     config::{
-        AllowedClients, DEFAULT_BRIDGE_PACKAGE, DEFAULT_CAPTURE_PACKAGE, DEFAULT_SERVER_NAME,
-        DEFAULT_VDHOST_PACKAGE, ModePaths, ProxyConfig,
+        DEFAULT_BRIDGE_PACKAGE, DEFAULT_CAPTURE_PACKAGE, DEFAULT_VDHOST_PACKAGE, ModePaths,
+        ProxyConfig,
     },
     pqc::{
-        ActRequestSigner, CaMetadata, HEADER_ACT_NONCE, HEADER_ACT_SIG, HEADER_ACT_TS,
-        MlKem1024BackupCapsule, ServerCsr, build_act_transcript, build_client_tls_config,
-        export_client_keying_material, format_sas, generate_act_nonce,
-        generate_mlkem1024_backup_keypair, generate_root_ca, issue_client_cert, parse_sha384_hex,
-        sha384, sha384_hex, unwrap_master_key_mlkem1024, verify_and_sign_server_csr,
-        write_secret_file,
+        ActRequestSigner, HEADER_ACT_NONCE, HEADER_ACT_SIG, HEADER_ACT_TS, MlKem1024BackupCapsule,
+        build_act_transcript, export_client_keying_material, format_sas, generate_act_nonce,
+        generate_mlkem1024_backup_keypair, sha384, unwrap_master_key_mlkem1024, write_secret_file,
     },
-    types::{ClientRole, HealthStatus, RuntimeMode},
+    types::{HealthStatus, RuntimeMode},
 };
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
 
@@ -39,10 +35,10 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[derive(Parser, Debug)]
 #[command(
     name = "phone-mcp-ctl",
-    about = "Offline ML-DSA-87 CA, USB ADB pairing, cert lifecycle & ML-KEM-1024 backup tool"
+    about = "Phone-managed identity enrollment, deployment and encrypted backup"
 )]
 struct Cli {
-    /// Directory storing offline CA & local client PKI (default: ~/.config/phone-mcp/pki)
+    /// Directory storing local pairing credentials (default: ~/.config/phone-mcp/pki)
     #[arg(long)]
     pki_dir: Option<PathBuf>,
 
@@ -52,39 +48,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Generate offline ML-DSA-87 Root CA and ML-KEM-1024 backup keypair on the host
-    InitCa {
-        #[arg(long, default_value = "Phone-MCP Offline ML-DSA-87 Root CA")]
-        cn: String,
-        #[arg(long, default_value_t = 1825)]
-        validity_days: u32,
-        #[arg(long, default_value_t = false)]
-        force: bool,
-    },
-    /// Pair the host with the phone over ADB: run `phone-mcpd init-csr` on device, sign ML-DSA-87 certs, push PKI
-    Pair {
-        #[arg(long, default_value = "root")]
-        mode: RuntimeMode,
-        #[arg(long)]
-        serial: Option<String>,
-        #[arg(long, default_value = DEFAULT_SERVER_NAME)]
-        server_name: String,
-        #[arg(long, default_value_t = 8765)]
-        listen_port: u16,
-        #[arg(long, default_value_t = 180)]
-        server_days: u32,
-        #[arg(long, default_value_t = 90)]
-        readonly_days: u32,
-        #[arg(long, default_value_t = 30)]
-        act_days: u32,
-        /// Optional override for phone daemon data directory
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        /// Optional override for phone-mcpd binary path on device
-        #[arg(long)]
-        bin_path: Option<String>,
-    },
-    /// Enroll or remove individual users and devices without re-pairing the phone
+    /// Enroll, renew or revoke individual paired identities
     Agent {
         #[command(subcommand)]
         operation: agents::Operation,
@@ -98,38 +62,6 @@ enum Commands {
         /// Explicitly import just this peer, replacing its existing key if present.
         #[arg(long)]
         peer: Option<phone_mcp_core::types::PeerRole>,
-    },
-    /// Revoke a client certificate by SHA-384 fingerprint (or prefix) and sync allowlist
-    Revoke {
-        sha384: String,
-        #[arg(long, default_value = "root")]
-        mode: RuntimeMode,
-        #[arg(long)]
-        serial: Option<String>,
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        #[arg(long, default_value_t = true)]
-        push: bool,
-    },
-    /// Rotate client ML-DSA-87 certificates (zero-downtime append or --prune-old)
-    Rotate {
-        /// Role to rotate: readonly, act, or all
-        #[arg(long, default_value = "all")]
-        role: String,
-        #[arg(long, default_value = "root")]
-        mode: RuntimeMode,
-        #[arg(long)]
-        serial: Option<String>,
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        #[arg(long, default_value_t = 90)]
-        readonly_days: u32,
-        #[arg(long, default_value_t = 30)]
-        act_days: u32,
-        #[arg(long, default_value_t = false)]
-        prune_old: bool,
-        #[arg(long, default_value_t = true)]
-        push: bool,
     },
     /// Export ML-KEM-1024 encrypted backup of phone's SQLite master.key (or --verify an existing capsule)
     BackupMasterKey {
@@ -147,7 +79,7 @@ enum Commands {
         #[arg(long)]
         verify: Option<PathBuf>,
     },
-    /// Show local PKI inventory, allowlist, and live phone daemon health.json via ADB
+    /// Show local public trust anchor and live phone daemon health.json via ADB
     Status {
         #[arg(long, default_value = "root")]
         mode: RuntimeMode,
@@ -172,36 +104,6 @@ enum Commands {
             default_value_t = true, default_missing_value = "true"
         )]
         auto_adb_forward: bool,
-    },
-    /// Emergency pause: send ML-DSA-87 signed `POST /internal/vd/pause` (destroys all VDs & blocks `/mcp/act`)
-    Pause {
-        /// Path to proxy.toml (defaults to ~/.config/phone-mcp/proxy.toml)
-        #[arg(long)]
-        config: Option<PathBuf>,
-        /// Automatically run `adb forward tcp:<port> tcp:<port>` before dialing
-        #[arg(
-            long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true,
-            default_value_t = true, default_missing_value = "true"
-        )]
-        auto_adb_forward: bool,
-        /// Optional ADB serial override
-        #[arg(long)]
-        serial: Option<String>,
-    },
-    /// Resume remote actuation: send ML-DSA-87 signed `POST /internal/vd/resume`
-    Resume {
-        /// Path to proxy.toml (defaults to ~/.config/phone-mcp/proxy.toml)
-        #[arg(long)]
-        config: Option<PathBuf>,
-        /// Automatically run `adb forward tcp:<port> tcp:<port>` before dialing
-        #[arg(
-            long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true,
-            default_value_t = true, default_missing_value = "true"
-        )]
-        auto_adb_forward: bool,
-        /// Optional ADB serial override
-        #[arg(long)]
-        serial: Option<String>,
     },
     /// Deploy phone-mcpd, shell_helper.dex (0444), Prism Display, Prism Capture and Prism Manager
     Deploy {
@@ -389,24 +291,6 @@ impl<'a> Adb<'a> {
         }
     }
 
-    fn forward_tcp(&self, port: u16) -> Result<()> {
-        let spec = format!("tcp:{port}");
-        let out = self
-            .base()
-            .arg("forward")
-            .arg(&spec)
-            .arg(&spec)
-            .output()
-            .context("failed to execute adb forward")?;
-        if !out.status.success() {
-            bail!(
-                "adb forward {spec} {spec} failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(())
-    }
-
     fn install_device_file(
         &self,
         mode: RuntimeMode,
@@ -448,372 +332,6 @@ impl<'a> Adb<'a> {
         }
         Ok(())
     }
-}
-
-fn load_ca(pki_dir: &Path) -> Result<(String, Zeroizing<String>, CaMetadata)> {
-    let ca_cert = std::fs::read_to_string(pki_dir.join("ca-cert.pem")).with_context(|| {
-        format!(
-            "CA not initialized in {} (run `phone-mcp-ctl init-ca`)",
-            pki_dir.display()
-        )
-    })?;
-    let ca_key = Zeroizing::new(
-        std::fs::read_to_string(pki_dir.join("ca.key"))
-            .with_context(|| format!("missing ca.key in {}", pki_dir.display()))?,
-    );
-    let meta_raw = std::fs::read_to_string(pki_dir.join("ca-meta.json"))
-        .with_context(|| format!("missing ca-meta.json in {}", pki_dir.display()))?;
-    let meta: CaMetadata = serde_json::from_str(&meta_raw)?;
-    Ok((ca_cert, ca_key, meta))
-}
-
-fn cmd_init_ca(pki_dir: &Path, cn: &str, validity_days: u32, force: bool) -> Result<()> {
-    let ca_key_path = pki_dir.join("ca.key");
-    if ca_key_path.exists() && !force {
-        bail!(
-            "CA already exists at {} (pass --force to overwrite)",
-            ca_key_path.display()
-        );
-    }
-    let bundle = generate_root_ca(cn, validity_days)?;
-    write_secret_file(&pki_dir.join("ca-cert.pem"), bundle.ca_cert_pem.as_bytes())?;
-    write_secret_file(&ca_key_path, bundle.ca_key_pem.as_bytes())?;
-    write_secret_file(
-        &pki_dir.join("ca-meta.json"),
-        serde_json::to_string_pretty(&bundle.ca_meta)?.as_bytes(),
-    )?;
-
-    let kem = generate_mlkem1024_backup_keypair()?;
-    write_secret_file(
-        &pki_dir.join("backup-mlkem1024.pub"),
-        kem.public_key_b64.as_bytes(),
-    )?;
-    write_secret_file(
-        &pki_dir.join("backup-mlkem1024.key"),
-        kem.secret_key_b64.as_bytes(),
-    )?;
-
-    let fp = parse_sha384_hex(&bundle.ca_cert_sha384)?;
-    println!(
-        "[OK] Offline ML-DSA-87 Root CA initialized in {}",
-        pki_dir.display()
-    );
-    println!("     CA SHA-384 : {}", bundle.ca_cert_sha384);
-    println!("     CA SAS     : {}", format_sas(&fp));
-    println!("     ML-KEM-1024 backup keypair saved (backup-mlkem1024.pub / .key 0600)");
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn cmd_pair(
-    pki_dir: &Path,
-    mode: RuntimeMode,
-    serial: Option<&str>,
-    server_name: &str,
-    listen_port: u16,
-    server_days: u32,
-    readonly_days: u32,
-    act_days: u32,
-    data_dir: Option<&Path>,
-    bin_path: Option<&str>,
-) -> Result<()> {
-    let (_ca_cert_pem, ca_key_pem, ca_meta) = load_ca(pki_dir)?;
-    let adb = Adb { serial };
-    let paths = ModePaths::for_mode(mode, data_dir);
-    let remote_bin = bin_path.map(str::to_string).unwrap_or_else(|| {
-        paths
-            .bin_dir
-            .join("phone-mcpd")
-            .to_string_lossy()
-            .into_owned()
-    });
-    let remote_data = paths.data_dir.to_string_lossy().into_owned();
-
-    // Prevent an accidental second pairing from replacing the running server's identity.
-    let cert = sh_single_quote(&paths.server_cert_path.to_string_lossy());
-    let check = format!("if test -e {cert}; then echo paired; else echo new; fi");
-    let status = match mode {
-        RuntimeMode::Root => adb.shell_root(&check)?,
-        RuntimeMode::Shell => adb.shell_capture(&[&check])?,
-    };
-    if status.trim() != "new" {
-        bail!("phone already paired, use agent request / approve / install to add a client");
-    }
-
-    // 1. Run `phone-mcpd init-csr` on device (server private key NEVER leaves cas!)
-    println!("[1/4] Generating ML-DSA-87 server keypair & CSR on device ({mode})...");
-    let csr_raw = match mode {
-        RuntimeMode::Root => {
-            let cmd = format!(
-                "{bin} --mode root --data-dir {dir} init-csr --cn {cn}",
-                bin = sh_single_quote(&remote_bin),
-                dir = sh_single_quote(&remote_data),
-                cn = sh_single_quote(server_name),
-            );
-            adb.shell_root(&cmd)?
-        }
-        RuntimeMode::Shell => adb.shell_capture(&[
-            &remote_bin,
-            "--mode",
-            "shell",
-            "--data-dir",
-            &remote_data,
-            "init-csr",
-            "--cn",
-            server_name,
-        ])?,
-    };
-    let csr_json = extract_json_object(&csr_raw)
-        .context("failed to locate ServerCsr JSON object in phone-mcpd init-csr output")?;
-    let csr: ServerCsr = serde_json::from_str(csr_json)
-        .context("failed to parse ServerCsr JSON from phone-mcpd init-csr")?;
-
-    // 2. Verify ML-DSA-87 PoP & sign server certificate + issue role-scoped client certs
-    println!("[2/4] Verifying ML-DSA-87 CSR PoP & signing RFC 9881 certificates...");
-    let (srv_cert_pem, srv_fp_hex) =
-        verify_and_sign_server_csr(&csr, &ca_key_pem, &ca_meta, server_days)?;
-    write_secret_file(&pki_dir.join("server-cert.pem"), srv_cert_pem.as_bytes())?;
-
-    let (ro_cert_pem, ro_key_pem, ro_fp_hex) = issue_client_cert(
-        "client-readonly",
-        ClientRole::Readonly,
-        &ca_key_pem,
-        &ca_meta,
-        readonly_days,
-    )?;
-    let (act_cert_pem, act_key_pem, act_fp_hex) = issue_client_cert(
-        "client-act",
-        ClientRole::Act,
-        &ca_key_pem,
-        &ca_meta,
-        act_days,
-    )?;
-
-    let ro_cert_path = pki_dir.join("client-readonly-cert.pem");
-    let ro_key_path = pki_dir.join("client-readonly.key");
-    let act_cert_path = pki_dir.join("client-act-cert.pem");
-    let act_key_path = pki_dir.join("client-act.key");
-    write_secret_file(&ro_cert_path, ro_cert_pem.as_bytes())?;
-    write_secret_file(&ro_key_path, ro_key_pem.as_bytes())?;
-    write_secret_file(&act_cert_path, act_cert_pem.as_bytes())?;
-    write_secret_file(&act_key_path, act_key_pem.as_bytes())?;
-
-    let allowlist_path = pki_dir.join("allowed_clients.toml");
-    let mut allowlist = if allowlist_path.exists() {
-        AllowedClients::load(&allowlist_path)?
-    } else {
-        AllowedClients::default()
-    };
-    allowlist.add_or_update("client-readonly", &ro_fp_hex, ClientRole::Readonly);
-    allowlist.add_or_update("client-act", &act_fp_hex, ClientRole::Act);
-    allowlist.save(&allowlist_path)?;
-
-    // 3. Push ONLY ca-cert.pem, server-cert.pem, allowed_clients.toml to device
-    println!("[3/4] Pushing public CA cert, signed server cert & allowlist to device...");
-    adb.install_device_file(
-        mode,
-        &pki_dir.join("ca-cert.pem"),
-        &paths.ca_cert_path.to_string_lossy(),
-        "600",
-    )?;
-    adb.install_device_file(
-        mode,
-        &pki_dir.join("server-cert.pem"),
-        &paths.server_cert_path.to_string_lossy(),
-        "600",
-    )?;
-    adb.install_device_file(
-        mode,
-        &allowlist_path,
-        &paths.allowed_clients_path.to_string_lossy(),
-        "600",
-    )?;
-
-    // 4. Write Host proxy.toml
-    let proxy_cfg_path = pki_dir.parent().unwrap_or(pki_dir).join("proxy.toml");
-    let proxy_cfg = ProxyConfig {
-        target_addr: format!("127.0.0.1:{listen_port}"),
-        server_name: server_name.to_string(),
-        server_cert_sha384: srv_fp_hex.clone(),
-        ca_cert_path: pki_dir.join("ca-cert.pem"),
-        readonly_cert_path: ro_cert_path,
-        readonly_key_path: ro_key_path,
-        act_cert_path: Some(act_cert_path),
-        act_key_path: Some(act_key_path),
-        adb_serial: serial.map(str::to_string),
-        adb_port: listen_port,
-        elicitation: None,
-    };
-    proxy_cfg.save(&proxy_cfg_path)?;
-
-    let srv_fp = parse_sha384_hex(&srv_fp_hex)?;
-    println!("[4/4] Pairing complete!");
-    println!("     Server Cert SAS    : {}", format_sas(&srv_fp));
-    println!("     Server SHA-384     : {srv_fp_hex}");
-    println!("     Readonly SHA-384   : {ro_fp_hex}");
-    println!("     Act SHA-384        : {act_fp_hex}");
-    println!("     Host proxy.toml     : {}", proxy_cfg_path.display());
-    println!(
-        "     Run MCP stdio      : phone-mcp-proxy stdio --endpoint readonly --config {} --auto-adb-forward",
-        proxy_cfg_path.display()
-    );
-    Ok(())
-}
-
-// Legacy CA tools must never publish a desktop copy of the allowlist over
-// a phone-managed policy, or discard agents registered from another machine.
-fn require_legacy_policy(
-    pki: &Path,
-    mode: RuntimeMode,
-    serial: Option<&str>,
-    data_dir: Option<&Path>,
-) -> Result<()> {
-    let paths = ModePaths::for_mode(mode, data_dir);
-    let adb = Adb { serial };
-    let cmd = format!(
-        "test ! -e {} && cat {}",
-        sh_single_quote(&paths.pki_dir.join("authority.json").to_string_lossy()),
-        sh_single_quote(&paths.allowed_clients_path.to_string_lossy()),
-    );
-    let result = match mode {
-        RuntimeMode::Root => adb.shell_root(&cmd),
-        RuntimeMode::Shell => adb.shell_capture(&[&cmd]),
-    }
-    .context("expected a legacy phone pairing, use agent revoke for a phone-managed CA")?;
-    let remote: AllowedClients = toml::from_str(result.trim())?;
-    if remote != AllowedClients::load(&pki.join("allowed_clients.toml"))? {
-        bail!("phone authorization list differs from local copy, refusing to overwrite");
-    }
-    Ok(())
-}
-
-fn cmd_revoke(
-    pki_dir: &Path,
-    sha384: &str,
-    mode: RuntimeMode,
-    serial: Option<&str>,
-    data_dir: Option<&Path>,
-    push: bool,
-) -> Result<()> {
-    if push {
-        require_legacy_policy(pki_dir, mode, serial, data_dir)?;
-    }
-    let allowlist_path = pki_dir.join("allowed_clients.toml");
-    let mut allowlist = AllowedClients::load(&allowlist_path)?;
-    let prefix = sha384.trim().to_ascii_lowercase();
-    if prefix.len() < 12 || !prefix.bytes().all(|c| c.is_ascii_hexdigit()) {
-        bail!("use at least 12 SHA-384 hex digits");
-    }
-    if allowlist
-        .clients
-        .iter()
-        .filter(|c| c.sha384.starts_with(&prefix))
-        .count()
-        > 1
-    {
-        bail!("ambiguous SHA-384 prefix, specify more digits");
-    }
-    let removed = allowlist.revoke(&prefix);
-    if removed == 0 {
-        bail!("no client entry matched SHA-384 prefix '{sha384}'");
-    }
-    allowlist.save(&allowlist_path)?;
-    println!("[OK] Revoked {removed} client entry matching '{sha384}'");
-    if push {
-        let paths = ModePaths::for_mode(mode, data_dir);
-        let adb = Adb { serial };
-        adb.install_device_file(
-            mode,
-            &allowlist_path,
-            &paths.allowed_clients_path.to_string_lossy(),
-            "600",
-        )?;
-        println!("[OK] Synced updated allowed_clients.toml to device ({mode})");
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn cmd_rotate(
-    pki_dir: &Path,
-    role: &str,
-    mode: RuntimeMode,
-    serial: Option<&str>,
-    data_dir: Option<&Path>,
-    readonly_days: u32,
-    act_days: u32,
-    prune_old: bool,
-    push: bool,
-) -> Result<()> {
-    let (_ca_cert_pem, ca_key_pem, ca_meta) = load_ca(pki_dir)?;
-    if push {
-        require_legacy_policy(pki_dir, mode, serial, data_dir)?;
-    }
-    let allowlist_path = pki_dir.join("allowed_clients.toml");
-    let mut allowlist = if allowlist_path.exists() {
-        AllowedClients::load(&allowlist_path)?
-    } else {
-        AllowedClients::default()
-    };
-
-    let roles: Vec<(ClientRole, u32, &str, &str)> = match role.to_ascii_lowercase().as_str() {
-        "readonly" => vec![(
-            ClientRole::Readonly,
-            readonly_days,
-            "client-readonly-cert.pem",
-            "client-readonly.key",
-        )],
-        "act" => vec![(
-            ClientRole::Act,
-            act_days,
-            "client-act-cert.pem",
-            "client-act.key",
-        )],
-        "all" => vec![
-            (
-                ClientRole::Readonly,
-                readonly_days,
-                "client-readonly-cert.pem",
-                "client-readonly.key",
-            ),
-            (
-                ClientRole::Act,
-                act_days,
-                "client-act-cert.pem",
-                "client-act.key",
-            ),
-        ],
-        other => bail!("invalid --role '{other}' (expected readonly, act, or all)"),
-    };
-
-    for (r, days, cert_file, key_file) in roles {
-        let label = format!("client-{r}");
-        if prune_old {
-            allowlist
-                .clients
-                .retain(|c| c.role != r || c.label != label);
-        }
-        let (cert_pem, key_pem, fp_hex) =
-            issue_client_cert(&label, r, &ca_key_pem, &ca_meta, days)?;
-        write_secret_file(&pki_dir.join(cert_file), cert_pem.as_bytes())?;
-        write_secret_file(&pki_dir.join(key_file), key_pem.as_bytes())?;
-        allowlist.add_or_update(&label, &fp_hex, r);
-        println!("[OK] Rotated {label} ({days}d): SHA-384={fp_hex}");
-    }
-    allowlist.save(&allowlist_path)?;
-
-    if push {
-        let paths = ModePaths::for_mode(mode, data_dir);
-        let adb = Adb { serial };
-        adb.install_device_file(
-            mode,
-            &allowlist_path,
-            &paths.allowed_clients_path.to_string_lossy(),
-            "600",
-        )?;
-        println!("[OK] Synced rotated allowed_clients.toml to device ({mode})");
-    }
-    Ok(())
 }
 
 fn cmd_backup_master_key(
@@ -977,7 +495,7 @@ fn cmd_status(
 ) -> Result<()> {
     println!("=== phone-mcp-ctl status ===");
     println!("PKI dir: {}", pki_dir.display());
-    // Agent profiles deliberately carry only the public CA certificate.
+    // Identity profiles deliberately carry only the public CA certificate.
     // Showing trust information must never require the CA signing key.
     let ca_path = pki_dir.join("ca-cert.pem");
     if ca_path.try_exists()? {
@@ -986,20 +504,6 @@ fn cmd_status(
         println!("CA SAS : {}", format_sas(&sha384(ca.as_ref())));
     } else {
         println!("CA     : No public certificate in this local profile");
-    }
-
-    let allowlist_path = pki_dir.join("allowed_clients.toml");
-    if allowlist_path.exists() {
-        let al = AllowedClients::load(&allowlist_path)?;
-        println!("Clients ({}):", al.clients.len());
-        for c in &al.clients {
-            println!(
-                "  - {:16} role={:8} sha384={}..",
-                c.label,
-                c.role,
-                &c.sha384[..24.min(c.sha384.len())]
-            );
-        }
     }
 
     let paths = ModePaths::for_mode(mode, data_dir);
@@ -1173,88 +677,6 @@ where
         .context("failed to read response body")?
         .to_bytes();
     Ok((status, String::from_utf8_lossy(&resp_bytes).into_owned()))
-}
-
-fn cmd_vd_pause_or_resume(
-    pki_dir: &Path,
-    config: Option<&Path>,
-    auto_adb_forward: bool,
-    serial: Option<&str>,
-    pause: bool,
-) -> Result<()> {
-    let cfg_path = resolve_proxy_config_path(pki_dir, config);
-    let cfg = ProxyConfig::load(&cfg_path)?;
-    if auto_adb_forward {
-        let effective_serial = serial.or(cfg.adb_serial.as_deref());
-        let adb = Adb {
-            serial: effective_serial,
-        };
-        if let Err(e) = adb.forward_tcp(cfg.adb_port) {
-            eprintln!("[warn] adb forward skipped: {e}");
-        }
-    }
-
-    let ca_pem = std::fs::read(&cfg.ca_cert_path)
-        .with_context(|| format!("failed to read CA cert {}", cfg.ca_cert_path.display()))?;
-    let act_cert_path = cfg
-        .act_cert_path
-        .as_ref()
-        .ok_or_else(|| anyhow!("act_cert_path missing in {}", cfg_path.display()))?;
-    let act_key_path = cfg
-        .act_key_path
-        .as_ref()
-        .ok_or_else(|| anyhow!("act_key_path missing in {}", cfg_path.display()))?;
-    let act_cert_pem = std::fs::read(act_cert_path)
-        .with_context(|| format!("failed to read client-act cert {}", act_cert_path.display()))?;
-    let act_key_pem =
-        Zeroizing::new(std::fs::read(act_key_path).with_context(|| {
-            format!("failed to read client-act key {}", act_key_path.display())
-        })?);
-    let act_key_str = std::str::from_utf8(&act_key_pem).context("client-act key is not UTF-8")?;
-    let signer = ActRequestSigner::from_pem(act_key_str)?;
-    let pin = parse_sha384_hex(&cfg.server_cert_sha384)?;
-    let tls_cfg = build_client_tls_config(&ca_pem, &act_cert_pem, &act_key_pem, pin)?;
-
-    let path = if pause {
-        "/internal/vd/pause"
-    } else {
-        "/internal/vd/resume"
-    };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("failed to build Tokio runtime")?;
-    let (status, body) = rt.block_on(async {
-        let tcp = TcpStream::connect(&cfg.target_addr)
-            .await
-            .with_context(|| format!("failed to connect TCP to {}", cfg.target_addr))?;
-        let _ = tcp.set_nodelay(true);
-        send_signed_post_over_io(
-            tcp,
-            tls_cfg,
-            &cfg.server_name,
-            &signer,
-            path,
-            Bytes::from_static(b"{}"),
-            || Ok(()),
-        )
-        .await
-    })?;
-
-    if !status.is_success() {
-        bail!(
-            "POST {path} rejected with HTTP {}: {}",
-            status.as_u16(),
-            body.trim()
-        );
-    }
-
-    let action_label = if pause { "PAUSED" } else { "RESUMED" };
-    println!(
-        "[OK] Remote actuation {action_label} ({path}): {}",
-        body.trim()
-    );
-    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1514,7 +936,7 @@ fn cmd_deploy(
                 ("vdhost", &artifacts.vdhost_apk),
             ] {
                 if let Some(apk) = apk {
-                    let digest = sha384_hex(&std::fs::read(apk)?);
+                    let digest = phone_mcp_core::pqc::sha384_hex(&std::fs::read(apk)?);
                     adb.shell_root(&format!(
                         "{} --mode root --data-dir {} peer-cert --peer {role} --apk-sha384 {digest}",
                         sh_single_quote(&remote_bin),
@@ -1623,33 +1045,6 @@ fn main() -> Result<()> {
     let pki_dir = resolve_pki_dir(cli.pki_dir)?;
 
     match cli.command {
-        Commands::InitCa {
-            cn,
-            validity_days,
-            force,
-        } => cmd_init_ca(&pki_dir, &cn, validity_days, force),
-        Commands::Pair {
-            mode,
-            serial,
-            server_name,
-            listen_port,
-            server_days,
-            readonly_days,
-            act_days,
-            data_dir,
-            bin_path,
-        } => cmd_pair(
-            &pki_dir,
-            mode,
-            serial.as_deref(),
-            &server_name,
-            listen_port,
-            server_days,
-            readonly_days,
-            act_days,
-            data_dir.as_deref(),
-            bin_path.as_deref(),
-        ),
         Commands::Agent { operation } => agents::run(&pki_dir, operation),
         Commands::ShellPair {
             serial,
@@ -1661,40 +1056,6 @@ fn main() -> Result<()> {
             },
             &ModePaths::for_mode(RuntimeMode::Shell, data_dir.as_deref()),
             peer,
-        ),
-        Commands::Revoke {
-            sha384,
-            mode,
-            serial,
-            data_dir,
-            push,
-        } => cmd_revoke(
-            &pki_dir,
-            &sha384,
-            mode,
-            serial.as_deref(),
-            data_dir.as_deref(),
-            push,
-        ),
-        Commands::Rotate {
-            role,
-            mode,
-            serial,
-            data_dir,
-            readonly_days,
-            act_days,
-            prune_old,
-            push,
-        } => cmd_rotate(
-            &pki_dir,
-            &role,
-            mode,
-            serial.as_deref(),
-            data_dir.as_deref(),
-            readonly_days,
-            act_days,
-            prune_old,
-            push,
         ),
         Commands::BackupMasterKey {
             mode,
@@ -1728,28 +1089,6 @@ fn main() -> Result<()> {
             proxy_bin.as_deref(),
             config.as_deref(),
             auto_adb_forward,
-        ),
-        Commands::Pause {
-            config,
-            auto_adb_forward,
-            serial,
-        } => cmd_vd_pause_or_resume(
-            &pki_dir,
-            config.as_deref(),
-            auto_adb_forward,
-            serial.as_deref(),
-            true,
-        ),
-        Commands::Resume {
-            config,
-            auto_adb_forward,
-            serial,
-        } => cmd_vd_pause_or_resume(
-            &pki_dir,
-            config.as_deref(),
-            auto_adb_forward,
-            serial.as_deref(),
-            false,
         ),
         Commands::Deploy {
             mode,
@@ -1793,12 +1132,21 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use phone_mcp_core::pqc::{
-        generate_server_key_and_csr, random_bytes, wrap_master_key_mlkem1024,
+        build_client_tls_config, generate_root_ca, generate_server_key_and_csr, issue_client_cert,
+        parse_sha384_hex, random_bytes, verify_and_sign_server_csr, wrap_master_key_mlkem1024,
     };
+    use phone_mcp_core::{config::AllowedClients, pqc::ServerCsr, types::ClientRole};
+
+    #[test]
+    fn no_remote_owner_commands() {
+        for cmd in ["init-ca", "pair", "rotate", "revoke", "pause", "resume"] {
+            assert!(Cli::try_parse_from(["phone-mcp-ctl", cmd]).is_err());
+        }
+    }
 
     #[test]
     fn adb_forwarding_can_be_disabled_for_existing_tunnels() {
-        for command in ["pause", "resume", "print-mcp-config"] {
+        for command in ["print-mcp-config"] {
             for (flag, expected) in [
                 (None, true),
                 (Some("--auto-adb-forward"), true),
@@ -1806,13 +1154,7 @@ mod tests {
             ] {
                 let args = ["phone-mcp-ctl", command].into_iter().chain(flag);
                 let enabled = match Cli::try_parse_from(args).unwrap().command {
-                    Commands::Pause {
-                        auto_adb_forward, ..
-                    }
-                    | Commands::Resume {
-                        auto_adb_forward, ..
-                    }
-                    | Commands::PrintMcpConfig {
+                    Commands::PrintMcpConfig {
                         auto_adb_forward, ..
                     } => auto_adb_forward,
                     _ => unreachable!(),
@@ -1823,41 +1165,21 @@ mod tests {
     }
 
     #[test]
-    fn offline_ca_csr_rotate_revoke_and_backup_verify() {
+    fn backup_capsule_roundtrip() {
         let dir = std::env::temp_dir().join(format!("pmcp_ctl_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        cmd_init_ca(&dir, "Test CA", 365, true).unwrap();
-
-        let (_ca_cert, ca_key, ca_meta) = load_ca(&dir).unwrap();
-        let (_srv_key, csr) = generate_server_key_and_csr(
-            "cas.phone-mcp.internal",
-            &["cas.phone-mcp.internal".into()],
+        std::fs::create_dir_all(&dir).unwrap();
+        let kem = generate_mlkem1024_backup_keypair().unwrap();
+        write_secret_file(
+            &dir.join("backup-mlkem1024.pub"),
+            kem.public_key_b64.as_bytes(),
         )
         .unwrap();
-        let (_srv_cert, srv_fp) = verify_and_sign_server_csr(&csr, &ca_key, &ca_meta, 180).unwrap();
-        assert_eq!(srv_fp.len(), 96);
-
-        cmd_rotate(
-            &dir,
-            "all",
-            RuntimeMode::Root,
-            None,
-            None,
-            90,
-            30,
-            false,
-            false,
+        write_secret_file(
+            &dir.join("backup-mlkem1024.key"),
+            kem.secret_key_b64.as_bytes(),
         )
         .unwrap();
-        let al = AllowedClients::load(&dir.join("allowed_clients.toml")).unwrap();
-        assert_eq!(al.clients.len(), 2);
-
-        let ro_prefix = al.clients[0].sha384[..16].to_string();
-        cmd_revoke(&dir, &ro_prefix, RuntimeMode::Root, None, None, false).unwrap();
-        let al2 = AllowedClients::load(&dir.join("allowed_clients.toml")).unwrap();
-        assert_eq!(al2.clients.len(), 1);
-
-        // Verify ML-KEM-1024 capsule round-trip via cmd_backup_master_key --verify
         let pub_b64 = std::fs::read_to_string(dir.join("backup-mlkem1024.pub")).unwrap();
         let mk = random_bytes::<32>().unwrap();
         let capsule = wrap_master_key_mlkem1024(&pub_b64, &mk).unwrap();
@@ -2056,14 +1378,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pause_and_resume_sign_channel_bound_mldsa87_over_pqc_mtls_h2() {
+    async fn renewal_signs_channel_bound_mldsa87_over_pqc_mtls_h2() {
         use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
         use phone_mcp_core::pqc::{
             build_server_tls_config, extract_server_session_auth, verify_act_request,
         };
         use tokio_rustls::TlsAcceptor;
 
-        let ca = generate_root_ca("Ctl Pause/Resume CA", 365).unwrap();
+        let ca = generate_root_ca("Ctl test CA", 365).unwrap();
         let (srv_key, csr) = generate_server_key_and_csr(
             "cas.phone-mcp.internal",
             &["cas.phone-mcp.internal".into()],
@@ -2081,7 +1403,14 @@ mod tests {
         .unwrap();
 
         let mut allowlist = AllowedClients::default();
-        allowlist.add_or_update("client-act", &act_fp_hex, ClientRole::Act);
+        allowlist.add_pair(
+            "client",
+            &"ac".repeat(48),
+            &act_fp_hex,
+            Default::default(),
+            None,
+            None,
+        );
 
         let srv_cfg = build_server_tls_config(
             ca.ca_cert_pem.as_bytes(),
@@ -2098,7 +1427,7 @@ mod tests {
         .unwrap();
         let signer = ActRequestSigner::from_pem(&act_key).unwrap();
 
-        for target_path in ["/internal/vd/pause", "/internal/vd/resume"] {
+        for target_path in ["/internal/agent/renew", "/mcp/act"] {
             let (s_io, c_io) = tokio::io::duplex(64 * 1024);
             let acc = TlsAcceptor::from(srv_cfg.clone());
             let al = allowlist.clone();

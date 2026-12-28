@@ -30,12 +30,12 @@ impl Lab {
             {
                 clients.clients.push(AllowedClientEntry {
                     label: agent.into(),
-                    agent_id: Some(act.clone()),
+                    act_pin: act.clone(),
                     enrollment_id: None,
                     expires_at: None,
                     sha384: hex_encode(&[(i * 2 + j + 1) as u8; 48]),
                     role,
-                    policy: AgentPolicy {
+                    policy: IdentityPolicy {
                         shared_threads: vec![id.clone()],
                         ..Default::default()
                     },
@@ -65,6 +65,11 @@ impl Lab {
         )
         .unwrap()
     }
+    fn rename(&self, n: usize, row: &Value, new_name: &str) -> Result<Value> {
+        self.admin(n, json!({
+            "op":"rename","name":row["subscription"],"new_name":new_name,"revision":row["revision"]
+        }))
+    }
     fn read(&self, n: usize, pull: Option<Pull>) -> Result<Value> {
         let leaf = &self.clients.clients[n];
         self.db.subscriptions(Request::reader(
@@ -81,6 +86,7 @@ impl Lab {
                 subscription: name.into(),
                 conversation_id: Some(self.id.clone()),
                 limit: Some(limit),
+                conversation_ids: None,
             }),
         )
     }
@@ -91,9 +97,18 @@ impl Lab {
             ActCommit::for_storage_test(),
             Ack {
                 subscription: name.into(),
-                conversation_id: self.id.clone(),
-                receipt: page["receipt"].as_str().unwrap().into(),
+                conversation_id: Some(self.id.clone()),
+                receipt: Some(page["receipt"].as_str().unwrap().into()),
+                batches: None,
             },
+        )?)
+    }
+    fn ack_batches(&self, n: usize, name: &str, batches: Value) -> Result<Value> {
+        self.db.subscriptions(Request::ack(
+            &self.paths,
+            &self.clients.clients[n],
+            ActCommit::for_storage_test(),
+            serde_json::from_value(json!({"subscription":name,"batches":batches}))?,
         )?)
     }
     fn post(&mut self, body: &str, time: i64) {
@@ -285,6 +300,129 @@ fn manual_opt_in_independent_subscriptions_and_exact_batch_ack() {
 }
 
 #[test]
+fn manager_binding_counts_only_expose_current_act_pins_and_totals() {
+    let lab = Lab::new();
+    lab.create(0, "daily", "now");
+    lab.attach(0, "alerts", "history");
+    let command = json!({"op":"binding_counts"});
+    assert!(lab.admin(0, command.clone()).is_err());
+    let a = &lab.clients.clients[0].sha384;
+    let b = &lab.clients.clients[2].sha384;
+    assert_eq!(lab.catalog(command).unwrap(), json!({(a):2,(b):0}));
+}
+
+#[test]
+fn rename_preserves_progress_per_identity_and_invalidates_stale_receipts() {
+    let mut lab = Lab::new();
+    lab.catalog(json!({"op":"define","title":"Private list","threads":[lab.id]}))
+        .unwrap();
+    lab.attach(0, "daily", "history");
+    lab.attach(2, "早报", "history");
+    lab.post("second", 11);
+    let confirmed = lab.pull(1, "daily", 1).unwrap();
+    lab.ack(0, "daily", &confirmed).unwrap();
+    let pending = lab.pull(1, "daily", 1).unwrap();
+    let other = lab.pull(3, "早报", 10).unwrap();
+    let snapshot = lab.admin(0, json!({"op":"list"})).unwrap();
+    let row = &snapshot["subscriptions"][0];
+    assert_eq!(snapshot["can_rename"], true);
+    assert!(lab.read(1, None).unwrap().get("can_rename").is_none());
+    let renamed = lab.rename(0, row, "早报").unwrap();
+    let new_row = &renamed["subscriptions"][0];
+    assert_eq!(new_row["subscription"], "早报");
+    assert_eq!(new_row["pending"], 1);
+    assert_eq!(new_row["confirmed_batches"], 1);
+    assert_ne!(new_row["revision"], row["revision"]);
+    assert_eq!(new_row["definition_id"], row["definition_id"]);
+    assert_eq!(new_row["last_ack_ms"], row["last_ack_ms"]);
+    assert_eq!(renamed["definitions"][0]["title"], "Private list");
+    let old = &snapshot["definitions"][0];
+    assert!(
+        lab.catalog(
+            json!({"op":"delete_definition","definition_id":old["id"],"revision":old["revision"]})
+        )
+        .is_err()
+    );
+    lab.reopen(0);
+    assert_eq!(lab.admin(0, json!({"op":"list"})).unwrap(), renamed);
+    assert!(lab.pull(1, "daily", 1).is_err());
+    assert_eq!(
+        lab.pull(1, "早报", 1).unwrap()["messages"],
+        pending["messages"]
+    );
+    assert!(lab.ack(0, "早报", &pending).is_err());
+    assert_eq!(lab.read(3, None).unwrap()["subscriptions"][0]["pending"], 2);
+    lab.ack(2, "早报", &other).unwrap();
+    lab.rename(0, new_row, "daily").unwrap();
+    assert!(lab.rename(0, row, "stale").is_err());
+    assert!(lab.ack(0, "daily", &pending).is_err());
+    assert!(lab.ack(0, "daily", &confirmed).is_err());
+    lab.ack(0, "daily", &lab.pull(1, "daily", 1).unwrap())
+        .unwrap();
+    assert_eq!(lab.read(1, None).unwrap()["subscriptions"][0]["pending"], 0);
+}
+
+#[test]
+fn rename_keeps_paused_and_unavailable_sources_with_retention_gaps() {
+    let mut lab = Lab::new();
+    let created = lab.create(0, "old", "history");
+    lab.post("keep", 15);
+    lab.reopen(13);
+    let paused = lab
+        .admin(
+            0,
+            json!({"op":"pause","name":"old","revision":created["subscriptions"][0]["revision"]}),
+        )
+        .unwrap();
+    let mut restricted = lab.clients.clone();
+    for leaf in &mut restricted.clients[..2] {
+        leaf.policy.shared_threads.clear();
+    }
+    restricted.save(&lab.paths.allowed_clients_path).unwrap();
+    let result = lab.rename(0, &paused["subscriptions"][0], "新名").unwrap();
+    let row = &result["subscriptions"][0];
+    assert_eq!(row["paused"], true);
+    assert_eq!(row["unavailable"], 1);
+    assert_eq!(row["conversations"], json!([]));
+    lab.clients.save(&lab.paths.allowed_clients_path).unwrap();
+    assert!(lab.pull(1, "新名", 1).is_err());
+    lab.admin(
+        0,
+        json!({"op":"resume","name":"新名","revision":row["revision"]}),
+    )
+    .unwrap();
+    let page = lab.pull(1, "新名", 1).unwrap();
+    assert_eq!(page["coverage"]["gap"], true);
+    assert_eq!(page["messages"][0]["text"], "keep");
+}
+
+#[test]
+fn rename_requires_current_act_pin_and_a_free_name_even_at_capacity() {
+    let lab = Lab::new();
+    lab.create(0, "daily", "history");
+    for i in 1..MAX_SUBSCRIPTIONS {
+        lab.attach(0, &format!("task{i}"), "now");
+    }
+    let state = lab.admin(0, json!({"op":"list"})).unwrap();
+    let row = &state["subscriptions"][0];
+    for invalid in ["", "daily", "task1", "a b", "-bad", &"中".repeat(33)] {
+        assert!(lab.rename(0, row, invalid).is_err());
+    }
+    assert!(lab.rename(1, row, "new").is_err());
+    assert!(lab.rename(2, row, "new").is_err());
+    assert_eq!(lab.admin(0, json!({"op":"list"})).unwrap(), state);
+    let renamed = lab.rename(0, row, "新名字").unwrap();
+    assert_eq!(
+        renamed["subscriptions"].as_array().unwrap().len(),
+        MAX_SUBSCRIPTIONS
+    );
+    assert_eq!(
+        lab.pull(1, "新名字", 1).unwrap()["messages"][0]["text"],
+        "first"
+    );
+}
+
+#[test]
 fn pause_reset_and_delete_invalidate_receipts_and_stale_manager_cards() {
     let lab = Lab::new();
     let name = "report";
@@ -322,6 +460,41 @@ fn pause_reset_and_delete_invalidate_receipts_and_stale_manager_cards() {
     .unwrap();
     assert_eq!(lab.read(1, None).unwrap()["subscriptions"], json!([]));
     assert_eq!(lab.db.handle_stats().unwrap().total_events, 1);
+}
+
+#[test]
+fn owner_skips_backlog_only_up_to_the_committed_tail_of_one_subscription() {
+    let mut lab = Lab::new();
+    for i in 1..=2100 {
+        lab.post(&format!("synthetic {i}"), 10 + i);
+    }
+    let first = lab.create(0, "daily", "history");
+    assert_eq!(first["subscriptions"][0]["pending"], 2101);
+    let revision = &first["subscriptions"][0]["revision"];
+    lab.create(0, "other", "history");
+    lab.create(2, "daily", "history");
+    let outstanding = lab.pull(1, "daily", 100).unwrap();
+    assert_eq!(outstanding["has_more"], true);
+    let request = json!({
+        "op":"reset", "name":"daily", "revision":revision,
+        "start":"now", "threads":[lab.id]
+    });
+    let result = lab.admin(0, request.clone()).unwrap();
+    assert_eq!(result["subscriptions"][0]["pending"], 0);
+    assert_eq!(result["subscriptions"][1]["pending"], 2101);
+    assert_eq!(
+        lab.read(3, None).unwrap()["subscriptions"][0]["pending"],
+        2101
+    );
+    assert_eq!(lab.db.handle_stats().unwrap().unread_events, 2101);
+    lab.reopen(0);
+    lab.post("after reset", 2111);
+    assert!(lab.admin(0, request).is_err());
+    assert!(lab.ack(0, "daily", &outstanding).is_err());
+    let batch = lab.pull(1, "daily", 100).unwrap();
+    assert_eq!(batch["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(batch["messages"][0]["text"], "after reset");
+    assert_eq!(lab.db.handle_stats().unwrap().unread_events, 2102);
 }
 
 #[test]
@@ -411,7 +584,7 @@ fn rotation_retains_progress_but_a_new_pairing_never_inherits_it() {
     for (i, c) in lab.clients.clients[..2].iter_mut().enumerate() {
         c.enrollment_id = Some(old.clone());
         c.expires_at = Some(i64::MAX);
-        c.agent_id = Some("bb".repeat(48));
+        c.act_pin = "bb".repeat(48);
         c.sha384 = if i == 0 { "bb" } else { "cc" }.repeat(48);
     }
     lab.clients.save(&lab.paths.allowed_clients_path).unwrap();
@@ -519,4 +692,258 @@ fn one_subscription_tracks_each_granted_conversation_separately() {
     lab.ack(0, "daily", &next).unwrap();
     assert_eq!(lab.read(1, None).unwrap()["subscriptions"][0]["pending"], 0);
     assert_eq!(lab.db.handle_stats().unwrap().unread_events, 2);
+}
+
+impl Lab {
+    fn catalog(&self, request: Value) -> Result<Value> {
+        self.db.subscriptions(Request::manager(
+            &self.paths,
+            serde_json::from_value(request)?,
+        )?)
+    }
+    fn catalog_snapshot(&self) -> Value {
+        self.catalog(json!({"op":"catalog"})).unwrap()
+    }
+    fn attach(&self, n: usize, name: &str, start: &str) -> Value {
+        let row = &self.catalog_snapshot()["definitions"][0];
+        self.admin(n,json!({"op":"bind","name":name,"start":start,"definition_id":row["id"],"revision":row["revision"]})).unwrap()
+    }
+    fn other(&mut self) -> String {
+        let pkg = "org.example.second";
+        self.db
+            .handle_insert(event(pkg, false, "past", 13))
+            .unwrap();
+        let id = fixture_id(&self.db, pkg, "c");
+        for c in &mut self.clients.clients[..2] {
+            c.policy.shared_threads.push(id.clone());
+        }
+        self.clients.save(&self.paths.allowed_clients_path).unwrap();
+        id
+    }
+}
+
+#[test]
+fn definition_is_independent_of_agents_and_edits_preserve_existing_progress() {
+    let mut lab = Lab::new();
+    let second = lab.other();
+    for bad in [
+        json!([]),
+        json!(["t"]),
+        json!([lab.id, lab.id]),
+        json!(["c_00000000000000000000000000000000"]),
+    ] {
+        assert!(
+            lab.catalog(json!({"op":"define","title":"Test","threads":bad}))
+                .is_err()
+        );
+    }
+    let title = "internal manager title";
+    let cat = lab
+        .catalog(json!({"op":"define","title":title,"threads":[lab.id]}))
+        .unwrap();
+    assert_eq!(cat["bindings"], json!([]));
+    assert_eq!(lab.read(1, None).unwrap()["subscriptions"], json!([]));
+    let old = &cat["definitions"][0];
+    lab.attach(0, "daily", "history");
+    let batch = lab.pull(1, "daily", 1).unwrap();
+    lab.ack(0, "daily", &batch).unwrap();
+    lab.attach(0, "alerts", "now");
+    lab.attach(2, "daily", "history");
+    lab.post("next", 14);
+    let pending = lab.pull(1, "daily", 1).unwrap();
+    let edit = |d: &Value, threads: Value| json!({"op":"edit_definition","title":title,"definition_id":d["id"],"revision":d["revision"],"threads":threads});
+    assert!(lab.catalog(edit(old, json!([lab.id, second]))).is_err());
+    let row = &lab.catalog_snapshot()["definitions"][0];
+    let updated = lab.catalog(edit(row, json!([lab.id, second]))).unwrap();
+    assert!(lab.ack(0, "daily", &pending).is_err());
+    lab.db
+        .handle_insert(event("org.example.second", false, "arrived", 15))
+        .unwrap();
+    lab.reopen(0);
+    let state = lab.read(1, None).unwrap();
+    assert_eq!(state["subscriptions"][1]["pending"], 2);
+    assert!(!state.to_string().contains(title));
+    assert!(!state.to_string().contains("definition_id"));
+    let state = lab.read(3, None).unwrap();
+    assert_eq!(state["subscriptions"][0]["pending"], 2);
+    assert!(!state.to_string().contains(&second));
+    let owner = lab.admin(2, json!({"op":"list"})).unwrap();
+    assert_eq!(owner["subscriptions"][0]["unavailable"], 1);
+    lab.admin(
+        2,
+        json!({"op":"delete","name":"daily","revision":owner["subscriptions"][0]["revision"]}),
+    )
+    .unwrap();
+    let drop_all = |d: &Value| json!({"op":"delete_definition","definition_id":d["id"],"revision":d["revision"]});
+    assert!(lab.catalog(drop_all(&updated["definitions"][0])).is_err());
+    assert_eq!(
+        lab.catalog_snapshot()["bindings"].as_array().unwrap().len(),
+        2
+    );
+    let removed = lab
+        .catalog(edit(
+            &lab.catalog_snapshot()["definitions"][0],
+            json!([lab.id]),
+        ))
+        .unwrap();
+    assert_eq!(lab.read(1, None).unwrap()["subscriptions"][1]["pending"], 1);
+    lab.catalog(drop_all(&removed["definitions"][0])).unwrap();
+    assert_eq!(lab.read(1, None).unwrap()["subscriptions"], json!([]));
+    assert_eq!(lab.db.handle_stats().unwrap().unread_events, 4);
+}
+
+#[test]
+fn migration_of_encrypted_v1_never_merges_same_named_bindings() {
+    let mut lab = Lab::new();
+    let mut legacy = json!({});
+    for n in [0, 2] {
+        let agent = lab.clients.clients[n].scope();
+        legacy[agent] = json!({"daily":{"revision":"123","paused":n==2,"last_ack_ms":102,
+            "threads":{(lab.id.clone()):{"package":PKG,"position":{"visible":1,"row":1},"gap":n==2,"last_receipt":null}}}});
+    }
+    let salt = random_bytes::<32>().unwrap();
+    let nonce = random_bytes::<12>().unwrap();
+    let key = hkdf_sha384_aes256_key(lab.db.master_key.as_ref(), salt.as_ref(), CONTEXT).unwrap();
+    let ciphertext =
+        aes256_gcm_seal(&key, &nonce, CONTEXT, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+    save(
+        &lab.db.disk,
+        &[salt.as_slice(), nonce.as_slice(), ciphertext.as_slice()].concat(),
+    )
+    .unwrap();
+    lab.reopen(0);
+    let catalog = lab.catalog_snapshot();
+    assert_eq!(catalog["definitions"].as_array().unwrap().len(), 2);
+    assert_eq!(catalog, lab.catalog_snapshot());
+    lab.post("new", 15);
+    let page = lab.pull(1, "daily", 10).unwrap();
+    assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+    lab.ack(0, "daily", &page).unwrap();
+    lab.reopen(0);
+    assert_eq!(
+        lab.catalog_snapshot()["definitions"],
+        catalog["definitions"]
+    );
+    let other = &lab.read(3, None).unwrap()["subscriptions"][0];
+    assert_eq!(other["paused"], true);
+    assert_eq!(other["last_ack_ms"], 102);
+    assert_eq!(other["pending"], 1);
+    assert_eq!(other["conversations"][0]["gap"], true);
+}
+
+#[test]
+fn two_agents_bound_to_one_list_keep_independent_progress_after_reopen() {
+    let mut lab = Lab::new();
+    let second = lab.other();
+    for leaf in &mut lab.clients.clients[2..] {
+        leaf.policy.shared_threads.push(second.clone());
+        leaf.policy.acknowledge = Some(false);
+    }
+    lab.clients.save(&lab.paths.allowed_clients_path).unwrap();
+    lab.catalog(json!({"op":"define","title":"Lab","threads":[lab.id,second]}))
+        .unwrap();
+    lab.attach(0, "项目日报_第2组", "now");
+    lab.attach(2, "技术交流群提醒-繁體中文綁定", "history");
+    let check = |lab: &Lab, daily, alerts, unread| {
+        let catalog = lab.catalog_snapshot();
+        let bindings = catalog["bindings"].as_array().unwrap();
+        assert_eq!(bindings.len(), 2);
+        for (reader, name, pending) in [
+            (1, "项目日报_第2组", daily),
+            (3, "技术交流群提醒-繁體中文綁定", alerts),
+        ] {
+            let row = bindings.iter().find(|b| b["subscription"] == name).unwrap();
+            assert_eq!(row["definition_id"], catalog["definitions"][0]["id"]);
+            assert_eq!(row["pending"], pending);
+            let status = lab.read(reader, None).unwrap();
+            assert_eq!(status["subscriptions"][0]["subscription"], name);
+            assert_eq!(status["subscriptions"][0]["pending"], pending);
+        }
+        assert_eq!(lab.db.handle_stats().unwrap().unread_events, unread);
+    };
+    check(&lab, 0, 2, 2);
+    lab.post("new group message", 14);
+    lab.db
+        .handle_insert(event(
+            "org.example.second",
+            false,
+            "new contact message",
+            15,
+        ))
+        .unwrap();
+    let batch = lab.pull(3, "技术交流群提醒-繁體中文綁定", 10).unwrap();
+    assert!(lab.ack(2, "技术交流群提醒-繁體中文綁定", &batch).is_err());
+    let page = lab
+        .read(
+            1,
+            Some(
+                serde_json::from_value(json!({
+                    "subscription":"项目日报_第2组", "conversation_ids":[lab.id,second]
+                }))
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+    let receipts = batch_receipts(&page);
+    assert_eq!(receipts.len(), 2);
+    check(&lab, 2, 4, 4);
+    lab.ack_batches(0, "项目日报_第2组", json!(receipts))
+        .unwrap();
+    lab.reopen(0);
+    check(&lab, 0, 4, 4);
+}
+
+fn batch_receipts(page: &Value) -> Vec<Value> {
+    page["batches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| json!({"conversation_id":b["conversation_id"],"receipt":b["receipt"]}))
+        .collect()
+}
+
+#[test]
+fn cross_chat_receipts_commit_once_or_not_at_all() {
+    let mut lab = Lab::new();
+    let second = lab.other();
+    lab.admin(
+        0,
+        json!({"op":"create","name":"daily","start":"history","threads":[lab.id,second]}),
+    )
+    .unwrap();
+    lab.post("extra", 19);
+    let pull = |args: Value| lab.read(1, Some(serde_json::from_value(args)?));
+    for bad in [
+        json!([]),
+        json!(null),
+        json!([lab.id, lab.id]),
+        json!([lab.id, "guessed"]),
+    ] {
+        assert!(pull(json!({"subscription":"daily","conversation_ids":bad})).is_err());
+    }
+    assert!(pull(json!({"subscription":"daily","conversation_ids":[lab.id,second],"conversation_id":lab.id})).is_err());
+    let page =
+        pull(json!({"subscription":"daily","conversation_ids":[lab.id,second],"limit":2})).unwrap();
+    let first = &page["batches"][0];
+    assert_eq!(first["has_more"], true);
+    assert_eq!(first["messages"].as_array().unwrap().len(), 1);
+    let ack = |batches| lab.ack_batches(0, "daily", batches);
+    let mut receipts = batch_receipts(&page);
+    let good = json!(receipts);
+    receipts[1]["receipt"] = receipts[0]["receipt"].clone();
+    assert!(ack(json!(receipts)).is_err());
+    assert!(ack(json!([receipts[0], receipts[0]])).is_err());
+    assert_eq!(lab.read(1, None).unwrap()["subscriptions"][0]["pending"], 3);
+    assert_eq!(ack(good.clone()).unwrap()["already_acknowledged"], false);
+    assert_eq!(ack(good).unwrap()["already_acknowledged"], true);
+    let owner = lab.admin(0, json!({"op":"list"})).unwrap();
+    assert_eq!(owner["subscriptions"][0]["confirmed_batches"], 2);
+    assert!(
+        !lab.read(1, None)
+            .unwrap()
+            .to_string()
+            .contains("confirmed_batches")
+    );
+    assert_eq!(lab.read(1, None).unwrap()["subscriptions"][0]["pending"], 1);
+    assert_eq!(lab.db.handle_stats().unwrap().unread_events, 3);
 }

@@ -829,7 +829,7 @@ async fn handle_ui_rpc(
             UiRpcCmd::ListApprovalHistory | UiRpcCmd::ClearApprovalHistory |
             UiRpcCmd::ManageSubscriptions | UiRpcCmd::ListAgents | UiRpcCmd::DecideOperation | UiRpcCmd::EndTemporaryGrants | UiRpcCmd::DecideAgent | UiRpcCmd::SetAgentPolicy |
             UiRpcCmd::PairAgent | UiRpcCmd::StartLan | UiRpcCmd::StopLan | UiRpcCmd::RotateServer => {
-                if role != PeerRole::Bridge || state.mode != RuntimeMode::Root || state.is_agent() {
+                if role != PeerRole::Bridge || state.mode != RuntimeMode::Root || state.is_identity_scoped() {
                     bail!("IPC_CMD_FORBIDDEN: signed root Manager required");
                 }
                 if cmd != UiRpcCmd::ListAgents && crate::gate::probe_keyguard_locked().await {
@@ -882,7 +882,7 @@ async fn handle_ui_rpc(
                 let admin = state.clone();
                 let ids: Vec<_> = admin.active_vds().iter().map(|vd| vd.display_id).collect();
                 let foreground = crate::gate::probe_foreground_pkgs_for_displays(&ids).await;
-                tokio::task::spawn_blocking(move || admin.agent_inventory(&foreground)).await?
+                tokio::task::spawn_blocking(move || admin.identity_inventory(&foreground)).await?
             }
             UiRpcCmd::ClearQueuedShares => {
                 state.clear_queued_shares().await?;
@@ -1185,7 +1185,7 @@ async fn handle_ui_rpc(
                 Ok(serde_json::json!({ "event_id": id }))
             }
             UiRpcCmd::SetInboxRead => {
-                if role != PeerRole::Bridge || state.is_agent() || crate::gate::probe_keyguard_locked().await {
+                if role != PeerRole::Bridge || state.is_identity_scoped() || crate::gate::probe_keyguard_locked().await {
                     bail!("UNLOCK_MANAGER_REQUIRED");
                 }
                 let unread=state.store.set_inbox_read(serde_json::from_value(payload)?).await?;
@@ -2420,7 +2420,7 @@ mod tests {
                 ids: Some(vec![id1]),
                 package: None,
                 conv_key: None,
-                action: phone_mcp_core::types::ConsumeInboxAction::MarkRead,
+                action: crate::storage::ConsumeInboxAction::MarkRead,
             })
             .await
             .unwrap();
@@ -3160,7 +3160,7 @@ mod regressions {
             ids: None,
             package: None,
             conv_key: None,
-            action: phone_mcp_core::types::ConsumeInboxAction::MarkRead,
+            action: crate::storage::ConsumeInboxAction::MarkRead,
         };
         token.cancel();
         let error = state
@@ -3304,7 +3304,7 @@ mod regressions {
                     ids: None,
                     package: None,
                     conv_key: Some(key),
-                    action: phone_mcp_core::types::ConsumeInboxAction::MarkRead,
+                    action: crate::storage::ConsumeInboxAction::MarkRead,
                 },
                 state.act_commit(CancellationToken::new()).unwrap(),
             )

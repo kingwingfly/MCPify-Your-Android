@@ -2,8 +2,7 @@ use crate::state::approval::{ConnectionPermit, Operation};
 use std::time::Duration;
 
 use phone_mcp_core::types::{
-    AndroidKey, CaptureRule, ConsumeInboxAction, ManageRuleOp, McpActExecResponse,
-    McpManageRulesResponse, McpManageVirtualDisplayResponse, RuleAction, ScrollDirection,
+    AndroidKey, McpActExecResponse, McpManageVirtualDisplayResponse, ScrollDirection,
     VirtualDisplayInfo, VirtualDisplayOp,
 };
 use rmcp::{
@@ -26,7 +25,7 @@ use crate::actuation::{
 };
 use crate::gate;
 use crate::state::{ActCommit, DaemonState, VdCloseReason, sanitize_vd_name};
-use crate::storage::{ConsumeInboxRequest, shared::subscriptions};
+use crate::storage::shared::subscriptions;
 use crate::ui_action::{ActionScreen, Feedback};
 use crate::ui_query::Selector;
 
@@ -41,53 +40,6 @@ struct ActConfirmForm {
     confirm: bool,
 }
 elicit_safe!(ActConfirmForm);
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct ConsumeInboxParams {
-    /// Consume events with id <= up_to_id.
-    #[serde(default)]
-    pub up_to_id: Option<i64>,
-    /// Explicit list of event IDs to consume.
-    #[serde(default)]
-    pub ids: Option<Vec<i64>>,
-    /// Optional package filter.
-    #[serde(default)]
-    pub package: Option<String>,
-    /// Optional conversation key filter.
-    #[serde(default)]
-    pub conv_key: Option<String>,
-    /// Action: "mark_read" (default), "archive", or "delete" (requires Elicitation).
-    #[serde(default = "default_mark_read")]
-    pub action: ConsumeInboxAction,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct ManageRuleInput {
-    #[serde(default)]
-    pub id: String,
-    pub package: String,
-    #[serde(default)]
-    pub title_regex: Option<String>,
-    #[serde(default)]
-    pub body_regex: Option<String>,
-    pub action: RuleAction,
-    #[serde(default = "default_true")]
-    pub pseudonymize: bool,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct ManageCaptureRulesParams {
-    /// Operation: "list", "upsert", or "delete".
-    pub op: ManageRuleOp,
-    /// Rule payload for "upsert".
-    #[serde(default)]
-    pub rule: Option<ManageRuleInput>,
-    /// Target rule ID for "delete".
-    #[serde(default)]
-    pub rule_id: Option<String>,
-}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ManageVirtualDisplayParams {
@@ -118,7 +70,7 @@ pub struct ManageVirtualDisplayParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ReadScrollFeedParams {
-    /// Target Android display ID (default 0 = primary display; >0 = active managed VirtualDisplay).
+    /// ID of your own virtual display.
     #[serde(default)]
     pub display_id: Option<u32>,
     /// Maximum pages to read (default 3, hard max 8).
@@ -150,7 +102,7 @@ pub struct TapParams {
     /// Exact combination of attributes. Must match one enabled visible element. Do not mix with eid or coordinates.
     #[serde(default)]
     pub selector: Option<Selector>,
-    /// Target Android display ID (default 0, or automatically inherited from `snapshot_id` when using `eid`).
+    /// ID of your own virtual display. May be inherited from the snapshot.
     #[serde(default)]
     pub display_id: Option<u32>,
     /// Element ID from a recent get_screen_tree snapshot.
@@ -187,7 +139,7 @@ pub struct SwipeParams {
     /// Opt into a fresh compact change summary and reusable snapshot after this action.
     #[serde(default)]
     pub feedback: Option<Feedback>,
-    /// Target Android display ID (default 0 = primary display; >0 = active managed VirtualDisplay).
+    /// ID of your own virtual display.
     #[serde(default)]
     pub display_id: Option<u32>,
     pub x1: u32,
@@ -219,7 +171,7 @@ pub struct InputTextParams {
     /// Exact combination of attributes. Must match one enabled visible element. Do not mix with eid or coordinates.
     #[serde(default)]
     pub selector: Option<Selector>,
-    /// Target Android display ID (default 0, or automatically inherited from `snapshot_id` when using `eid`).
+    /// ID of your own virtual display. May be inherited from the snapshot.
     #[serde(default)]
     pub display_id: Option<u32>,
     /// UTF-8 text for the verified editor via ACTION_SET_TEXT. No clipboard or keystroke fallback.
@@ -250,7 +202,7 @@ pub struct PressKeyParams {
     /// Refuse if the foreground application has changed.
     #[serde(default)]
     pub expected_package: Option<String>,
-    /// Target Android display ID (default 0 = primary display; >0 = active managed VirtualDisplay).
+    /// ID of your own virtual display.
     #[serde(default)]
     pub display_id: Option<u32>,
     /// Strictly allowlisted Android key.
@@ -259,7 +211,7 @@ pub struct PressKeyParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct LaunchAppParams {
-    /// Target Android display ID (default 0 = primary display; >0 = active managed VirtualDisplay with foreground anti-steal guard).
+    /// ID of your own virtual display.
     #[serde(default)]
     pub display_id: Option<u32>,
     /// Target Android package name (Layer 1 bank/sensitive packages are hard-blocked).
@@ -301,12 +253,6 @@ fn input_error(error: anyhow::Error) -> McpError {
     McpError::invalid_request(error.to_string(), None)
 }
 
-fn default_mark_read() -> ConsumeInboxAction {
-    ConsumeInboxAction::MarkRead
-}
-fn default_true() -> bool {
-    true
-}
 fn default_3() -> u32 {
     3
 }
@@ -332,32 +278,32 @@ pub struct ActMcpServer {
 impl ActMcpServer {
     pub fn new(state: DaemonState) -> Self {
         let mut tool_router = Self::tool_router();
-        let ack_allowed = state.is_agent()
+        let policy = state.identity_policy().ok();
+        let control =
+            state.is_identity_scoped() && policy.as_ref().is_some_and(|p| p.can_control());
+        let ack_allowed = state.is_identity_scoped()
             && state.mode == phone_mcp_core::types::RuntimeMode::Root
-            && state.agent_policy().is_ok_and(|p| {
-                !p.shared_threads.is_empty()
-                    && p.approval != phone_mcp_core::config::AgentApproval::ReadOnly
-            });
+            && policy.is_some_and(|p| p.can_ack());
         if !ack_allowed {
             tool_router.remove_route("ack_shared_messages");
         }
-        if state.is_agent() {
-            for tool in tool_router.list_all() {
-                if !matches!(
-                    tool.name.as_ref(),
-                    "manage_virtual_display"
-                        | "ack_shared_messages"
-                        | "read_scroll_feed"
-                        | "tap"
-                        | "swipe"
-                        | "press_key"
-                        | "input_text"
-                        | "launch_app"
-                        | "batch"
-                        | "handoff"
-                ) {
-                    tool_router.remove_route(&tool.name);
-                }
+        for tool in tool_router.list_all() {
+            if tool.name != "ack_shared_messages"
+                && !(control
+                    && matches!(
+                        tool.name.as_ref(),
+                        "manage_virtual_display"
+                            | "read_scroll_feed"
+                            | "tap"
+                            | "swipe"
+                            | "press_key"
+                            | "input_text"
+                            | "launch_app"
+                            | "batch"
+                            | "handoff"
+                    ))
+            {
+                tool_router.remove_route(&tool.name);
             }
         }
         Self { state, tool_router }
@@ -411,7 +357,7 @@ impl ActMcpServer {
             .extensions
             .get::<ConnectionPermit>()
             .ok_or_else(|| McpError::invalid_request("missing connection authorization", None))?;
-        if permit.approval().uses_phone() {
+        if permit.approval(&self.state).uses_phone() {
             return permit
                 .single(&self.state, action)
                 .await
@@ -448,7 +394,7 @@ impl ActMcpServer {
 fn map_elicitation_error(err: ElicitationError) -> McpError {
     match err {
         ElicitationError::Service(ServiceError::Timeout { .. }) => McpError::invalid_request(
-            "ELICITATION_TIMED_OUT: Touch ID confirmation timed out (user may not have noticed the Mac prompt — notify the user before retrying)",
+            "ELICITATION_TIMED_OUT: MCP confirmation timed out; notify the user before retrying",
             None,
         ),
         ElicitationError::Service(ServiceError::McpError(mcp_err)) => {
@@ -456,14 +402,14 @@ fn map_elicitation_error(err: ElicitationError) -> McpError {
                 || mcp_err.message.contains("ELICITATION_TIMED_OUT")
             {
                 McpError::invalid_request(
-                    "ELICITATION_TIMED_OUT: Touch ID confirmation timed out (user may not have noticed the Mac prompt — notify the user before retrying)",
+                    "ELICITATION_TIMED_OUT: MCP confirmation timed out; notify the user before retrying",
                     None,
                 )
             } else if mcp_err.code == ErrorCode(RPC_ERR_ELICITATION_UNAVAILABLE)
                 || mcp_err.message.contains("ELICITATION_UNAVAILABLE")
             {
                 McpError::invalid_request(
-                    "ELICITATION_UNAVAILABLE: local biometric confirmation unavailable in current session (fail-closed)",
+                    "ELICITATION_UNAVAILABLE: MCP client confirmation unavailable in current session (fail-closed)",
                     None,
                 )
             } else {
@@ -477,10 +423,9 @@ fn map_elicitation_error(err: ElicitationError) -> McpError {
             "ELICITATION_CANCELLED: user explicitly cancelled high-risk action — do NOT retry without explicit user instruction",
             None,
         ),
-        ElicitationError::UserDeclined => McpError::invalid_request(
-            "ELICITATION_DECLINED: user declined or biometric verification failed",
-            None,
-        ),
+        ElicitationError::UserDeclined => {
+            McpError::invalid_request("ELICITATION_DECLINED: MCP client declined", None)
+        }
         ElicitationError::NoContent => {
             McpError::invalid_request("ELICITATION_DECLINED: empty confirmation payload", None)
         }
@@ -498,7 +443,7 @@ fn map_elicitation_error(err: ElicitationError) -> McpError {
 impl ActMcpServer {
     #[tool(
         name = "ack_shared_messages",
-        description = "Confirm processing of exactly one pull_shared_messages batch. Only use after the requested work succeeds and the user wants subscription progress advanced. Changes only this subscription. On a stale or uncertain result check subscription status before continuing. Never retry a write automatically.",
+        description = "Confirm completed pull_shared_messages results for one binding. Provide conversation_id and receipt or batches containing 1 to 8 distinct {conversation_id, receipt} pairs. A failed check commits none. Only use after the requested work succeeds and the user wants subscription progress advanced. Changes only this subscription. On a stale or uncertain result check subscription status before continuing. Never retry a write automatically.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -530,135 +475,6 @@ impl ActMcpServer {
         Ok(CallToolResult::success(vec![ContentBlock::text(
             result.to_string(),
         )]))
-    }
-
-    #[tool(
-        name = "consume_inbox",
-        description = "Mark buffered inbox events as read, archived, or permanently deleted (Delete requires mandatory MCP Elicitation confirmation).",
-        annotations(
-            title = "Consume / Archive / Delete Inbox Events",
-            read_only_hint = false,
-            destructive_hint = true,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    async fn consume_inbox(
-        &self,
-        Parameters(p): Parameters<ConsumeInboxParams>,
-        ctx: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        let permit = Self::commit_permit(&ctx)?;
-        if p.action == ConsumeInboxAction::Delete {
-            let prompt = format!(
-                "Confirm PERMANENT DELETE of inbox events (up_to_id={:?}, ids={:?}, package={:?}, conv_key={:?})?",
-                p.up_to_id, p.ids, p.package, p.conv_key
-            );
-            Self::require_elicitation(&ctx, prompt).await?;
-        }
-
-        let resp = self
-            .state
-            .store
-            .consume_with_permit(
-                ConsumeInboxRequest {
-                    up_to_id: p.up_to_id,
-                    ids: p.ids,
-                    package: p.package,
-                    conv_key: p.conv_key,
-                    action: p.action,
-                },
-                permit,
-            )
-            .await
-            .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
-        let _ = self.state.write_health_file().await;
-
-        let json = serde_json::to_string_pretty(&resp)
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
-    }
-
-    #[tool(
-        name = "manage_capture_rules",
-        description = "List, upsert, or delete Silent Capture notification whitelist rules. Hard-blocks Layer 1 sensitive packages; capture_and_dismiss requires mandatory MCP Elicitation (delete is a reversible L1 rule edit).",
-        annotations(
-            title = "Manage Silent Capture Rules",
-            read_only_hint = false,
-            destructive_hint = true,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    async fn manage_capture_rules(
-        &self,
-        Parameters(p): Parameters<ManageCaptureRulesParams>,
-        ctx: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        let permit = Self::commit_permit(&ctx)?;
-        let changed = match p.op {
-            ManageRuleOp::List => false,
-            ManageRuleOp::Upsert => {
-                let r = p.rule.ok_or_else(|| {
-                    McpError::invalid_params("missing 'rule' for op=upsert", None)
-                })?;
-                // Check Layer 1 & self-package capture deny-list BEFORE prompting user
-                if phone_mcp_core::safety::is_capture_denied_package(&r.package) {
-                    return Err(McpError::invalid_request(
-                        format!(
-                            "BLOCKED_SENSITIVE_CONTEXT: package '{}' is in immutable capture deny-list",
-                            r.package
-                        ),
-                        None,
-                    ));
-                }
-                if r.action == RuleAction::CaptureAndDismiss {
-                    let prompt = format!(
-                        "Confirm creating/updating SILENT DISMISS rule (capture_and_dismiss) for package='{}' title_regex={:?} body_regex={:?}?",
-                        r.package, r.title_regex, r.body_regex
-                    );
-                    Self::require_elicitation(&ctx, prompt).await?;
-                }
-                permit
-                    .run(|| {
-                        self.state.upsert_rule(CaptureRule {
-                            id: r.id,
-                            package: r.package,
-                            title_regex: r.title_regex.filter(|s| !s.trim().is_empty()),
-                            body_regex: r.body_regex.filter(|s| !s.trim().is_empty()),
-                            action: r.action,
-                            pseudonymize: r.pseudonymize,
-                            enabled: r.enabled,
-                        })
-                    })
-                    .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
-                let _ = self.state.write_health_file().await;
-                true
-            }
-            ManageRuleOp::Delete => {
-                let id = p
-                    .rule_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        McpError::invalid_params("missing 'rule_id' for op=delete", None)
-                    })?;
-                let deleted = permit
-                    .run(|| self.state.delete_rule(id))
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-                let _ = self.state.write_health_file().await;
-                deleted
-            }
-        };
-
-        let resp = McpManageRulesResponse {
-            rules: self.state.list_rules(),
-            changed,
-        };
-        let json = serde_json::to_string_pretty(&resp)
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
     }
 
     #[tool(
@@ -906,7 +722,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "read_scroll_feed",
-        description = "Scroll and read deduplicated text items across up to 8 pages (25s budget) on primary display 0 or the active managed VirtualDisplay with per-swipe Layer 2 sensitive-screen checks and MCP progress notifications.",
+        description = "Scroll and read deduplicated text items across up to 8 pages (25s budget) on your own virtual display with per-swipe Layer 2 sensitive-screen checks and MCP progress notifications.",
         annotations(
             title = "Read Scrollable Feed",
             read_only_hint = false,
@@ -958,7 +774,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "tap",
-        description = "Use count=2 for one double tap. Do not repeat an interrupted gesture. Tap a unique live selector, an element by (eid, snapshot_id) or raw (x, y) coordinates on primary display 0 or the active managed VirtualDisplay. Protected by kill-switch, per-display Layer 2 gate, TOCTOU foreground check, and mandatory MCP Elicitation on money/destructive/privilege keywords (any app), outbound send/post/comment buttons (messaging/social/commerce apps), or blind raw (x, y) taps without eid in sensitive messaging/commerce apps.",
+        description = "Use count=2 for one double tap. Do not repeat an interrupted gesture. Tap a unique live selector, an element by (eid, snapshot_id) or raw (x, y) coordinates on your own virtual display. Protected by kill-switch, per-display Layer 2 gate, TOCTOU foreground check, and mandatory MCP Elicitation on money/destructive/privilege keywords (any app), outbound send/post/comment buttons (messaging/social/commerce apps), or blind raw (x, y) taps without eid in sensitive messaging/commerce apps.",
         annotations(
             title = "Tap Screen Element",
             read_only_hint = false,
@@ -1012,14 +828,10 @@ impl ActMcpServer {
                 None,
             ));
         }
-        let win_state = preflight_act_on_display(
-            &self.state,
-            display_id,
-            false,
-            p.expected_package.as_deref(),
-        )
-        .await
-        .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        let win_state =
+            preflight_act_on_display(&self.state, display_id, p.expected_package.as_deref())
+                .await
+                .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
         let observation = ActionScreen::prepare(
             &self.state,
@@ -1086,14 +898,9 @@ impl ActMcpServer {
                 ));
             }
             // Re-verify per-display gate after waiting for user confirmation (prevents TOCTOU window switch!)
-            preflight_act_on_display(
-                &self.state,
-                display_id,
-                false,
-                Some(&win_state.foreground_pkg),
-            )
-            .await
-            .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+            preflight_act_on_display(&self.state, display_id, Some(&win_state.foreground_pkg))
+                .await
+                .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
         }
 
         self.check_access(&ctx)?;
@@ -1155,14 +962,10 @@ impl ActMcpServer {
         intent
             .coordinates(p.layout_id.as_deref())
             .map_err(input_error)?;
-        let win_state = preflight_act_on_display(
-            &self.state,
-            display_id,
-            false,
-            p.expected_package.as_deref(),
-        )
-        .await
-        .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        let win_state =
+            preflight_act_on_display(&self.state, display_id, p.expected_package.as_deref())
+                .await
+                .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
         let observation = ActionScreen::prepare(
             &self.state,
             display_id,
@@ -1274,14 +1077,10 @@ impl ActMcpServer {
         };
 
         let mut intent = InputIntent::observe(&self.state, display_id).map_err(input_error)?;
-        let win_state = preflight_act_on_display(
-            &self.state,
-            display_id,
-            false,
-            p.expected_package.as_deref(),
-        )
-        .await
-        .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        let win_state =
+            preflight_act_on_display(&self.state, display_id, p.expected_package.as_deref())
+                .await
+                .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
         let observation = ActionScreen::prepare(
             &self.state,
@@ -1321,14 +1120,9 @@ impl ActMcpServer {
         }
 
         let recheck = async || -> Result<(), McpError> {
-            preflight_act_on_display(
-                &self.state,
-                display_id,
-                false,
-                Some(&win_state.foreground_pkg),
-            )
-            .await
-            .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+            preflight_act_on_display(&self.state, display_id, Some(&win_state.foreground_pkg))
+                .await
+                .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
             self.check_access(&ctx)
         };
         recheck().await?;
@@ -1424,7 +1218,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "press_key",
-        description = "Send an allowlisted Android navigation/hardware key event (back, home, recents, enter, delete, volume_up, volume_down, wake) on primary display 0 or the active managed VirtualDisplay.",
+        description = "Send back, enter or delete on your own virtual display.",
         annotations(
             title = "Press Allowlisted Android Key",
             read_only_hint = false,
@@ -1438,24 +1232,19 @@ impl ActMcpServer {
         Parameters(p): Parameters<PressKeyParams>,
     ) -> Result<CallToolResult, McpError> {
         let display_id = p.display_id.unwrap_or(0);
-        if self.state.is_agent()
-            && !matches!(
-                p.key,
-                AndroidKey::Back | AndroidKey::Enter | AndroidKey::Delete
-            )
-        {
-            return Err(McpError::invalid_request("PHONE_OWNER_REQUIRED", None));
-        }
-        let allow_screen_off = p.key == AndroidKey::Wake && display_id == 0;
         let mut intent = InputIntent::observe(&self.state, display_id).map_err(input_error)?;
-        let win_state = preflight_act_on_display(
-            &self.state,
-            display_id,
-            allow_screen_off,
-            p.expected_package.as_deref(),
-        )
-        .await
-        .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        let win_state =
+            preflight_act_on_display(&self.state, display_id, p.expected_package.as_deref())
+                .await
+                .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        if p.key == AndroidKey::Enter
+            && input_text_requires_elicitation(true, &win_state.foreground_pkg).is_some()
+        {
+            return Err(McpError::invalid_request(
+                "Use input_text with submit=true for an approved submission",
+                None,
+            ));
+        }
         let observation = ActionScreen::prepare(
             &self.state,
             display_id,
@@ -1504,7 +1293,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "launch_app",
-        description = "Launch a non-sensitive Android application by package name (and optional activity) on primary display 0 or the active managed VirtualDisplay. Hard-blocks Layer 1 financial/bank/password/Magisk packages and enforces foreground anti-steal guard when targeting VirtualDisplay.",
+        description = "Launch a non-sensitive Android application by package name (and optional activity) on your own virtual display. Hard-blocks Layer 1 financial/bank/password/Magisk packages and enforces foreground anti-steal guard when targeting VirtualDisplay.",
         annotations(
             title = "Launch Non-Sensitive App",
             read_only_hint = false,
@@ -1530,7 +1319,7 @@ impl ActMcpServer {
         .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
         let mut intent = InputIntent::observe(&self.state, display_id).map_err(input_error)?;
-        preflight_act_on_display(&self.state, display_id, false, None)
+        preflight_act_on_display(&self.state, display_id, None)
             .await
             .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
@@ -1751,22 +1540,14 @@ impl ServerHandler for ActMcpServer {
 
     #[allow(deprecated)]
     fn get_info(&self) -> McpServerConfig {
-        if self.state.is_agent() {
-            return McpServerConfig::new(ServerCapabilities::builder().enable_tools().enable_logging().build())
-                .with_instructions("For chat summaries use the Readonly shared conversation tools. If unavailable, explain that the owner must share conversations in Prism Manager. Do not create displays, open apps or search local files as a fallback. For explicit screen tasks create your own display. Check launch.ready before acting and use wait_for if false. Pass display_id and the latest layout_id for coordinates when present. Use feedback for compact changes. For owner help request_help once. While help_requested or owner_assisting, stop input and use handoff op=wait until the owner finishes. After return, read the display again and check what was already completed. Follow error.data.next. Never repeat uncertain writes or automatically resend a denied or expired request. Phone-wide actions are reserved for the owner.");
-        }
-        McpServerConfig::new(
-            ServerCapabilities::builder()
-                .enable_tools()
-                .enable_logging()
-                .build(),
-        )
-        .with_instructions(
-            "phone-mcpd gated actuation endpoint (/mcp/act). Enforces ML-DSA-87 channel-bound request signatures, kill-switch, per-display Layer 1/2 sensitive-app blocking, managed VirtualDisplay lifecycle, foreground anti-steal guard, TOCTOU guards, and fail-closed MCP Elicitation for high-risk actions.",
-        )
+        McpServerConfig::new(ServerCapabilities::builder().enable_tools().enable_logging().build())
+                .with_instructions("For chat summaries use the Readonly shared conversation tools. If unavailable, explain that the owner must share conversations in Prism Manager. Do not create displays, open apps or search local files as a fallback. For explicit screen tasks create your own display. Check launch.ready before acting and use wait_for if false. Pass display_id and the latest layout_id for coordinates when present. Use feedback for compact changes. For owner help request_help once. While help_requested or owner_assisting, stop input and use handoff op=wait until the owner finishes. After return, read the display again and check what was already completed. Follow error.data.next. Never repeat uncertain writes or automatically resend a denied or expired request. Phone-wide actions are reserved for the owner.")
     }
 
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
+        if !self.state.identity_policy().is_ok_and(|p| p.can_control()) {
+            return;
+        }
         let peer = context.peer.clone();
         let peer_id = self.state.register_act_mcp_peer(peer.clone());
         tracing::debug!(
@@ -2001,7 +1782,7 @@ mod tests {
         let wire_timeout = map_elicitation_error(ElicitationError::Service(
             ServiceError::McpError(McpError::new(
                 ErrorCode(RPC_ERR_ELICITATION_TIMED_OUT),
-                "ELICITATION_TIMED_OUT: Touch ID confirmation prompt timed out after 55s",
+                "ELICITATION_TIMED_OUT: MCP confirmation prompt timed out after 55s",
                 None,
             )),
         ));
@@ -2033,7 +1814,7 @@ mod tests {
         let wire_unavail = map_elicitation_error(ElicitationError::Service(
             ServiceError::McpError(McpError::new(
                 ErrorCode(RPC_ERR_ELICITATION_UNAVAILABLE),
-                "ELICITATION_UNAVAILABLE: macOS LocalAuthentication unavailable",
+                "ELICITATION_UNAVAILABLE: MCP client unavailable",
                 None,
             )),
         ));
@@ -2057,7 +1838,7 @@ mod tests {
         let declined = map_elicitation_error(ElicitationError::UserDeclined);
         assert!(
             declined.message.starts_with("ELICITATION_DECLINED:")
-                && declined.message.contains("biometric verification failed"),
+                && declined.message.contains("client declined"),
             "got: {}",
             declined.message
         );

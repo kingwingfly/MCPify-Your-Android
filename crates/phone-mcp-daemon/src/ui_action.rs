@@ -176,7 +176,7 @@ impl ActionScreen {
             return Err(invalid("TOCTOU_SNAPSHOT_STALE"));
         }
         let target = find_target(&live, cached, selector)?;
-        preflight_act_on_display(state, display, false, Some(package))
+        preflight_act_on_display(state, display, Some(package))
             .await
             .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
         if cached.is_some_and(|(s, _)| state.snapshots.get(&s.snapshot_id).is_none()) {

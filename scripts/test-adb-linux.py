@@ -91,7 +91,7 @@ def display_result(reply, operation):
         body = json.dumps(reply)
         if "LOCKSCREEN_VD_DISABLED" in body or "DEVICE_LOCKED" in body:
             raise RuntimeError(f"{operation} blocked. Keep the test phone unlocked on its home screen.")
-        for code in ("APP_IN_USE", "APP_NOT_ALLOWED", "INVALID_DISPLAY_ID", "BIOMETRIC_SESSION_TIMEOUT"):
+        for code in ("APP_IN_USE", "APP_NOT_ALLOWED", "INVALID_DISPLAY_ID"):
             if code in body:
                 raise RuntimeError(f"{operation} failed ({code})")
         raise RuntimeError(f"{operation} failed")
@@ -99,12 +99,11 @@ def display_result(reply, operation):
 
 
 def show_live_preview(cfg):
-    # This interactive path must use the desktop's normal authentication agent.
     with process(BIN / "phone-mcp-proxy", "stdio", "--config", cfg,
                  "--endpoint", "act", "--preview", "silent") as act:
         require("result" in call(act, "initialize", INIT, 1), "Act initialization failed")
         call(act, "notifications/initialized", {})
-        print("Authorize the desktop prompt. Keep the phone unlocked on its home screen.", flush=True)
+        print("Keep the phone unlocked on its home screen.", flush=True)
         create = dict(name="manage_virtual_display", arguments=dict(
             op="create", name="linux-test", width=720, height=1280, dpi=300,
             package="com.android.calculator2"))
@@ -236,7 +235,7 @@ def check_agents(ctl, target, profiles, viewer):
         def open_agent(name, endpoint):
             proc = stack.enter_context(process(BIN / "phone-mcp-proxy", "stdio", "--config",
                                               profiles[name], "--endpoint", endpoint, "--preview",
-                                              "silent", "--no-biometric"))
+                                              "silent"))
             require("result" in call(proc, "initialize", INIT, 1), "agent initialization failed")
             call(proc, "notifications/initialized", {})
             names = {t["name"] for t in call(proc, "tools/list", {}, 2)["result"]["tools"]}
@@ -387,8 +386,6 @@ def test(serial, work, viewer, live_preview=False, mcp_for=None, agents=False, g
     pki = work / "pki"
     ctl = [BIN / "phone-mcp-ctl", "--pki-dir", pki]
     cfg = work / "proxy.toml"
-    if not managed:
-        run(*ctl, "init-ca")
     remote = run(*adb, "shell", "-n", "mktemp -d /data/local/tmp/pmcp-test.XXXXXXXX")
     require(re.fullmatch(r"/data/local/tmp/pmcp-test\.[A-Za-z0-9]{8}", remote), "bad temporary path")
     forward = None
@@ -398,10 +395,8 @@ def test(serial, work, viewer, live_preview=False, mcp_for=None, agents=False, g
         run(*adb, "push", DAEMON, remote + "/bin/phone-mcpd")
         run(*adb, "shell", "-n", f"chmod 700 {remote}/bin/phone-mcpd")
         target = ["--mode", "shell", "--serial", serial, "--data-dir", remote]
-        if not managed:
-            run(*ctl, "pair", *target, "--listen-port", str(port))
         run(*adb, "shell", "-n", f"""echo 'listen_addr = "127.0.0.1:{port}"' > {remote}/config.toml""")
-        if mcp_for:
+        if mcp_for or not managed:
             run(*ctl, "agent", "init", *target)
             run(*ctl, "agent", "enroll", "--name", "preview", *target)
         elif managed:
@@ -440,24 +435,18 @@ def test(serial, work, viewer, live_preview=False, mcp_for=None, agents=False, g
                 if live_preview:
                     show_live_preview(cfg)
                     return
-                run(*ctl, "pause", "--auto-adb-forward=false", "--config", cfg)
-                require(json.loads(run(*adb, "shell", "-n", f"cat {remote}/pauses.json"))["act_paused"],
-                        "pause was not persisted")
                 # This proxy uses only the disposable credentials generated above.
-                # Keep the real desktop authentication prompt out of automated tests.
                 with process(BIN / "phone-mcp-proxy", "stdio", "--config", cfg,
-                             "--endpoint", "act", "--preview", "silent", "--no-biometric") as act:
+                             "--endpoint", "act", "--preview", "silent") as act:
                     require("result" in call(act, "initialize", INIT, 1), "Act initialization failed")
                     call(act, "notifications/initialized", {})
-                    listing = dict(name="manage_capture_rules", arguments={"op": "list"})
-                    blocked = call(act, "tools/call", listing, 2)
-                    require("ACT_PAUSED_BY_USER" in json.dumps(blocked),
-                            "paused Act session did not enforce the kill switch")
-                    run(*ctl, "resume", "--auto-adb-forward=false", "--config", cfg)
+                    names = {t["name"] for t in call(act, "tools/list", {}, 2)["result"]["tools"]}
+                    require(not names.intersection({"consume_inbox", "manage_capture_rules"}), "unexpected global tool")
+                    listing = dict(name="manage_virtual_display", arguments={"op": "list"})
                     reply = call(act, "tools/call", listing, 3)
                     require(reply.get("result", {}).get("content") and not reply["result"].get("isError"),
-                            "Act session did not recover after resume")
-                print("Isolated ADB pairing and signed pause/resume on a live Act session passed")
+                            "scoped Act request failed")
+                print("Isolated phone-issued Agent and signed display list passed")
                 check_http(work, cfg)
                 if viewer:
                     status = subprocess.run([BIN / "phone-mcp-view", "--config", cfg,
@@ -470,15 +459,12 @@ def test(serial, work, viewer, live_preview=False, mcp_for=None, agents=False, g
                     call(proxy, "notifications/initialized", {})
                     tools = call(proxy, "tools/list", {}, 2)
                     require(tools.get("result", {}).get("tools"), "empty tool list")
-                    clients = tomllib.loads((pki / "allowed_clients.toml").read_text())["clients"]
-                    pin = next(c["sha384"] for c in clients if c["label"] == "client-readonly")
-                    run(*ctl, "revoke", pin, *target, "--push")
+                    run(*ctl, "agent", "revoke", *target, "--name", "preview")
                     time.sleep(1.2)
                     require("error" in call(proxy, "tools/list", {}, 3), "revoked session retained access")
                     run(*adb, "shell", "-n",
                         f"grep -q 'closing connection after client authorization change' {remote}/test.log")
-                    run(*ctl, "resume", "--auto-adb-forward=false", "--config", cfg)
-                    print("Live stdio revocation passed and the independent Act certificate still works")
+                    print("Live Agent revocation passed")
             finally:
                 if daemon.poll() is None:
                     run(*adb, "shell", "-n", f"cd {remote} && test -s pid && kill -TERM $(cat pid)")
@@ -504,7 +490,7 @@ if __name__ == "__main__":
                        help="Check two Gateway routes and ADB recovery without creating displays or unlocking")
     modes.add_argument("--viewer", action="store_true", help="Test viewer auto-exit on X11 or Wayland")
     modes.add_argument("--live-preview", action="store_true",
-                       help="Open Calculator on a temporary private display with normal desktop authorization")
+                       help="Open Calculator on a temporary private display")
     modes.add_argument("--mcp-for", metavar="CLIENT_USER",
                        help="Run a temporary Act MCP session for a specific local Linux user")
     args = parser.parse_args()

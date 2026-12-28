@@ -1,7 +1,5 @@
 use std::collections::HashSet;
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,8 +12,7 @@ use tokio::sync::oneshot;
 use tracing::{info, warn};
 
 /// Exit code emitted by `phone-mcp-view --auto-exit-when-empty` when all VDs close naturally.
-/// Distinguished from manual user close (exit `0`) so `--pause-on-preview-close` never fires
-/// a false emergency pause or silences future sessions during SSE race windows.
+/// A manual close silences auto-preview until all displays are closed.
 pub const VIEWER_EXIT_AUTO_EMPTY: i32 = 42;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -23,9 +20,6 @@ pub enum PreviewMode {
     Native,
     Silent,
 }
-
-pub type PauseCallback =
-    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> + Send + Sync>;
 
 /// Connection parameters forwarded to the sibling `phone-mcp-view` process so it connects
 /// directly over CNSA 2.0 PQC mTLS (zero ADB, zero plaintext localhost HTTP, zero `scrcpy`).
@@ -123,20 +117,13 @@ impl ManagerState {
 /// least one VirtualDisplay has a ready `foreground_pkg`. Keeps `phone-mcp-proxy` 100% headless.
 pub struct NativePreviewManager {
     mode: PreviewMode,
-    pause_on_preview_close: bool,
     launch_spec: NativeViewerLaunchSpec,
     viewer_bin: Option<PathBuf>,
-    pause_cb: PauseCallback,
     state: Arc<Mutex<ManagerState>>,
 }
 
 impl NativePreviewManager {
-    pub fn new(
-        mode: PreviewMode,
-        pause_on_preview_close: bool,
-        launch_spec: NativeViewerLaunchSpec,
-        pause_cb: PauseCallback,
-    ) -> Arc<Self> {
+    pub fn new(mode: PreviewMode, launch_spec: NativeViewerLaunchSpec) -> Arc<Self> {
         let viewer_bin = if mode == PreviewMode::Native {
             locate_viewer_binary()
         } else {
@@ -149,27 +136,18 @@ impl NativePreviewManager {
         }
         Arc::new(Self {
             mode,
-            pause_on_preview_close,
             launch_spec,
             viewer_bin,
-            pause_cb,
             state: Arc::new(Mutex::new(ManagerState::default())),
         })
     }
 
     #[cfg(test)]
-    pub fn new_with_binary(
-        viewer_bin: PathBuf,
-        launch_spec: NativeViewerLaunchSpec,
-        pause_on_preview_close: bool,
-        pause_cb: PauseCallback,
-    ) -> Arc<Self> {
+    pub fn new_with_binary(viewer_bin: PathBuf, launch_spec: NativeViewerLaunchSpec) -> Arc<Self> {
         Arc::new(Self {
             mode: PreviewMode::Native,
-            pause_on_preview_close,
             launch_spec,
             viewer_bin: Some(viewer_bin),
-            pause_cb,
             state: Arc::new(Mutex::new(ManagerState::default())),
         })
     }
@@ -328,7 +306,7 @@ impl NativePreviewManager {
         // Never put desktop/session discovery on the MCP response path. A
         // headless SSH session may be serving requests before graphical login.
         #[cfg(target_os = "linux")]
-        if !manual && crate::linux_auth::user_service() {
+        if !manual && crate::desktop_env::user_service() {
             let manager = self.clone();
             tokio::spawn(async move {
                 manager.launch(viewer_bin, generation, false).await;
@@ -343,10 +321,10 @@ impl NativePreviewManager {
     async fn launch(&self, viewer_bin: PathBuf, generation: u64, manual: bool) {
         let launch = std::process::Command::new(&viewer_bin);
         #[cfg(target_os = "linux")]
-        let launch = if crate::linux_auth::user_service() {
+        let launch = if crate::desktop_env::user_service() {
             let Ok(Ok(ready)) = tokio::task::spawn_blocking(move || {
                 let mut launch = launch;
-                crate::linux_auth::apply_desktop_env(&mut launch)?;
+                crate::desktop_env::apply_desktop_env(&mut launch)?;
                 Ok::<_, anyhow::Error>(launch)
             })
             .await
@@ -424,8 +402,6 @@ impl NativePreviewManager {
                 );
 
                 let state = self.state.clone();
-                let pause_on_close = self.pause_on_preview_close;
-                let pause_cb = self.pause_cb.clone();
                 tokio::spawn(async move {
                     let updates = targets
                         .zip(child.stdin.take())
@@ -474,20 +450,9 @@ impl NativePreviewManager {
                                 Ok(status) => {
                                     info!(
                                         code = ?status.code(),
-                                        pause_on_close,
                                         had_active_vds,
                                         "native phone-mcp-view exited"
                                     );
-                                    if pause_on_close
-                                        && had_active_vds
-                                        && status.success()
-                                        && let Err(e) = (pause_cb)().await
-                                    {
-                                        warn!(
-                                            error = %e,
-                                            "failed to send POST /internal/vd/pause on viewer close"
-                                        );
-                                    }
                                 }
                                 Err(e) => {
                                     warn!(error = %e, "phone-mcp-view child wait error");
@@ -916,12 +881,7 @@ mod tests {
 
     #[tokio::test]
     async fn silent_mode_degrades_cleanly_without_spawning() {
-        let mgr = NativePreviewManager::new(
-            PreviewMode::Silent,
-            false,
-            sample_spec(),
-            Arc::new(|| Box::pin(async { Ok(()) })),
-        );
+        let mgr = NativePreviewManager::new(PreviewMode::Silent, sample_spec());
         mgr.apply_update(VdSyncUpdate::FullSnapshot {
             existing_ids: HashSet::from([7]),
             ready: vec![ActiveVdSpec {
@@ -939,12 +899,7 @@ mod tests {
     #[tokio::test]
     #[cfg(target_os = "linux")]
     async fn panel_reopens_a_silenced_viewer_without_pausing_the_phone() {
-        let mgr = NativePreviewManager::new_with_binary(
-            fake_viewer(),
-            sample_spec(),
-            false,
-            Arc::new(|| Box::pin(async { panic!("unexpected pause") })),
-        );
+        let mgr = NativePreviewManager::new_with_binary(fake_viewer(), sample_spec());
         assert!(!mgr.open_from_panel(0).await);
         assert!(mgr.open_from_panel(45).await);
         mgr.close_from_panel();
@@ -964,12 +919,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     async fn live_auto_preview_change_respects_close_and_manual_open() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        let mgr = NativePreviewManager::new_with_binary(
-            fake_viewer(),
-            sample_spec(),
-            false,
-            Arc::new(|| Box::pin(async { panic!("unexpected pause") })),
-        );
+        let mgr = NativePreviewManager::new_with_binary(fake_viewer(), sample_spec());
         let enabled = Arc::new(AtomicBool::new(false));
         mgr.attach_gateway(enabled.clone(), None, None);
         let ready = serde_json::json!({"active_displays":[
@@ -998,12 +948,7 @@ mod tests {
 
     #[tokio::test]
     async fn spawns_single_viewer_on_ready_vd_and_closes_when_empty() {
-        let mgr = NativePreviewManager::new_with_binary(
-            fake_viewer(),
-            sample_spec(),
-            false,
-            Arc::new(|| Box::pin(async { Ok(()) })),
-        );
+        let mgr = NativePreviewManager::new_with_binary(fake_viewer(), sample_spec());
 
         // 1) Empty VD (no foreground_pkg) MUST NOT spawn viewer
         mgr.sync_from_vd_state_json(&serde_json::json!({
@@ -1038,28 +983,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pause_on_preview_close_invokes_callback_and_silences_until_empty() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
+    async fn manual_close_silences_until_empty() {
         let true_bin = PathBuf::from("/usr/bin/true");
         if !true_bin.exists() {
             return;
         }
 
-        let pauses = Arc::new(AtomicUsize::new(0));
-        let pauses_c = pauses.clone();
-        let mgr = NativePreviewManager::new_with_binary(
-            true_bin,
-            sample_spec(),
-            true,
-            Arc::new(move || {
-                let p = pauses_c.clone();
-                Box::pin(async move {
-                    p.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
-                })
-            }),
-        );
+        let mgr = NativePreviewManager::new_with_binary(true_bin, sample_spec());
 
         mgr.apply_update(VdSyncUpdate::FullSnapshot {
             existing_ids: HashSet::from([7]),
@@ -1074,14 +1004,14 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if pauses.load(Ordering::SeqCst) == 1 {
+                if mgr.state.lock().silenced {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("pause callback must fire on clean viewer close");
+        .expect("a manual close must silence auto-preview");
 
         // Silenced while VDs remain active
         assert!(mgr.state.lock().silenced);
@@ -1091,7 +1021,7 @@ mod tests {
         }))
         .await;
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(pauses.load(Ordering::SeqCst), 1);
+        assert!(!mgr.is_viewer_running().await);
 
         // Empty snapshot clears silence
         mgr.apply_update(VdSyncUpdate::FullSnapshot {
@@ -1105,26 +1035,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auto_exit_code_42_does_not_trigger_pause_or_silence() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
+    async fn auto_exit_code_42_does_not_silence() {
         let mut spec = sample_spec();
         spec.config_path = Some("empty-pool".into());
 
-        let pauses = Arc::new(AtomicUsize::new(0));
-        let pauses_c = pauses.clone();
-        let mgr = NativePreviewManager::new_with_binary(
-            fake_viewer(),
-            spec,
-            true,
-            Arc::new(move || {
-                let p = pauses_c.clone();
-                Box::pin(async move {
-                    p.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
-                })
-            }),
-        );
+        let mgr = NativePreviewManager::new_with_binary(fake_viewer(), spec);
 
         mgr.apply_update(VdSyncUpdate::FullSnapshot {
             existing_ids: HashSet::from([7]),
@@ -1149,8 +1064,6 @@ mod tests {
         .await
         .expect("viewer child did not exit with code 42");
 
-        // MUST NOT fire emergency pause AND MUST NOT silence future spawns!
-        assert_eq!(pauses.load(Ordering::SeqCst), 0);
         assert!(!mgr.state.lock().silenced);
     }
 
@@ -1158,12 +1071,7 @@ mod tests {
     async fn phone_triggered_preview_open_seq_clears_silence_and_respawns_viewer() {
         let mut spec = sample_spec();
         spec.config_path = Some("manual-close".into());
-        let mut mgr = NativePreviewManager::new_with_binary(
-            fake_viewer(),
-            spec,
-            false,
-            Arc::new(|| Box::pin(async { Ok(()) })),
-        );
+        let mut mgr = NativePreviewManager::new_with_binary(fake_viewer(), spec);
 
         // 1) Initial snapshot initializes last_preview_open_seq = Some(0) and spawns viewer #1
         mgr.sync_from_vd_state_json(&serde_json::json!({

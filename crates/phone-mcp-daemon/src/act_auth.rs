@@ -139,27 +139,6 @@ impl ActAuthGuard {
         req: Request<Incoming>,
         auth: &TlsSessionAuth,
     ) -> Result<Request<Body>, Response> {
-        self.authenticate_inner(req, auth, true).await
-    }
-
-    /// Authenticate and verify an emergency control request (e.g. `POST /internal/vd/pause`).
-    /// Enforces the exact same `client-act` role, channel-bound ML-DSA-87 detached signature,
-    /// +-30s clock skew, anti-replay nonce LRU, and 256 KiB cap, while bypassing the `/mcp/act`
-    /// rate-limit bucket so emergency stop is never throttled by a busy agent.
-    pub async fn authenticate_emergency_request(
-        &self,
-        req: Request<Incoming>,
-        auth: &TlsSessionAuth,
-    ) -> Result<Request<Body>, Response> {
-        self.authenticate_inner(req, auth, false).await
-    }
-
-    async fn authenticate_inner(
-        &self,
-        req: Request<Incoming>,
-        auth: &TlsSessionAuth,
-        enforce_rate_limit: bool,
-    ) -> Result<Request<Body>, Response> {
         // 1. Strict role isolation: client-readonly MUST receive 403 Forbidden
         if !auth.role.allows_act() {
             return Err(error_response(
@@ -169,7 +148,7 @@ impl ActAuthGuard {
         }
 
         // 2. Per-cert token-bucket rate limiter
-        if enforce_rate_limit && !self.charge(auth.cert_sha384, 1) {
+        if !self.charge(auth.cert_sha384, 1) {
             return Err(error_response(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate limit exceeded for /mcp/act",
@@ -299,12 +278,10 @@ impl ActAuthGuard {
             ));
         }
 
-        if enforce_rate_limit {
-            parts.extensions.insert(ActBudget {
-                guard: self.clone(),
-                cert: auth.cert_sha384,
-            });
-        }
+        parts.extensions.insert(ActBudget {
+            guard: self.clone(),
+            cert: auth.cert_sha384,
+        });
         parts.extensions.insert(auth.clone());
         Ok(Request::from_parts(parts, Body::from(body_bytes)))
     }

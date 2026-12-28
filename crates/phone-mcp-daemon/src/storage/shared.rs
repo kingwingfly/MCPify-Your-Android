@@ -6,7 +6,7 @@ pub(crate) mod subscriptions;
 use super::{DbCmd, EventStore, StorageActor};
 use anyhow::{Result, ensure};
 use cursor::{Cursors, Position};
-use phone_mcp_core::{config::AgentPolicy, safety};
+use phone_mcp_core::{config::IdentityPolicy, safety};
 use rusqlite::{OptionalExtension, params};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -96,7 +96,7 @@ impl EventStore {
     pub(crate) async fn shared_messages(
         &self,
         pin: &[u8; 48],
-        policy: AgentPolicy,
+        policy: IdentityPolicy,
         read: Option<ReadMessages>,
     ) -> Result<Value> {
         let (reply, rx) = oneshot::channel();
@@ -116,7 +116,7 @@ impl StorageActor {
     pub(super) fn shared_messages(
         &self,
         pin: &[u8; 48],
-        policy: &AgentPolicy,
+        policy: &IdentityPolicy,
         read: Option<ReadMessages>,
     ) -> Result<Value> {
         policy.validate()?;
@@ -128,7 +128,7 @@ impl StorageActor {
         }
     }
 
-    fn list_shared(&self, cursors: &Cursors, policy: &AgentPolicy) -> Result<Value> {
+    fn list_shared(&self, cursors: &Cursors, policy: &IdentityPolicy) -> Result<Value> {
         let mut query = self.mem.prepare(&format!(
             "SELECT m.package, COALESCE(witness.mcp_title,m.mcp_title), m.sender, m.posted_at_ms, m.id
              {SHARED_ROWS} ORDER BY m.id DESC LIMIT 1"
@@ -175,7 +175,7 @@ impl StorageActor {
     fn read_shared(
         &self,
         cursors: &Cursors,
-        policy: &AgentPolicy,
+        policy: &IdentityPolicy,
         req: ReadMessages,
     ) -> Result<Value> {
         req.validate().map_err(anyhow::Error::msg)?;
@@ -367,7 +367,7 @@ mod tests {
             db.handle_insert(event(pkg, true, body, time)).unwrap();
         }
         let id = fixture_id(&db, pkg, "g");
-        let policy = AgentPolicy {
+        let policy = IdentityPolicy {
             shared_threads: vec![id.clone()],
             ..Default::default()
         };
@@ -416,7 +416,7 @@ mod tests {
         db.handle_insert(event(pkg, true, "initial", 90)).unwrap();
         let id = fixture_id(&db, pkg, "g");
         let other = fixture_id(&db, pkg, "r");
-        let policy = AgentPolicy {
+        let policy = IdentityPolicy {
             shared_threads: vec![id.clone()],
             ..Default::default()
         };
@@ -434,7 +434,7 @@ mod tests {
             db.shared_messages(&[9; 48], &policy, req(&id, cursor))
                 .is_err()
         );
-        let different_grant = AgentPolicy {
+        let different_grant = IdentityPolicy {
             shared_threads: vec![other.clone()],
             ..Default::default()
         };
@@ -485,7 +485,7 @@ mod tests {
         db.handle_insert(post("B", true, "already shared", 2))
             .unwrap();
         let id = fixture_id(&db, pkg, "r");
-        let policy = AgentPolicy {
+        let policy = IdentityPolicy {
             shared_threads: vec![id.clone()],
             ..Default::default()
         };
@@ -582,7 +582,7 @@ mod tests {
         assert_eq!(summaries[0].thread_id, thread);
         assert_eq!(summaries[0].latest.title, "测试群");
         assert_eq!((summaries[0].count, summaries[0].unread), (2, 2));
-        let grant = |key: &str| AgentPolicy {
+        let grant = |key: &str| IdentityPolicy {
             shared_threads: vec![format!("g_{key}")],
             ..Default::default()
         };
@@ -674,7 +674,7 @@ mod tests {
         );
         let thread = &groups[0].thread_id;
         let id = |kind| format!("{kind}_{thread}");
-        let grant = |kind| AgentPolicy {
+        let grant = |kind| IdentityPolicy {
             shared_threads: vec![id(kind)],
             ..Default::default()
         };
@@ -792,7 +792,7 @@ mod tests {
         let id = format!("g_{}", id_for(pkg));
         let contact = format!("c_{}", id_for(pkg));
         let denied = format!("g_{}", id_for("com.icbc"));
-        let mut policy = AgentPolicy {
+        let mut policy = IdentityPolicy {
             shared_threads: vec![id.clone(), denied.clone()],
             ..Default::default()
         };
@@ -852,7 +852,7 @@ mod tests {
                 .unwrap();
             assert_eq!(older["messages"][0]["text"], "early");
             assert!(older["next_offset"].is_null());
-            let no_apps = AgentPolicy {
+            let no_apps = IdentityPolicy {
                 packages: Some(vec![]),
                 ..policy.clone()
             };
@@ -869,7 +869,7 @@ mod tests {
                     .await
                     .is_err()
             );
-            let contacts = AgentPolicy {
+            let contacts = IdentityPolicy {
                 shared_threads: vec![contact.clone()],
                 ..Default::default()
             };
@@ -895,7 +895,7 @@ mod tests {
         policy.shared_threads = vec!["*".into()];
         assert!(policy.validate().is_err());
         assert!(
-            serde_json::from_str::<AgentPolicy>("{}")
+            serde_json::from_str::<IdentityPolicy>("{}")
                 .unwrap()
                 .shared_threads
                 .is_empty()

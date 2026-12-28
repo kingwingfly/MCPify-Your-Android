@@ -306,10 +306,6 @@ pub async fn probe_screen_and_lock_state() -> (bool, bool) {
     )
 }
 
-pub async fn probe_window_state() -> Result<DeviceWindowState> {
-    probe_display_window_state(0).await
-}
-
 pub async fn probe_display_window_state(display_id: u32) -> Result<DeviceWindowState> {
     let (disp, wdisp, wpolicy, wwins, ce_unlocked) = tokio::join!(
         run_dumpsys(&["display"]),

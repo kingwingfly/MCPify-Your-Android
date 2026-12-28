@@ -247,7 +247,7 @@ type ActPeer = (u64, Peer<RoleServer>, Option<String>);
 #[derive(Clone)]
 pub struct DaemonState {
     // Set only from the policy entry matched by the authenticated TLS leaf.
-    agent_id: Option<String>,
+    identity_scope: Option<String>,
     activity: Arc<SyncMutex<HashMap<String, access::Activity>>>,
     approvals: Arc<approval::Queue>,
     pub lan: tokio::sync::watch::Sender<Option<Arc<crate::lan::Listener>>>,
@@ -323,29 +323,33 @@ pub fn sanitize_vd_name(raw: Option<&str>) -> String {
 }
 
 impl DaemonState {
-    pub fn for_agent(&self, agent_id: Option<String>) -> Self {
+    pub fn for_identity(&self, identity_scope: Option<String>) -> Self {
         Self {
-            agent_id,
+            identity_scope,
             ..self.clone()
         }
     }
 
-    pub fn is_agent(&self) -> bool {
-        self.agent_id.is_some()
+    pub fn identity_scope(&self) -> Option<&str> {
+        self.identity_scope.as_deref()
+    }
+
+    pub fn is_identity_scoped(&self) -> bool {
+        self.identity_scope.is_some()
     }
 
     fn can_see(&self, owner: &Option<String>) -> bool {
-        self.agent_id.is_none() || self.agent_id == *owner
+        self.identity_scope.is_none() || self.identity_scope == *owner
     }
 
     pub fn can_access_display(&self, id: u32) -> bool {
-        !self.is_agent() || self.is_active_vd(id)
+        !self.is_identity_scoped() || self.is_active_vd(id)
     }
 
     // The helper has one global namespace and truncates names at 48 UTF-16 units.
     // Use a fixed-width opaque name so two agents can both ask for "default".
     fn worker_vd_name(&self, name: &str) -> Result<String> {
-        if let Some(id) = &self.agent_id {
+        if let Some(id) = &self.identity_scope {
             let key = format!("{id}\0{name}");
             let digest = phone_mcp_core::pqc::sha384_hex(key.as_bytes());
             Ok(format!("@vd-{}", &digest[..44]))
@@ -357,7 +361,7 @@ impl DaemonState {
     }
 
     pub fn all_vd_ids_for_conflict_check(&self) -> Vec<u32> {
-        self.for_agent(None).active_vd_ids()
+        self.for_identity(None).active_vd_ids()
     }
 
     pub fn new(
@@ -399,7 +403,7 @@ impl DaemonState {
         let (vd_events_tx, _) = broadcast::channel(VD_EVENTS_BROADCAST_CAP);
 
         Ok(Self {
-            agent_id: None,
+            identity_scope: None,
             activity: Default::default(),
             approvals: Default::default(),
             lan: tokio::sync::watch::channel(None).0,
@@ -562,7 +566,6 @@ impl DaemonState {
         serde_json::json!({
             "active_displays": active_displays,
             "phone_handoff": handoff,
-            "agent_scoped": self.is_agent(),
             "act_paused": ks.act_paused,
             "allow_lockscreen_vd": ks.allow_lockscreen_vd,
             "screen_on": screen_on,
@@ -577,7 +580,7 @@ impl DaemonState {
     pub fn preview_open_state(&self) -> (u64, Option<u32>) {
         let seq = self.preview_open_seq.load(Ordering::Acquire);
         let focus = *self.preview_focus_display_id.read();
-        if self.is_agent() && !focus.is_some_and(|id| self.is_active_vd(id)) {
+        if self.is_identity_scoped() && !focus.is_some_and(|id| self.is_active_vd(id)) {
             return (0, None);
         }
         (seq, focus)
@@ -928,7 +931,7 @@ impl DaemonState {
         // Clear any stale tombstone if Android reuses this display_id for a newly created VD.
         let mut tombs = self.vd_tombstones.write();
         tombs.retain(|t| t.display_id != new_id);
-        for tomb in tombs.iter_mut().filter(|t| t.owner == self.agent_id) {
+        for tomb in tombs.iter_mut().filter(|t| t.owner == self.identity_scope) {
             tomb.handoff = None;
         }
         Ok(())
@@ -965,7 +968,10 @@ impl DaemonState {
     // preview. A handoff exposes neither the main screen nor its current app.
     fn last_phone_handoff(&self) -> Option<(VdHandoff, ManagedVdEntry)> {
         let tombs = self.vd_tombstones.read();
-        let tomb = tombs.iter().rev().find(|t| t.owner == self.agent_id)?;
+        let tomb = tombs
+            .iter()
+            .rev()
+            .find(|t| t.owner == self.identity_scope)?;
         Some((
             VdHandoff {
                 display_id: tomb.display_id,
@@ -1113,7 +1119,7 @@ impl DaemonState {
         if !Arc::ptr_eq(&expected.input.turn, &current.input.turn)
             || expected.app_epoch != current.app_epoch
             || expected.input.layout_id != current.input.layout_id
-            || self.is_agent() && current.human_locked
+            || self.is_identity_scoped() && current.human_locked
         {
             bail!("DISPLAY_CHANGED");
         }
@@ -1269,7 +1275,7 @@ impl DaemonState {
         while guard.len() >= MAX_ACT_MCP_PEERS {
             guard.remove(0);
         }
-        guard.push((peer_id, peer, self.agent_id.clone()));
+        guard.push((peer_id, peer, self.identity_scope.clone()));
         peer_id
     }
 
@@ -1283,7 +1289,7 @@ impl DaemonState {
         if pkg.is_empty() {
             return Ok(());
         }
-        for vd in self.for_agent(None).active_vds() {
+        for vd in self.for_identity(None).active_vds() {
             if Some(vd.display_id) == exclude_display_id {
                 continue;
             }
@@ -1410,8 +1416,8 @@ impl DaemonState {
         if peers.is_empty() {
             return;
         }
-        for (peer_id, peer, agent_id) in peers {
-            let scoped = self.for_agent(agent_id);
+        for (peer_id, peer, identity_scope) in peers {
+            let scoped = self.for_identity(identity_scope);
             let visible = active_displays
                 .iter()
                 .filter(|vd| {
@@ -1519,7 +1525,7 @@ impl DaemonState {
         {
             bail!("BLOCKED_SENSITIVE_CONTEXT: cannot relaunch deny-listed package '{pkg}'");
         }
-        self.for_agent(vd.owner.clone()).check_app(&pkg)?;
+        self.for_identity(vd.owner.clone()).check_app(&pkg)?;
         self.check_tracked_vd_app_conflict(&pkg, Some(display_id))?;
 
         let other_vd_ids: Vec<u32> = self
@@ -1865,7 +1871,7 @@ impl DaemonState {
     pub async fn notify_vd_state_changed(&self) {
         // The two local phone peers always manage the complete pool. Network
         // subscribers get a filtered snapshot for their own certificate pair.
-        self.for_agent(None).notify_phone_and_subscribers().await;
+        self.for_identity(None).notify_phone_and_subscribers().await;
     }
 
     async fn notify_phone_and_subscribers(&self) {
@@ -1963,10 +1969,10 @@ impl DaemonState {
         // Enforce 3-VD pool cap and human-control lock/yield before invoking ShellHelper:
         // if an existing same-name VD would be destroyed+recreated due to differing dimensions or flags,
         // prevent bypassing VD_HUMAN_LOCKED / HUMAN_ACTIVE_YIELD via resize-recreate.
-        let existing = self.for_agent(None).active_vds();
+        let existing = self.for_identity(None).active_vds();
         let same_name = existing
             .iter()
-            .find(|e| e.owner == self.agent_id && e.name == clean_name);
+            .find(|e| e.owner == self.identity_scope && e.name == clean_name);
         let turn = same_name
             .map(|e| e.input.turn.clone().try_lock_owned().context("INPUT_BUSY"))
             .transpose()?;
@@ -1996,7 +2002,7 @@ impl DaemonState {
             .display_id
             .filter(|&id| id > 0)
             .ok_or_else(|| anyhow!("ShellHelper vd-create returned invalid display_id"))?;
-        let actual_name = if self.is_agent() || resp.name.trim().is_empty() {
+        let actual_name = if self.is_identity_scoped() || resp.name.trim().is_empty() {
             clean_name
         } else {
             resp.name.trim().to_string()
@@ -2010,7 +2016,7 @@ impl DaemonState {
         let existing_seq = prev_entry.map(|e| e.created_seq).unwrap_or(0);
 
         let mut entry = ManagedVdEntry {
-            owner: self.agent_id.clone(),
+            owner: self.identity_scope.clone(),
             display_id,
             name: actual_name,
             width: prev_entry.map_or(actual_w, |v| v.width),
@@ -2054,7 +2060,7 @@ impl DaemonState {
     /// Reconcile local 3-VD pool against live `ShellHelper` `vd-list` and probe foreground packages.
     pub async fn sync_vd_list(&self) -> Vec<VirtualDisplayInfo> {
         let _lifecycle = self.vd_lifecycle.lock().await;
-        let local = self.for_agent(None).active_vds();
+        let local = self.for_identity(None).active_vds();
         if !local.is_empty() {
             let mut changed = false;
             match self.android.vd_list_if_running().await {
@@ -2223,12 +2229,13 @@ impl DaemonState {
             if let Some(expected) = viewer {
                 vd.check_viewer_target(expected)?;
             }
-            if vd.input.help.is_some() && (self.is_agent() || reason == VdCloseReason::IdleExpired)
+            if vd.input.help.is_some()
+                && (self.is_identity_scoped() || reason == VdCloseReason::IdleExpired)
             {
                 bail!("OWNER_ASSISTANCE");
             }
             let guard = self.interrupt_input(&vd).await?;
-            if self.is_agent() && reason == VdCloseReason::ExplicitDestroy {
+            if self.is_identity_scoped() && reason == VdCloseReason::ExplicitDestroy {
                 self.check_vd_human_control(target_id)?;
             }
             Some(guard)
@@ -2297,7 +2304,7 @@ impl DaemonState {
 
     /// Destroy ALL active VirtualDisplays cleanly (idempotent), recording `reason` tombstones.
     pub async fn destroy_all_vds(&self, remove_task: bool, reason: VdCloseReason) -> Result<usize> {
-        if self.is_agent() {
+        if self.is_identity_scoped() {
             let mut count = 0;
             for id in self.active_vd_ids() {
                 let (changed, _) = self.destroy_vd_by_id(Some(id), remove_task, reason).await?;
@@ -2818,7 +2825,7 @@ impl DaemonState {
     }
 
     pub async fn write_health_file(&self) -> Result<()> {
-        let status = self.for_agent(None).health_status().await;
+        let status = self.for_identity(None).health_status().await;
         let json = serde_json::to_vec_pretty(&status)?;
         write_secret_file(&self.paths.health_path, &json)
     }
@@ -2850,8 +2857,8 @@ mod tests {
             vec![],
         )
         .unwrap();
-        let alpha = phone.for_agent(Some("alpha".into()));
-        let beta = phone.for_agent(Some("beta".into()));
+        let alpha = phone.for_identity(Some("a1".repeat(48)));
+        let beta = phone.for_identity(Some("beta".into()));
         assert_ne!(
             alpha.worker_vd_name("default").unwrap(),
             beta.worker_vd_name("default").unwrap()
@@ -2859,7 +2866,7 @@ mod tests {
         for (id, state) in [(3, &alpha), (4, &beta)] {
             state
                 .insert_vd_entry(ManagedVdEntry {
-                    owner: state.agent_id.clone(),
+                    owner: state.identity_scope.clone(),
                     display_id: id,
                     name: "default".into(),
                     width: 600,
@@ -2895,6 +2902,16 @@ mod tests {
         let event = alpha.format_vd_events_json(&alpha.active_vds(), &HashMap::new(), true, false);
         assert!(event.contains("app.3"));
         assert!(!event.contains("app.4"));
+        let mut clients = phone_mcp_core::config::AllowedClients::default();
+        clients.add_pair(
+            "alpha",
+            &"ba".repeat(48),
+            &"a1".repeat(48),
+            Default::default(),
+            None,
+            None,
+        );
+        clients.save(&phone.paths.allowed_clients_path).unwrap();
         let ro = crate::mcp_readonly::ReadonlyMcpServer::new(alpha.clone(), None);
         assert!(ro.get_tool("get_screen_tree").is_some());
         assert!(ro.get_tool("wait_for").is_some());
@@ -2932,7 +2949,7 @@ mod tests {
             .await;
         let (key, original) = beta.last_phone_handoff().unwrap();
         assert_eq!(key.display_id, 4);
-        assert_eq!(original.owner, beta.agent_id);
+        assert_eq!(original.owner, beta.identity_scope);
         assert!(alpha.last_phone_handoff().is_none());
         let snapshot = |state: &DaemonState| -> serde_json::Value {
             serde_json::from_str(&state.format_vd_events_json(&[], &HashMap::new(), true, false))

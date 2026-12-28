@@ -263,7 +263,7 @@ impl Panel {
                 "Check the format and permissions of gateway.toml.",
             ),
             SetupOutcome::InvalidRoute => self.tr(
-                "请检查接入名称、用户编号和连接方式。",
+                "请检查路由名称、用户编号和连接方式。",
                 "Check the route name, UID and transport.",
             ),
             SetupOutcome::Duplicate => self.tr(
@@ -275,7 +275,7 @@ impl Panel {
                 "This route changed. Reload the configuration.",
             ),
             SetupOutcome::ProfileRejected => self.tr(
-                "请检查 proxy.toml、接入账号绑定和连接方式。",
+                "请检查 proxy.toml、客户端账号绑定和连接方式。",
                 "Check proxy.toml, its UID binding and the transport.",
             ),
             SetupOutcome::StorageFailure => self.tr(
@@ -320,7 +320,7 @@ impl Panel {
                         .and_then(|raw| validated_config(&route, saved.act, raw))
                 {
                     // Keep edits per client while this route's export page is open.
-                    let hint = self.tr("可选，选择或输入", "Choose or enter a name");
+                    let hint = self.tr("可选，选择或输入绑定名", "Choose or enter a binding");
                     let drafts = ClientFormat::ALL
                         .into_iter()
                         .map(|client| {
@@ -623,8 +623,8 @@ impl Panel {
                 let name = self.manager.form.name.read(cx).value.clone();
                 if !setup::valid_name(&name) {
                     self.manager.problem = Some(self.tr(
-                        "请输入提交申请时的 Agent 名称。",
-                        "Enter the agent name used for the original request.",
+                        "请输入提交申请时的配对身份名称。",
+                        "Enter the identity name used for the original request.",
                     ));
                 } else {
                     self.submit(Job::Usb {

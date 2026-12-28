@@ -1,11 +1,11 @@
 # Local release packaging. scripts/package-linux.sh prepares the payload.
 pkgname=phone-mcp-gateway
 pkgver=0.1.0
-pkgrel=19
-pkgdesc='Prism Phone MCP Gateway, desktop authorization and enrollment tools'
+pkgrel=23
+pkgdesc='Prism Phone MCP Gateway, viewer and enrollment tools'
 arch=('x86_64')
 license=('MIT')
-depends=('glibc' 'gcc-libs' 'polkit' 'zenity' 'systemd')
+depends=('glibc' 'gcc-libs' 'systemd')
 optdepends=('android-tools: ADB transport and device management')
 options=('!strip' '!debug' '!zipman')
 if [[ -x "$startdir/root/usr/bin/phone-mcp-view" ]]; then

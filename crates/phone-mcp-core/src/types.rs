@@ -9,7 +9,8 @@ fn default_true() -> bool {
     true
 }
 
-/// A subscription name is scoped to the paired Agent. Preserve case exactly.
+/// A binding name is scoped to the paired Agent. Preserve case and spelling
+/// exactly. Keep the same character set and code point limit in Manager.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubscriptionName(String);
 
@@ -23,15 +24,16 @@ impl FromStr for SubscriptionName {
     type Err = &'static str;
 
     fn from_str(name: &str) -> Result<Self, Self::Err> {
-        if (1..=32).contains(&name.len())
-            && name.starts_with(|c: char| c.is_ascii_alphanumeric())
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        {
+        static NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r"\A[\p{Unified_Ideograph}〇A-Za-z0-9][\p{Unified_Ideograph}〇A-Za-z0-9_-]{0,31}\z",
+            )
+            .expect("valid binding name pattern")
+        });
+        if NAME.is_match(name) {
             Ok(Self(name.into()))
         } else {
-            Err("use 1–32 ASCII letters, digits, _ or -, starting with a letter or digit")
+            Err("use 1–32 Han characters, ASCII letters, digits, _ or -. Do not start with _ or -")
         }
     }
 }
@@ -318,19 +320,6 @@ pub struct StoredEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ConversationSummary {
-    pub conv_key: String,
-    pub package: String,
-    pub app_label: String,
-    pub title: String,
-    pub last_sender: String,
-    pub last_preview: String,
-    pub unread_count: u64,
-    pub last_event_id: i64,
-    pub last_ts_ms: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UiElement {
     pub eid: u32,
     pub class_short: String,
@@ -364,41 +353,10 @@ pub struct ScreenTreeDto {
     pub elements: Vec<UiElement>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ClipboardDto {
-    pub available: bool,
-    pub locked: bool,
-    pub sensitive_redacted: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blocked_reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_pkg: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct McpQueryNotificationsResponse {
-    pub items: Vec<StoredEvent>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_after_id: Option<i64>,
-    pub has_more: bool,
-    pub latest_id: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct McpListConversationsResponse {
-    pub conversations: Vec<ConversationSummary>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct McpListRulesResponse {
-    pub rules: Vec<CaptureRule>,
-}
-
 #[derive(Clone)]
 pub struct TlsSessionAuth {
-    pub agent_id: Option<String>,
+    /// Stable pairing scope for ownership. Authentication uses the current leaf.
+    pub identity_scope: String,
     pub cert_sha384: [u8; 48],
     pub cert_sha384_hex: String,
     pub client_cert_der: Vec<u8>,
@@ -410,22 +368,6 @@ pub struct TlsSessionAuth {
 // ---------------------------------------------------------------------------
 // Phase 2 Shared DTOs (/mcp/act)
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ConsumeInboxAction {
-    MarkRead,
-    Archive,
-    Delete,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct McpConsumeInboxResponse {
-    pub affected_count: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub watermark_id: Option<i64>,
-    pub action: ConsumeInboxAction,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -455,26 +397,16 @@ pub struct McpReadScrollFeedResponse {
 #[serde(rename_all = "snake_case")]
 pub enum AndroidKey {
     Back,
-    Home,
-    Recents,
     Enter,
     Delete,
-    VolumeUp,
-    VolumeDown,
-    Wake,
 }
 
 impl AndroidKey {
     pub fn keycode(self) -> u32 {
         match self {
             Self::Back => 4,
-            Self::Home => 3,
-            Self::Recents => 187,
             Self::Enter => 66,
             Self::Delete => 67,
-            Self::VolumeUp => 24,
-            Self::VolumeDown => 25,
-            Self::Wake => 224,
         }
     }
 }
@@ -490,20 +422,6 @@ pub struct McpActExecResponse {
     pub resolved_xy: Option<[i32; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ManageRuleOp {
-    List,
-    Upsert,
-    Delete,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct McpManageRulesResponse {
-    pub rules: Vec<CaptureRule>,
-    pub changed: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -534,7 +452,15 @@ mod tests {
 
     #[test]
     fn subscription_names_are_literal_case_sensitive_identifiers() {
-        for name in ["0", "Daily_Reports-2", &"x".repeat(32)] {
+        for name in [
+            "0",
+            "Daily_Reports-2",
+            "日报_第2组",
+            "群聊-HPC",
+            "〇一",
+            &"x".repeat(32),
+            &"𠮷".repeat(32),
+        ] {
             assert_eq!(name.parse::<SubscriptionName>().unwrap().as_str(), name);
         }
         for name in [
@@ -545,7 +471,11 @@ mod tests {
             "a\nb",
             "x\"y",
             "x/y",
-            "中文",
+            "-日报",
+            "日报。",
+            "日\u{200b}报",
+            "日报\n",
+            &"中".repeat(33),
             &"x".repeat(33),
         ] {
             assert!(name.parse::<SubscriptionName>().is_err());

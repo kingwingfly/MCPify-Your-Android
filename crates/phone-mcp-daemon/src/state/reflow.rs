@@ -42,7 +42,7 @@ impl DaemonState {
     pub(crate) fn publish_snapshot(&self, snapshot: CachedSnapshot) -> Result<(), rmcp::ErrorData> {
         let displays = self.vds.read();
         let valid = if snapshot.display_id == 0 {
-            !self.is_agent()
+            !self.is_identity_scoped()
         } else {
             displays.get(&snapshot.display_id).is_some_and(|vd| {
                 self.can_see(&vd.owner)
@@ -86,7 +86,7 @@ impl DaemonState {
     ) -> Result<()> {
         let id = request.display_id;
         ensure!(
-            !self.is_agent() && id > 0 && request.attach_token > 0,
+            !self.is_identity_scoped() && id > 0 && request.attach_token > 0,
             "INVALID_DISPLAY_ID"
         );
         let lifecycle = self.vd_lifecycle.lock().await;
