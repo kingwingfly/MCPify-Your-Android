@@ -489,8 +489,11 @@ def check_handoff(guest, agent, other, reader, did):
                 f"-c android.intent.category.LAUNCHER -f 0x10200000 -n {CLOCK}/.DeskClock >/dev/null")
     wait(lambda: not has_bubble(guest, did), "Taking Clock did not remove its Bubble")
     other.tool("handoff", op="status", display_id=did, expected_error="INVALID_DISPLAY_ID")
+    other.tool("handoff", op="wait", display_id=did, timeout_ms=100, expected_error="INVALID_DISPLAY_ID")
     status = json.loads(agent.tool("handoff", op="status", display_id=did))
     require(status["status"] == "on_phone" and status["can_reopen"], "No recoverable Clock handoff")
+    require(json.loads(agent.tool("handoff", op="wait", display_id=did, timeout_ms=100)) == status,
+            "Waiting on a retired display changed the handoff")
     key = {"op": "reopen", "display_id": did, "closed_at_ms": status["closed_at_ms"]}
     agent.tool("handoff", **key, expected_error="FOREGROUND_CONFLICT")
     require(CLOCK in guest.shell("dumpsys window | grep mCurrentFocus || true"), "Agent moved user's app")

@@ -120,7 +120,8 @@ impl Help {
         json!({
             "display_id": id, "status": if pending {"help_requested"} else {"owner_assisting"},
             "request_id": (pending && self.access.same_connection(requester)).then_some(&self.id),
-            "can_reopen": false, "next":"wait_for_owner_then_check_status"
+            "can_reopen": false, "next":"handoff_wait",
+            "handoff":{"op":"wait","display_id":id}
         })
     }
 }
@@ -218,6 +219,7 @@ impl DaemonState {
     }
 
     fn refresh_help(&self, id: u32) {
+        self.vd_ready_notify.notify_waiters();
         self.clear_vd_gate_cache(Some(id));
         self.cancel_vd_stream(id, StreamStopReason::SensitiveOrPaused);
         self.withdraw_display_approvals(id);
@@ -226,6 +228,47 @@ impl DaemonState {
         tokio::spawn(async move {
             state.notify_vd_state_changed().await;
         });
+    }
+
+    /// Subscribe before observing the display, including on the first pass.
+    /// Taking control changes the card, but the same request lasts until handback.
+    /// A wait does not own the display turn or prolong the owner's deadline.
+    pub(crate) async fn wait_for_help(
+        &self,
+        id: u32,
+        access: &ConnectionPermit,
+        timeout: Duration,
+    ) -> Result<Option<Value>> {
+        let deadline = Instant::now() + timeout;
+        let mut original = None;
+        loop {
+            let changed = self.vd_ready_notify.notified();
+            access.check(self)?;
+            let Some(vd) = self.active_vd(id) else {
+                return Ok(None);
+            };
+            if let Some((seq, request)) = &original {
+                ensure!(*seq == vd.created_seq, "DISPLAY_CHANGED");
+                ensure!(
+                    vd.input.help.as_ref().is_none_or(|h| &h.id == request),
+                    "HELP_EXPIRED"
+                );
+            }
+            let Some(help) = vd.input.help else {
+                return Ok(None);
+            };
+            original.get_or_insert_with(|| (vd.created_seq, help.id.clone()));
+            if Instant::now() >= deadline {
+                let mut status = help.status(id, access);
+                status["wait_timed_out"] = true.into();
+                return Ok(Some(status));
+            }
+            tokio::select! {
+                _ = access.stop.cancelled() => anyhow::bail!("CLIENT_DISCONNECTED"),
+                _ = changed => (),
+                _ = tokio::time::sleep_until(deadline) => (),
+            }
+        }
     }
 
     pub(crate) async fn request_help(
@@ -530,6 +573,79 @@ mod tests {
             help_action: action,
             viewer_check: None,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_wait_survives_takeover_and_completes_only_on_handback() {
+        let (_tmp, owner, agent, client) = phone();
+        let request = ask(&agent, &client).await.unwrap();
+        assert_eq!(request["handoff"], json!({"op":"wait", "display_id":7}));
+        let short = Duration::from_millis(10);
+        let timed = agent
+            .wait_for_help(7, &client, short)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(timed["wait_timed_out"], true);
+        assert_eq!(timed["status"], "help_requested");
+        let wait = agent.wait_for_help(7, &client, Duration::from_secs(30));
+        tokio::pin!(wait);
+        assert!(tokio::time::timeout(short, &mut wait).await.is_err());
+        let card = owner.approval_list().pop().unwrap();
+        owner
+            .decide_help(decision(&card, Action::Take))
+            .await
+            .unwrap();
+        assert!(tokio::time::timeout(short, &mut wait).await.is_err());
+        let held = owner.approval_list().pop().unwrap();
+        owner
+            .decide_help(decision(&held, Action::Return))
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(short, wait)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            agent
+                .wait_for_help(7, &client, short)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let vd = agent.active_vd(7).unwrap();
+        assert_eq!(vd.input.help_result, Some("returned"));
+        assert!(vd.input.needs_observation);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_does_not_follow_a_replacement_or_release_owner_on_disconnect() {
+        let (_tmp, owner, agent, client) = phone();
+        let original = ask(&agent, &client).await.unwrap();
+        let short = Duration::from_millis(10);
+        let wait = agent.wait_for_help(7, &client, Duration::from_secs(10));
+        tokio::pin!(wait);
+        assert!(tokio::time::timeout(short, &mut wait).await.is_err());
+        agent
+            .cancel_help(7, original["request_id"].as_str().unwrap(), &client)
+            .await
+            .unwrap();
+        ask(&agent, &client).await.unwrap();
+        assert_eq!(wait.await.unwrap_err().to_string(), "HELP_EXPIRED");
+        let card = owner.approval_list().pop().unwrap();
+        owner
+            .decide_help(decision(&card, Action::Take))
+            .await
+            .unwrap();
+        let wait = agent.wait_for_help(7, &client, Duration::from_secs(10));
+        tokio::pin!(wait);
+        assert!(tokio::time::timeout(short, &mut wait).await.is_err());
+        client.stop.cancel();
+        assert_eq!(wait.await.unwrap_err().to_string(), "CLIENT_DISCONNECTED");
+        assert!(agent.help_in_progress(7));
     }
 
     #[tokio::test]

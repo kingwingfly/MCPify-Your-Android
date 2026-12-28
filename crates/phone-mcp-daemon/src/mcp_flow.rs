@@ -608,6 +608,7 @@ pub(super) async fn batch(
 #[serde(rename_all = "snake_case")]
 enum HandoffOp {
     Status,
+    Wait,
     Reopen,
     RequestHelp,
     CancelHelp,
@@ -626,10 +627,16 @@ pub(super) struct HandoffParams {
     reason: Option<crate::state::assistance::Reason>,
     /// Required only for cancel_help on the original connection while still pending.
     request_id: Option<String>,
+    /// Only for wait. Default 20000 ms. A timeout ends this call, never the handoff.
+    #[schemars(range(min = 1, max = 30000))]
+    timeout_ms: Option<u32>,
 }
 
 fn handoff_status(state: &DaemonState, id: u32) -> Result<CallToolResult, McpError> {
     if let Some(vd) = state.active_vd(id) {
+        if vd.input.help.is_some() {
+            return Err(invalid("OWNER_ASSISTANCE"));
+        }
         let blocked = state
             .check_vd_human_control(id)
             .err()
@@ -676,7 +683,24 @@ pub(super) async fn handoff(
         .extensions
         .get::<ConnectionPermit>()
         .ok_or_else(|| invalid("MISSING_CONNECTION"))?;
+    if p.timeout_ms.is_some() && !matches!(p.op, HandoffOp::Wait) {
+        return Err(invalid("timeout_ms is only valid for wait"));
+    }
     let key = match (p.op, p.closed_at_ms, p.reason, p.request_id) {
+        (HandoffOp::Wait, None, None, None) => {
+            let timeout = p.timeout_ms.unwrap_or(20_000);
+            if !(1..=30_000).contains(&timeout) {
+                return Err(invalid("timeout_ms must be between 1 and 30000"));
+            }
+            if let Some(pending) = state
+                .wait_for_help(p.display_id, access, Duration::from_millis(timeout.into()))
+                .await
+                .map_err(super::input_error)?
+            {
+                return Ok(CallToolResult::structured(pending));
+            }
+            return handoff_status(state, p.display_id);
+        }
         (HandoffOp::Status, None, None, None) => {
             if let Some(vd) = state.active_vd(p.display_id)
                 && let Some(help) = vd.input.help

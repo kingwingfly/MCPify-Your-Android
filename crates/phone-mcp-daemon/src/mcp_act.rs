@@ -1578,7 +1578,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "handoff",
-        description = "On a live display request_help for manual_input, login or verification on a paired root phone. Stop all actions and check status while help_requested or owner_assisting. Only cancel a pending request using cancel_help and its request_id. After return, read the screen again. If status is on_phone, wait for the user to leave the app before explicit reopen with display_id and closed_at_ms. Never repeat an uncertain action.",
+        description = "On a live display request_help once for manual_input, login or verification on a paired root phone. Follow with op=wait on that display. Keep calling wait while help_requested or owner_assisting, even on wait_timed_out. Do not ask the user to message you to resume. Status returns immediately. Only cancel a pending request with cancel_help and its request_id. After last_help=returned read the screen again and check what was completed. Stop on decline, expiry or cancellation. For on_phone wait for the owner to leave the app before explicit reopen with display_id and closed_at_ms. Never repeat an uncertain action.",
         annotations(
             title = "Ask the Phone Owner for Help or Reopen a Display",
             read_only_hint = false,
@@ -1707,7 +1707,7 @@ impl ServerHandler for ActMcpServer {
     fn get_info(&self) -> McpServerConfig {
         if self.state.is_agent() {
             return McpServerConfig::new(ServerCapabilities::builder().enable_tools().enable_logging().build())
-                .with_instructions("For chat summaries use the Readonly shared conversation tools. If unavailable, explain that the owner must share conversations in Prism Manager. Do not create displays, open apps or search local files as a fallback. For explicit screen tasks create your own display. Check launch.ready before acting and use wait_for if false. Pass display_id and the latest layout_id for coordinates when present. Use feedback for compact changes. On takeover or OWNER_ASSISTANCE stop input and observe handoff status. After return, read the display again. Follow error.data.next. Never repeat uncertain writes or automatically resend a denied or expired request. Phone-wide actions are reserved for the owner.");
+                .with_instructions("For chat summaries use the Readonly shared conversation tools. If unavailable, explain that the owner must share conversations in Prism Manager. Do not create displays, open apps or search local files as a fallback. For explicit screen tasks create your own display. Check launch.ready before acting and use wait_for if false. Pass display_id and the latest layout_id for coordinates when present. Use feedback for compact changes. For owner help request_help once. While help_requested or owner_assisting, stop input and use handoff op=wait until the owner finishes. After return, read the display again and check what was already completed. Follow error.data.next. Never repeat uncertain writes or automatically resend a denied or expired request. Phone-wide actions are reserved for the owner.");
         }
         McpServerConfig::new(
             ServerCapabilities::builder()

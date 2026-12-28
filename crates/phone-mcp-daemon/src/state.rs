@@ -858,6 +858,7 @@ impl DaemonState {
             }
             drop(guard);
             if close_help {
+                self.vd_ready_notify.notify_waiters();
                 self.approvals_changed();
             }
         }
