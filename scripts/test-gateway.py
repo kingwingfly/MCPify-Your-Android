@@ -17,6 +17,7 @@ from pathlib import Path
 from mcp_test import BIN, INIT, ROOT, call, panel, process, require
 
 DAEMON = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug/phone-mcpd"
+TEST_THREAD = "r_" + "23" * 16
 
 
 def run(*args, data=None, expect=True):
@@ -256,13 +257,50 @@ def prepare_headless(root, binaries):
     clients = tomllib.loads((home / "pki/allowed_clients.toml").read_text())["clients"]
     for name, mode in roles.items():
         identity = next(c for c in clients if c["label"] == name and c["role"] == "act")
-        policy = json.dumps({"approval": mode, "packages": ["org.example.calculator"]}).encode()
+        policy = json.dumps({"approval": mode, "packages": ["org.example.calculator"],
+                             "shared_threads": [TEST_THREAD] if name == "off" else []}).encode()
         run(*phone[0], "authority", "policy", "--name", name, "--sha384", identity["sha384"],
-            "--set-approval", data=policy)
+            "--set-approval", "--set-shared-threads", data=policy)
         routes.append(f'[[route]]\nname="{prefix}-{name}"\nprofile="../{name}/proxy.toml"\n'
                       'transport="direct"\naccess="act"\nauto_preview=true\n')
     cfg.write_text("".join(routes))
     return phone, cfg, prefix
+
+
+def check_message_wait(phone, cfg, reader):
+    """Use a synthetic empty grant. Never query a real phone or a desktop profile."""
+    def read(seq, **fields):
+        params = {"name": "read_shared_messages", "arguments": {"conversation_id": TEST_THREAD, **fields}}
+        return call(reader, "tools/call", params, seq, timeout=8)
+
+    def data(reply):
+        return json.loads(reply["result"]["content"][0]["text"])
+
+    start = data(read(3))
+    require(not start["messages"] and start["coverage"]["chat_history_complete"] == "unknown",
+            "empty captures were treated as a complete chat")
+    before = time.monotonic()
+    page = data(read(4, after_cursor=start["cursor"], query="fixture", wait_ms=120))
+    require(page["wait_timed_out"] and not page["messages"] and time.monotonic() - before >= .10,
+            "message wait did not respect its deadline")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        waiting = pool.submit(read, 5, after_cursor=page["cursor"], wait_ms=20000)
+        time.sleep(.3)
+        require(not waiting.done(), "message wait ended before revocation")
+        clients = tomllib.loads((cfg.parent / "pki/allowed_clients.toml").read_text())["clients"]
+        current = next(c for c in clients if c["label"] == "off" and c["role"] == "act")
+        policy = {**current["policy"], "shared_threads": []}
+        run(*phone[0], "authority", "policy", "--name", "off", "--sha384", current["sha384"],
+            "--set-shared-threads", data=json.dumps(policy).encode())
+        try:
+            reply = waiting.result(timeout=5)
+        except (BrokenPipeError, EOFError):
+            pass
+        except RuntimeError as error:
+            require(str(error) == "stdio proxy exited", "revocation failed to close the message wait")
+        else:
+            require("error" in reply, "message wait returned data after revocation")
+    print("Bounded shared-message wait and live access revocation passed")
 
 
 def check_headless(root, binaries, wait_for_expiry=False):
@@ -294,7 +332,7 @@ def check_headless(root, binaries, wait_for_expiry=False):
 
         params = {"name": "manage_virtual_display", "arguments": {"op": "list"}}
         client("off", allowed=False)
-        client("off", "readonly")
+        check_message_wait(phone, cfg, client("off", "readonly"))
         limited = client("limited")
         require("result" in call(limited, "tools/call", params, 3), "limited app access blocked")
         old = client("old")

@@ -13,6 +13,18 @@ pub(super) struct CaptureLink {
 }
 
 impl DaemonState {
+    pub(crate) fn notification_availability(&self) -> &'static str {
+        if self.kill_switch().capture_paused {
+            return "paused";
+        }
+        let link = self.capture.lock();
+        if link.connected && link.listener {
+            "listening"
+        } else {
+            "unavailable"
+        }
+    }
+
     pub fn capture_changed(&self) {
         if let Some(tx) = self.bridge_push_tx.read().as_ref() {
             let _ = tx.send(IpcMessage::CaptureChanged {});

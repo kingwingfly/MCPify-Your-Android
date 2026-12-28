@@ -572,6 +572,7 @@ async fn dispatch_authed_http(
         }
         let mut req = req.map(Body::new);
         req.extensions_mut().insert(auth);
+        req.extensions_mut().insert(connection.stop.clone());
         return router.call(req).await;
     }
 

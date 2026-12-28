@@ -13,7 +13,7 @@ use phone_mcp_core::types::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
+use tokio::sync::{broadcast, oneshot};
 use zeroize::Zeroizing;
 
 pub(crate) mod approval_history;
@@ -138,6 +138,7 @@ struct EncryptedEventPayload {
 
 enum DbCmd {
     Shared {
+        pin: [u8; 48],
         policy: phone_mcp_core::config::AgentPolicy,
         read: Option<shared::ReadMessages>,
         reply: oneshot::Sender<Result<serde_json::Value>>,
@@ -203,6 +204,7 @@ enum DbCmd {
 #[derive(Clone)]
 pub struct EventStore {
     tx: cb::Sender<DbCmd>,
+    arrivals: broadcast::Sender<String>,
 }
 
 impl EventStore {
@@ -216,14 +218,14 @@ impl EventStore {
                 .with_context(|| format!("create db parent dir {}", parent.display()))?;
         }
         let (tx, rx) = cb::unbounded::<DbCmd>();
-        let (init_tx, init_rx) = cb::bounded::<Result<()>>(1);
+        let (init_tx, init_rx) = cb::bounded::<Result<broadcast::Sender<String>>>(1);
 
         thread::Builder::new()
             .name("sqlite-actor".into())
             .spawn(
                 move || match StorageActor::open(&db_path, master_key, initial_cutoff_ms) {
                     Ok(mut actor) => {
-                        let _ = init_tx.send(Ok(()));
+                        let _ = init_tx.send(Ok(actor.arrivals.clone()));
                         actor.run(rx);
                     }
                     Err(e) => {
@@ -233,11 +235,11 @@ impl EventStore {
             )
             .context("spawn sqlite actor thread")?;
 
-        init_rx
+        let arrivals = init_rx
             .recv()
             .context("sqlite actor exited during initialization")??;
 
-        Ok(Self { tx })
+        Ok(Self { tx, arrivals })
     }
 
     pub async fn insert_notification(&self, events: Vec<NewEvent>, rolling: bool) -> Result<usize> {
@@ -388,6 +390,7 @@ impl EventStore {
 }
 
 struct StorageActor {
+    arrivals: broadcast::Sender<String>,
     approval_file: PathBuf,
     disk: Connection,
     mem: Connection,
@@ -537,6 +540,7 @@ impl StorageActor {
         let next_id = max_id.max(seq_id) + 1;
 
         let mut actor = Self {
+            arrivals: broadcast::channel(128).0,
             approval_file: db_path.with_file_name("approval-history.bin"),
             disk,
             mem,
@@ -638,12 +642,13 @@ impl StorageActor {
                     let _ = reply.send(self.handle_query(query));
                 }
                 DbCmd::Shared {
+                    pin,
                     policy,
                     read,
                     reply,
                 } => {
                     if !reply.is_closed() {
-                        let _ = reply.send(self.shared_messages(&policy, read));
+                        let _ = reply.send(self.shared_messages(&pin, &policy, read));
                     }
                 }
                 DbCmd::ListConversations {
@@ -897,8 +902,13 @@ impl StorageActor {
             consumed: false,
         };
         let tx = self.mem.transaction()?;
-        insert_mem_row(&tx, &stored, &self.anon_key, event.pseudonymize, false)?;
+        let thread = insert_mem_row(&tx, &stored, &self.anon_key, event.pseudonymize, false)?;
         tx.commit()?;
+        // Signal only committed, newly inserted notifications. Waiters still
+        // have to read through the current grant and the redacted projection.
+        if stored.source == EventSource::Notification {
+            let _ = self.arrivals.send(thread);
+        }
 
         Ok(InsertOutcome::Inserted(id))
     }
@@ -1637,7 +1647,7 @@ fn insert_mem_row(
     anon_key: &[u8; 32],
     pseudonymize: bool,
     archived: bool,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<String> {
     // Old Capture versions sometimes included an unread count in both the
     // title and the conversation key. Preserve the original key for exact
     // local deletion, but group and display historical rows like live posts.
@@ -1712,7 +1722,7 @@ fn insert_mem_row(
         "INSERT INTO fts_events (event_id, title, sender, text) VALUES (?1, ?2, ?3, ?4)",
         params![e.id, mcp_title, mcp_sender, e.text],
     )?;
-    Ok(())
+    Ok(local_thread)
 }
 
 fn row_to_stored_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredEvent> {
