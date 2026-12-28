@@ -107,6 +107,12 @@ transport = "direct"
     run(*gateway, "--check")
     exports = json.loads(run(*gateway, "--print-for", str(uid)))["mcpServers"]
     require(len(exports) == 4 and not any("other" in key for key in exports), "wrong config scope")
+    selection = [*gateway, "--print-for", str(uid), "--route"]
+    chosen = json.loads(run(*selection, name + "-alpha", "--default-subscription", "today",
+                            "--ack-after-summary"))["mcpServers"]
+    require(set(chosen) == {f"phone-{name}-alpha-{role}" for role in ("act", "readonly")},
+            "preferences crossed routes")
+    run(*selection, name + "-other", "--default-subscription", "today", expect=False)
     require("proxy.toml" not in json.dumps(exports) and "serial" not in json.dumps(exports),
             "owner-only details leaked")
     require(not list(root.glob("*/desktop-client.uid")), "check published a binding")
@@ -258,7 +264,7 @@ def prepare_headless(root, binaries):
     for name, mode in roles.items():
         identity = next(c for c in clients if c["label"] == name and c["role"] == "act")
         policy = json.dumps({"approval": mode, "packages": ["org.example.calculator"],
-                             "shared_threads": [TEST_THREAD] if name == "off" else []}).encode()
+                             "shared_threads": [TEST_THREAD] if name in ("off", "limited") else []}).encode()
         run(*phone[0], "authority", "policy", "--name", name, "--sha384", identity["sha384"],
             "--set-approval", "--set-shared-threads", data=policy)
         routes.append(f'[[route]]\nname="{prefix}-{name}"\nprofile="../{name}/proxy.toml"\n'
@@ -276,6 +282,11 @@ def check_message_wait(phone, cfg, reader):
     def data(reply):
         return json.loads(reply["result"]["content"][0]["text"])
 
+    subscriptions = data(call(reader, "tools/call", {"name": "list_message_subscriptions", "arguments": {}}, 10))
+    require(subscriptions == {"subscriptions": []}, "sharing silently created a subscription")
+    pull = call(reader, "tools/call", {"name": "pull_shared_messages",
+        "arguments": {"subscription":"default","conversation_id":TEST_THREAD}}, 11)
+    require("SUBSCRIPTION_UNAVAILABLE" in json.dumps(pull), "pull without owner opt-in")
     start = data(read(3))
     require(not start["messages"] and start["coverage"]["chat_history_complete"] == "unknown",
             "empty captures were treated as a complete chat")
@@ -320,20 +331,67 @@ def check_headless(root, binaries, wait_for_expiry=False):
         require(all(r["auto_preview"] and not r["viewer"] for r in panel(cfg)["routes"]),
                 "desktop-free preview setting must not start a viewer")
 
-        def client(name, role="act", allowed=True):
+        def client(name, role="act", allowed=True, subscription=None, ack=False):
+            extra = ["--default-subscription", subscription] if subscription else []
+            if ack:
+                extra.append("--ack-after-summary")
             p = stack.enter_context(process(proxy, "connect", "--route", prefix + "-" + name,
-                                             "--endpoint", role))
+                                             "--endpoint", role, *extra))
+            if subscription:
+                probe = call(p, "server/discover", {}, 0)
+                require(probe["error"]["code"] == -32601, "discovery failed with preferences")
             reply = call(p, "initialize", INIT, 1)
             require(("result" in reply) == allowed, "unexpected Act access")
             if allowed:
                 call(p, "notifications/initialized", {})
-                require("result" in call(p, "tools/list", {}, 2), "discovery failed in SSH")
+                tools = call(p, "tools/list", {}, 2)["result"]["tools"]
+                if subscription:
+                    guidance = reply["result"]["instructions"]
+                    require(subscription in guidance and ("after a successful summary" in guidance) == ack,
+                            "client did not get its own progress preference")
+                    targets = {"ack_shared_messages"} if role == "act" else {
+                        "list_message_subscriptions", "pull_shared_messages"}
+                    require({t["name"] for t in tools if subscription in t["description"]} == targets,
+                            "client hints missing or attached to unrelated tools")
+                else:
+                    require("recap_" not in json.dumps([reply, tools]), "preference leaked to another client")
             return p
 
         params = {"name": "manage_virtual_display", "arguments": {"op": "list"}}
         client("off", allowed=False)
         check_message_wait(phone, cfg, client("off", "readonly"))
-        limited = client("limited")
+        first = client("limited", "readonly", subscription="recap_codex", ack=True)
+        second = client("limited", "readonly", subscription="recap_agy")
+        for reader, expected, other in ((first, "recap_codex", "recap_agy"), (second, "recap_agy", "recap_codex")):
+            discovery = json.dumps(call(reader, "tools/list", {}, 3))
+            require(expected in discovery and other not in discovery, "preferences crossed clients")
+            observed = call(reader, "tools/call", {"name":"list_message_subscriptions","arguments":{}}, 4)
+            require(json.loads(observed["result"]["content"][0]["text"]) == {"subscriptions":[]},
+                    "client preferences must not create subscriptions or change results")
+        print("Two clients on one route retained independent defaults without creating subscriptions")
+        for seq, fields in enumerate(({}, {"arguments": {}}), 21):
+            result = call(second, "tools/call", {"name": "list_message_subscriptions", **fields}, seq)
+            require("result" in result and not result["result"].get("isError")
+                    and json.loads(result["result"]["content"][0]["text"]) == {"subscriptions":[]},
+                    f"empty subscription arguments failed for variant {seq}")
+        invalid = call(second, "tools/call", {"name":"list_message_subscriptions","arguments":None}, 23)
+        require(invalid.get("error", {}).get("code") == -32602, "null arguments must fail validation")
+        print("Subscription listing accepts omitted or empty arguments and rejects null")
+        route = prefix + "-limited"
+        def browse(uid=os.geteuid()):
+            try:
+                return panel(cfg, "subscriptions", route, client_uid=uid)
+            except (ConnectionError, json.JSONDecodeError):
+                return None
+        require(browse() == {"subscriptions": []}, "panel could not load a scoped empty list")
+        require(browse(os.geteuid()+1) is None, "panel queried a different client account")
+        require("subscriptions" not in json.dumps(panel(cfg)), "regular snapshots leaked the catalog")
+        require(panel(cfg, "pause", route)["outcome"] == "Ok", "pause failed")
+        require(browse() is None, "paused route allowed a subscription probe")
+        require(panel(cfg, "resume", route)["outcome"] == "Ok", "resume failed")
+        require(browse() == {"subscriptions":[]}, "resume did not restore the catalog")
+        print("Scoped on-demand subscriptions, UID and local pause passed")
+        limited = client("limited", subscription="recap_codex", ack=True)
         require("result" in call(limited, "tools/call", params, 3), "limited app access blocked")
         old = client("old")
         require("DESKTOP_UNAVAILABLE" in json.dumps(call(old, "tools/call", params, 3)),
@@ -374,6 +432,11 @@ def check_headless(root, binaries, wait_for_expiry=False):
                     "unanswered phone approval did not expire safely")
             require("result" in call(limited, "tools/call", params, 5), "timeout blocked another route")
             print("Fresh connection after cancellation and real phone approval timeout passed")
+
+        ack = call(limited, "tools/call", {"name":"ack_shared_messages","arguments":{
+            "subscription":"default","conversation_id":TEST_THREAD,"receipt":"0"*88}}, 12)
+        require("ACK_UNAVAILABLE" in json.dumps(ack), "signed Act accepted an unknown subscription")
+        print("Explicit subscription opt-in and refusal of invalid signed acknowledgements passed")
 
         # A transport loss while the phone is waiting for consent must finish the
         # original RPC promptly, even if the local stdio connection is still open.

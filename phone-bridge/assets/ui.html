@@ -287,6 +287,7 @@
     gap: 1px; min-height: 68px; color: var(--muted); font-size: .9375rem; font-weight: 550;
   }
   .hero-stats strong { color: var(--text); font-size: min(1.45rem, 7cqw); font-variant-numeric: tabular-nums; line-height: 1.25; }
+  .hero-stats button span { text-wrap:balance; }
   .hero-stats button:active strong { color: var(--primary); }
   .hero-stats button + button::before {
     content: ""; position: absolute; left: 0; top: 25%; height: 50%; width: 1px; background: var(--border);
@@ -901,23 +902,27 @@
   }
   .rule-options input:checked { border: 6px solid var(--primary); }
   /* Agent access */
-  .pair-intro, .agent-line, .access-heading, .approval-option, .access-setting,
+  .agent-line, .access-heading, .approval-option, .access-setting,
   .server-line { display: flex; align-items: center; gap: 12px; }
-  .pair-intro {
-    padding: 19px 12px 19px 19px;
-    gap: 4px;
-    border-radius: var(--radius);
-    background: linear-gradient(115deg, var(--tint), var(--surface-tonal));
-  }
-  .pair-intro p { font-weight: 510; line-height: 1.45; margin: 0 0 15px; text-wrap: pretty; }
-  .pair-intro > div { flex: 1; min-width: 0; }
-  .pair-art { width: 36%; max-width: 154px; flex: none; }
-  .pair-intro .btn { padding-inline: 15px; border-radius: 24px; gap: 6px; }
   .access-toolbar { margin: 14px -4px 6px 3px; }
   .access-toolbar .card-title { font-size: 1.125rem; }
   .access-toolbar .icon-btn { color: var(--muted); }
+  .access-tools { display:flex; gap:4px; align-items:center; }
+  #addAgent { color:var(--primary); background:var(--tint); }
+  #threadRead { color:var(--primary); background:var(--tint); }
+  #threadRead svg { width:22px; height:22px; }
   .agent-group { padding: 0 16px; margin-bottom: 0; }
-  .card.approval-links { display: flex; padding: 0; align-items: center; overflow: hidden; }
+  .card.approval-links { display: flex; flex-wrap:wrap; padding: 0; align-items: center; overflow: hidden; }
+  #subscriptionLink { display:flex; flex:0 0 100%; gap:8px; align-items:center; border-top:1px solid var(--border); font-weight:600; }
+  #subscriptionLink .glyph:first-child { color:var(--primary); }
+  #subscriptionLink .glyph:last-child { margin-inline-start:auto; color:var(--muted); }
+  #subscriptionRows { height:min(61dvh,530px); min-height:0; padding-bottom:max(18px,env(safe-area-inset-bottom)); }
+  #subscriptionRows .agent-line { padding:12px 0; }
+  .consumer-item { display:block; margin-top:8px; overflow-wrap:anywhere; font-size:1rem; }
+  .consumer-item + .consumer-item { border-top:1px solid var(--border); padding-top:10px; }
+  .consumer-item b { color:var(--primary); font-weight:600; }
+  .consumer-item .access-sub { display:block; margin-top:4px; }
+  .consumer-item .subscription-warning { margin:4px 0 0; }
   .approval-links button { min-height: 60px; padding: 10px 14px; }
   .approval-links button:active { background: var(--surface-tonal); }
   #historyLink { display: flex; flex: none; align-items: center; gap: 8px; padding-inline-start: 0; white-space: nowrap; font-weight: 560; color: var(--primary); }
@@ -1040,6 +1045,30 @@
   .agent-policy .renewal + .access-sub { margin-top: 12px; }
   .share-entry { width: 100%; text-align: start; background: none; color: var(--text); border-top: 1px solid var(--border); }
   .share-entry .glyph { color: var(--muted); }
+  #subscriptionPanel { min-height:0; height:min(61dvh,530px); }
+  #subscriptionPanel .sub-tools, .subscription-row summary, .sub-chat {
+    display:flex; align-items:center; justify-content:space-between; gap:10px;
+  }
+  #subscriptionPanel .access-sub { line-height:1.45; }
+  .subscription-row { padding:0 14px; margin:10px 0; border-radius:18px; background:var(--surface-container); }
+  .subscription-row summary { cursor:pointer; list-style:none; padding:16px 0; }
+  .subscription-row summary::-webkit-details-marker { display:none; }
+  .subscription-row summary > span { min-width:0; flex:1; }
+  .subscription-row summary strong { overflow-wrap:anywhere; }
+  .subscription-row summary b, .sub-chat span:last-child { color:var(--primary); font-weight:600; font-size:.9375rem; }
+  .subscription-row .danger { color:var(--danger); }
+  .subscription-row p { margin:0 0 10px; }
+  .subscription-row summary .access-sub { margin-top:4px; }
+  .sub-tools + .access-sub { margin:14px 0; }
+  .subscription-row summary svg { width:18px; height:18px; color:var(--muted); }
+  .subscription-row[open] summary svg { transform:rotate(90deg); }
+  .subscription-row .btn-row { margin:0; gap:4px; padding:6px 0 12px; justify-content:space-between; }
+  .subscription-row .btn { padding-inline:10px; min-height:42px; }
+  .subscription-warning { color:var(--danger); margin:0 0 10px; }
+  .sub-start { margin:14px 0 20px; }
+  .sub-chat { border-top:1px solid var(--border); padding:12px 0; }
+  .sub-chat span:first-child { min-width:0; overflow-wrap:anywhere; }
+  .sub-chat span:last-child { flex:none; }
   #sharePicker { display: flex; flex-direction: column; min-height: 0; height: min(60dvh, 510px); }
   .share-note { padding: 0 20px 12px; font-size: .9375rem; line-height: 1.45; color: var(--muted); }
   .share-search { display: flex; align-items: center; gap: 6px; margin: 0 18px 12px; }
@@ -1110,8 +1139,6 @@
   #confirmSheetScrim .btn { border-radius: 24px; }
   #confirmSheetScrim .btn-ghost { background: var(--surface-container); color: var(--text); }
   @media (max-width: 23rem) {
-    .pair-intro { padding: 15px 10px 15px 15px; }
-    .pair-art { width: 29%; }
     .agent-copy { margin-inline: 3px; }
     .approval-option { gap: 9px; }
     .access-body { padding-inline: 14px; }
@@ -1230,6 +1257,7 @@
           <summary class="icon-btn" data-label="msg_actions"><svg class="glyph dots" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v.2m0 6.8v.2M12 19v.2"/></svg></summary>
           <div class="inbox-menu">
             <button onclick="refreshAll()" data-i18n="btn_refresh"></button>
+            <button id="markAllBtn" class="hidden" onclick="markAllRead()" data-i18n="all_read"></button>
             <button id="storageBtn" onclick="openUtility('storageScrim')" data-i18n="inbox_storage" disabled></button>
             <button id="queueBtn" onclick="promptClearQueue()" disabled></button>
             <button onclick="openConfirm(tr('btn_clear_read'),tr('clear_read_desc'),clearReadMessages)" data-i18n="btn_clear_read">清理已读消息</button>
@@ -1319,9 +1347,9 @@
           <button class="hero-change" data-label="hero_change" onclick="nextHeroScene()"></button>
         </div>
         <div class="hero-stats">
-          <button onclick="selectView('messages')"><strong id="heroUnread">—</strong><span data-i18n="flt_unread"></span></button>
-          <button class="owner-only" onclick="selectView('agents')"><strong id="heroAgents">—</strong><span data-i18n="nav_agents"></span></button>
-          <button onclick="selectView('displays')"><strong id="heroDisplays">—</strong><span data-i18n="nav_displays"></span></button>
+          <button onclick="selectView('messages')"><strong id="heroCaptured">—</strong><span data-i18n="captured_today"></span></button>
+          <button class="owner-only" onclick="selectView('agents')"><strong id="heroAgents">—</strong><span data-i18n="online_agents"></span></button>
+          <button onclick="selectView('displays')"><strong id="heroDisplays">—</strong><span data-i18n="active_displays"></span></button>
         </div>
       </div>
 
@@ -1420,6 +1448,9 @@
             </div>
           </div>
           <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+            <button id="threadRead" class="circle-action sm hidden" onclick="markThreadRead()">
+              <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM3 6l9 7 9-7"/></svg>
+            </button>
             <button class="circle-action sm danger" onclick="promptDeleteThread(activeThreadKey)" data-label="delete_chat">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
@@ -1463,47 +1494,22 @@
           <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6M12 7v5l4 2"/></svg>
           <span data-i18n="history"></span>
         </button>
-      </div>
-      <div class="pair-intro">
-        <div>
-          <p data-i18n="agent_policy"></p>
-          <button class="btn btn-primary" onclick="openAccessSheet('pair')">
-            <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg>
-            <span data-i18n="pair_new"></span>
-          </button>
-        </div>
-        <svg class="pair-art" viewBox="0 0 146 138" aria-hidden="true" fill="none">
-          <ellipse cx="76" cy="115" rx="66" ry="9" fill="#4260ac" opacity=".14"/>
-          <circle cx="80" cy="73" r="60" fill="#99baff" opacity=".24"/>
-          <g stroke-linecap="round" stroke-linejoin="round">
-            <g transform="rotate(-7 60 75)">
-              <rect x="11" y="47" width="96" height="62" rx="9" fill="#1c326e"/>
-              <rect x="16" y="52" width="86" height="51" rx="5" fill="#4874e3"/>
-              <path d="m30 68 9 8-9 8m14 0h12" stroke="#fff" stroke-width="4"/>
-              <path d="M3 107h112c0 6-4 9-10 9H13c-6 0-10-4-10-9" fill="#88adff"/>
-              <path d="M49 107h20v3H49z" fill="#3856a1"/>
-            </g>
-            <g transform="rotate(9 110 80)">
-              <rect x="87" y="43" width="45" height="78" rx="10" fill="#233977"/>
-              <rect x="91" y="47" width="37" height="70" rx="7" fill="#ebfff6"/>
-              <path d="M105 51h9m-9 61h9" stroke="#253e79" stroke-width="2.5"/>
-              <path d="M95 88a14.5 14.5 0 0 1 29 0" fill="#15b779"/>
-              <path d="m101 77-3-5m20 5 3-5" stroke="#15b779" stroke-width="2"/>
-              <path d="M104 82.5h.1m10.9 0h.1" stroke="#143869" stroke-width="3"/>
-            </g>
-            <path d="M52 22q14-14 30 0M58 29q9-9 18 0" stroke="#5380ed" stroke-width="4"/>
-            <circle cx="67" cy="35" r="2.6" fill="#5380ed"/>
-            <path d="M20 23q0 9 8 9-8 0-8 9 0-9-8-9 8 0 8-9" fill="#ffb83e"/>
-            <path d="M113 12v12m-6-6h12" stroke="#25bc91" stroke-width="3"/>
-            <circle cx="137" cy="36" r="3" fill="#ffb83e"/>
-          </g>
-        </svg>
+        <button id="subscriptionLink" class="hidden" onclick="showSubscriptionOverview()">
+          <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18v12H9l-5 4v-4H3zM7 9h10M7 13h6"/></svg>
+          <span data-i18n="subscriptions"></span>
+          <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
+        </button>
       </div>
       <div class="toolbar access-toolbar">
         <span class="card-title" data-i18n="agent_registered"></span>
+        <div class="access-tools">
+        <button id="addAgent" class="icon-btn" onclick="openAccessSheet('pair')" data-label="pair_new">
+          <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
         <button class="icon-btn" onclick="loadAgents()" data-label="agent_refresh">
           <svg viewBox="0 0 24 24"><path d="M20 4v6h-6M4 20v-6h6M4.6 9a8 8 0 0 1 15-1L20 10M4 14l.4 2a8 8 0 0 0 15-1"/></svg>
         </button>
+        </div>
       </div>
       <div id="agentList" aria-live="polite"></div>
     </section>
@@ -1715,8 +1721,6 @@
       <div class="chip-row" id="presetChips">
         <button class="chip" data-pkg="com.tencent.mobileqq" onclick="selectPreset(this)">QQ</button>
         <button class="chip" data-pkg="com.tencent.mm" onclick="selectPreset(this)">微信</button>
-        <button class="chip" data-pkg="com.xingin.xhs" onclick="selectPreset(this)">小红书</button>
-        <button class="chip" data-pkg="com.tencent.weread" onclick="selectPreset(this)">微信读书</button>
         <button class="chip" data-pkg="" onclick="selectPreset(this)" data-i18n="preset_custom">自定义</button>
       </div>
       <label class="field-label" for="rulePkg" data-i18n="rule_pkg_lbl">应用包名</label>
@@ -1773,10 +1777,12 @@
         <div id="inviteForm" class="hidden">
           <label for="inviteCode" class="field-label" data-i18n="pair_link"></label>
           <input type="password" class="form-value" id="inviteCode" autocomplete="off" spellcheck="false" placeholder="prism-mcp://pair/…">
+          <p class="access-sub" data-i18n="agent_policy"></p>
           <div id="pairApproval"></div>
         </div>
         <div id="agentEditor"></div>
       </div>
+      <div id="subscriptionPanel" class="access-body hidden"></div>
       <div id="sharePicker" class="hidden"></div>
       <div class="access-footer">
         <button class="btn btn-primary btn-full" id="saveAccessBtn" onclick="commitAccessSheet()"></button>
@@ -1785,6 +1791,22 @@
   </div>
 
   <!-- Owner-only approval history -->
+  <div class="sheet-scrim" id="subscriptionScrim" onclick="if(event.target===this)closeUtility(this)">
+    <section class="sheet access-sheet" role="dialog" aria-modal="true" aria-labelledby="consumerTitle">
+      <div class="sheet-handle"></div>
+      <div class="access-heading">
+        <div class="card-title" id="consumerTitle" style="flex:1" data-i18n="subscriptions"></div>
+        <button class="icon-btn" data-label="btn_refresh" onclick="loadSubscriptionOverview()">
+          <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M20 4v6h-6M4 20v-6h6M4.6 9a8 8 0 0 1 15-1L20 10M4 14l.4 2a8 8 0 0 0 15-1"/></svg>
+        </button>
+        <button class="icon-btn" data-label="close" onclick="closeUtility(this.closest('.sheet-scrim'))">
+          <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></svg>
+        </button>
+      </div>
+      <div class="access-body" id="subscriptionRows" aria-live="polite"></div>
+    </section>
+  </div>
+
   <div class="sheet-scrim" id="historyScrim" onclick="if(event.target===this)closeUtility(this)">
     <section class="sheet access-sheet" role="dialog" aria-modal="true" aria-labelledby="historyTitle">
       <div class="sheet-handle"></div>
@@ -1845,7 +1867,7 @@
       capture_app: '棱镜采集',
       display_app: '棱镜副屏',
       nav_overview: '总览',
-      access_identity:'SHA-384 指纹', pair_new:'配对新设备', pair_link:'粘贴配对链接', pair_review:'核对申请',
+      access_identity:'SHA-384 指纹', pair_new:'添加 Agent', pair_link:'粘贴配对链接', pair_review:'核对申请',
       storage_title:'本机收件箱', storage_days:'保留天数', storage_max:'最多保留条数', storage_save:'保存并清理',
       date_start:'开始日期', date_end:'结束日期', date_filter:'日期', date_reset:'清除日期',
       flt_person:'联系人', flt_group:'群聊',
@@ -1853,6 +1875,7 @@
       nav_remote: '远程访问', nav_agents: 'Agent', nav_displays: '副屏',
       create: '新建', requests: '待审批', no_requests: '暂无待审批请求',
       history: '历史', history_title: '授权历史', history_limit: '最近 100 次手机审批',
+      subscriptions: '消息订阅',
       history_clear: '清空授权历史', history_empty: '尚无手机审批记录',
       display_options: '副屏设置', no_displays: '暂无运行中的副屏', activity: '远程活动',
       phone_service: '手机服务', service_status: '服务状态', inbox_storage: '存储与保留',
@@ -1888,7 +1911,7 @@
       check_retry: '暂时无法获取状态，点按重试',
       hero_change: '换一个场景',
       msg_actions: '消息操作',
-      clear_read_desc: '将永久删除收件箱中所有已读消息。',
+      clear_read_desc: '将永久删除你在收件箱中已读的消息，包括 Agent 尚未处理的记录。',
       note_tags: ['#书摘', '#灵感', '#待调研', '#链接'],
       rule_filters: '筛选标题和正文',
       title_pattern: '标题',
@@ -1906,6 +1929,7 @@
       sw_lockvd_d: '切换会重建副屏，未保存的内容可能丢失。',
       sw_bubble_t: '显示副屏气泡',
       flt_all: '全部',
+      active_displays:'活跃副屏', captured_today:'今日捕获', online_agents:'在线 Agent', all_read:'全部标为已读',
       flt_unread: '未读',
       flt_notif: '通知',
       flt_notes: '随手记',
@@ -2039,7 +2063,7 @@
       capture_app: 'Prism Capture',
       display_app: 'Prism Display',
       nav_overview: 'Overview',
-      access_identity:'SHA-384 fingerprint', pair_new:'Pair device', pair_link:'Paste pairing link', pair_review:'Review request',
+      access_identity:'SHA-384 fingerprint', pair_new:'Add agent', pair_link:'Paste pairing link', pair_review:'Review request',
       storage_title:'Local inbox', storage_days:'Days to keep', storage_max:'Message limit', storage_save:'Save and clean up',
       date_start:'From', date_end:'Through', date_filter:'Dates', date_reset:'Clear dates',
       flt_person:'Contacts', flt_group:'Groups',
@@ -2047,6 +2071,7 @@
       nav_remote: 'Remote', nav_agents: 'Agents', nav_displays: 'Displays',
       create: 'Create', requests: 'Requests', no_requests: 'No pending requests',
       history: 'History', history_title: 'Approval history', history_limit: 'Last 100 phone requests',
+      subscriptions: 'Subscriptions',
       history_clear: 'Clear approval history', history_empty: 'No phone requests yet',
       display_options: 'Display settings', no_displays: 'No active displays', activity: 'Remote activity',
       phone_service: 'Phone service', service_status: 'Service status', inbox_storage: 'Storage & retention',
@@ -2082,7 +2107,7 @@
       check_retry: 'Status unavailable. Tap to retry.',
       hero_change: 'Change scene',
       msg_actions: 'Message actions',
-      clear_read_desc: 'Permanently delete all read messages from the inbox.',
+      clear_read_desc: 'Permanently delete messages you have read, including any still pending for agents.',
       note_tags: ['#Quote', '#Idea', '#Research', '#Link'],
       rule_filters: 'Filter by title or message',
       title_pattern: 'Title',
@@ -2100,6 +2125,7 @@
       sw_lockvd_d: 'Switching restarts displays. Unsaved changes may be lost.',
       sw_bubble_t: 'Show display bubbles',
       flt_all: 'All',
+      active_displays:'Active displays', captured_today:'Captured today', online_agents:'Online agents', all_read:'Mark all as read',
       flt_unread: 'Unread',
       flt_notif: 'Notifications',
       flt_notes: 'Notes',
@@ -2423,6 +2449,10 @@
 
   function closeUtility(scrim) {
     scrim.classList.remove('open');
+    if (scrim.id === 'subscriptionScrim') {
+      ++subscriptionGeneration;
+      document.getElementById('subscriptionRows').replaceChildren();
+    }
     if (scrim.id === 'requestsScrim' && durationRequest) {
       durationRequest = '';
       updateRequestCount();
@@ -2487,6 +2517,7 @@
     const locked = !!document.querySelector('.drawer.open, .sheet-scrim.open');
     document.documentElement.classList.toggle('drawer-open', locked);
     syncCanGoBack();
+    if (activeThreadKey) scheduleVisibleRead();
   }
 
   function openDrawer() {
@@ -3659,7 +3690,7 @@
   function updateHeroCopy() {
     updateGreeting();
     const number = n => lastCheckStatus && Number.isSafeInteger(n) ? n.toLocaleString(resolvedLang) : '—';
-    document.getElementById('heroUnread').textContent = number(cachedUnreadCount);
+    document.getElementById('heroCaptured').textContent = number(lastCheckStatus?.captured_today);
     document.getElementById('heroDisplays').textContent = number(lastDisplays.length);
     document.getElementById('heroAgents').textContent = number(connectedAgents()?.length);
     ensureHeroLoop();
@@ -4118,6 +4149,7 @@
         if (data.has_more && (activeThreadKey || summaries.length)) return;
         const prior = summaries.find(t => t.thread_id === activeThreadKey);
         summaries = rows;
+        inboxThrough = data.latest_id;
         cachedUnreadCount = Number(data.unread_events || 0);
         updateUnreadBadges();
         updateHeroCopy();
@@ -4202,6 +4234,7 @@
     restoreMessage(anchor);
   }
   window.addEventListener('scroll', () => {
+    if (activeThreadKey) scheduleVisibleRead();
     if (!virtualFrame && currentView === 'messages') virtualFrame = requestAnimationFrame(updateVirtualWindow);
   }, {passive:true});
 
@@ -4280,8 +4313,98 @@
     return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
+  let inboxThrough = 0, readTimer = 0, readChanged = false, readBusy = false;
+  function updateThreadReadButton(unread) {
+    const button = document.getElementById('threadRead');
+    button.classList.toggle('hidden', !lastCheckStatus?.owner_read);
+    button.setAttribute('aria-label', unread ? localText('会话标为已读','Mark chat as read') : localText('会话标为未读','Mark chat as unread'));
+    button.querySelector('path').setAttribute('d', unread
+      ? 'M2 12l5 5L17 7M10 15l2 2L22 7'
+      : 'M3 5h18v14H3zM3 6l9 7 9-7');
+  }
+  function visibleUnread() {
+    if (document.hidden || currentView !== 'messages' || !activeThreadKey ||
+        document.querySelector('.sheet-scrim.open,.drawer.open,.inbox-actions[open]')) return [];
+    const top = document.querySelector('#msgThreadView .thread-bar').getBoundingClientRect().bottom;
+    return Array.from(document.querySelectorAll('#chatStream .chat-row[data-unread]')).filter(row => {
+      const rect = row.getBoundingClientRect();
+      const seen = Math.min(rect.bottom,innerHeight) - Math.max(rect.top,top);
+      return rect.height > 0 && seen >= Math.min(rect.height,innerHeight-top)*.8;
+    }).map(row => Number(row.dataset.mid));
+  }
+  function scheduleVisibleRead() {
+    clearTimeout(readTimer);
+    if (!lastCheckStatus?.owner_read || !activeThreadKey || readBusy || document.hidden) return;
+    const key = activeThreadKey;
+    // A scroll may have just remounted the virtual window. Sample twice.
+    readTimer = setTimeout(() => {
+      const visible = new Set(visibleUnread());
+      if (key !== activeThreadKey || !visible.size) return;
+      readTimer = setTimeout(() => {
+        if (key !== activeThreadKey) return;
+        const ids=visibleUnread().filter(id => visible.has(id));
+        if (ids.length) changeRead({op:'visible',thread_id:key,ids});
+      }, 550);
+    }, 100);
+  }
+  document.addEventListener('visibilitychange',scheduleVisibleRead);
+  window.addEventListener('resize',scheduleVisibleRead);
+  async function changeRead(args) {
+    if (readBusy || !lastCheckStatus?.owner_read) return;
+    clearTimeout(readTimer);
+    readBusy = true;
+    let updated = false;
+    try {
+      const reply = await callRpc('set_inbox_read',args);
+      if (!reply.ok || !reply.data) {
+        if (args.op !== 'visible') showToast(reply.error || tr('offline_msgs'));
+        return;
+      }
+      updated = true;
+      cachedUnreadCount = reply.data.unread_events;
+      updateUnreadBadges();
+      if (args.op === 'visible' && activeThreadKey === args.thread_id) {
+        readChanged = true;
+        const seen = new Set(args.ids);
+        const summary = summaries.find(t => t.thread_id === activeThreadKey);
+        for (const message of msgItems) {
+          if (!seen.has(message.id) || message.consumed) continue;
+          message.consumed = true;
+          if (summary) summary.unread = Math.max(0,summary.unread-1);
+          const row = document.querySelector('#chatStream [data-mid="'+message.id+'"][data-unread]');
+          if (row) {
+            delete row.dataset.unread;
+            const tick = document.createElement('span');
+            tick.textContent='✓';
+            row.querySelector('.bubble-meta').append(tick);
+          }
+        }
+        if (summary) updateThreadReadButton(summary.unread);
+      } else if (currentView === 'messages') {
+        readChanged = false;
+        if (activeThreadKey && (args.op === 'all' || activeThreadKey === args.thread_id)) closeMsgThread();
+        await loadMessages();
+      }
+    } finally {
+      readBusy = false;
+      if (updated && activeThreadKey) scheduleVisibleRead();
+    }
+  }
+  function markThreadRead() {
+    const row = summaries.find(t => t.thread_id === activeThreadKey);
+    if (!row) return;
+    return changeRead({op:'thread', thread_id:row.thread_id, through_id:row.latest.id, read:row.unread>0});
+  }
+  function markAllRead() {
+    const through_id = inboxThrough;
+    if (!through_id || !cachedUnreadCount) return;
+    openConfirm(tr('all_read'), localText('将收件箱里已有的全部消息标为已读，不影响 Agent 订阅。','Mark existing messages across all chats as read. Agent subscriptions stay unchanged.'),
+      () => changeRead({op:'all',through_id}),'',true);
+  }
+
   function resetThread() {
     ++historyGeneration;
+    clearTimeout(readTimer);
     activeThreadKey = selectedBubbleId = null;
     msgItems = [];
     chatStart = 0;
@@ -4299,9 +4422,12 @@
   }
 
   function closeMsgThread() {
+    const refresh = readChanged;
+    readChanged = false;
     resetThread();
     renderMessagesView(false);
     window.scrollTo(0, listScrollY);
+    if (refresh) loadMessages();
   }
 
   function toggleBubbleSelection(id) {
@@ -4422,6 +4548,7 @@
     document.getElementById('threadTitle').textContent = th.title;
     document.getElementById('threadSub').textContent = tr('thread_sub')(th.appLabel, th.count);
 
+    updateThreadReadButton(th.unread);
     const stream = document.getElementById('chatStream');
     const msgs = th.messages;
     const parts = [];
@@ -4468,7 +4595,7 @@
         </div>`;
 
       parts.push(`
-        <div data-mid="${m.id}" class="chat-row ${m.isOutgoing ? 'outgoing' : ''} ${!prevSame ? 'new-speaker' : ''}">
+        <div data-mid="${m.id}" ${m.ev.consumed ? '' : 'data-unread'} class="chat-row ${m.isOutgoing ? 'outgoing' : ''} ${!prevSame ? 'new-speaker' : ''}">
           ${avatarSlot}
           <div class="bubble-col">
             ${showHeader ? `<span class="speaker-name" style="color:${spColors.fg};">${escapeHtml(m.speaker)}</span>` : ''}
@@ -4490,6 +4617,7 @@
     stream.style.paddingBottom = (24 + Math.max(0, msgItems.length-chatStart-msgs.length) * CHAT_ESTIMATE) + 'px';
     stream.innerHTML = parts.join('');
     if (scrollToBottom) window.scrollTo(0, document.documentElement.scrollHeight);
+    scheduleVisibleRead();
   }
 
   async function deleteSingleEvent(id) {
@@ -4661,10 +4789,11 @@
   }
   function syncPresetHighlight() {
     const cur = document.getElementById('rulePkg').value.trim();
-    const isKnown = Object.prototype.hasOwnProperty.call(APP_LABELS, cur);
-    document.querySelectorAll('#presetChips .chip').forEach(btn => {
+    const chips = [...document.querySelectorAll('#presetChips .chip')];
+    const isPreset = chips.some(btn => btn.dataset.pkg === cur);
+    chips.forEach(btn => {
       const p = btn.dataset.pkg || '';
-      const active = p ? (p === cur) : (!isKnown && cur.length > 0);
+      const active = p ? (p === cur) : (!isPreset && cur.length > 0);
       btn.classList.toggle('active', active);
     });
   }
@@ -4777,6 +4906,241 @@
     input.closest('.approval-choice').dataset.edited = 'true';
     const card = input.closest('.agent-policy');
     if (card) updateAccessEditor(card);
+  }
+
+  let supportsSubscriptions = false, subscriptionPage = null;
+  const subscriptionsTitle = () => tr('subscriptions');
+  let subscriptionGeneration = 0;
+  function showSubscriptionOverview(scroll = 0) {
+    if (!lastMeta.local_uds || !supportsSubscriptions || document.querySelector('.sheet-scrim.open')) return;
+    openUtility('subscriptionScrim');
+    return loadSubscriptionOverview(scroll);
+  }
+  const lastConfirmation = item => item.last_ack_ms
+    ? localText('上次确认 ','Last confirmed ') + formatMsgTime(item.last_ack_ms)
+    : localText('尚未确认','No confirmations yet');
+  function consumerStatus(item) {
+    const available = item.conversations.length > 0;
+    const pending = available ? localText(item.pending+' 条待处理', item.pending+' pending')
+      : localText('无可用会话','No shared chats');
+    const status = item.paused ? localText('已暂停','Paused')+' · '+pending : pending;
+    const gap = item.conversations.some(c => c.gap);
+    return `<span class="consumer-item">${escapeHtml(item.subscription)} · <b>${escapeHtml(status)}</b>
+      <span class="access-sub">${escapeHtml(lastConfirmation(item))}</span>
+      ${gap ? `<span class="access-sub subscription-warning">${localText('部分待处理记录已清理','Some pending messages were removed')}</span>` : ''}</span>`;
+  }
+  async function loadSubscriptionOverview(scroll = document.getElementById('subscriptionRows').scrollTop) {
+    const scrim = document.querySelector('#subscriptionScrim.open');
+    if (!scrim || !lastMeta.local_uds || !supportsSubscriptions) return;
+    const generation = ++subscriptionGeneration;
+    const rows = document.getElementById('subscriptionRows');
+    const current = () => generation === subscriptionGeneration && scrim.classList.contains('open') && lastMeta.local_uds;
+    if (!rows.children.length) rows.textContent = tr('msg_loading');
+    const section = document.createDocumentFragment();
+    // Fetch only on demand. Keep names, counts and timestamps in the overview,
+    // and leave conversation choices inside the per-agent editor.
+    for (const {name,sha384,expires_at,policy} of registeredAgents) {
+      const expired = expires_at && expires_at * 1000 <= Date.now();
+      const reply = expired ? null : await callRpc('manage_subscriptions',{op:'list',sha384});
+      if (!current()) return;
+      const items = reply?.ok && Array.isArray(reply.data?.subscriptions) ? reply.data.subscriptions : null;
+      const button = document.createElement('button');
+      button.className = 'agent-line';
+      button.disabled = !items;
+      const status = expired ? localText('已过期','Expired') : !items ? localText('暂时无法读取','Unavailable')
+        : localText('尚未启用订阅','No subscriptions enabled');
+      const mode = policy?.approval === 'read_only' ? ' · '+localText('只读','Read only') : '';
+      button.innerHTML = `<span class="agent-copy"><strong class="agent-name">${escapeHtml(name+mode)}</strong>
+        ${items?.length ? items.map(consumerStatus).join('') : `<span class="access-sub">${status}</span>`}</span>
+        ${items ? accessIcon('next') : ''}`;
+      button.onclick = () => {
+        if (!current() || agentSaving || !items) return;
+        const index = registeredAgents.findIndex(a => a.sha384 === sha384);
+        if (index < 0) return loadSubscriptionOverview();
+        const position = rows.scrollTop;
+        closeUtility(scrim);
+        openAccessSheet(index);
+        if (editingAgent?.sha384 !== sha384) return;
+        openSubscriptions(document.querySelector('#agentEditor .share-entry:not([data-ids])'));
+        if (subscriptionPage) subscriptionPage.overviewScroll = position;
+      };
+      section.append(button);
+    }
+    if (!current()) return;
+    rows.replaceChildren(section.childNodes.length ? section : tr('agent_empty'));
+    rows.scrollTop = scroll;
+  }
+  function subscriptionButton() {
+    if (!supportsSubscriptions) return '';
+    return `<button class="share-entry access-setting" onclick="openSubscriptions(this)">
+      <span><strong>${subscriptionsTitle()}</strong>
+      <span class="access-sub"></span></span>
+      ${accessIcon('next')}</button>`;
+  }
+  function openSubscriptions(button) {
+    if (!editingAgent || agentSaving || !lastMeta.local_uds || subscriptionPage || sharePicker ||
+        !button?.isConnected || !button.closest('#accessScrim.open')) return;
+    const card = button.closest('.agent-policy');
+    if (JSON.stringify(policyDraft(card)) !== initialAccess) return saveAgentPolicy(true);
+    const body = button.closest('.access-body');
+    const panel = document.getElementById('subscriptionPanel');
+    subscriptionPage = {body, panel, scroll:body.scrollTop, pin:editingAgent.sha384, card, busy:false};
+    body.classList.add('hidden');
+    panel.classList.remove('hidden');
+    panel.textContent = tr('msg_loading');
+    document.getElementById('accessTitle').textContent = subscriptionsTitle();
+    document.getElementById('accessSubtitle').textContent = editingAgent.name;
+    return subscriptionRequest({op:'list'});
+  }
+
+  function leaveSubscriptions() {
+    const page = subscriptionPage;
+    if (!page) return;
+    if (page.form && !page.busy) return renderSubscriptions();
+    subscriptionPage = null;
+    page.panel.classList.add('hidden');
+    page.panel.replaceChildren();
+    page.body.classList.remove('hidden');
+    page.body.scrollTop = page.scroll;
+    if (page.overviewScroll !== undefined) {
+      closeAccessSheet();
+      return showSubscriptionOverview(page.overviewScroll);
+    }
+    document.getElementById('accessTitle').textContent = editingAgent.name;
+    updateAccessEditor(page.card);
+  }
+
+  async function subscriptionRequest(request) {
+    const page = subscriptionPage;
+    if (!page || page.busy || page.pin !== editingAgent?.sha384) return;
+    const save = document.getElementById('saveAccessBtn');
+    save.disabled = true;
+    page.busy = true;
+    page.panel.inert = true;
+    const reply = await callRpc('manage_subscriptions',{sha384:page.pin,...request});
+    if (subscriptionPage !== page) return;
+    page.busy = page.panel.inert = false;
+    if (!reply.ok || !Array.isArray(reply.data?.subscriptions)) {
+      page.form = null;
+      page.data = null;
+      page.panel.textContent = reply.error === 'PHONE_LOCKED' ?
+        localText('请解锁手机后重试','Unlock the phone and try again') :
+        localText('请刷新以核对当前订阅和会话授权。','Refresh to check subscriptions and access.');
+      save.disabled = false;
+      save.textContent = tr('btn_refresh');
+      return;
+    }
+    page.data = reply.data;
+    renderSubscriptions();
+  }
+  function subscriptionName(entry) {
+    return entry ? stripUnreadSuffix(entry.title || '') || appLabelFor(entry.package,entry.app)
+      : localText('暂无保留消息','No retained messages');
+  }
+
+  function renderSubscriptions() {
+    const page = subscriptionPage;
+    const {subscriptions,available,limit} = page.data;
+    page.form = null;
+    document.getElementById('accessTitle').textContent = subscriptionsTitle();
+    const save = document.getElementById('saveAccessBtn');
+    save.disabled = false;
+    save.textContent = localText('完成','Done');
+    const add = localText('新建订阅','New');
+    const pending = n => n ? localText(n+' 条待处理', n+' pending') : localText('已处理完','Up to date');
+    const labels = new Map(available.map(chat => [chat.conversation_id, subscriptionName(chat)]));
+    const rows = subscriptions.map((item,i) => {
+      const chats = item.conversations;
+      const n = chats.length;
+      const last = lastConfirmation(item);
+      const warn = chats.some(c => c.gap) ? localText('部分待处理记录已清理','Some pending messages were removed') : '';
+      const state = item.paused ? localText('已暂停','Paused') : n ? pending(item.pending) : localText('无可用会话','No shared chats');
+      return `<details class="subscription-row">
+        <summary><span><strong>${escapeHtml(item.subscription)}</strong>
+          <span class="access-sub">${localText(n+' 个会话',n===1?'1 chat':n+' chats')} · <b>${state}</b></span></span>
+          ${accessIcon('next')}</summary>
+        <p class="access-sub">${escapeHtml(last)}</p>
+        ${warn ? `<p class="subscription-warning">${warn}</p>` : ''}
+        ${item.unavailable ? `<p class="access-sub">${localText('部分会话未授权，请重设订阅。','Some chats are no longer shared. Reset to update the selection.')}</p>` : ''}
+        ${chats.map(c => `<div class="sub-chat"><span>${escapeHtml(labels.get(c.conversation_id)||subscriptionName(null))}</span>
+          <span>${c.gap?'⚠ ':''}${pending(c.pending)}</span></div>`).join('')}
+        <div class="btn-row">
+          <button class="btn btn-tonal btn-sm" onclick="updateSubscription(${i})">${item.paused ? localText('继续','Resume') : localText('暂停','Pause')}</button>
+          <button class="btn btn-ghost btn-sm" onclick="subscriptionForm(${i})" ${!available.length?'disabled':''}>${localText('重设','Reset')}</button>
+          <button class="btn btn-ghost btn-sm danger" onclick="updateSubscription(${i},true)">${localText('删除','Delete')}</button>
+        </div></details>`;
+    }).join('');
+    const help = !available.length ? localText('请先共享至少一个有记录的会话并保存授权。','Share at least one chat with saved messages first.')
+      : localText('为每项任务建一个订阅，分别记录进度。','Create a subscription for each task to track its progress separately.');
+    page.panel.innerHTML = `<div class="sub-tools">
+        <button class="btn btn-tonal btn-sm" onclick="subscriptionForm()" ${!available.length || subscriptions.length>=limit?'disabled':''}>＋ ${add}</button>
+        <button class="btn btn-ghost btn-sm" onclick="subscriptionRequest({op:'list'})">${tr('btn_refresh')}</button></div>
+      ${!rows || !available.length ? `<p class="access-sub">${help}</p>` : ''}
+      ${editingAgent.policy?.approval==='read_only'?`<p class="subscription-warning">${localText('只读模式下无法确认处理进度。','Read-only mode cannot acknowledge batches.')}</p>`:''}
+      ${rows || `<div class="empty-state">${localText('尚未启用订阅','No subscriptions enabled')}</div>`}`;
+    page.panel.scrollTop=0;
+  }
+
+  function updateSubscription(index, remove=false) {
+    const page=subscriptionPage;
+    const item=page.data.subscriptions[index];
+    const req={op:remove?'delete':item.paused?'resume':'pause',name:item.subscription, revision:item.revision};
+    if (!remove) return subscriptionRequest(req);
+    openConfirm(localText('删除订阅','Delete subscription')+' · '+item.subscription,
+      localText('只删除这个订阅的进度。捕获的消息和共享权限都会保留。',
+        'Remove this subscription and its progress. Saved messages and sharing stay unchanged.'),
+      () => subscriptionPage===page && subscriptionRequest(req));
+  }
+
+  function subscriptionForm(index) {
+    const page=subscriptionPage;
+    const {subscriptions,available}=page.data;
+    const previous=subscriptions[index];
+    const selected = previous && new Set(previous.conversations.map(c=>c.conversation_id));
+    page.form = {previous,start:'now'};
+    const name = previous?.subscription || (subscriptions.some(s=>s.subscription==='default')?'':'default');
+    const title = previous ? localText('重设订阅','Reset subscription') : localText('新建订阅','New subscription');
+    document.getElementById('accessTitle').textContent=title;
+    document.getElementById('saveAccessBtn').textContent = previous ? localText('重设进度','Reset progress') : localText('启用订阅','Enable subscription');
+    page.panel.innerHTML = `<label class="field-label">${localText('订阅名称','Subscription name')}
+        <input id="subscriptionName" class="form-value" maxlength="32" value="${escapeHtml(name)}" placeholder="daily-summary" autocapitalize="off" autocomplete="off" spellcheck="false" ${previous?'disabled':''}></label>
+      <div class="segmented sub-start">
+        <button class="seg-btn active" aria-pressed="true" onclick="subscriptionStart(this,'now')">${localText('从现在开始','From now')}</button>
+        <button class="seg-btn" aria-pressed="false" onclick="subscriptionStart(this,'history')">${localText('含保留历史','Include history')}</button>
+      </div>
+      <div class="access-section mode-heading">${localText('已共享会话','Shared chats')}</div>
+      ${available.filter(c=>shareId.test(c.conversation_id)).map(c=>`<label class="approval-option share-option">
+        <span><strong>${escapeHtml(subscriptionName(c))}</strong>
+          <span class="access-sub">${escapeHtml(appLabelFor(c.package,c.app))} · ${c.conversation_id.startsWith('c_')?localText('联系人','Contact'):localText('群聊','Group')}</span></span>
+        <input type="checkbox" value="${c.conversation_id}" ${!selected || selected.has(c.conversation_id)?'checked':''}></label>`).join('')}`;
+    page.panel.scrollTop=0;
+  }
+
+  function subscriptionStart(button,start) {
+    subscriptionPage.form.start=start;
+    for (const el of button.parentElement.children) {
+      el.setAttribute('aria-pressed',String(el===button));
+      el.classList.toggle('active',el===button);
+    }
+  }
+
+  function saveSubscription() {
+    const page=subscriptionPage;
+    if (!page.data) return subscriptionRequest({op:'list'});
+    if (!page.form) return leaveSubscriptions();
+    const {previous,start}=page.form;
+    const name=document.getElementById('subscriptionName').value.trim();
+    const threads=Array.from(page.panel.querySelectorAll('input[type=checkbox]:checked'),c=>c.value);
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/.test(name))
+      return showToast(localText('以字母或数字开头，可包含 - 和 _','Start with a letter or number. Use letters, digits, - or _.'));
+    if (!threads.length) return showToast(localText('请选择会话','Select at least one chat'));
+    if (!previous && page.data.subscriptions.some(s=>s.subscription===name))
+      return showToast(localText('名称已被使用','Name already in use'));
+    if (!previous) return subscriptionRequest({op:'create',name,start,threads});
+    const desc=start==='now'?localText('将跳过已有的待处理消息，之后只处理新增消息。','Skip existing pending messages and process new arrivals only.')
+      : localText('所选会话的全部保留消息会重新进入待处理列表。','All retained messages in the selected chats will be pending again.');
+    openConfirm(localText('重设订阅','Reset subscription')+' · '+name, desc,
+      () => subscriptionPage===page && subscriptionRequest({op:'reset',name,revision:previous.revision,start,threads}));
   }
 
   let hasConversationSharing = false;
@@ -4924,7 +5288,7 @@
     panel.classList.remove('hidden');
     const done = document.getElementById('saveAccessBtn');
     done.disabled = false;
-    done.textContent = localText('完成选择','Done');
+    done.textContent = localText('完成选择','Use selection');
     renderShareOptions();
     const current = () => sharePicker === state;
     try {
@@ -4954,7 +5318,7 @@
       ? [...new Set(card.querySelector('textarea').value.split(/[\s,，]+/).filter(Boolean))] : null;
     const auto_renew = card.querySelector('.renew').checked;
     const approval = card.querySelector('.approval-mode:checked')?.value;
-    const share = card.querySelector('.share-entry');
+    const share = card.querySelector('.share-entry[data-ids]');
     const policy = {packages, auto_renew, approval};
     if (share) policy.shared_threads = chosenThreads(share);
     return policy;
@@ -5015,6 +5379,10 @@
     const missingApps = automatic && !draft.packages?.length;
     const save = document.getElementById('saveAccessBtn');
     save.disabled = !dirty || missingApps;
+    const subscriptions = card.querySelector('.share-entry:not([data-ids])');
+    if (subscriptions) subscriptions.querySelector('.access-sub').textContent = dirty
+      ? localText('保存授权后继续','Save changes and continue')
+      : localText('按任务管理消息处理进度','Track progress for each task');
     save.textContent = missingApps ? localText('请先添加应用','Add an app to continue') :
       dirty ? localText('保存更改','Save changes') : localText('当前设置已生效','Access is up to date');
     const sub = document.getElementById('accessSubtitle');
@@ -5040,7 +5408,7 @@
     if (pairing) {
       const sub = document.getElementById('accessSubtitle');
       sub.classList.remove('access-save-note');
-      sub.textContent = localText('请使用电脑生成的临时链接','Use a temporary link from your computer.');
+      sub.textContent = localText('在电脑的 Prism Gateway 选择添加设备，用手机扫码或在这里粘贴 3 分钟内有效的链接。','Choose Add device in Prism Gateway on the computer. Scan its QR code or paste its link here within 3 minutes.');
       document.getElementById('pairApproval').innerHTML = hasPhoneApproval ? approvalSelect('phone') : '';
       document.getElementById('inviteCode').value = '';
       save.textContent = tr('pair_review');
@@ -5057,6 +5425,7 @@
   }
 
   function closeAccessSheet() {
+    if (subscriptionPage) return leaveSubscriptions();
     if (sharePicker) return finishSharePicker(false);
     editingAgent = null;
     const scrim = document.getElementById('accessScrim');
@@ -5074,6 +5443,7 @@
   }
 
   function commitAccessSheet() {
+    if (subscriptionPage) return saveSubscription();
     if (sharePicker) return finishSharePicker(true);
     if (editingAgent) saveAgentPolicy();
     else window.__bridgeInvite(document.getElementById('inviteCode').value);
@@ -5082,6 +5452,7 @@
 
   function operationLabel(tool) {
     return ({
+      ack_shared_messages: localText('确认订阅进度','Confirm subscription progress'),
       manage_virtual_display: localText('管理副屏','Manage displays'),
       launch_app: localText('启动应用','Launch app'),
       read_scroll_feed: localText('滚动并读取','Scroll and read'),
@@ -5229,7 +5600,8 @@
     let detail;
     const picker = session ? grantDurationControl(item.duration_options) : '';
     if (op.kind === 'session' && typeof tool === 'string') {
-      detail = tool + ' · ' + localText('仅控制自己的副屏，敏感操作需另行确认。','Control own displays only. Sensitive actions need separate approval.');
+      detail = tool + ' · ' + localText('授权期间可操作自己的副屏、确认已启用的订阅进度。敏感操作另行确认。',
+        'This session can control its own displays and confirm progress on enabled subscriptions. Sensitive actions need separate approval.');
     } else if (op.kind === 'viewer') {
       detail = localText('允许电脑直接操作投屏，包括点击、输入和结束副屏。','Allow direct viewer control, including taps, text entry and closing displays.');
     } else if (op.kind === 'tap' || op.kind === 'double_tap') {
@@ -5418,6 +5790,7 @@
         <div class="hint"></div>
       </div>
       ${shareButton(policy)}
+      ${subscriptionButton()}
       <label class="access-setting renewal">
         <span><strong>${localText('证书自动续期','Certificate renewal')}</strong>
           <span class="access-sub">${localText('允许在到期前 7 天内续证，不延长操作时长。','Renew in the final 7 days. Control time stays unchanged.')}</span>
@@ -5467,7 +5840,7 @@
   }
 
 
-  async function saveAccess(cmd, args) {
+  async function saveAccess(cmd, args, keepEditor = false) {
     if (agentSaving) return;
     agentSaving = true;
     ++agentGeneration;
@@ -5475,7 +5848,7 @@
     try {
       const res = await callRpc(cmd, args);
       if (res.ok) {
-        if (document.getElementById('accessScrim')?.classList.contains('open')) closeAccessSheet();
+        if (!keepEditor && document.getElementById('accessScrim')?.classList.contains('open')) closeAccessSheet();
         renderAgents(res.data);
       }
       else if (cmd === 'pair_agent') document.getElementById('agentList').textContent = tr('agent_failure');
@@ -5488,13 +5861,16 @@
           certificate.scrollIntoView({block:'center'});
         }
       }
+      return res.ok;
     } finally { agentSaving = false; }
   }
 
-  function saveAgentPolicy() {
+  function saveAgentPolicy(continueToSubscriptions = false) {
     if (!editingAgent || agentSaving || pendingConfirmFn) return;
-    const {name,sha384} = editingAgent;
-    const policy = policyDraft(document.querySelector('#agentEditor .agent-policy'));
+    const agent = editingAgent;
+    const {name,sha384} = agent;
+    const card = document.querySelector('#agentEditor .agent-policy');
+    const policy = policyDraft(card);
     const {packages,auto_renew,approval,shared_threads} = policy;
     if (approval === 'allowed_apps' && !packages?.length) {
       showToast(localText('请先指定允许的应用','List at least one allowed app'));
@@ -5508,9 +5884,26 @@
       '共享 ' + shared_threads.length + ' 个会话，允许随时读取历史和新消息',
       'Read past and future messages without prompts (' + shared_threads.length + ' selected)'));
     else if (editingAgent.policy?.shared_threads?.length) summary.push(localText('撤销全部消息共享','Stop sharing all conversations'));
-    openConfirm(name, summary.filter(Boolean).join(' · '),
-      () => saveAccess('set_agent_policy', {name, sha384, policy}),
-      groupedFingerprint(sha384), true);
+    if (continueToSubscriptions) summary.unshift(localText('保存授权并进入消息订阅','Save changes and open Subscriptions'));
+    openConfirm(name, summary.filter(Boolean).join(' · '), async () => {
+      if (agent !== editingAgent || !card.isConnected || agentSaving) return;
+      const scroll = card.closest('.access-body').scrollTop;
+      card.inert = true;
+      try {
+        const ok = await saveAccess('set_agent_policy', {name, sha384, policy}, continueToSubscriptions);
+        if (!ok || !continueToSubscriptions || editingAgent !== agent || !card.isConnected) return;
+        // Use the daemon's updated grants. A dismissed sheet or a replacement
+        // identity must never receive a late navigation or subscription query.
+        const index = registeredAgents.findIndex(a => a.sha384 === sha384 && a.name === name);
+        if (index < 0 || !supportsSubscriptions) return closeAccessSheet();
+        openAccessSheet(index);
+        const next = document.querySelector('#agentEditor .share-entry:not([data-ids])');
+        if (next) {
+          next.closest('.access-body').scrollTop = scroll;
+          await openSubscriptions(next);
+        }
+      } finally { card.inert = false; }
+    }, groupedFingerprint(sha384), true);
   }
 
   function changeLan(btn, stop, canDiscover) {
@@ -5579,6 +5972,8 @@
     const enrollment = document.getElementById('enrollmentList');
     inventoryAvailable = !!data?.managed && Array.isArray(data.agents);
     registeredAgents = inventoryAvailable ? data.agents : [];
+    supportsSubscriptions = inventoryAvailable && lastMeta.local_uds && data.message_subscriptions === true;
+    document.getElementById('subscriptionLink').classList.toggle('hidden', !supportsSubscriptions);
     updateRows(document.getElementById('phoneService'), inventoryAvailable ? agentServer(data) : '');
     renderVdList(lastDisplays);
     updateHeroCopy();
@@ -5912,6 +6307,7 @@
     agentLoading = false;
     lastCheckStatus = null;
     cachedUnreadCount = null;
+    inboxThrough = 0;
     lastDisplays = [];
     updateUnreadBadges();
     renderOperations([]);
@@ -5924,6 +6320,7 @@
   // Render status first. Fetch agent activity separately on owner screens only.
   let refreshGeneration = 0;
   let refreshTimer = 0;
+  let capturedDayEnd = 0;
   async function refreshAll() {
     clearTimeout(refreshTimer);
     refreshTimer = 0;
@@ -5962,7 +6359,12 @@
       return;
     }
 
-    const result = await callRpc('get_status', {});
+    // Use the phone UI's calendar day, including time zone and DST changes.
+    const day = new Date();
+    const day_start_ms = day.setHours(0,0,0,0);
+    const day_end_ms = new Date(day.getFullYear(), day.getMonth(), day.getDate()+1).getTime();
+    capturedDayEnd = day_end_ms;
+    const result = await callRpc('get_status', {day_start_ms,day_end_ms});
     if (generation !== refreshGeneration) return;
     const status = result.ok ? result.data : null;
     renderSelfCheck(meta, status, !status);
@@ -5982,6 +6384,7 @@
     renderKillSwitches();
     renderQueueBadges(meta);
     cachedUnreadCount = status.unread_events ?? cachedUnreadCount;
+    document.getElementById('markAllBtn').classList.toggle('hidden', !status.owner_read);
     updateUnreadBadges();
     updateHeroCopy();
 
@@ -6009,6 +6412,8 @@
   };
 
   setInterval(() => {
+    if (currentView === 'overview' && !document.hidden && lastCheckStatus && Date.now() >= capturedDayEnd)
+      return refreshAll();
     if (['overview','agents','displays','system'].includes(currentView) ||
         document.getElementById('requestsScrim').classList.contains('open')) loadAgents(true);
   }, 5000);

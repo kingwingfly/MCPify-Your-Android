@@ -812,6 +812,10 @@ async fn handle_ui_rpc(
                 if role == PeerRole::Bridge {
                     let (exempt, queued) = state.capture_meta();
                     status["unread_events"] = unread.into();
+                    status["owner_read"] = true.into();
+                    if let (Some(start), Some(end)) = (payload["day_start_ms"].as_i64(),payload["day_end_ms"].as_i64()) {
+                        status["captured_today"] = state.store.captured_today(start,end).await.ok().into();
+                    }
                     status["capture_battery_exempt"] = queued.map(|_| exempt).into();
                     status["queued_shares"] = queued.into();
                     status["retention"]=state.retention_status();
@@ -823,7 +827,7 @@ async fn handle_ui_rpc(
             }
             UiRpcCmd::SetRetention => state.set_retention(payload).await,
             UiRpcCmd::ListApprovalHistory | UiRpcCmd::ClearApprovalHistory |
-            UiRpcCmd::ListAgents | UiRpcCmd::DecideOperation | UiRpcCmd::EndTemporaryGrants | UiRpcCmd::DecideAgent | UiRpcCmd::SetAgentPolicy |
+            UiRpcCmd::ManageSubscriptions | UiRpcCmd::ListAgents | UiRpcCmd::DecideOperation | UiRpcCmd::EndTemporaryGrants | UiRpcCmd::DecideAgent | UiRpcCmd::SetAgentPolicy |
             UiRpcCmd::PairAgent | UiRpcCmd::StartLan | UiRpcCmd::StopLan | UiRpcCmd::RotateServer => {
                 if role != PeerRole::Bridge || state.mode != RuntimeMode::Root || state.is_agent() {
                     bail!("IPC_CMD_FORBIDDEN: signed root Manager required");
@@ -836,6 +840,10 @@ async fn handle_ui_rpc(
                         let clear = cmd == UiRpcCmd::ClearApprovalHistory;
                         let rows = state.store.approval_history(clear).await.context("HISTORY_UNAVAILABLE")?;
                         return Ok(serde_json::json!({"entries":rows}));
+                    }
+                    UiRpcCmd::ManageSubscriptions => {
+                        let req = crate::storage::shared::subscriptions::Request::manager(&state.paths, serde_json::from_value(payload)?)?;
+                        return state.store.subscriptions(req).await;
                     }
                     UiRpcCmd::EndTemporaryGrants => {
                         let pin = payload["sha384"].as_str().context("missing fingerprint")?;
@@ -1175,6 +1183,13 @@ async fn handle_ui_rpc(
                 };
                 let _ = state.write_health_file().await;
                 Ok(serde_json::json!({ "event_id": id }))
+            }
+            UiRpcCmd::SetInboxRead => {
+                if role != PeerRole::Bridge || state.is_agent() || crate::gate::probe_keyguard_locked().await {
+                    bail!("UNLOCK_MANAGER_REQUIRED");
+                }
+                let unread=state.store.set_inbox_read(serde_json::from_value(payload)?).await?;
+                Ok(serde_json::json!({"unread_events":unread}))
             }
             UiRpcCmd::ListInbox => {
                 let p: ListInboxPayload = if payload.is_null() {

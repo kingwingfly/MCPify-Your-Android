@@ -56,6 +56,8 @@ pub struct NotifSubMsg {
 pub enum UiRpcCmd {
     GetStatus,
     SetAgentPolicy,
+    ManageSubscriptions,
+    SetInboxRead,
     RotateServer,
     PairAgent,
     StartLan,
@@ -108,6 +110,8 @@ impl UiRpcCmd {
                 self,
                 Self::GetStatus
                     | Self::SetAgentPolicy
+                    | Self::ManageSubscriptions
+                    | Self::SetInboxRead
                     | Self::RotateServer
                     | Self::PairAgent
                     | Self::StartLan
@@ -555,6 +559,8 @@ mod tests {
             UiRpcCmd::PairAgent,
             UiRpcCmd::RotateServer,
             UiRpcCmd::SetAgentPolicy,
+            UiRpcCmd::ManageSubscriptions,
+            UiRpcCmd::SetInboxRead,
             UiRpcCmd::DecideAgent,
         ] {
             assert!(cmd.allowed_for(PeerRole::Bridge));

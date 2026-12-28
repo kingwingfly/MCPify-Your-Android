@@ -58,6 +58,10 @@ public final class ApprovalPromptTest {
     public static void main(String[] args) {
         final String once = ApprovalReceiver.ALLOW_ONCE;
         verify(Map.of("kind", "session"), ApprovalReceiver.ALLOW);
+        ApprovalPrompt ack = verify(Map.of("kind", "session", "tool", "ack_shared_messages",
+                "subscription", "private-title", "text", "private-content"), ApprovalReceiver.ALLOW);
+        check(ack.title(true).equals("会话授权 · 确认订阅进度"));
+        check(ack.title(false).equals("Session · Confirm subscription progress"));
         for (String kind : List.of("tap", "swipe", "input", "viewer")) {
             verify(Map.of("kind", kind, "text", "test-data"), null);
         }

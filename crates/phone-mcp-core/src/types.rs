@@ -9,6 +9,33 @@ fn default_true() -> bool {
     true
 }
 
+/// A subscription name is scoped to the paired Agent. Preserve case exactly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubscriptionName(String);
+
+impl SubscriptionName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for SubscriptionName {
+    type Err = &'static str;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        if (1..=32).contains(&name.len())
+            && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            Ok(Self(name.into()))
+        } else {
+            Err("use 1–32 ASCII letters, digits, _ or -, starting with a letter or digit")
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeMode {
@@ -504,6 +531,26 @@ pub struct McpManageVirtualDisplayResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_names_are_literal_case_sensitive_identifiers() {
+        for name in ["0", "Daily_Reports-2", &"x".repeat(32)] {
+            assert_eq!(name.parse::<SubscriptionName>().unwrap().as_str(), name);
+        }
+        for name in [
+            "",
+            "_x",
+            "-x",
+            "a b",
+            "a\nb",
+            "x\"y",
+            "x/y",
+            "中文",
+            &"x".repeat(33),
+        ] {
+            assert!(name.parse::<SubscriptionName>().is_err());
+        }
+    }
 
     #[test]
     fn phase3_virtual_display_dtos_and_backward_compat_defaults() {

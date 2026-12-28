@@ -25,7 +25,10 @@ pub fn config_path() -> Result<PathBuf> {
     Ok(base.join("phone-mcp/gateway.toml"))
 }
 
-async fn exchange(path: &Path, command: Request) -> Result<Snapshot> {
+pub(super) async fn exchange<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    command: Request,
+) -> Result<T> {
     let uid = unsafe { libc::geteuid() };
     ensure!(uid != 0, "use the desktop account");
     let address = desktop::address(uid, path)?;

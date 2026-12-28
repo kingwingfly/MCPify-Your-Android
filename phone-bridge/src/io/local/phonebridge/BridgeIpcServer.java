@@ -35,7 +35,7 @@ public final class BridgeIpcServer extends PeerIpc {
     private static final Set<String> ALLOWED_UI_CMDS = Collections.unmodifiableSet(new HashSet<String>(Arrays.asList(
             "get_status",
             "pair_agent", "start_lan", "stop_lan", "rotate_server", "set_agent_policy", "set_retention",
-            "list_agents",
+            "list_agents", "manage_subscriptions", "set_inbox_read",
             "list_approval_history", "clear_approval_history",
             "decide_operation", "end_temporary_grants",
             "decide_agent",

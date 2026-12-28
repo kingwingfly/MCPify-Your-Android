@@ -18,6 +18,8 @@ use zeroize::Zeroizing;
 
 pub(crate) mod approval_history;
 pub(crate) mod shared;
+use shared::subscriptions;
+pub(crate) mod owner_read;
 use approval_history::Entry;
 
 const SCHEMA_VER: u32 = 1;
@@ -137,6 +139,19 @@ struct EncryptedEventPayload {
 }
 
 enum DbCmd {
+    Subscription {
+        request: Box<subscriptions::Request>,
+        reply: oneshot::Sender<Result<serde_json::Value>>,
+    },
+    OwnerRead {
+        request: owner_read::Change,
+        reply: oneshot::Sender<Result<u64>>,
+    },
+    CapturedToday {
+        start_ms: i64,
+        end_ms: i64,
+        reply: oneshot::Sender<Result<u64>>,
+    },
     Shared {
         pin: [u8; 48],
         policy: phone_mcp_core::config::AgentPolicy,
@@ -414,6 +429,10 @@ impl StorageActor {
              PRAGMA temp_store = MEMORY;
              PRAGMA secure_delete = ON;
              PRAGMA busy_timeout = 5000;
+             CREATE TABLE IF NOT EXISTS subscription_state (
+                 id INTEGER PRIMARY KEY CHECK(id=1),
+                 sealed BLOB NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS events (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  source TEXT NOT NULL,
@@ -504,6 +523,7 @@ impl StorageActor {
                 END AS group_evidence_id
              FROM mem_events m;
              CREATE INDEX idx_mcp_conv ON mem_events(mcp_conv_key, id);
+             CREATE INDEX idx_mem_capture ON mem_events(captured_at_ms) WHERE source='notification';
              CREATE INDEX idx_mem_pkg ON mem_events(package, id);
              CREATE VIRTUAL TABLE fts_events USING fts5(
                  event_id UNINDEXED,
@@ -519,11 +539,16 @@ impl StorageActor {
         let anon_key =
             hkdf_sha384_aes256_key(master_key.as_ref(), b"phone-mcp-anon-v1", ANON_HKDF_INFO)?;
 
-        if initial_cutoff_ms > 0 {
-            let _ = disk.execute(
+        // Keep the pre-purge thread projection available when an offline
+        // subscription may have lost unread messages during the shutdown.
+        let track = disk
+            .prepare("SELECT 1 FROM subscription_state")?
+            .exists([])?;
+        if initial_cutoff_ms > 0 && !track {
+            disk.execute(
                 "DELETE FROM events WHERE captured_at_ms < ?1",
-                params![initial_cutoff_ms],
-            );
+                [initial_cutoff_ms],
+            )?;
         }
 
         let max_id: i64 = disk
@@ -550,6 +575,9 @@ impl StorageActor {
             next_id,
         };
         actor.hydrate_memory()?;
+        if initial_cutoff_ms > 0 && track {
+            actor.handle_purge(initial_cutoff_ms, 0)?;
+        }
         Ok(actor)
     }
 
@@ -628,6 +656,19 @@ impl StorageActor {
     fn run(&mut self, rx: cb::Receiver<DbCmd>) {
         while let Ok(cmd) = rx.recv() {
             match cmd {
+                DbCmd::Subscription { request, reply } => {
+                    let _ = reply.send(self.subscriptions(*request));
+                }
+                DbCmd::OwnerRead { request, reply } => {
+                    let _ = reply.send(self.owner_read(request));
+                }
+                DbCmd::CapturedToday {
+                    start_ms,
+                    end_ms,
+                    reply,
+                } => {
+                    let _ = reply.send(self.captured_today(start_ms, end_ms));
+                }
                 DbCmd::Notification {
                     events,
                     rolling,
@@ -1159,6 +1200,11 @@ impl StorageActor {
             });
         }
 
+        let subscriptions = if req.action == ConsumeInboxAction::Delete {
+            self.removal_update(&target_ids)?
+        } else {
+            None
+        };
         let max_id = *target_ids.last().unwrap();
         let mut affected = 0u64;
 
@@ -1197,6 +1243,9 @@ impl StorageActor {
                         mtx.execute("DELETE FROM mem_events WHERE id = ?1", params![id])?;
                     }
                 }
+            }
+            if let Some(data) = subscriptions {
+                subscriptions::save(&dtx, &data)?;
             }
             dtx.commit()?;
             mtx.commit()?;
@@ -1457,12 +1506,16 @@ impl StorageActor {
 
         let mut deleted = 0u64;
         if !target_ids.is_empty() {
+            let subscriptions = self.removal_update(&target_ids)?;
             let dtx = self.disk.transaction()?;
             let mtx = self.mem.transaction()?;
             for &id in &target_ids {
                 deleted += dtx.execute("DELETE FROM events WHERE id = ?1", params![id])? as u64;
                 mtx.execute("DELETE FROM fts_events WHERE event_id = ?1", params![id])?;
                 mtx.execute("DELETE FROM mem_events WHERE id = ?1", params![id])?;
+            }
+            if let Some(data) = subscriptions {
+                subscriptions::save(&dtx, &data)?;
             }
             dtx.commit()?;
             mtx.commit()?;
@@ -1495,6 +1548,7 @@ impl StorageActor {
             if target_ids.is_empty() {
                 0
             } else {
+                let subscriptions = self.removal_update(&target_ids)?;
                 let dtx = self.disk.transaction()?;
                 let mtx = self.mem.transaction()?;
                 let mut count = 0u64;
@@ -1503,13 +1557,25 @@ impl StorageActor {
                     mtx.execute("DELETE FROM fts_events WHERE event_id = ?1", params![id])?;
                     mtx.execute("DELETE FROM mem_events WHERE id = ?1", params![id])?;
                 }
+                if let Some(data) = subscriptions {
+                    subscriptions::save(&dtx, &data)?;
+                }
                 dtx.commit()?;
                 mtx.commit()?;
                 count
             }
         } else {
+            let ids = self
+                .mem
+                .prepare("SELECT id FROM mem_events WHERE source='notification'")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()?;
+            let subscriptions = self.removal_update(&ids)?;
             let dtx = self.disk.transaction()?;
             let mtx = self.mem.transaction()?;
+            if let Some(data) = subscriptions {
+                subscriptions::save(&dtx, &data)?;
+            }
             let count = dtx.execute("DELETE FROM events", [])? as u64;
             mtx.execute("DELETE FROM fts_events", [])?;
             mtx.execute("DELETE FROM mem_events", [])?;
@@ -1530,27 +1596,32 @@ impl StorageActor {
     }
 
     fn handle_purge(&mut self, cutoff_ms: i64, max_events: u64) -> Result<u64> {
-        let mut deleted = self.disk.execute(
-            "DELETE FROM events WHERE captured_at_ms < ?1",
-            params![cutoff_ms],
-        )? as u64;
-
-        // Also enforce max_events cap if configured
-        if max_events > 0 {
-            let count: i64 = self
-                .disk
-                .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
-            if count > max_events as i64 {
-                let excess = count - max_events as i64;
-                let extra = self.disk.execute(
-                    "DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY id ASC LIMIT ?1)",
-                    params![excess],
-                )? as u64;
-                deleted += extra;
-            }
-        }
-
+        // Select the same rows for loss reporting and deletion, even if
+        // capture timestamps and insertion order differ.
+        let last = if max_events > 0 {
+            self.disk.query_row(
+                "SELECT id FROM events WHERE captured_at_ms>=?1 ORDER BY id DESC LIMIT 1 OFFSET ?2",
+                params![cutoff_ms,i64::try_from(max_events).unwrap_or(i64::MAX)], |r|r.get::<_,i64>(0)).optional()?.unwrap_or(0)
+        } else {
+            0
+        };
+        let ids = self
+            .disk
+            .prepare("SELECT id FROM events WHERE captured_at_ms<?1 OR id<=?2")?
+            .query_map(params![cutoff_ms, last], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        let deleted = ids.len() as u64;
         if deleted > 0 {
+            let subscriptions = self.removal_update(&ids)?;
+            let dtx = self.disk.transaction()?;
+            if let Some(data) = subscriptions {
+                subscriptions::save(&dtx, &data)?;
+            }
+            dtx.execute(
+                "DELETE FROM events WHERE captured_at_ms<?1 OR id<=?2",
+                params![cutoff_ms, last],
+            )?;
+            dtx.commit()?;
             let _ = self.disk.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
             let tx = self.mem.transaction()?;
             tx.execute("DELETE FROM fts_events", [])?;

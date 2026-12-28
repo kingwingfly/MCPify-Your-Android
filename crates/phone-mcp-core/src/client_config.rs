@@ -64,14 +64,14 @@ impl FromStr for ClientFormat {
     }
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {
     #[serde(rename = "mcpServers")]
     pub servers: BTreeMap<String, StdioServer>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StdioServer {
     pub command: String,
@@ -83,6 +83,51 @@ pub struct StdioServer {
 const ACT_TIMEOUT_SECS: u64 = 150;
 
 impl ClientConfig {
+    /// Apply this client's preferences to the already selected route only.
+    /// Never add an Act endpoint or change the base export used by other clients.
+    pub fn render_gateway(
+        &self,
+        client: ClientFormat,
+        subscription: Option<&crate::types::SubscriptionName>,
+        ack_after_summary: bool,
+    ) -> Result<String> {
+        let Some(subscription) = subscription else {
+            ensure!(!ack_after_summary, "choose a default subscription first");
+            return self.render(client);
+        };
+        let mut config = self.clone();
+        let mut route = None;
+        let mut act = false;
+        for server in config.servers.values_mut() {
+            let [cmd, owner_arg, _, route_arg, name, role_arg, role] = server.args.as_slice()
+            else {
+                anyhow::bail!("expected a Gateway connector");
+            };
+            ensure!(
+                cmd == "connect"
+                    && owner_arg == "--owner-uid"
+                    && route_arg == "--route"
+                    && role_arg == "--endpoint"
+                    && matches!(role.as_str(), "readonly" | "act"),
+                "expected a Gateway connector"
+            );
+            ensure!(
+                route.get_or_insert_with(|| name.clone()) == name,
+                "select a single route"
+            );
+            act |= role == "act";
+            server.args.extend([
+                "--default-subscription".into(),
+                subscription.as_str().into(),
+            ]);
+            if ack_after_summary {
+                server.args.push("--ack-after-summary".into());
+            }
+        }
+        ensure!(!ack_after_summary || act, "this route has no Act endpoint");
+        config.render(client)
+    }
+
     // Use ordered maps and typed fields so the standalone GPUI build and
     // headless CLI produce the same text regardless of serde_json features.
     fn entries<'a, T>(&'a self, f: impl Fn(&str, &'a StdioServer) -> T) -> BTreeMap<&'a str, T> {

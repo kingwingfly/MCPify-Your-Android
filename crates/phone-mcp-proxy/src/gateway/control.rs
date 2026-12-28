@@ -147,9 +147,10 @@ impl Control {
             "get_screen_tree" | "get_screen_image" => {
                 (ToolAction::ReadScreen, Event::ReadRequested)
             }
-            "list_shared_conversations" | "read_shared_messages" => {
-                (ToolAction::ReadMessages, Event::ReadRequested)
-            }
+            "list_shared_conversations"
+            | "read_shared_messages"
+            | "list_message_subscriptions"
+            | "pull_shared_messages" => (ToolAction::ReadMessages, Event::ReadRequested),
             "wait_for" => (ToolAction::WaitFor, Event::ReadRequested),
             "manage_virtual_display" => (ToolAction::Display, Event::DisplayRequested),
             "handoff" => (ToolAction::Handoff, Event::DisplayRequested),
@@ -343,6 +344,7 @@ async fn apply(routes: &[Arc<Route>], req: Request, work: &mut JoinSet<()>) -> O
             }
             return Outcome::Ok;
         }
+        Request::Subscriptions { .. } => return Outcome::Unavailable,
         Request::PauseAll => {
             let mut outcome = Outcome::Ok;
             for route in routes {
@@ -426,6 +428,7 @@ async fn receive(socket: &mut UnixStream) -> Result<Request> {
 // owner decisions, while status probes run concurrently off the control loop.
 pub(super) async fn serve(listener: UnixListener, routes: Vec<Arc<Route>>) -> Result<()> {
     let mut probes = JoinSet::new();
+    let lookups = Arc::new(tokio::sync::Semaphore::new(4));
     loop {
         tokio::select! {
             Some(_) = probes.join_next()=>{}
@@ -433,6 +436,28 @@ pub(super) async fn serve(listener: UnixListener, routes: Vec<Arc<Route>>) -> Re
                 let (mut socket,_)=accepted?;
                 if !socket.peer_cred().is_ok_and(|p|p.uid()==owner_uid()) {continue;}
                 let Ok(Ok(request))=timeout(Duration::from_secs(1),receive(&mut socket)).await else {continue};
+                if let Request::Subscriptions { route, client_uid } = &request {
+                    let Some(target) = routes.iter().find(|r| r.profile.name == *route && r.profile.uid == *client_uid).cloned() else {continue};
+                    let Some(stop) = target.control.token() else {continue};
+                    let Ok(slot) = lookups.clone().try_acquire_owned() else {continue};
+                    // No blocking of pause, disconnect or ordinary snapshots while a phone is offline.
+                    probes.spawn(async move {
+                        let _slot = slot;
+                        let work = async {
+                            let Ok(list) = observe::subscriptions(&target).await else { return };
+                            let Ok(mut bytes) = serde_json::to_vec(&list) else { return };
+                            if bytes.len() < MAX_REPLY && !stop.is_cancelled() {
+                                bytes.push(b'\n');
+                                let _ = socket.write_all(&bytes).await;
+                            }
+                        };
+                        tokio::select! { biased;
+                            _ = stop.cancelled() => {}
+                            _ = timeout(Duration::from_secs(8), work) => {}
+                        }
+                    });
+                    continue;
+                }
                 let outcome=apply(&routes, request,&mut probes).await;
                 let mut data=Vec::with_capacity(routes.len());
                 for route in &routes {data.push(route.overview().await);}

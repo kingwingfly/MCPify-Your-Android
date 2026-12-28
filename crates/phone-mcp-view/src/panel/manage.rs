@@ -2,7 +2,9 @@ use super::{Panel, input::Field};
 use crate::panel::setup::{self, Job, Setup, Update};
 use gpui::{App, ClipboardItem, Context, Entity, RenderImage, Window};
 use phone_mcp_core::client_config::{ClientConfig, ClientFormat};
+use phone_mcp_core::desktop::SubscriptionList;
 use phone_mcp_core::desktop::{LanFallback, RouteDraft, SetupOutcome, SetupReply, SetupRequest};
+use phone_mcp_core::types::SubscriptionName;
 use std::{collections::BTreeMap, net::Ipv4Addr, sync::Arc};
 use tokio::sync::oneshot;
 
@@ -20,7 +22,7 @@ pub(super) enum Page {
     Fingerprint,
     Review(RouteDraft),
     Remove,
-    Export(Formats),
+    Export(ClientExport),
     Restart,
 }
 
@@ -78,11 +80,63 @@ impl Editor {
     }
 }
 
-pub(super) type Formats = BTreeMap<ClientFormat, String>;
+pub(super) struct ClientExport {
+    config: ClientConfig,
+    pub act: bool,
+    pub drafts: BTreeMap<ClientFormat, Preferences>,
+    pub picker: bool,
+    pub list: Option<SubscriptionList>,
+    pub loading: Option<oneshot::Receiver<SubscriptionList>>,
+    route: String,
+    client_uid: u32,
+}
+
+pub(super) struct Preferences {
+    pub subscription: Entity<Field>,
+    pub ack: bool,
+}
+
+impl Preferences {
+    pub fn name(&self, cx: &App) -> Result<Option<SubscriptionName>, &'static str> {
+        let name = &self.subscription.read(cx).value;
+        (!name.is_empty()).then(|| name.parse()).transpose()
+    }
+}
+
+impl ClientExport {
+    fn refresh(&mut self, setup: &Setup) {
+        if self.loading.is_some() {
+            return;
+        }
+        let (reply, result) = oneshot::channel();
+        self.loading = Some(result);
+        let _ = setup.jobs.try_send(Job::Subscriptions {
+            route: self.route.clone(),
+            client_uid: self.client_uid,
+            reply,
+        });
+    }
+
+    pub fn paused(&self, client: ClientFormat, cx: &App) -> bool {
+        let name = &self.drafts[&client].subscription.read(cx).value;
+        self.list.as_ref().is_some_and(|list| {
+            list.subscriptions
+                .iter()
+                .any(|s| s.paused && s.name == *name)
+        })
+    }
+
+    pub fn render(&self, client: ClientFormat, cx: &App) -> Option<String> {
+        let draft = &self.drafts[&client];
+        self.config
+            .render_gateway(client, draft.name(cx).ok()?.as_ref(), draft.ack)
+            .ok()
+    }
+}
 
 // An export contains only connect commands, never a profile or a credential.
 // Reject unexpected helper output before showing it or touching the clipboard.
-fn formats(route: &str, act: bool, raw: &str) -> Option<Formats> {
+fn validated_config(route: &str, act: bool, raw: &str) -> Option<ClientConfig> {
     let cfg: ClientConfig = serde_json::from_str(raw).ok()?;
     if !setup::valid_name(route) || !cfg.servers.contains_key(&format!("phone-{route}-readonly")) {
         return None;
@@ -111,10 +165,7 @@ fn formats(route: &str, act: bool, raw: &str) -> Option<Formats> {
             return None;
         }
     }
-    ClientFormat::ALL
-        .into_iter()
-        .map(|client| Some((client, cfg.render(client).ok()?)))
-        .collect()
+    Some(cfg)
 }
 
 pub(in crate::panel) struct Manager {
@@ -188,6 +239,10 @@ pub(super) enum Action {
     Export,
     Copy,
     Client(ClientFormat),
+    ToggleSubscriptions,
+    ReloadSubscriptions,
+    ChooseSubscription(Option<usize>),
+    ToggleProgress,
     Restart,
     Apply,
     Reload,
@@ -234,7 +289,7 @@ impl Panel {
         }
     }
 
-    fn on_config(&mut self, reply: Option<SetupReply>) {
+    fn on_config(&mut self, reply: Option<SetupReply>, cx: &mut Context<Self>) {
         self.manager.busy = false;
         let request = self.manager.pending.take();
         let outcome = reply
@@ -258,10 +313,54 @@ impl Panel {
             }
             Some(SetupRequest::Export { route }) => {
                 let saved = self.manager.saved.iter().find(|r| r.name == route);
-                if let Some(config) =
-                    saved.and_then(|r| formats(&route, r.act, reply.export.as_deref()?))
+                if let Some(saved) = saved
+                    && let Some(config) = reply
+                        .export
+                        .as_deref()
+                        .and_then(|raw| validated_config(&route, saved.act, raw))
                 {
-                    self.manager.page = Page::Export(config);
+                    // Keep edits per client while this route's export page is open.
+                    let hint = self.tr("可选，选择或输入", "Choose or enter a name");
+                    let drafts = ClientFormat::ALL
+                        .into_iter()
+                        .map(|client| {
+                            let subscription = Field::create("", hint, cx);
+                            let mut prior = String::new();
+                            cx.observe(&subscription, move |this, field, cx| {
+                                let value = &field.read(cx).value;
+                                if *value != prior
+                                    && let Page::Export(export) = &mut this.manager.page
+                                    && let Some(draft) = export.drafts.get_mut(&client)
+                                {
+                                    prior.clone_from(value);
+                                    // Never carry an opt-in over to a different name.
+                                    draft.ack = false;
+                                    this.manager.copied = false;
+                                    cx.notify();
+                                }
+                            })
+                            .detach();
+                            (
+                                client,
+                                Preferences {
+                                    subscription,
+                                    ack: false,
+                                },
+                            )
+                        })
+                        .collect();
+                    let mut export = ClientExport {
+                        config,
+                        act: saved.act,
+                        drafts,
+                        picker: false,
+                        loading: None,
+                        list: None,
+                        route,
+                        client_uid: saved.client_uid,
+                    };
+                    export.refresh(&self.manager.setup);
+                    self.manager.page = Page::Export(export);
                     self.manager.copied = false;
                 } else {
                     self.manager.problem =
@@ -288,9 +387,27 @@ impl Panel {
     }
 
     pub(in crate::panel) fn poll_setup(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Page::Export(export) = &mut self.manager.page
+            && let Some(loading) = export.loading.as_mut()
+        {
+            match loading.try_recv() {
+                Err(oneshot::error::TryRecvError::Empty) => {}
+                result => {
+                    export.loading = None;
+                    export.list = result.ok();
+                    for client in ClientFormat::ALL {
+                        if export.paused(client, cx) {
+                            export.drafts.get_mut(&client).unwrap().ack = false;
+                            self.manager.copied = false;
+                        }
+                    }
+                    cx.notify();
+                }
+            }
+        }
         while let Ok(reply) = self.manager.setup.updates.try_recv() {
             match reply {
-                Update::Config(reply) => self.on_config(reply),
+                Update::Config(reply) => self.on_config(reply, cx),
                 Update::Restarted(ok) => {
                     self.manager.busy = false;
                     self.manager.restart = !ok;
@@ -553,11 +670,62 @@ impl Panel {
             Client(client) => {
                 self.manager.client = client;
                 self.manager.copied = false;
+                if let Page::Export(export) = &mut self.manager.page {
+                    export.picker = false;
+                }
+            }
+            ToggleSubscriptions | ReloadSubscriptions => {
+                if let Page::Export(export) = &mut self.manager.page {
+                    export.picker = action == ReloadSubscriptions || !export.picker;
+                    if action == ReloadSubscriptions {
+                        export.refresh(&self.manager.setup);
+                    }
+                }
+            }
+            ChooseSubscription(selection) => {
+                if let Page::Export(export) = &mut self.manager.page
+                    && export.picker
+                {
+                    let name = match selection {
+                        None => "",
+                        Some(i) => {
+                            let Some(entry) = export
+                                .list
+                                .as_ref()
+                                .and_then(|list| list.subscriptions.get(i))
+                            else {
+                                return;
+                            };
+                            if entry.paused || export.loading.is_some() {
+                                return;
+                            }
+                            &entry.name
+                        }
+                    };
+                    let draft = &export.drafts[&self.manager.client];
+                    draft
+                        .subscription
+                        .update(cx, |field, cx| field.replace(name, cx));
+                    export.picker = false;
+                    self.manager.copied = false;
+                }
+            }
+            ToggleProgress => {
+                if let Page::Export(data) = &mut self.manager.page
+                    && data.act
+                    && !data.paused(self.manager.client, cx)
+                    && let Some(draft) = data.drafts.get_mut(&self.manager.client)
+                    && matches!(draft.name(cx), Ok(Some(_)))
+                {
+                    draft.ack = !draft.ack;
+                    self.manager.copied = false;
+                }
             }
             Copy => {
-                if let Page::Export(data) = &self.manager.page {
-                    let config = &data[&self.manager.client];
-                    cx.write_to_clipboard(ClipboardItem::new_string(config.clone()));
+                if let Page::Export(data) = &self.manager.page
+                    && let Some(config) = data.render(self.manager.client, cx)
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(config));
                     self.manager.copied = true;
                 }
             }
@@ -589,7 +757,13 @@ mod tests {
             "command":"/opt/Prism Suite/phone-mcp-proxy",
             "args":["connect","--owner-uid",owner,"--route","demo","--endpoint","readonly"]
         }}});
-        let valid = formats("demo", false, &config.to_string()).unwrap();
+        let formats = |cfg: ClientConfig| {
+            ClientFormat::ALL
+                .into_iter()
+                .map(|client| (client, cfg.render(client).unwrap()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let valid = formats(validated_config("demo", false, &config.to_string()).unwrap());
         assert!(valid[&ClientFormat::Codex].contains("[mcp_servers.phone-demo-readonly]"));
         assert!(valid[&ClientFormat::Codex].contains("/opt/Prism Suite/phone-mcp-proxy"));
         assert_eq!(
@@ -598,18 +772,23 @@ mod tests {
         );
         assert_eq!(valid.len(), ClientFormat::ALL.len());
         assert!(valid.values().all(|text| !text.contains("phone-demo-act")));
-        assert!(formats("other", false, &config.to_string()).is_none());
-        assert!(formats("demo", true, &config.to_string()).is_none());
+        assert!(validated_config("other", false, &config.to_string()).is_none());
+        assert!(validated_config("demo", true, &config.to_string()).is_none());
         let mut both = config.clone();
         both["mcpServers"]["phone-demo-act"] = config["mcpServers"]["phone-demo-readonly"].clone();
         both["mcpServers"]["phone-demo-act"]["args"][6] = "act".into();
-        assert!(formats("demo", false, &both.to_string()).is_none());
-        let valid = formats("demo", true, &both.to_string()).unwrap();
+        assert!(validated_config("demo", false, &both.to_string()).is_none());
+        let paired = validated_config("demo", true, &both.to_string()).unwrap();
+        let recap = paired
+            .render_gateway(ClientFormat::Codex, Some(&"daily".parse().unwrap()), true)
+            .unwrap();
+        assert_eq!(recap.matches("--ack-after-summary").count(), 2);
+        let valid = formats(paired);
         assert!(valid.values().all(|text| text.contains("phone-demo-act")));
         config["mcpServers"]["phone-demo-readonly"]["args"][6] = "act".into();
-        assert!(formats("demo", false, &config.to_string()).is_none());
+        assert!(validated_config("demo", false, &config.to_string()).is_none());
         config["mcpServers"]["phone-demo-readonly"]["args"][6] = "readonly".into();
         config["mcpServers"]["phone-demo-readonly"]["env"] = serde_json::json!({});
-        assert!(formats("demo", false, &config.to_string()).is_none());
+        assert!(validated_config("demo", false, &config.to_string()).is_none());
     }
 }

@@ -127,6 +127,22 @@ def test_configure(root):
         expected = {key: dict(value, tool_timeout_sec=150) if key.endswith("-act") else value
                     for key, value in servers.items()}
         require(codex == {"mcp_servers": expected}, "wrong Codex export or Act timeout")
+        selected = [*cmd, "--route", name, "--default-subscription", "daily_News-2"]
+        agy = json.loads(run(*selected, "--client", "agy"))["mcpServers"]
+        for key, server in servers.items():
+            require(agy[key] == dict(server, args=[*server["args"], "--default-subscription", "daily_News-2"]),
+                    "subscription export modified the route or opted in to confirmation")
+        if route["act"]:
+            opt_in = tomllib.loads(run(*selected, "--client", "codex", "--ack-after-summary").decode())
+            for key, server in expected.items():
+                require(opt_in["mcp_servers"][key] == dict(server, args=[*agy[key]["args"], "--ack-after-summary"]),
+                        "progress opt-in must reach exactly the selected pair")
+        else:
+            run(*selected, "--ack-after-summary", expect=False)
+        run(*cmd, "--default-subscription", "daily", expect=False)
+        run(*cmd, "--route", name, "--ack-after-summary", expect=False)
+        run(*cmd, "--route", name, "--default-subscription", "wrong name", expect=False)
+        require(json.loads(run(*cmd)) == export, "client preferences changed the base export")
         patch = run(*cmd, "--client", "dsh").decode()
         require(patch.startswith("- insert:\n") and patch.count("toolCallTimeoutMs: 150000") == route["act"],
                 "wrong DSH patch or Act timeout")

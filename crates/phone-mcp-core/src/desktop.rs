@@ -138,14 +138,63 @@ pub fn address(owner: u32, file: &Path) -> io::Result<SocketAddr> {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Snapshot,
-    Refresh { route: String },
-    Disconnect { route: String },
-    Pause { route: String },
-    Resume { route: String },
+    /// One-shot lookup for the selected route in the client's export form.
+    /// Returns a SubscriptionList, independently of regular status snapshots.
+    Subscriptions {
+        route: String,
+        client_uid: u32,
+    },
+    Refresh {
+        route: String,
+    },
+    Disconnect {
+        route: String,
+    },
+    Pause {
+        route: String,
+    },
+    Resume {
+        route: String,
+    },
     PauseAll,
-    OpenViewer { route: String },
-    CloseViewer { route: String },
-    SetAutoPreview { route: String, enabled: bool },
+    OpenViewer {
+        route: String,
+    },
+    CloseViewer {
+        route: String,
+    },
+    SetAutoPreview {
+        route: String,
+        enabled: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionList {
+    pub subscriptions: Vec<SubscriptionInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionInfo {
+    pub name: String,
+    pub paused: bool,
+    pub pending: u64,
+    pub last_ack_ms: Option<u64>,
+    pub gap: bool,
+}
+
+impl SubscriptionList {
+    pub fn valid(&self) -> bool {
+        self.subscriptions.len() <= 8
+            && self.subscriptions.iter().enumerate().all(|(i, item)| {
+                item.name.parse::<crate::types::SubscriptionName>().is_ok()
+                    && !self.subscriptions[..i]
+                        .iter()
+                        .any(|prev| prev.name == item.name)
+            })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

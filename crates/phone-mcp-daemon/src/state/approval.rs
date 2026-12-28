@@ -588,6 +588,10 @@ impl ConnectionPermit {
             })
     }
 
+    pub(crate) fn subscription_client(&self) -> Option<&AllowedClientEntry> {
+        self.client.as_deref()
+    }
+
     pub fn approval(&self) -> AgentApproval {
         self.client
             .as_ref()

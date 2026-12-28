@@ -90,6 +90,7 @@ final class ApprovalPrompt {
     private String summary(boolean zh) {
         switch (detail == null ? "" : detail) {
             case "viewer": return zh ? "投屏控制" : "Viewer control";
+            case "ack_shared_messages": return zh ? "会话授权 · 确认订阅进度" : "Session · Confirm subscription progress";
             case "manage_virtual_display": return zh ? "管理副屏" : "Manage displays";
             case "launch_app": return zh ? "打开应用" : "Open app";
             case "batch": return zh ? "连续操作" : "Multiple actions";

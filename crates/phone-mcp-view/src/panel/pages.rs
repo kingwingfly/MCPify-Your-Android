@@ -29,7 +29,9 @@ impl Panel {
         };
         let disabled = (self.manager.busy
             && (action != Action::Back || !self.manager.can_cancel()))
-            || (action == Action::Add && !self.manager.home());
+            || (action == Action::Add && !self.manager.home())
+            || (action == Action::Copy
+                && matches!(&self.manager.page, Page::Export(data) if data.drafts[&self.manager.client].name(cx).is_err()));
         row()
             // Refresh and Restart can be visible together and use the same icon.
             .id(SharedString::from(format!("setup-{action:?}")))
@@ -495,7 +497,142 @@ impl Panel {
             .child(instructions)
     }
 
-    fn export_page(&self, text: &str, t: Palette, cx: &Context<Self>) -> Div {
+    fn subscription_picker(
+        &self,
+        data: &manage::ClientExport,
+        t: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let current = &data.drafts[&self.manager.client]
+            .subscription
+            .read(cx)
+            .value;
+        let mut choices = col().gap(px(4.));
+        let hint = if data.loading.is_some() {
+            Some(self.tr("正在读取订阅…", "Loading subscriptions…"))
+        } else if let Some(list) = &data.list {
+            for (i, entry) in list.subscriptions.iter().enumerate() {
+                let selected = *current == entry.name;
+                let last = entry
+                    .last_ack_ms
+                    .map(|ms| {
+                        format!(
+                            "{}{}",
+                            self.tr("上次确认于 ", "Confirmed "),
+                            self.age(ms / 1000)
+                        )
+                    })
+                    .unwrap_or_else(|| self.tr("尚未确认", "No confirmations yet").to_owned());
+                let status = format!(
+                    "{}{}{}",
+                    if entry.paused {
+                        self.tr("已暂停 · ", "Paused · ")
+                    } else {
+                        ""
+                    },
+                    entry.pending,
+                    self.tr(" 条待处理", " pending")
+                );
+                choices = choices.child(
+                    row()
+                        .id(("subscription-option", i))
+                        .gap(px(10.))
+                        .px(px(10.))
+                        .py(px(9.))
+                        .rounded(px(9.))
+                        .flex_shrink_0()
+                        .when(selected, |s| s.bg(rgb(t.soft)))
+                        .when(!entry.paused, |s| {
+                            s.cursor_pointer()
+                                .hover(move |s| s.bg(rgb(t.hover)))
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.manage(Action::ChooseSubscription(Some(i)), w, cx)
+                                }))
+                        })
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    bold(
+                                        entry.name.clone(),
+                                        15.,
+                                        if entry.paused { t.muted } else { t.text },
+                                    )
+                                    .truncate(),
+                                )
+                                .child(label(last, 14., t.muted))
+                                .when(entry.gap, |s| {
+                                    s.child(label(
+                                        self.tr("部分消息已被清理", "Some messages expired"),
+                                        14.,
+                                        t.amber,
+                                    ))
+                                }),
+                        )
+                        .child(
+                            bold(status, 14., if entry.paused { t.muted } else { t.accent })
+                                .flex_shrink_0(),
+                        ),
+                );
+            }
+            list.subscriptions.is_empty().then(|| {
+                self.tr(
+                    "尚无订阅。请在 Manager 的「远程访问」中创建。",
+                    "No subscriptions yet. Create one in Manager → Remote.",
+                )
+            })
+        } else {
+            Some(self.tr("订阅不可用。请检查连接和会话授权，也可手动填写。",
+                "Subscriptions unavailable. Check the connection and shared chats, or enter a name manually."))
+        };
+        col()
+            .min_h_0()
+            .flex_1()
+            .rounded(px(13.))
+            .bg(rgb(t.rail))
+            .p(px(6.))
+            .gap(px(4.))
+            .child(
+                row()
+                    .justify_between()
+                    .flex_shrink_0()
+                    .px(px(10.))
+                    .h(px(32.))
+                    .child(
+                        row()
+                            .id("no-subscription")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.manage(Action::ChooseSubscription(None), w, cx)
+                            }))
+                            .child(bold(self.tr("不设置默认订阅", "No default"), 14., t.accent)),
+                    )
+                    .child(
+                        row()
+                            .id("refresh-subscriptions")
+                            .gap(px(6.))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.manage(Action::ReloadSubscriptions, w, cx)
+                            }))
+                            .child(icon("icons/refresh.svg", 15., t.muted))
+                            .child(label(self.tr("刷新", "Refresh"), 14., t.muted)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("subscription-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(choices.when_some(hint, |s, msg| {
+                        s.child(label(msg, 14., t.muted).px(px(10.)).py(px(8.)))
+                    })),
+            )
+    }
+
+    fn export_page(&self, data: &manage::ClientExport, t: Palette, cx: &Context<Self>) -> Div {
         use ClientFormat::*;
         let preset = |format| match format {
             Codex => ("Codex", ".codex/config.toml"),
@@ -509,6 +646,53 @@ impl Panel {
             Json => ("MCP JSON", "mcpServers"),
         };
         let active = self.manager.client;
+        let draft = &data.drafts[&active];
+        let paused = data.paused(active, cx);
+        let enabled = data.act && !paused && matches!(draft.name(cx), Ok(Some(_)));
+        let text = data.render(active, cx);
+        let progress = row()
+            .id("confirm-recap")
+            .h(px(30.))
+            .gap(px(9.))
+            .when(enabled, |s| {
+                s.cursor_pointer().on_click(
+                    cx.listener(|this, _, w, cx| this.manage(Action::ToggleProgress, w, cx)),
+                )
+            })
+            .when(data.act, |s| {
+                s.child(
+                    row()
+                        .justify_center()
+                        .size(px(17.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(rgb(if draft.ack { t.accent } else { t.border }))
+                        .when(draft.ack, |s| {
+                            s.bg(rgb(t.accent))
+                                .child(icon("panel/check.svg", 13., 0xffffff))
+                        }),
+                )
+            })
+            .child(label(
+                if paused {
+                    self.tr(
+                        "已暂停，请先在 Manager 中继续",
+                        "Paused · Resume in Manager first",
+                    )
+                } else if data.act {
+                    self.tr(
+                        "总结成功后确认订阅进度",
+                        "Confirm progress after a successful summary",
+                    )
+                } else {
+                    self.tr(
+                        "此路由只能查看消息",
+                        "Read-only route · progress stays unchanged",
+                    )
+                },
+                14.,
+                if enabled { t.text } else { t.muted },
+            ));
         let instructions = match active {
             Dsh => self.tr(
                 "保存后运行 dsh web --patch ./phone.cordis.yml",
@@ -556,7 +740,16 @@ impl Panel {
             .gap(px(8.))
             .child(bold(preset(active).1, 16., t.text).font_family("monospace"))
             .child(label(instructions, 14., t.muted).h(px(40.)))
-            .child(
+            .child(row().gap(px(8.))
+                .child(bold(self.tr("默认订阅", "Default subscription"), 14., t.text))
+                .child(div().min_w_0().flex_1().child(draft.subscription.clone()))
+                .child(row().id("choose-subscription").justify_center().size(px(42.)).rounded(px(10.))
+                    .cursor_pointer().bg(rgb(t.soft)).hover(move |s|s.bg(rgb(t.hover)))
+                    .on_click(cx.listener(|this,_,w,cx|this.manage(Action::ToggleSubscriptions,w,cx)))
+                    .child(icon(if data.picker {"panel/up.svg"} else {"panel/down.svg"},20.,t.accent))))
+            .child(progress)
+            .when(data.picker, |s| s.child(self.subscription_picker(data,t,cx)))
+            .when(!data.picker, |s| s.child(
                 div()
                     .id(("client-code", active as usize))
                     .overflow_scroll()
@@ -565,8 +758,14 @@ impl Panel {
                     .rounded(px(13.))
                     .bg(rgb(t.rail))
                     .p(px(14.))
-                    .child(label(text.to_owned(), 14., t.text).font_family("monospace")),
-            );
+                    .child(match text {
+                        Some(text) => label(text, 14., t.text).font_family("monospace"),
+                        None => label(self.tr(
+                            "订阅名限 1–32 个英文字母、数字、下划线或短横线，以字母或数字开头。",
+                            "Use 1–32 letters (A–Z, a–z), digits, _ or -. Start with a letter or digit.",
+                        ), 14., t.red),
+                    }),
+            ));
         div()
             .flex()
             .h_full()
@@ -641,7 +840,7 @@ impl Panel {
             ),
             Page::Export(data) => (
                 self.tr("MCP 客户端配置", "MCP client config"),
-                self.export_page(&data[&m.client], t, cx),
+                self.export_page(data, t, cx),
             ),
             Page::Home => unreachable!(),
         };

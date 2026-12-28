@@ -1,6 +1,7 @@
 //! Dedicated read-only projection for an explicit set of notification threads.
 //! Never expose the local inbox DTO, global event IDs, search index or totals.
 mod cursor;
+pub(crate) mod subscriptions;
 
 use super::{DbCmd, EventStore, StorageActor};
 use anyhow::{Result, ensure};
@@ -322,7 +323,7 @@ mod tests {
     use phone_mcp_core::{ipc::ListInboxPayload, types::EventSource};
     use zeroize::Zeroizing;
 
-    fn event(pkg: &str, group: bool, body: &str, time: i64) -> NewEvent {
+    pub(super) fn event(pkg: &str, group: bool, body: &str, time: i64) -> NewEvent {
         NewEvent::builder()
             .source(EventSource::Notification)
             .package(pkg.into())
@@ -338,7 +339,7 @@ mod tests {
             .build()
     }
 
-    fn fixture_id(db: &StorageActor, pkg: &str, kind: &str) -> String {
+    pub(super) fn fixture_id(db: &StorageActor, pkg: &str, kind: &str) -> String {
         let thread: String = db
             .mem
             .query_row(

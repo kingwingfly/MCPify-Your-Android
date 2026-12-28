@@ -87,7 +87,7 @@ async function exercise(width, theme) {
     requests.push(method)
     if (method === 'get_status') return failStatus ? {ok:false} : {ok:true, data:{
       capture_connected:true, listener_connected:true, capture_battery_exempt:true, queued_shares:0,
-      vdhost_connected:true, event_count:127, unread_events:3, rule_count:4,
+      vdhost_connected:true, event_count:127, captured_today:19, unread_events:3, rule_count:4,
       retention:{days:7,max_events:50000,db_bytes:2097152}
     }}
     if (method === 'delete_event') {
@@ -95,7 +95,7 @@ async function exercise(width, theme) {
       return {ok:true, data:{deleted:1}}
     }
     if (method !== 'list_inbox') return {ok:false}
-    const data = {total_events:127, unread_events:3}
+    const data = {total_events:127, unread_events:3,latest_id:history[0]?.id}
     if (query.group_by_thread) {
       data.threads = structuredClone([query.before_id ? chats[1] : chats[0]])
       data.has_more = !query.before_id
@@ -114,7 +114,7 @@ async function exercise(width, theme) {
   await stale
   check(!$('#selfCheckPending.hidden') && $('#pendingText').textContent === tr('await_service') &&
     !$('#selfCheckCard').open && $('#selfCheckCollapsed.hidden') && !$('#selfCheckBadge').textContent &&
-    !$('#selfCheckList').children.length && $('#swAct').disabled && $('#heroUnread').textContent === '—',
+    !$('#selfCheckList').children.length && $('#swAct').disabled && $('#heroCaptured').textContent === '—',
     'disconnected state hides stale results, counts and controls')
   meta.system_lang = 'zh'
   await refreshAll()
@@ -230,8 +230,8 @@ async function exercise(width, theme) {
   await refreshAll()
   check(document.documentElement.dataset.theme === 'light' &&
     $('#themeSeg .active').dataset.themeMode === 'system', 'system changed')
-  check($('#heroUnread').textContent === '3' && tr('greetings').includes($('#heroGreeting').textContent),
-    'overview shows unread count and local greeting')
+  check($('#heroCaptured').textContent === '19' && tr('greetings').includes($('#heroGreeting').textContent),
+    'overview shows daily captures and local greeting')
   check(scene === heroStory, 'theme and count updates preserve the story')
   check($('#queueBtn').disabled, 'disable clearing an empty share queue')
   for (const mode of ['zh','en']) {
@@ -248,6 +248,20 @@ async function exercise(width, theme) {
   closeRuleSheet()
   openRuleSheet(null)
   check(!$('#ruleFilters').open && !$('#ruleTitleRe').value, 'hide unused filters')
+  const presets = [...all('#presetChips button')]
+  check(presets.map(b => b.dataset.pkg).join(',') === 'com.tencent.mobileqq,com.tencent.mm,',
+    'offer only QQ, WeChat and custom capture rules')
+  for (const preset of presets.slice(0, 2)) {
+    preset.click()
+    check($('#rulePkg').value === preset.dataset.pkg && preset.classList.contains('active'),
+      'preset fills the package and updates selection')
+  }
+  for (const pkg of ['com.xingin.xhs','com.tencent.weread']) {
+    $('#rulePkg').value = pkg
+    $('#rulePkg').dispatchEvent(new Event('input'))
+    check($('#presetChips .active') === presets[2] && $('#rulePkg').value === pkg,
+      'custom packages keep their values even with a known app label')
+  }
   check(!$('#ruleSheetScrim select') && all('input[name=ruleAction]').length === 3 &&
     $('input[name=ruleAction]:checked').value === 'capture_only', 'rule choices have a safe default')
   $('.rule-options input[value=ignore]').click()
@@ -387,6 +401,36 @@ async function exercise(width, theme) {
   check($('#inboxTabs.hidden') && $('#inboxTools.hidden'), 'thread keeps its own actions')
   check(all('.chat-row').length === 126 && $('.bubble-text').textContent === 'Full message 3', 'auto history')
   check(document.documentElement.scrollHeight - innerHeight - scrollY < 4, 'initial scroll position')
+  const trackRead = callRpc
+  const readCalls = []
+  callRpc = async (method,args) => {
+    if (method !== 'set_inbox_read') return trackRead(method,args)
+    readCalls.push(args)
+    return {ok:true,data:{unread_events:1}}
+  }
+  lastCheckStatus.owner_read = true
+  renderMessagesView(true)
+  openDrawer()
+  await new Promise(resolve => setTimeout(resolve,750))
+  check(!readCalls.length,'a covered thread must stay unread')
+  closeDrawer()
+  await new Promise(resolve => setTimeout(resolve,850))
+  check(readCalls.length===1 && readCalls[0].op==='visible' && readCalls[0].ids.includes(128) &&
+    !readCalls[0].ids.includes(3) && readCalls[0].thread_id===keys[0] && cachedUnreadCount===1,
+    'only visible messages become read, prefetched history is untouched')
+  check(!$('#threadRead.hidden') && !$('#threadRead').getAttribute('aria-label').includes('undefined'),
+    'thread read control has an accessible name')
+  await markThreadRead()
+  check(readCalls[1].op==='thread' && readCalls[1].read===false && readCalls[1].through_id===128,
+    'mark unread uses the observed chat and snapshot')
+  markAllRead()
+  check($('#confirmSheetScrim.open'), 'confirm all across filtered results')
+  await runConfirmAction()
+  check(readCalls[2].op==='all' && readCalls[2].through_id===128 && !deleted,
+    'mark all does not clear history')
+  callRpc=trackRead
+  lastCheckStatus.owner_read=false
+  await openMsgThread(keys[0])
   const threadHeader = trackHeader('.thread-bar')
   openDrawer()
   threadHeader('over a scrolled conversation')
@@ -443,7 +487,8 @@ async function exercise(width, theme) {
   await loadAgents()
   const queue = [{name:'<img src=x>',sha384:'cd'.repeat(48),request:'ab'.repeat(32),seconds:52,
                     operation:{kind:'session',tool:'manage_virtual_display'}}]
-  for (const [tool, label] of [['batch','Run a batch'], ['handoff','Display handoff']]) {
+  for (const [tool, label] of [['batch','Run a batch'], ['handoff','Display handoff'],
+      ['ack_shared_messages','Confirm subscription progress']]) {
     renderOperations([{...queue[0], operation:{kind:'session', tool}}])
     check($('#requestCount').textContent === '1' && $('#operationList').textContent.includes(label) &&
       $('#operationList .btn-primary'), 'show a session starting with ' + tool)
@@ -505,9 +550,9 @@ async function exercise(width, theme) {
   const many = Array.from({length:32}, (_,i) => ({...agent, name:'device-'+i, online:true}))
   const top = selector => $(selector).getBoundingClientRect().top
   renderAgents(inventory)
-  const pairingTop = top('.pair-intro')
+  const pairingTop = top('.access-toolbar')
   renderAgents({...inventory,agents:many,operations:queue})
-  check(top('.pair-intro') === pairingTop && $('#agentList').children.length && !$('#view-agents .agent-server') &&
+  check(top('.access-toolbar') === pairingTop && $('#agentList').children.length && !$('#view-agents .agent-server') &&
     $('#view-system .agent-server'), 'growing the agent list does not move pairing or server settings')
   $('#operationBanner').click()
   check($('#requestsScrim.open .approval-request') && !$('#view-agents .approval-request'), 'approvals open separately')
@@ -545,7 +590,7 @@ async function exercise(width, theme) {
   renderAgents({...inventory,agents:many})
   check(activity.scrollTop === 120 && document.activeElement === activeRow &&
     agentRow === $('#agentList .agent-line'), 'unchanged inventory preserves scroll, focus and touch targets')
-  check($('#heroUnread').textContent === '3' && !$('#view-overview').innerText.includes('Full message'),
+  check($('#heroCaptured').textContent === '19' && !$('#view-overview').innerText.includes('Full message'),
     'overview uses totals without chat content')
   $('#heroDisplays').click()
   await refreshAll()
@@ -592,7 +637,7 @@ async function exercise(width, theme) {
       [state,$('#agentList .agent-copy'),$('#agentList .agent-line > .glyph')].every(el => Math.abs(centerY(el)-centerY(row)) < 1),
       'agent state, text block and arrow centered on the same row')
   }
-  renderAgents({managed:true, phone_approval:true, conversation_sharing:true, resolved_groups:true, operations:queue,
+  renderAgents({managed:true, phone_approval:true, conversation_sharing:true, message_subscriptions:true, resolved_groups:true, operations:queue,
     pending:[{name:'new',sha384:'ef'.repeat(48)}], server_sha384:'ab'.repeat(48), agents:[{
     name:'desktop',sha384:'cd'.repeat(48),online:true,last_ms:Date.now(),
     displays:[{id:1,package:'<img src=x>'}],policy:{packages:['org.example.chat'],auto_renew:true}
@@ -603,7 +648,9 @@ async function exercise(width, theme) {
   check(!$('.agent-server details').open && $('.agent-server code').textContent.replace(/\s/g, '') ===
     'ab'.repeat(48), 'server fingerprint remains available on demand')
   check(!$('#view-agents select') && !$('#accessScrim select'), 'no browser-select popups')
-  openAccessSheet('pair')
+  $('#addAgent').click()
+  check($('#accessTitle').textContent==='Add agent' && $('#accessSubtitle').textContent.includes('Prism Gateway'),
+    'invitation entry explains the desktop step')
   check($('#pairApproval .approval-mode:checked').value === 'phone', 'new pairing defaults to phone')
   $('#inviteCode').value = 'example'
   drag($('#accessScrim .sheet-handle'), 0, 170)
@@ -651,6 +698,45 @@ async function exercise(width, theme) {
     'phone approval for new pairings, desktop retained on existing profiles')
   const originalRpc = callRpc
   const grant = 'r_'+'a'.repeat(32)
+  const priorDelete=deleted
+  const subCalls=[]
+  const example={subscription:'default',revision:'s1',last_ack_ms:0,pending:3,paused:false,
+    conversations:[{conversation_id:grant,pending:3,gap:true}]}
+  callRpc=async (method,q)=>{
+    check(method==='manage_subscriptions' && q.sha384===editingAgent.sha384,'bind to the current policy card')
+    subCalls.push(q)
+    return {ok:true,data:{available:[{conversation_id:grant,title:'Synthetic <img src=x> chat',app:'Example',package:'org.example.chat'}],
+      limit:8,subscriptions:q.op==='list'||q.op==='delete'?[]:[{...example,paused:q.op==='pause'}]}}
+  }
+  await openSubscriptions($('.agent-policy .share-entry:not([data-ids])'))
+  check($('#accessScrim.open') && !$('#subscriptionPanel.hidden') && !$('.subscription-row') && scrollLocked(),
+    'manual opt in, no implicit subscriptions')
+  subscriptionForm()
+  check($('#subscriptionName').value==='default' && $('.sub-start button.active').textContent==='From now' &&
+    !$('#subscriptionPanel img') && $('#subscriptionPanel .share-option strong').textContent.includes('<img'),
+    'subscription defaults to now and escapes captured titles')
+  check($('#subscriptionPanel').scrollWidth === $('#subscriptionPanel').clientWidth,'subscription form fits the sheet')
+  await saveSubscription()
+  check(subCalls[1].start==='now' && subCalls[1].op==='create' && subCalls[1].threads.join()===grant &&
+    $('.subscription-row').textContent.includes('3 pending') && $('.subscription-warning'),
+    'create only the selected grant and show loss warning')
+  $('.subscription-row summary').click()
+  check($('#subscriptionPanel').scrollWidth === $('#subscriptionPanel').clientWidth,'subscription actions fit')
+  await updateSubscription(0)
+  check(subCalls[2].revision==='s1' && $('.subscription-row b').textContent==='Paused','pause with revision')
+  await updateSubscription(0)
+  subscriptionForm(0)
+  $('.sub-start button:last-child').click()
+  saveSubscription()
+  check($('#confirmSheetScrim.open') && subCalls.length===4,'reset must be confirmed')
+  await runConfirmAction()
+  check(subCalls[4].op==='reset' && subCalls[4].start==='history','reset includes retained history by choice')
+  updateSubscription(0,true)
+  await runConfirmAction()
+  check(subCalls[5].op==='delete' && !$('.subscription-row') && deleted===priorDelete,'remove only progress')
+  window.__bridgeHandleBack()
+  check(!subscriptionPage && $('#subscriptionPanel.hidden') && $('#accessScrim.open') && scrollLocked(),
+    'return from subscriptions to the agent without dismissing the sheet')
   const fetchOptions = async (method, q) => {
     check(method === 'list_inbox' && q.group_by_thread && q.source === 'notification', 'only notification summaries')
     const item = (id, key, app, title) => ({thread_id:key.repeat(32),latest:{
@@ -778,6 +864,65 @@ async function exercise(width, theme) {
   check(saved?.policy.shared_threads?.join() === grant && saved.policy.approval === 'phone' && saved.policy.auto_renew && saved.policy.packages.length === 2 &&
     saved.sha384 === 'cd'.repeat(48) && !$('#accessScrim.open') && !scrollLocked(),
     'new mode committed to the displayed identity, other settings preserved')
+  {
+    const profile = {...agent,policy:{approval:'phone',packages:['org.example.chat']}}
+    const setup = {...inventory,conversation_sharing:true,message_subscriptions:true,
+      resolved_groups:true,agents:[profile],operations:queue}
+    const next = () => $('.agent-policy .share-entry:not([data-ids])')
+    async function selectChat() {
+      renderAgents(setup)
+      openAccessSheet(0)
+      callRpc = fetchOptions
+      await openSharePicker($('.agent-policy [data-ids]'))
+      $('.share-option input').click()
+      $('#saveAccessBtn').click()
+      check(!next().disabled && next().textContent.includes('Save changes and continue'),
+        'a draft selection still gives a path to subscriptions')
+    }
+    await selectChat()
+    const calls = []
+    let saveOk = false
+    callRpc = async (method,q) => {
+      calls.push(method)
+      check(q.sha384 === profile.sha384, 'continuation is scoped to the displayed agent')
+      if (method === 'set_agent_policy') {
+        check(q.policy.shared_threads.join() === grant,'confirm only the selected chat')
+        return saveOk ? {ok:true,data:{...setup,agents:[{...profile,policy:q.policy}]}} :
+          {ok:false,error:'PHONE_LOCKED'}
+      }
+      check(q.op === 'list','continuation must not automatically enable a subscription')
+      return {ok:true,data:{subscriptions:[],available:[],limit:8}}
+    }
+    next().click()
+    check($('#confirmSheetScrim.open') && $('#confirmDesc').textContent.includes('open Subscriptions') &&
+      !calls.length,'show the grant confirmation first')
+    closeConfirm()
+    check(!calls.length && !subscriptionPage && $('.agent-policy [data-ids]').dataset.ids === grant,
+      'cancel keeps the draft without sharing or querying')
+    next().click()
+    await runConfirmAction()
+    check(!subscriptionPage && !next().disabled && !$('#saveAccessBtn').disabled &&
+      calls.join() === 'set_agent_policy', 'failed approval keeps the draft')
+    saveOk = true
+    next().click()
+    await runConfirmAction()
+    check(subscriptionPage && $('#accessScrim.open') && !$('#subscriptionPanel.hidden') &&
+      calls.join() === 'set_agent_policy,set_agent_policy,manage_subscriptions',
+      'successful grant continues on the same sheet')
+    window.__bridgeHandleBack()
+    check($('#saveAccessBtn').disabled && $('.agent-policy [data-ids]').dataset.ids === grant,
+      'back returns to the policy confirmed by the daemon')
+    closeAccessSheet()
+    await selectChat()
+    let finish
+    callRpc = () => new Promise(resolve => { finish = resolve })
+    next().click()
+    const pending = runConfirmAction()
+    closeAccessSheet()
+    finish({ok:true,data:setup})
+    await pending
+    check(!subscriptionPage && !$('#accessScrim.open'), 'a late save cannot reopen a dismissed sheet')
+  }
   let decision
   callRpc = async (method, query) => {
     if (method === 'decide_operation') decision = query
@@ -889,6 +1034,46 @@ async function exercise(width, theme) {
   check($('#operationBanner.hidden') && $('#requestCount').textContent === '0', 'dismiss badge after last request')
   renderAgents(inventory)
   check($('#historyLink.hidden'), 'older service does not advertise approval history')
+  check($('#subscriptionLink.hidden'), 'older service has no subscription overview')
+  {
+    const peers = ['first','second','third'].map((name,index) => ({
+      name, sha384:String(index+1).repeat(96), policy:{shared_threads:[grant],approval:index?'read_only':'phone'}
+    }))
+    const report = {...inventory,conversation_sharing:true,message_subscriptions:true,
+      approval_history:true,agents:peers}
+    renderAgents(report)
+    check(!$('#subscriptionLink.hidden') && $('#subscriptionLink').offsetWidth > 0, 'overview link')
+    const pin = peers[1].sha384
+    callRpc = async (method,q) => {
+      check(method==='manage_subscriptions' && q.op==='list', 'overview can only list subscriptions')
+      if (q.sha384===peers[2].sha384) return {ok:false,error:'PKI_BUSY'}
+      return {ok:true,data:{available:[{title:'hidden fixture title',conversation_id:grant}],limit:8,
+        subscriptions:[{...example,subscription:'<img src=x>',pending:q.sha384===pin?19:3,
+          paused:q.sha384===pin,last_ack_ms:q.sha384===pin?Date.now():null}]}}
+    }
+    await showSubscriptionOverview()
+    const overview = $('#subscriptionRows')
+    const buttons = all('#subscriptionRows button')
+    check(buttons.length===3 && buttons[0].textContent.includes('3 pending') &&
+      buttons[1].textContent.includes('Paused · 19 pending') && buttons[1].textContent.includes('Last confirmed') &&
+      buttons[2].disabled && !$('#subscriptionRows img') && !overview.textContent.includes('hidden fixture title'),
+      'per-agent counts, paused backlog, last ack and isolated failures')
+    check(overview.scrollWidth===overview.clientWidth && scrollLocked(), 'overview stays within the sheet')
+    buttons[1].click()
+    await Promise.resolve()
+    check(subscriptionPage?.pin===pin && !$('#subscriptionScrim.open'), 'open subscriptions for the exact agent')
+    window.__bridgeHandleBack()
+    await Promise.resolve()
+    check($('#subscriptionScrim.open') && !$('#accessScrim.open'), 'back from detail restores overview')
+    window.__bridgeHandleBack()
+    let finish
+    callRpc=()=>new Promise(resolve=>{finish=resolve})
+    const late=showSubscriptionOverview()
+    window.__bridgeHandleBack()
+    finish({ok:true,data:{subscriptions:[example]}})
+    await late
+    check(!overview.childNodes.length && !$('#subscriptionScrim.open'), 'late replies stay dismissed')
+  }
   renderAgents({...inventory,approval_history:true})
   check($('.approval-links').scrollWidth <= $('.approval-links').clientWidth &&
     $('#historyLink').offsetWidth > 0, 'history and requests both fit')
@@ -916,6 +1101,10 @@ async function exercise(width, theme) {
   check($('#historyScrim.open') && all('.history-entry').length === 4 && !$('#historyRows img') &&
     $('#historyRows').textContent.includes('Manual display control') && $('#historyRows').textContent.includes('MCP · Display handoff · Until disconnect'),
     'phone decisions have separate labels and escaped content')
+  entries[0].action.tool = 'ack_shared_messages'
+  await loadApprovalHistory(false)
+  check($('#historyRows').textContent.includes('MCP · Confirm subscription progress · Until disconnect'),
+    'subscription confirmations keep their session duration in history')
   $('#clearHistory').click()
   remoteHeader('behind the nested confirmation')
   window.__bridgeHandleBack()
@@ -952,7 +1141,7 @@ function checkViewport(dir, width, height) {
     <iframe width="${width}" height="${height}" srcdoc="${src}"></iframe></body>`)
   const dom = execFileSync(process.env.CHROME || 'google-chrome-stable', [
     '--headless', '--no-first-run', '--disable-background-networking', '--disable-component-update',
-    '--disable-gpu', '--window-size=640,1000', '--virtual-time-budget=2500',
+    '--disable-gpu', '--window-size=640,1000', '--virtual-time-budget=4000',
     '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(file).href
   ], {encoding:'utf8', timeout:25000, stdio:['ignore', 'pipe', 'pipe']})
   const result = dom.match(/<body[^>]*data-result="([^"]+)"/)?.[1]

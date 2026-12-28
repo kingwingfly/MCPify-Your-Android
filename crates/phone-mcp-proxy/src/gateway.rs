@@ -7,6 +7,7 @@ pub(crate) mod lan;
 mod observe;
 pub(crate) use observe::verify_forward;
 mod renewal;
+mod subscription;
 
 use crate::{
     BiometricGate, ClientRole, ElicitationMode, NativePreviewManager, PqcMtlsClient, PreviewMode,
@@ -16,6 +17,7 @@ use anyhow::{Context, Result, ensure};
 use config::Profile;
 use phone_mcp_core::client_config::{ClientConfig, ClientFormat, StdioServer};
 use phone_mcp_core::desktop::{self, Event};
+use phone_mcp_core::types::SubscriptionName;
 use std::{
     io::{self, BufRead, Read, Write},
     net::Shutdown,
@@ -54,6 +56,15 @@ pub(crate) struct Serve {
     print_for: Option<u32>,
     #[arg(long, visible_alias = "format", requires = "print_for", help = ClientFormat::HELP)]
     client: Option<ClientFormat>,
+    /// Limit the exported endpoints to this route for the selected UID.
+    #[arg(long, requires = "print_for")]
+    route: Option<String>,
+    /// Use this existing phone subscription for incremental summaries.
+    #[arg(long, requires = "route", value_name = "NAME")]
+    default_subscription: Option<SubscriptionName>,
+    /// Ask the Agent to confirm each successfully summarized batch through Act.
+    #[arg(long, requires = "default_subscription")]
+    ack_after_summary: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -66,6 +77,12 @@ pub(crate) struct Connect {
     route: String,
     #[arg(long, default_value = "readonly")]
     endpoint: ClientRole,
+    /// Prefer this subscription for incremental summaries in this client only.
+    #[arg(long, value_name = "NAME")]
+    default_subscription: Option<SubscriptionName>,
+    /// Ask the Agent to confirm completed batches. Does not grant Act access.
+    #[arg(long, requires = "default_subscription")]
+    ack_after_summary: bool,
 }
 
 fn owner_uid() -> u32 {
@@ -129,32 +146,42 @@ fn relay(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
 }
 
 // Negotiate at the client-facing stdio boundary, including for a desktop
-// Gateway that predates the discovery probe. Later bytes remain transparent.
+// Gateway that predates the discovery probe. With preferences we also track
+// metadata request IDs. The forwarded requests always remain byte-identical.
 fn forward_input(
     mut input: impl BufRead,
     mut socket: impl Write,
     mut output: impl Write,
+    hints: Option<&subscription::Hints>,
 ) -> io::Result<()> {
-    let mut first = Vec::new();
-    input
-        .by_ref()
-        .take((crate::MAX_LINE + 1) as u64)
-        .read_until(b'\n', &mut first)?;
-    if first.len() > crate::MAX_LINE {
-        return Err(io::ErrorKind::InvalidData.into());
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        input
+            .by_ref()
+            .take((crate::MAX_LINE + 1) as u64)
+            .read_until(b'\n', &mut line)?;
+        if line.is_empty() {
+            return Ok(());
+        }
+        if line.len() > crate::MAX_LINE {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let request = serde_json::from_slice(&line).ok();
+        if let Some(reply) = request.as_ref().and_then(crate::discovery_reply) {
+            writeln!(output, "{reply}")?;
+            output.flush()?;
+        } else {
+            if let (Some(hints), Some(request)) = (hints, request.as_ref()) {
+                hints.observe(request);
+            }
+            socket.write_all(&line)?;
+            socket.flush()?;
+        }
+        if hints.is_none() {
+            return relay(input, socket);
+        }
     }
-    if let Some(reply) = serde_json::from_slice(&first)
-        .ok()
-        .as_ref()
-        .and_then(crate::discovery_reply)
-    {
-        writeln!(output, "{reply}")?;
-        output.flush()?;
-    } else {
-        socket.write_all(&first)?;
-        socket.flush()?;
-    }
-    relay(input, socket)
 }
 
 // A blocking stdin read must not keep the connector alive after the Gateway
@@ -172,11 +199,28 @@ pub(crate) fn connect(args: Connect) -> Result<()> {
     let socket = socket.into_std()?;
     socket.set_nonblocking(false)?;
     let writer = socket.try_clone()?;
+    let hints = args.default_subscription.map(|name| {
+        Arc::new(subscription::Hints::new(
+            &args.route,
+            &name,
+            args.ack_after_summary,
+        ))
+    });
+    let requests = hints.clone();
     std::thread::spawn(move || {
-        let _ = forward_input(io::stdin().lock(), &writer, io::stdout());
+        let _ = forward_input(
+            io::stdin().lock(),
+            &writer,
+            io::stdout(),
+            requests.as_deref(),
+        );
         let _ = writer.shutdown(Shutdown::Write);
     });
-    relay(socket, io::stdout())?;
+    if let Some(hints) = hints {
+        hints.forward(io::BufReader::new(socket), io::stdout())?;
+    } else {
+        relay(socket, io::stdout())?;
+    }
     Ok(())
 }
 
@@ -315,12 +359,21 @@ pub(crate) async fn serve(args: Serve) -> Result<()> {
         println!("Phone verified. Restart the Gateway to prefer USB with wireless ADB fallback.");
         return Ok(());
     }
-    let profiles = config::load(&args.config)?;
+    let mut profiles = config::load(&args.config)?;
     if let Some(uid) = args.print_for {
+        if let Some(route) = args.route {
+            profiles.retain(|profile| profile.name == route);
+        }
         let config = client_config(&profiles, uid)?;
         println!(
             "{}",
-            config.render(args.client.unwrap_or_default())?.trim_end()
+            config
+                .render_gateway(
+                    args.client.unwrap_or_default(),
+                    args.default_subscription.as_ref(),
+                    args.ack_after_summary
+                )?
+                .trim_end()
         );
         return Ok(());
     }
@@ -397,7 +450,7 @@ mod tests {
         ] {
             let mut socket = Vec::new();
             let mut output = Vec::new();
-            forward_input(input.as_bytes(), &mut socket, &mut output).unwrap();
+            forward_input(input.as_bytes(), &mut socket, &mut output, None).unwrap();
             assert_eq!(socket, init.as_bytes());
             if fallback {
                 let v: serde_json::Value = serde_json::from_slice(&output).unwrap();
@@ -451,6 +504,8 @@ mod tests {
             owner_uid: fake_owner,
             route,
             endpoint,
+            default_subscription: None,
+            ack_after_summary: false,
         })
         .unwrap_err();
         assert!(error.to_string().contains("unexpected desktop account"));

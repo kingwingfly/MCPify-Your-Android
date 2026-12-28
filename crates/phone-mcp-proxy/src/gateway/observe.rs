@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use http::{HeaderMap, HeaderValue, Method};
 use http_body_util::{BodyExt, Limited};
 use phone_mcp_core::{
-    desktop::{Display, Phone},
+    desktop::{Display, Phone, SubscriptionInfo, SubscriptionList},
     types::VirtualDisplayInfo,
 };
 use serde_json::{Value, json};
@@ -145,6 +145,78 @@ fn reader(profile: &super::Profile) -> Result<PqcMtlsClient> {
     Ok(client)
 }
 
+// Never send the list of conversation IDs, receipts or message data to GPUI.
+fn subscription_summary(result: &Value) -> Result<SubscriptionList> {
+    ensure!(result["isError"] != true, "subscriptions unavailable");
+    let text = result["content"][0]["text"]
+        .as_str()
+        .context("missing subscriptions")?;
+    let data: Value = serde_json::from_str(text)?;
+    let items = data["subscriptions"]
+        .as_array()
+        .context("invalid subscription list")?;
+    ensure!(items.len() <= 8, "too many subscriptions");
+    let mut subscriptions = Vec::new();
+    for item in items {
+        let threads = item["conversations"].as_array().context("missing counts")?;
+        ensure!(
+            (1..=64).contains(&threads.len()),
+            "invalid conversation count"
+        );
+        subscriptions.push(SubscriptionInfo {
+            name: item["subscription"]
+                .as_str()
+                .context("missing name")?
+                .to_owned(),
+            paused: item["paused"].as_bool().context("missing status")?,
+            pending: item["pending"].as_u64().context("missing count")?,
+            last_ack_ms: serde_json::from_value(item["last_ack_ms"].clone())?,
+            gap: threads.iter().any(|t| t["gap"] == true),
+        });
+    }
+    let list = SubscriptionList { subscriptions };
+    ensure!(list.valid(), "invalid subscription names");
+    Ok(list)
+}
+
+pub(super) async fn subscriptions(route: &Route) -> Result<SubscriptionList> {
+    let _lease = route.renewal.try_read()?;
+    let profile = &route.profile;
+    // The saved export can already refer to a new phone before service restart.
+    let still_current = || -> Result<()> {
+        let saved = super::config::load(&profile.gateway_path)?;
+        ensure!(
+            saved.iter().any(|p| p.name == profile.name
+                && p.path == profile.path
+                && p.uid == profile.uid
+                && p.access == profile.access
+                && p.config == profile.config),
+            "restart the Gateway to apply the saved route"
+        );
+        Ok(())
+    };
+    still_current()?;
+    let client = reader(profile)?;
+    let mut headers = HeaderMap::new();
+    let result = async {
+        initialize(&client, &mut headers).await?;
+        let result = rpc(
+            &client,
+            &mut headers,
+            json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":"list_message_subscriptions","arguments":{}}
+            }),
+        )
+        .await?;
+        subscription_summary(&result)
+    }
+    .await;
+    client.close_readonly_session(&headers).await;
+    still_current()?;
+    result
+}
+
 /// Renewal already holds the exclusive route lease. Authenticate a separate
 /// read-only session before handing the sibling CLI a short-lived address.
 pub(super) async fn renewal_target(profile: &super::Profile) -> Result<std::net::SocketAddr> {
@@ -192,6 +264,37 @@ pub(super) async fn probe(route: &Route) -> Result<Phone> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_subscriptions_only_expose_owner_progress_summaries() {
+        let reply = |items: Value| {
+            json!({"content":[{"type":"text","text":
+            json!({"subscriptions":items,"title":"private"}).to_string()}]})
+        };
+        let item = json!({"subscription":"reports_A","pending":3,"paused":true,"last_ack_ms":1000,
+            "revision":"private","conversations":[{"conversation_id":"private","pending":3,"gap":true}]});
+        let list = subscription_summary(&reply(json!([item]))).unwrap();
+        assert_eq!(
+            serde_json::to_value(list).unwrap(),
+            json!({"subscriptions":[{
+                "name":"reports_A","pending":3,"paused":true,"last_ack_ms":1000,"gap":true
+            }]})
+        );
+        assert!(subscription_summary(&reply(json!([item, item]))).is_err());
+        assert!(subscription_summary(&reply(json!(vec![item.clone(); 9]))).is_err());
+        for (key, value) in [
+            ("subscription", json!("bad\nname")),
+            ("pending", json!(-2)),
+            ("conversations", json!([])),
+        ] {
+            let mut bad = item.clone();
+            bad[key] = value;
+            assert!(subscription_summary(&reply(json!([bad]))).is_err());
+        }
+        let mut denied = reply(json!([]));
+        denied["isError"] = true.into();
+        assert!(subscription_summary(&denied).is_err());
+    }
 
     #[test]
     fn projects_only_display_metadata() {

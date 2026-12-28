@@ -26,7 +26,7 @@ use crate::actuation::{
 };
 use crate::gate;
 use crate::state::{ActCommit, DaemonState, VdCloseReason, sanitize_vd_name};
-use crate::storage::ConsumeInboxRequest;
+use crate::storage::{ConsumeInboxRequest, shared::subscriptions};
 use crate::ui_action::{ActionScreen, Feedback};
 use crate::ui_query::Selector;
 
@@ -332,11 +332,21 @@ pub struct ActMcpServer {
 impl ActMcpServer {
     pub fn new(state: DaemonState) -> Self {
         let mut tool_router = Self::tool_router();
+        let ack_allowed = state.is_agent()
+            && state.mode == phone_mcp_core::types::RuntimeMode::Root
+            && state.agent_policy().is_ok_and(|p| {
+                !p.shared_threads.is_empty()
+                    && p.approval != phone_mcp_core::config::AgentApproval::ReadOnly
+            });
+        if !ack_allowed {
+            tool_router.remove_route("ack_shared_messages");
+        }
         if state.is_agent() {
             for tool in tool_router.list_all() {
                 if !matches!(
                     tool.name.as_ref(),
                     "manage_virtual_display"
+                        | "ack_shared_messages"
                         | "read_scroll_feed"
                         | "tap"
                         | "swipe"
@@ -486,6 +496,42 @@ fn map_elicitation_error(err: ElicitationError) -> McpError {
 
 #[tool_router]
 impl ActMcpServer {
+    #[tool(
+        name = "ack_shared_messages",
+        description = "Confirm processing of exactly one pull_shared_messages batch. Only use after the requested work succeeds and the user wants subscription progress advanced. Changes only this subscription. On a stale or uncertain result check subscription status before continuing. Never retry a write automatically.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn ack_shared_messages(
+        &self,
+        Parameters(p): Parameters<subscriptions::Ack>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        self.check_access(&ctx)?;
+        let client = ctx
+            .extensions
+            .get::<ConnectionPermit>()
+            .and_then(ConnectionPermit::subscription_client)
+            .ok_or_else(|| McpError::invalid_request("AGENT_REQUIRED", None))?;
+        let request =
+            subscriptions::Request::ack(&self.state.paths, client, Self::commit_permit(&ctx)?, p)
+                .map_err(|_| McpError::invalid_request("AGENT_REQUIRED", None))?;
+        let result = self.state.store.subscriptions(request).await.map_err(|_| {
+            McpError::invalid_request(
+                "ACK_UNAVAILABLE: check subscription status and access before continuing",
+                None,
+            )
+        })?;
+        self.check_access(&ctx)?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            result.to_string(),
+        )]))
+    }
+
     #[tool(
         name = "consume_inbox",
         description = "Mark buffered inbox events as read, archived, or permanently deleted (Delete requires mandatory MCP Elicitation confirmation).",

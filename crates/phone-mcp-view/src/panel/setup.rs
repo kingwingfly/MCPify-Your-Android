@@ -2,7 +2,7 @@
 //! set up a first device. The panel only talks to its installed siblings.
 use anyhow::{Context, Result, ensure};
 use crossbeam_channel::{Receiver, Sender, bounded};
-use phone_mcp_core::desktop::{MAX_REPLY, SetupReply, SetupRequest};
+use phone_mcp_core::desktop::{MAX_REPLY, Request, SetupReply, SetupRequest, SubscriptionList};
 use std::{
     fs,
     io::Read,
@@ -22,6 +22,11 @@ use zeroize::Zeroizing;
 
 pub enum Job {
     Configure(SetupRequest),
+    Subscriptions {
+        route: String,
+        client_uid: u32,
+        reply: oneshot::Sender<SubscriptionList>,
+    },
     Usb {
         name: String,
         collect: bool,
@@ -80,13 +85,31 @@ impl Setup {
         let (jobs, mut queue) = mpsc::channel(1);
         let (out, updates) = bounded(4);
         let (stop, stopped) = oneshot::channel();
-        let thread = std::thread::Builder::new()
-            .name("prism-setup".into())
-            .spawn(move || {
-                runtime.block_on(async move {
+        let thread =
+            std::thread::Builder::new()
+                .name("prism-setup".into())
+                .spawn(move || {
+                    runtime.block_on(async move {
                     let work = async {
                         while let Some(job) = queue.recv().await {
                             let update = match job {
+                                Job::Subscriptions { route, client_uid, mut reply } => {
+                                    let path = cfg.clone();
+                                    tokio::spawn(async move {
+                                        let lookup = super::backend::exchange::<SubscriptionList>(
+                                            &path, Request::Subscriptions { route, client_uid }
+                                        );
+                                        tokio::select! {
+                                            _ = reply.closed() => {}
+                                            result = timeout(Duration::from_secs(9), lookup) => {
+                                                if let Ok(Ok(list)) = result && list.valid() {
+                                                    let _ = reply.send(list);
+                                                }
+                                            }
+                                        }
+                                    });
+                                    continue;
+                                }
                                 Job::Configure(req) => Update::Config(
                                     timeout(Duration::from_secs(15), configure(&cfg, req))
                                         .await
@@ -121,7 +144,7 @@ impl Setup {
                     };
                     tokio::select! { _ = stopped => {}, _ = work => {} }
                 });
-            })?;
+                })?;
         jobs.try_send(Job::Configure(SetupRequest::List))
             .map_err(|_| anyhow::anyhow!("configuration worker unavailable"))?;
         Ok(Self {

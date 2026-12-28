@@ -45,6 +45,8 @@ const ALL_ICONS: &[(&str, &[u8])] = &[
     ),
     ("panel/edit.svg", glyph!("M14 6l4 4M4 16L17 3l4 4L8 20H4z")),
     ("panel/check.svg", glyph!("M4 12l5 5L20 6")),
+    ("panel/down.svg", glyph!("M6 9l6 6 6-6")),
+    ("panel/up.svg", glyph!("M6 15l6-6 6 6")),
     ("panel/next.svg", glyph!("M4 12h16m-7-7 7 7-7 7")),
     ("panel/copy.svg", glyph!("M9 8h11v13H9zM15 8V3H4v13h5")),
     (

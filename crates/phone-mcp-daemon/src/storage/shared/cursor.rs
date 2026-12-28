@@ -11,7 +11,9 @@ pub(super) struct Cursors(Zeroizing<[u8; 32]>);
 
 // A previously ambiguous group post becomes visible when a marked post
 // corroborates it. Several newly visible rows can share this first position.
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub(super) struct Position {
     pub visible: i64,
     pub row: i64,

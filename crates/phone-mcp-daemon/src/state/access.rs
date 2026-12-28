@@ -111,6 +111,8 @@ impl DaemonState {
         let mut report = crate::authority::inventory(&self.paths)?;
         report["operations"] = serde_json::Value::Array(self.approval_list());
         report["phone_approval"] = true.into();
+        report["message_subscriptions"] =
+            (self.mode == phone_mcp_core::types::RuntimeMode::Root).into();
         report["conversation_sharing"] =
             (self.mode == phone_mcp_core::types::RuntimeMode::Root).into();
         report["resolved_groups"] = (self.mode == phone_mcp_core::types::RuntimeMode::Root).into();
