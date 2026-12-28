@@ -31,7 +31,8 @@ impl Panel {
             && (action != Action::Back || !self.manager.can_cancel()))
             || (action == Action::Add && !self.manager.home());
         row()
-            .id(glyph)
+            // Refresh and Restart can be visible together and use the same icon.
+            .id(SharedString::from(format!("setup-{action:?}")))
             .gap(px(7.))
             .px(px(13.))
             .h(px(38.))

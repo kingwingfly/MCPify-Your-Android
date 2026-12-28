@@ -6,7 +6,7 @@ use phone_mcp_core::desktop::{RouteDraft, SetupOutcome, SetupReply, SetupRequest
 use std::{collections::BTreeMap, net::Ipv4Addr, sync::Arc};
 use tokio::sync::oneshot;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Method {
     Usb,
     Scan,
@@ -160,7 +160,7 @@ impl Manager {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
     Add,
     Edit,
