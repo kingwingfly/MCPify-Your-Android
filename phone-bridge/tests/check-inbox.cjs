@@ -492,6 +492,9 @@ async function exercise(width, theme) {
     renderOperations([{...queue[0], operation:{kind:'session', tool}}])
     check($('#requestCount').textContent === '1' && $('#operationList').textContent.includes(label) &&
       $('#operationList .btn-primary'), 'show a session starting with ' + tool)
+    check($('#operationList').textContent.includes('existing permissions') &&
+      !$('#operationList').textContent.includes('can control its own displays'),
+      'approval copy must not promise capabilities beyond the grant')
   }
   renderOperations([{...queue[0], operation:{kind:'tap', x:1, y:2, display_id:3, package:'org.example.demo',
     long_press_ms:120, keyword:'Delete <img src=x>'}}])
@@ -637,7 +640,7 @@ async function exercise(width, theme) {
       [state,$('#agentList .agent-copy'),$('#agentList .agent-line > .glyph')].every(el => Math.abs(centerY(el)-centerY(row)) < 1),
       'agent state, text block and arrow centered on the same row')
   }
-  renderAgents({managed:true, phone_approval:true, conversation_sharing:true, message_subscriptions:true, resolved_groups:true, operations:queue,
+  renderAgents({managed:true, phone_approval:true, split_permissions:true, conversation_sharing:true, message_subscriptions:true, resolved_groups:true, operations:queue,
     pending:[{name:'new',sha384:'ef'.repeat(48)}], server_sha384:'ab'.repeat(48), agents:[{
     name:'desktop',sha384:'cd'.repeat(48),online:true,last_ms:Date.now(),
     displays:[{id:1,package:'<img src=x>'}],policy:{packages:['org.example.chat'],auto_renew:true}
@@ -649,7 +652,7 @@ async function exercise(width, theme) {
     'ab'.repeat(48), 'server fingerprint remains available on demand')
   check(!$('#view-agents select') && !$('#accessScrim select'), 'no browser-select popups')
   $('#addAgent').click()
-  check($('#accessTitle').textContent==='Add agent' && $('#accessSubtitle').textContent.includes('Prism Gateway'),
+  check($('#accessTitle').textContent==='Pair' && $('#accessSubtitle').textContent.includes('Prism Gateway'),
     'invitation entry explains the desktop step')
   check($('#pairApproval .approval-mode:checked').value === 'phone', 'new pairing defaults to phone')
   $('#inviteCode').value = 'example'
@@ -694,13 +697,20 @@ async function exercise(width, theme) {
   check(all('.agent-policy .limited').length === 1 && $('.agent-policy .limited').checked &&
     $('.agent-policy .renew').checked, 'agent policy retained')
   check($('#enrollmentList .approval-mode:checked').value === 'phone' &&
-    $('.agent-policy .approval-mode:checked').value === 'desktop' && $('#saveAccessBtn').disabled,
-    'phone approval for new pairings, desktop retained on existing profiles')
+    $('.agent-policy .approval-mode:checked').value === 'phone' && $('#saveAccessBtn').disabled &&
+    !$('.approval-mode[value=desktop]'), 'phone confirmation replaces desktop prompts for every pairing')
+  const policyCard = $('.agent-policy')
+  check($('.acknowledge').disabled && !$('.acknowledge').checked &&
+    all('.display-access').length===3 && all('.agent-policy .approval-mode').length === 2,
+    'separate screen, progress and action controls')
+  check(policyCard.scrollWidth===policyCard.clientWidth &&
+    Array.from(all('.permission-block .segmented')).every(row=>row.scrollWidth===row.clientWidth),
+    'permission groups fit compact screens')
   const originalRpc = callRpc
   const grant = 'r_'+'a'.repeat(32)
   const priorDelete=deleted
   const subCalls=[]
-  const example={subscription:'default',revision:'s1',last_ack_ms:0,pending:3,paused:false,
+  const example={subscription:'default',revision:'s1',last_ack_ms:0,pending:3,paused:false,unavailable:0,
     conversations:[{conversation_id:grant,pending:3,gap:true}]}
   callRpc=async (method,q)=>{
     check(method==='manage_subscriptions' && q.sha384===editingAgent.sha384,'bind to the current policy card')
@@ -721,19 +731,66 @@ async function exercise(width, theme) {
     $('.subscription-row').textContent.includes('3 pending') && $('.subscription-warning'),
     'create only the selected grant and show loss warning')
   $('.subscription-row summary').click()
-  check($('#subscriptionPanel').scrollWidth === $('#subscriptionPanel').clientWidth,'subscription actions fit')
+  check($('#subscriptionPanel').scrollWidth === $('#subscriptionPanel').clientWidth && !$('.sub-rename'),
+    'subscription actions fit and older daemons hide rename')
   await updateSubscription(0)
   check(subCalls[2].revision==='s1' && $('.subscription-row b').textContent==='Paused','pause with revision')
   await updateSubscription(0)
   subscriptionForm(0)
+  check($('#subscriptionPanel .binding-chats li') && !$('#subscriptionPanel input[type=checkbox]'),
+    'reset lists fixed chats without disabled inputs')
   $('.sub-start button:last-child').click()
   saveSubscription()
   check($('#confirmSheetScrim.open') && subCalls.length===4,'reset must be confirmed')
   await runConfirmAction()
   check(subCalls[4].op==='reset' && subCalls[4].start==='history','reset includes retained history by choice')
+  {
+    const extra='r_'+'d'.repeat(32), other='c_'+'e'.repeat(32)
+    const data=subscriptionPage.data
+    data.available.push({conversation_id:extra,title:'Second'},{conversation_id:other,title:'Unrelated'})
+    const item={...example,revision:'s2',pending:2101,paused:true,
+      conversations:[...example.conversations,{conversation_id:extra,pending:2098,gap:false}]}
+    function expanded(row) {
+      data.subscriptions=[row]
+      renderSubscriptions()
+      $('.subscription-row summary').click()
+      return $('.sub-skip')
+    }
+    for (const blocked of [{pending:0},{unavailable:1},{unavailable:undefined},
+        {conversations:[{conversation_id:'missing',pending:2101}]}]) {
+      check(expanded({...item,...blocked}).disabled,'skip requires pending messages and the entire selection')
+      skipBacklog(0)
+      check(!$('#confirmSheetScrim.open'),'no partial reset on hidden or missing chats')
+    }
+    resolvedLang='zh'
+    const cn=expanded(item)
+    check(cn.textContent==='跳过积压' && !cn.disabled,'localized shortcut available while paused')
+    cn.click()
+    check($('#confirmTitle').textContent.includes('default') && $('#confirmDesc').textContent.includes('2101') &&
+      $('#confirmDesc').textContent.includes('2 个会话') && $('#confirmDesc').textContent.includes(editingAgent.name),
+      'identify subscription, agent and impact before skipping')
+    closeConfirm()
+    check(subCalls.length===5,'cancelling leaves progress unchanged')
+    resolvedLang='en'
+    const skip=expanded(item)
+    check(skip.textContent==='Skip backlog' && skip.offsetHeight>=42 &&
+      $('#subscriptionPanel').scrollWidth===$('#subscriptionPanel').clientWidth,'backlog shortcut fits narrow screens')
+    skip.click()
+    check($('#confirmDesc').textContent.includes('All clients') && $('#confirmDesc').textContent.includes('2 chats'),
+      'confirmation explains shared progress')
+    data.subscriptions=[{...item,revision:'s3'}]
+    await runConfirmAction()
+    check(subCalls.length===5,'ignore a stale backlog confirmation')
+    expanded(item).click()
+    await runConfirmAction()
+    const q=subCalls[5]
+    check(subCalls.length===6 && q.op==='reset' && q.name==='default' && q.revision==='s2' &&
+      q.start==='now' && q.threads.join()===[grant,extra].join() && deleted===priorDelete,
+      'one owner reset uses only the original selection and exact revision')
+  }
   updateSubscription(0,true)
   await runConfirmAction()
-  check(subCalls[5].op==='delete' && !$('.subscription-row') && deleted===priorDelete,'remove only progress')
+  check(subCalls[6].op==='delete' && !$('.subscription-row') && deleted===priorDelete,'remove only progress')
   window.__bridgeHandleBack()
   check(!subscriptionPage && $('#subscriptionPanel.hidden') && $('#accessScrim.open') && scrollLocked(),
     'return from subscriptions to the agent without dismissing the sheet')
@@ -866,7 +923,7 @@ async function exercise(width, theme) {
     'new mode committed to the displayed identity, other settings preserved')
   {
     const profile = {...agent,policy:{approval:'phone',packages:['org.example.chat']}}
-    const setup = {...inventory,conversation_sharing:true,message_subscriptions:true,
+    const setup = {...inventory,split_permissions:true,conversation_sharing:true,message_subscriptions:true,
       resolved_groups:true,agents:[profile],operations:queue}
     const next = () => $('.agent-policy .share-entry:not([data-ids])')
     async function selectChat() {
@@ -880,13 +937,25 @@ async function exercise(width, theme) {
         'a draft selection still gives a path to subscriptions')
     }
     await selectChat()
+    const draft = () => policyDraft($('.agent-policy'))
+    check(!draft().acknowledge && !$('.acknowledge').disabled, 'new chat sharing is read-only by default')
+    $('.display-access[value=off]').click()
+    check(draft().display_access==='off' && draft().approval==='read_only' &&
+      $('.action-approval.hidden'), 'messages without display or progress access')
+    $('.acknowledge').click()
+    check(draft().acknowledge && draft().approval==='phone' && draft().display_access==='off',
+      'progress confirmation never enables a display')
+    $('.display-access[value=view]').click()
+    check(draft().acknowledge && draft().display_access==='view','progress and viewing are independent')
+    $('.display-access[value=off]').click()
     const calls = []
     let saveOk = false
     callRpc = async (method,q) => {
       calls.push(method)
       check(q.sha384 === profile.sha384, 'continuation is scoped to the displayed agent')
       if (method === 'set_agent_policy') {
-        check(q.policy.shared_threads.join() === grant,'confirm only the selected chat')
+        check(q.policy.shared_threads.join() === grant && q.policy.display_access==='off' &&
+          q.policy.acknowledge && q.policy.approval==='phone','confirm only progress for the selected chat')
         return saveOk ? {ok:true,data:{...setup,agents:[{...profile,policy:q.policy}]}} :
           {ok:false,error:'PHONE_LOCKED'}
       }
@@ -981,16 +1050,16 @@ async function exercise(width, theme) {
   window.__bridgeHandleBack()
   let ended
   callRpc = async (method, query) => { if (method === 'end_temporary_grants') ended = query; return {ok:true} }
-  renderAgents({...inventory,agents:[{...agent,temporary_grants:{mcp:1,viewer:1,max_seconds:null}}]})
+  renderAgents({...inventory,split_permissions:true,conversation_sharing:true,message_subscriptions:true,agents:[{...agent,temporary_grants:{mcp:1,viewer:1,max_seconds:null}}]})
   openAccessSheet(0)
   check($('.temporary-access').textContent.includes('Until disconnect') && $('.temporary-access').textContent.includes('Viewer'),
     'show live access in addition to configured policy')
-  $('.agent-policy .approval-mode[value=read_only]').click()
+  $('.agent-policy .display-access[value=view]').click()
   $('.temporary-access button').click()
   check(!ended && $('#confirmSheetScrim.open'), 'confirm before ending access')
   await runConfirmAction()
   check(ended?.sha384 === agent.sha384 && !$('.temporary-access button') &&
-    $('.agent-policy .approval-mode[value=read_only]').checked && !$('#saveAccessBtn').disabled,
+    $('.agent-policy .display-access[value=view]').checked && !$('#saveAccessBtn').disabled,
     'end temporary controls on the selected identity without saving policy changes')
   window.__bridgeHandleBack()
   callRpc = async (method, query) => {
@@ -1122,6 +1191,316 @@ async function exercise(width, theme) {
   drag($('#historyTitle'), 0, 220)
   await opening
   check(!$('#historyScrim.open') && !$('#historyRows').textContent, 'ignore late history after dismissal')
+  {
+    const def={id:'def-a',revision:'r1',title:'<img src=x> Work / a rather long list',threads:[grant]}
+    const sharedAgent={...agent,online:true,policy:{approval:'phone',display_access:'control',acknowledge:true,shared_threads:[grant]}}
+    const info={...inventory,agents:[sharedAgent],subscription_catalog:true,conversation_sharing:true,
+      message_subscriptions:true,split_permissions:true,resolved_groups:true}
+    const bound={...example,definition_id:def.id,sha384:agent.sha384,agent:agent.name,gap:true}
+    const data={definitions:[def],bindings:[bound],limit:128}
+    const commands=[]
+    const sample={id:9,package:'org.example.chat',app_label:'Synthetic',title:'<img src=x> Lab',source:'notification',is_group:true}
+    const other='c_'+'b'.repeat(32)
+    const mock=async (method,q)=>{
+      if(method==='get_status') return {ok:true,data:{capture_connected:true}}
+      if(method==='list_agents') return {ok:true,data:info}
+      if(method==='list_inbox') return {ok:true,data:{threads:q.is_group===false?
+        [{thread_id:other.slice(2),latest:{...sample,title:'Other',is_group:false}}]:
+        [{thread_id:grant.slice(2),latest:sample}],has_more:false}}
+      if(method!=='manage_subscriptions') return {ok:false}
+      if(q.op==='catalog') return {ok:true,data}
+      if(q.op!=='list') commands.push(q)
+      return {ok:true,data:{definitions:[def],subscriptions:[bound],limit:8,can_rename:true,
+        available:[{conversation_id:grant,title:sample.title,package:sample.package}]}}
+    }
+    callRpc=mock
+    renderAgents(info)
+    selectView('messages')
+    await loadMessages()
+    renderConversationList([{key:grant.slice(2),sourceId:grant,pinned:false,title:'Synthetic',appLabel:'Lab',
+      latestTs:Date.now(),latestMsg:{body:'body'},count:1,unread:1}],0)
+    const wrapper=$('.conv-swipe')
+    checkCover(wrapper)
+    drag($('.conv-row'),-165)
+    wrapper.getBoundingClientRect()
+    wrapper.getAnimations({subtree:true}).forEach(a=>a.finish())
+    check(wrapper.dataset.side==='delete' && getComputedStyle($('.conv-action.subscribe')).opacity==='1' &&
+      Math.abs($('.conv-row').getBoundingClientRect().right-$('.subscribe').getBoundingClientRect().left)<1,
+      'swipe reveals both subscription and delete buttons')
+    await subscribeFromChat(grant)
+    check($('#definitionScrim.open') && !$('#definitionRows img') && $('#definitionRows .catalog-item').disabled,
+      'no removing the only source, escape list names')
+    window.__bridgeHandleBack()
+    checkCover(wrapper)
+    drag($('#inboxTabs'),-190)
+    await loadCatalog()
+    finishPaging?.()
+    check(currentView==='subscriptions' && !$('#navDrawer.open') && $('#subscriptionLink.hidden') &&
+      !$('#catalogRows img') && $('#catalogRows .pending-badge')?.getAttribute('aria-label')==='3 pending' &&
+      $('#catalogRows').textContent.includes('Gap') && $('#inboxTools.hidden'),'subscriptions in inbox')
+    check(Array.from(all('#inboxTabs button')).every(b=>b.scrollWidth<=b.clientWidth && b.getBoundingClientRect().right<=width) &&
+      $('#view-subscriptions').scrollWidth <= $('#view-subscriptions').clientWidth,'narrow catalog fits')
+    check($('[data-i18n="by_agent"]').textContent==='By identity' &&
+      ['by_source','by_agent'].every(key=>{
+        const tab=$('[data-i18n="'+key+'"]')
+        return tab.scrollWidth<=tab.clientWidth && tab.getBoundingClientRect().right<=width
+      }),'list and identity groupings fit without clipping')
+    check($('#catalogRows .catalog-heading strong').textContent===def.title &&
+      $('#catalogRows .binding-rows strong').textContent===bound.subscription &&
+      $('#catalogRows .binding-peer').textContent===agent.name &&
+      !$('#catalogRows .catalog-heading .pending-badge') &&
+      $('#catalogRows .binding-bar').getBoundingClientRect().bottom<=
+        $('#catalogRows .binding-rows').getBoundingClientRect().top+1,'separate subscription sources and binding progress')
+    drag($('#catalogRows .catalog-heading'),-180,0,220,'touchcancel')
+    finishPaging?.()
+    check(!byAgent && all('.catalog-pane').length===1,'cancelled grouping drag keeps one pane')
+    drag($('#catalogRows .catalog-heading'),-180,2,220)
+    finishPaging?.()
+    check(byAgent && currentView==='subscriptions' && !$('#navDrawer.open') &&
+      all('.catalog-pane').length===1,'swipe to Agent grouping before rules')
+    check($('#catalogRows .catalog-heading').textContent.includes(agent.name) &&
+      $('#catalogRows .binding-peer').textContent===def.title && !$('#catalogRows img'),'group bindings by Agent')
+    drag($('#view-subscriptions'),-174)
+    finishPaging?.()
+    check(currentView==='rules','last grouping leads to rules')
+    drag($('#view-rules'),174)
+    finishPaging?.()
+    await loadCatalog()
+    check(byAgent && currentView==='subscriptions','return from rules to adjacent grouping')
+    drag($('#catalogRows'),174)
+    finishPaging?.()
+    check(!byAgent && currentView==='subscriptions','swipe back to subscriptions before messages')
+    drag($('#catalogRows'),174)
+    finishPaging?.()
+    check(currentView==='messages' && !$('#navDrawer.open'),'first grouping leads to messages')
+    drag($('#view-messages'),-175)
+    finishPaging?.()
+    await loadCatalog()
+    check(!byAgent && currentView==='subscriptions','return from messages to subscription grouping')
+    groupCatalog(true)
+    check($('#catalogRows .bind-subscription') && $('#agentList .bind-subscription'),'both Agent entries offer binding')
+    $('#catalogRows .bind-subscription').click()
+    await new Promise(r=>setTimeout(r,0))
+    check(subscriptionPage?.form?.picking && $('.subscription-choice strong').textContent===def.title &&
+      !$('.subscription-options img') && $('#saveAccessBtn').textContent.includes('New subscription') &&
+      $('#subscriptionPanel').scrollWidth===$('#subscriptionPanel').clientWidth,'choose existing subscriptions directly')
+    $('.subscription-choice').click()
+    check(subscriptionPage?.form?.def===def,'select listed subscription')
+    window.__bridgeHandleBack()
+    check(subscriptionPage?.form?.picking,'back to direct picker')
+    window.__bridgeHandleBack()
+    await loadCatalog()
+    check(!subscriptionPage && !$('#accessScrim.open') && byAgent,'back to agent grouping')
+    selectView('agents')
+    await loadAgents()
+    const quickBind=$('#agentList .bind-subscription')
+    check(quickBind.querySelector('.glyph').getBoundingClientRect().width>0 &&
+      $('#agentList').scrollWidth===$('#agentList').clientWidth,'Remote shortcut is visible on narrow screens')
+    quickBind.click()
+    await new Promise(r=>setTimeout(r,0))
+    check(subscriptionPage?.form?.picking && subscriptionPage.pin===agent.sha384,'Remote opens the picker in one tap')
+    const originalTitle=def.title
+    def.title='手机上的私人订阅'
+    $('.subscription-choice').click()
+    check($('#subscriptionName').value!==def.title,'a private list title is never copied to a binding')
+    def.title=originalTitle
+    window.__bridgeHandleBack()
+    window.__bridgeHandleBack()
+    check(currentView==='agents' && !subscriptionPage && !$('#accessScrim.open'),'return to Remote after quick bind')
+    {
+      let totals=0
+      let connected={...sharedAgent,connections:{readonly:2,act:1}}
+      callRpc=async(method,q)=>{
+        if(method==='list_agents') return {ok:true,data:{...info,binding_counts:true,agents:[connected]}}
+        if(method==='manage_subscriptions' && q.op==='binding_counts'){
+          totals++
+          return {ok:true,data:{[agent.sha384]:1}}
+        }
+        return mock(method,q)
+      }
+      await loadAgents()
+      await loadAgents(true)
+      const summary=$('#agentList .identity-name + .access-sub')
+      check(totals===1 && summary.textContent.includes('3 sessions') && summary.textContent.includes('1 binding') &&
+        $('#agentNav').textContent==='Identities' && $('#agentList').scrollWidth<=$('#agentList').clientWidth,
+        'connection totals separate from bindings without polling the ledger')
+      $('#agentList .agent-line').click()
+      check(Array.from(all('.identity-metrics strong'),el=>el.textContent.trim()).join()==='2,1,1' &&
+        !$('.identity-certificate').open,'per-role connections and binding count above permissions')
+      $('.identity-certificate').open=true
+      check($('.identity-certificate code').textContent.replace(/\s/g,'')===agent.sha384 &&
+        $('#agentEditor').scrollWidth<=$('#agentEditor').clientWidth,'certificate fits the identity editor')
+      await openSubscriptions($('.binding-stat'))
+      check(subscriptionPage?.pin===agent.sha384 && $('.subscription-row'),'open this identity’s bindings from its count')
+      leaveSubscriptions()
+      window.__bridgeHandleBack()
+      connected={...connected,sha384:'a3'.repeat(48)}
+      await loadAgents(true)
+      check(totals===2 && !$('#agentList .binding-summary').textContent,
+        'a new pin with the same name cannot inherit the previous binding count')
+      callRpc=mock
+    }
+    selectView('subscriptions')
+    await loadCatalog()
+    // A different owner action can revoke a pairing without changing any
+    // subscriptions. Names are reusable, so compare the actual Act pins.
+    const temporary={...sharedAgent,name:'temporary',sha384:'a4'.repeat(48)}
+    const temporaryRow=()=>$('#catalogRows [data-pin="'+temporary.sha384+'"]')
+    renderAgents({...info,agents:[sharedAgent,temporary]})
+    renderCatalog()
+    check(temporaryRow(),'unbound agent initially shown')
+    await loadCatalog()
+    check(!temporaryRow(),'manual catalog refresh removes a revoked agent')
+    let finishRoster
+    callRpc=(method,q)=>method==='list_agents'
+      ? new Promise(resolve=>{finishRoster=resolve}) : mock(method,q)
+    const slow=loadCatalog()
+    callRpc=mock
+    await loadCatalog()
+    finishRoster({ok:true,data:{...info,agents:[sharedAgent,temporary]}})
+    await slow
+    check(!temporaryRow(),'late inventory cannot restore revoked agents')
+    info.agents=[sharedAgent,temporary]
+    await loadAgents(true)
+    check(temporaryRow(),'pairing added while viewing the catalog')
+    info.agents=[sharedAgent,{...temporary,sha384:'ab'.repeat(48)}]
+    await loadAgents(true)
+    check(!temporaryRow() && $('#catalogRows [data-pin="'+'ab'.repeat(48)+'"]'),'same name re-paired with a fresh pin')
+    info.agents=[sharedAgent]
+    await loadAgents(true)
+    check(!$('#catalogRows').textContent.includes(temporary.name),'external revocation without leaving subscriptions')
+    groupCatalog(false)
+    chooseSubscriber(0)
+    check(!$('#definitionRows').textContent.includes(temporary.name),'revoked identity absent from binding picker')
+    window.__bridgeHandleBack()
+    const header=trackHeader('#inboxTabs')
+    await editDefinition(0)
+    header('while editing subscription')
+    check($('#definitionOptions .share-option') && !$('#definitionOptions img') &&
+        $('#definitionOptions').textContent.includes('Lab'),'escape subscription source labels')
+    $('#definitionSearch').value='Other'
+    renderSources()
+    $('#definitionOptions input').click()
+    saveDefinition()
+    check(!commands.length && $('#confirmDesc').textContent.includes(agent.name+' / default'),'preview binding impact')
+    await runConfirmAction()
+    check(commands[0].op==='edit_definition' && commands[0].revision==='r1' && commands[0].threads.includes(grant) &&
+      commands[0].threads.includes(other) && !commands[0].sha384,'editing sources cannot write a policy')
+    await editDefinition()
+    $('#definitionName').value='Fixture'
+    $('#definitionOptions input').click()
+    await saveDefinition()
+    check(commands[1].op==='define' && !commands[1].sha384,'independent definition')
+    chooseSubscriber(0)
+    await catalogAgent(agent.sha384,{def})
+    check(subscriptionPage?.form?.def===def && $('#subscriptionPanel .binding-chats li') &&
+      !$('#subscriptionPanel input[type=checkbox]') &&
+      $('.binding-context .source-label').textContent===def.title && !$('.binding-context img') &&
+      $('.binding-context span:last-child').textContent===agent.name &&
+      $('#subscriptionPanel').scrollWidth === $('#subscriptionPanel').clientWidth,'binding reviews exact source selection')
+    check(validBindingName('𠮷'.repeat(32)) && validBindingName('简繁體_第2組') &&
+      !validBindingName('中'.repeat(33)) && !validBindingName('-日报') && !validBindingName('群/聊'),
+      'binding names count Unicode code points and reject separators')
+    $('#subscriptionName').value='群聊_週報-2'
+    await saveSubscription()
+    check(commands[2].op==='bind' && commands[2].sha384===agent.sha384 && commands[2].name==='群聊_週報-2' &&
+      commands[2].definition_id===def.id && commands[2].revision===def.revision && commands[2].start==='now',
+      'explicit binding, exact pin and version, no silent history')
+    await leaveSubscriptions()
+    check(!$('.sheet-scrim.open') && currentView==='subscriptions','return to list')
+    await editDefinition(0)
+    deleteDefinition()
+    check($('#confirmDesc').textContent.includes('default'),'deletion lists affected clients')
+    closeConfirm()
+    window.__bridgeHandleBack()
+    check(commands.length===3,'cancelled removal has no side effects')
+    def.threads.push(other)
+    const granted=[]
+    callRpc=async (method,q)=>{
+      if (method==='set_agent_policy') {
+        granted.push(q)
+        return {ok:true,data:{...info,agents:[{...sharedAgent,policy:q.policy}]}}
+      }
+      const res=await mock(method,q)
+      if (method==='manage_subscriptions' && q.op==='list' && granted.length)
+        res.data.available.push({conversation_id:other,title:'Other',package:sample.package})
+      return res
+    }
+    await catalogAgent(agent.sha384,{pick:true})
+    $('.subscription-choice').click()
+    $('#subscriptionName').value='project'
+    $('#subscriptionPanel .sub-start button:last-child').click()
+    await reviewBindingAccess()
+    check(all('#shareOptions .suggested input').length===2 &&
+      all('#shareOptions .suggested input:checked').length===1,'highlight list sources without granting')
+    selectListChats()
+    finishSharePicker(true)
+    check(!granted.length && commands.length===3,'selecting missing chats only changes a draft')
+    saveAgentPolicy()
+    check($('#confirmSheetScrim.open') && !granted.length,'review required before sharing')
+    await runConfirmAction()
+    check(granted.length===1 && granted[0].policy.shared_threads.includes(other) &&
+      granted[0].sha384===agent.sha384 && $('#subscriptionName')?.value==='project' &&
+      subscriptionPage.form.start==='history' && commands.length===3,'return to same binding draft after granting')
+    await leaveSubscriptions()
+    await leaveSubscriptions()
+    const renameCalls=[]
+    const occupied={...bound,subscription:'早报',revision:'s3'}
+    let current={...bound,subscription:'晚报',paused:true,unavailable:1}
+    callRpc=async (method,q)=>{
+      const res=await mock(method,q)
+      if (method==='manage_subscriptions' && q.sha384) {
+        if (q.op!=='list') {
+          renameCalls.push(q)
+          current={...current,subscription:q.new_name,revision:'s4'}
+        }
+        res.data.subscriptions=[occupied,current]
+      }
+      return res
+    }
+    await catalogAgent(agent.sha384,{name:'晚报'})
+    const renameBtn=()=>$('.subscription-row[open] .sub-rename')
+    check(renameBtn()?.offsetHeight>=42 && $('#subscriptionPanel').scrollWidth===$('#subscriptionPanel').clientWidth,
+      'rename is available for paused bindings and fits alongside skip')
+    renameBtn().click()
+    const typeName=value=>{
+      $('#subscriptionName').value=value
+      $('#subscriptionName').dispatchEvent(new Event('input'))
+    }
+    check($('#subscriptionName').value==='晚报' && $('#saveAccessBtn').disabled && !$('.sub-start') &&
+      !$('#subscriptionPanel img') && $('#renameNote').textContent.includes('default binding'),
+      'rename identifies binding, warns about clients and has no reset options')
+    for(const invalid of ['早报','bad name','中'.repeat(33)]) {
+      typeName(invalid)
+      check($('#saveAccessBtn').disabled && $('#renameError').textContent,'block duplicates and malformed names')
+      await saveSubscription()
+    }
+    typeName('取消')
+    window.__bridgeHandleBack()
+    check(!renameCalls.length && renameBtn() && $('.subscription-row[open] .binding-title').textContent==='晚报',
+      'cancel returns to the expanded original binding with no changes')
+    renameBtn().click()
+    typeName('週末简报_2')
+    check(!$('#saveAccessBtn').disabled && !$('#renameError').textContent,'valid Chinese edit')
+    await Promise.all([saveSubscription(),saveSubscription()])
+    check(renameCalls.length===1 && renameCalls[0].op==='rename' && renameCalls[0].name==='晚报' &&
+      renameCalls[0].new_name==='週末简报_2' && renameCalls[0].revision===bound.revision &&
+      renameCalls[0].sha384===agent.sha384 && !('threads' in renameCalls[0]) && !('start' in renameCalls[0]) &&
+      $('.subscription-row[open] .binding-title').textContent==='週末简报_2','one revision-bound rename reopens the updated binding')
+    await leaveSubscriptions()
+    callRpc=mock
+    drag($('#inboxTabs'),-178)
+    check(currentView==='rules','swipe from subscription to rules')
+    drag($('#inboxTabs'),178)
+    check(currentView==='subscriptions' && !$('#navDrawer.open'),'back to subscription')
+    drag($('#inboxTabs'),178)
+    check(currentView==='messages' && !$('#navDrawer.open'),'back to inbox before drawer')
+    finishPaging?.()
+    drag($('#inboxTabs'),178)
+    check($('#navDrawer.open'),'only leftmost pane can open drawer')
+    closeDrawer()
+  }
+
 }
 
 function checkViewport(dir, width, height) {

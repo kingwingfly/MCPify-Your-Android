@@ -126,7 +126,7 @@ final class ApprovalNotifications {
                     .getString("lang_mode", "system");
             boolean zh = "zh".equals("system".equals(mode) ? Locale.getDefault().getLanguage() : mode);
             manager.createNotificationChannel(new NotificationChannel(CHANNEL,
-                    zh ? "Agent 授权" : "Agent approvals", NotificationManager.IMPORTANCE_HIGH));
+                    zh ? "访问审批" : "Access requests", NotificationManager.IMPORTANCE_HIGH));
             for (ApprovalPrompt prompt : snapshot.values()) {
                 Integer id = shown.get(prompt.request);
                 if (id != null && !prompt.request.equals(rearm)) continue;
@@ -167,7 +167,7 @@ final class ApprovalNotifications {
         // Manager and has no approval PendingIntent or request metadata.
         Notification redacted = new Notification.Builder(context, CHANNEL)
                 .setSmallIcon(ICON)
-                .setContentTitle(zh ? "有待确认的 Agent 请求" : "Agent approval requested")
+                .setContentTitle(zh ? "有待确认的访问请求" : "Access request")
                 .setContentText(zh ? "解锁后查看并处理" : "Unlock to review")
                 .setContentIntent(review)
                 .setAllowSystemGeneratedContextualActions(false)
