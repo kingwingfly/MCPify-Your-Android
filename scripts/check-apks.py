@@ -250,7 +250,7 @@ def check(package, flavor):
             assert all(p.get("exported") is True and p.get("permission") ==
                        "android.permission.INTERACT_ACROSS_USERS_FULL" for p in providers), apk.name
             assert (b"get_secret" in dex) == (flavor == "noroot")
-        for cmd in (b"list_agents", b"decide_agent", b"decide_operation", b"list_approval_history",
+        for cmd in (b"list_agents", b"decide_agent", b"decide_operation", b"end_temporary_grants", b"list_approval_history",
                     b"clear_approval_history", b"set_agent_policy", b"rotate_server", b"pair_agent",
                     b"start_lan", b"stop_lan", b"set_retention"):
             assert (cmd in dex) == (package == "phone-bridge"), (apk.name, cmd)

@@ -26,7 +26,7 @@ public final class ApprovalPromptTest {
         check(Objects.equals(prompt.allowAction(), expectedAction));
         check(ApprovalPrompt.decision(queue, ID, null) == null);
         for (String action : List.of(ApprovalReceiver.ALLOW, ApprovalReceiver.ALLOW_ONCE,
-                ApprovalReceiver.DENY, ApprovalReceiver.WAKE, "unknown")) {
+                ApprovalReceiver.DENY, ApprovalReceiver.WAKE, ApprovalReceiver.HAND_BACK, "unknown")) {
             check(ApprovalPrompt.decision(queue, "ab".repeat(32), action) == null);
             check(ApprovalPrompt.decision(Map.of(), ID, action) == null);
             String reply = ApprovalPrompt.decision(queue, ID, action);
@@ -130,6 +130,30 @@ public final class ApprovalPromptTest {
                         "help_action", "take_with_viewer", "viewer_check", code)));
             } else check(decision == null);
             check(!ApprovalPrompt.decision(queue, ID, ApprovalReceiver.TAKE).contains("viewer_check"));
+            check(ApprovalPrompt.decision(queue, ID, ApprovalReceiver.HAND_BACK) == null);
+        }
+        for (boolean watching : List.of(false, true)) {
+            Map<String, Object> held = new HashMap<>(row(Map.of("kind", "assisting", "display_id", 3,
+                    "reason", "verification", "view_only", watching)));
+            held.put("seconds", null);
+            Map<String, ApprovalPrompt> queue = ApprovalPrompt.parse(List.of(held));
+            ApprovalPrompt card = queue.get(ID);
+            check(card.remainingMillis() > 0 && card.allowAction() == null);
+            check(card.title(true).contains("副屏 3") && card.title(false).contains("display 3"));
+            check(card.title(true).contains("电脑可观看") == watching);
+            check(card.title(false).contains("Desktop") == watching);
+            check(ApprovalPrompt.decision(queue, "ab".repeat(32), ApprovalReceiver.HAND_BACK) == null);
+            String decision = ApprovalPrompt.decision(queue, ID, ApprovalReceiver.HAND_BACK);
+            check(MiniJson.parseObject(decision).equals(Map.of("request", ID, "sha384", PIN, "help_action", "return")));
+        }
+        for (String kind : List.of("viewer", "tap", "session")) {
+            Map<String, Object> timed = new HashMap<>(row(Map.of("kind", kind)));
+            Map<String, ApprovalPrompt> old = ApprovalPrompt.parse(List.of(timed));
+            check(!old.get(ID).chooseDuration);
+            timed.put("duration_options", List.of(Map.of("minutes", 10), Map.of("minutes", 60), "until_disconnect"));
+            Map<String, ApprovalPrompt> queue = ApprovalPrompt.parse(List.of(timed));
+            check(queue.get(ID).chooseDuration == kind.equals("session"));
+            check(ApprovalPrompt.decision(queue, ID, "io.local.phonebridge.CHANGE_DURATION") == null);
         }
         System.out.println("Approval action scope, localized summaries and stale requests passed");
     }

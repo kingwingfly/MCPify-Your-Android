@@ -13,15 +13,20 @@ public class Notification {
     public int flags;
     public int visibility = VISIBILITY_SECRET;
     public Notification publicVersion;
+    public Action[] actions;
     public long timeoutAfter;
     public String getShortcutId() { return null; }
 
     public static abstract class Style {}
     public static class Action {
+        public CharSequence title;
+        private boolean authenticationRequired;
+        public boolean isAuthenticationRequired() { return authenticationRequired; }
         public static final class Builder {
-            public Builder(Icon icon, CharSequence title, PendingIntent intent) {}
-            public Builder setAuthenticationRequired(boolean required) { return this; }
-            public Action build() { return null; }
+            private final Action action = new Action();
+            public Builder(Icon icon, CharSequence title, PendingIntent intent) { action.title = title; }
+            public Builder setAuthenticationRequired(boolean required) { action.authenticationRequired = required; return this; }
+            public Action build() { return action; }
         }
     }
 
@@ -55,7 +60,17 @@ public class Notification {
         public Builder setContentIntent(PendingIntent intent) { return this; }
         public Builder addPerson(Person person) { return this; }
         public Builder setOnlyAlertOnce(boolean onlyAlertOnce) { return this; }
-        public Builder addAction(Action action) { return this; }
+        public Builder setOngoing(boolean ongoing) {
+            if (ongoing) result.flags |= FLAG_ONGOING_EVENT;
+            else result.flags &= ~FLAG_ONGOING_EVENT;
+            return this;
+        }
+        public Builder addAction(Action action) {
+            int n = result.actions == null ? 0 : result.actions.length;
+            result.actions = n == 0 ? new Action[1] : java.util.Arrays.copyOf(result.actions, n + 1);
+            result.actions[n] = action;
+            return this;
+        }
         public Builder setVisibility(int visibility) { result.visibility = visibility; return this; }
         public Builder setPublicVersion(Notification value) { result.publicVersion = value; return this; }
         public Builder setTimeoutAfter(long duration) { result.timeoutAfter = duration; return this; }

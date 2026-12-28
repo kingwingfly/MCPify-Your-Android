@@ -958,6 +958,7 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                     loop {
                         tokio::select! {
                             biased;
+                            _ = revoked.cancelled() => break,
                             _ = lan_cancel.cancelled(), if remote => break,
                             changed = clients.changed() => {
                                 let latest = clients.borrow_and_update();

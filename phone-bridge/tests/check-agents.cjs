@@ -15,7 +15,7 @@ const part = (from, to) => {
 }
 assert(html.includes('id="agentNav"') && html.includes('id="view-agents"'))
 const boxes = {}
-const getElementById = id => boxes[id] ??= {classList:{toggle(){}}, setAttribute(){}, replaceChildren(){this.innerHTML = ""}}
+const getElementById = id => boxes[id] ??= {children:[],childElementCount:0,classList:{toggle(){}}, setAttribute(){}, replaceChildren(){this.innerHTML = ""}}
 const pin = 'a1'.repeat(48)
 const later = Math.floor(Date.now()/1000) + 3*86400
 const data = {
@@ -30,7 +30,7 @@ const methods = vm.runInNewContext(
   part('const APP_LABELS =', 'function showToast(') +
   part('let agentGeneration =', 'function renderRules(') +
   '({renderAgents, confirmAgent, loadAgents, operationCard, decideHelp, language(v) { resolvedLang = v; lastMeta.ipc_connected = true }})', {
-    window:{}, document: { documentElement:{dataset:{theme:'light'}}, getElementById, querySelector:getElementById },
+    durationRequest:'', window:{}, document: { documentElement:{dataset:{theme:'light'}}, getElementById, querySelector:getElementById },
     updateHeroCopy(){}, renderVdList(){},
     openConfirm(title, description, callback, fingerprint, approving) { confirm = { title, description, callback, fingerprint, approving } },
     showToast(text) { message = text },

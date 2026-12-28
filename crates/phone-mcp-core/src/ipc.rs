@@ -65,6 +65,7 @@ pub enum UiRpcCmd {
     ListApprovalHistory,
     ClearApprovalHistory,
     DecideOperation,
+    EndTemporaryGrants,
     DecideAgent,
     SetKillSwitch,
     ListRules,
@@ -116,6 +117,7 @@ impl UiRpcCmd {
                     | Self::ListApprovalHistory
                     | Self::ClearApprovalHistory
                     | Self::DecideOperation
+                    | Self::EndTemporaryGrants
                     | Self::DecideAgent
                     | Self::SetKillSwitch
                     | Self::ListRules
@@ -546,6 +548,7 @@ mod tests {
             UiRpcCmd::ListApprovalHistory,
             UiRpcCmd::ClearApprovalHistory,
             UiRpcCmd::DecideOperation,
+            UiRpcCmd::EndTemporaryGrants,
             UiRpcCmd::SetRetention,
             UiRpcCmd::StartLan,
             UiRpcCmd::StopLan,

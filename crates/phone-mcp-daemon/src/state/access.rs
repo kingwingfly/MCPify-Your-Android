@@ -117,6 +117,9 @@ impl DaemonState {
                 else {
                     continue;
                 };
+                if let Some(pin) = row["sha384"].as_str() {
+                    row["temporary_grants"] = self.temporary_grants(pin);
+                }
                 let entry = activity.get(scope);
                 row["online"] = entry.is_some_and(|r| r.count > 0).into();
                 row["last_ms"] = entry.map(|r| r.last_ms).into();

@@ -37,7 +37,7 @@ public final class BridgeIpcServer extends PeerIpc {
             "pair_agent", "start_lan", "stop_lan", "rotate_server", "set_agent_policy", "set_retention",
             "list_agents",
             "list_approval_history", "clear_approval_history",
-            "decide_operation",
+            "decide_operation", "end_temporary_grants",
             "decide_agent",
             "set_kill_switch",
             "list_rules",

@@ -58,12 +58,16 @@ public final class MainActivity extends Activity {
     };
     private String pendingInvitation;
     private boolean pendingReview;
+    private String durationRequest;
+    private boolean pageReady;
 
     private void receiveInvitation(Intent intent) {
         if (!BuildFlavor.IS_ROOT || intent == null) return;
         // The exported Activity handles navigation only.
         if ("android.intent.action.MAIN".equals(intent.getAction())) {
             pendingReview = intent.getBooleanExtra("io.local.phonebridge.REVIEW", false);
+            String selected = intent.getStringExtra("io.local.phonebridge.DURATION_REQUEST");
+            durationRequest = selected != null && selected.matches("[0-9a-f]{64}") ? selected : null;
             return;
         }
         if (!"android.intent.action.VIEW".equals(intent.getAction())) return;
@@ -74,9 +78,12 @@ public final class MainActivity extends Activity {
     }
 
     private void deliverInvitation(WebView view) {
+        if (!pageReady) return;
         if (view != null && pendingReview) {
             pendingReview = false;
-            view.evaluateJavascript("if(window.__reviewOperations) window.__reviewOperations()", null);
+            String argument = durationRequest == null ? "" : MiniJson.quote(durationRequest);
+            durationRequest = null;
+            view.evaluateJavascript("if(window.__reviewOperations) window.__reviewOperations(" + argument + ")", null);
         }
         String raw = pendingInvitation;
         if (view == null || raw == null) return;
@@ -323,6 +330,7 @@ public final class MainActivity extends Activity {
                 @Override
                 public void onPageFinished(WebView view, String url) {
                     if (view != mWebView) return;
+                    pageReady = true;
                     deliverInvitation(view);
                     // A finished load can still draw an earlier frame. Wait for the
                     // local document's visual state, independently of any daemon RPC.

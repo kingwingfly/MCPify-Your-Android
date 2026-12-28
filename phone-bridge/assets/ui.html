@@ -988,6 +988,12 @@
   .access-footer button { min-height: 50px; border-radius: 25px; }
   .access-footer button:disabled { color: var(--muted); background: var(--surface-container); opacity: 1; }
   .access-section.mode-heading { margin: 4px 2px 10px; font-size: 1rem; }
+  .temporary-access {
+    display: flex; align-items: center; gap: 10px; min-height: 76px; margin: 0 0 14px;
+    border-bottom: 1px solid var(--border); padding: 6px 2px 14px;
+  }
+  .temporary-access > span { flex: 1; min-width: 0; }
+  .temporary-access .btn { flex: none; color: var(--danger); }
   .approval-choice { display: grid; gap: 6px; }
   .approval-option {
     border-radius: 16px;
@@ -1046,6 +1052,31 @@
   .approval-request .btn-row { justify-content: flex-end; margin-top: 14px; }
   .approval-request .rule-summary { color: var(--text); margin-block: 10px; }
   .approval-request .btn-row .btn { flex: 1 1 auto; }
+  .grant-duration {
+    display: block; background: var(--surface-container); border-radius: 16px;
+    padding: 11px 14px 1px; margin-top: 12px;
+  }
+  .grant-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .grant-head > span { flex: none; }
+  .grant-head output { color: var(--primary); font-weight: 650; font-variant-numeric: tabular-nums; text-align: right; }
+  .grant-rail { height: 44px; display: flex; align-items: center; gap: 8px; }
+  .grant-rail .infinity { font-size: 1.375rem; font-weight: 600; color: var(--primary); }
+  .grant-track { position: relative; flex: 1; min-width: 0; }
+  .grant-ticks {
+    position: absolute; inset: 50% 11px auto; transform: translateY(-50%); pointer-events: none;
+    display: flex; justify-content: space-between; border-radius: 5px;
+    background: linear-gradient(to right, var(--primary) var(--fill,0%), var(--border) var(--fill,0%));
+  }
+  .grant-ticks i { width: 4px; height: 4px; border-radius: 50%; background: var(--surface); }
+  .grant-slider {
+    position: relative; display: block; appearance: none; width: 100%; height: 44px;
+    padding: 0; margin: 0; cursor: pointer; touch-action: pan-y; background: transparent;
+  }
+  .grant-slider::-webkit-slider-thumb {
+    appearance: none; width: 22px; height: 22px; border-radius: 50%; background: var(--primary);
+    border: 3px solid var(--surface); box-shadow: 0 1px 4px #0003;
+  }
+  .grant-slider:active::-webkit-slider-thumb { box-shadow: 0 0 0 6px color-mix(in srgb,var(--primary) 16%,transparent); }
   .approval-request .time-left {
     font-variant-numeric: tabular-nums; font-weight: 600; font-size: .9375rem;
     background: var(--surface-tonal); color: var(--primary); padding: 3px 10px; border-radius: 18px;
@@ -2382,6 +2413,10 @@
 
   function closeUtility(scrim) {
     scrim.classList.remove('open');
+    if (scrim.id === 'requestsScrim' && durationRequest) {
+      durationRequest = '';
+      updateRequestCount();
+    }
     if (scrim.id === 'historyScrim') {
       ++historyRequest;
       document.getElementById('historyRows').replaceChildren();
@@ -2393,8 +2428,11 @@
     syncScrollLock();
   }
 
-  function showRequests() {
-    if (!lastMeta.local_uds) return;
+  let durationRequest = '';
+  function showRequests(request = '') {
+    if (!lastMeta.local_uds || document.querySelector('.sheet-scrim.open')) return;
+    durationRequest = request;
+    updateRequestCount();
     openUtility('requestsScrim');
     loadAgents(true);
   }
@@ -4670,8 +4708,8 @@
   function localText(zh, en) { return resolvedLang === 'zh' ? zh : en; }
   function approvalLabel(mode, compact = false) {
     return ({
-      phone: localText('手机确认 · 10 分钟',compact ? 'Phone · 10 min' : 'Confirm on phone · 10 min'),
-      allowed_apps: localText('指定应用自动操作',compact ? 'Auto · listed apps' : 'Automatic for listed apps'),
+      phone: localText('手机确认',compact ? 'Phone approval' : 'Confirm on phone'),
+      allowed_apps: localText('始终允许指定应用',compact ? 'Listed apps only' : 'Always allow listed apps'),
       desktop: localText('电脑确认',compact ? 'Computer approval' : 'Confirm on computer'),
       read_only: localText('仅限读取','Read only'),
     })[mode] || '';
@@ -4703,8 +4741,8 @@
     const modes = existing ? ['phone','allowed_apps','desktop','read_only'] : ['phone','desktop','read_only'];
     const group = 'approval-' + (++approvalGroup);
     const labels = {
-      phone: [localText('手机确认','Confirm on phone'),localText('每次授权 10 分钟，无需电脑桌面。','10 min, even over SSH.')],
-      allowed_apps: [localText('指定应用自动操作','Allow listed apps'),localText('敏感操作仍需手机确认。','Review sensitive actions.')],
+      phone: [localText('手机确认','Confirm on phone'),localText('批准时选时长，重连后再确认。','Choose a duration for each connection.')],
+      allowed_apps: [localText('始终允许指定应用','Always allow listed apps'),localText('重连后仍有效，敏感操作逐次确认。','Persists across connections. Sensitive actions still ask.')],
       desktop: [localText('电脑确认','Confirm on computer'), localText('需要电脑桌面在线。','Requires a desktop.')],
       read_only: [localText('仅限读取','Read only'), localText('只读自己的副屏和已共享消息。','View own displays and shared messages.')],
     };
@@ -5087,7 +5125,7 @@
       const label = action.kind === 'session' ? 'MCP · ' + (operationLabel(action.tool) || 'Agent') : actions[action.kind];
       return `<div class="history-entry">
         <div><strong>${escapeHtml(item.name)}</strong><span class="result ${outcome}">${results[outcome]}</span></div>
-        <div>${escapeHtml(label)}</div>
+        <div>${escapeHtml(label)}${item.duration ? ' · ' + grantDurationLabel(item.duration) : ''}</div>
         <div class="access-sub"><span>${escapeHtml(date.format(item.at_ms))}</span>
           <span class="mono">${escapeHtml(item.fingerprint)}</span></div>
       </div>`;
@@ -5101,6 +5139,44 @@
     if (!scrim) return;
     if (pendingConfirmFn) closeConfirm();
     closeUtility(scrim);
+  }
+
+  function grantDurationLabel(choice) {
+    if (choice === 'until_disconnect') return localText('不限时 · 至断开','Until disconnect');
+    const n = choice?.minutes;
+    if (!Number.isInteger(n) || n < 1 || n > 1440) return '';
+    if (n % 60) return n + localText(' 分钟',' min');
+    return n / 60 + localText(' 小时', n === 60 ? ' hour' : ' hours');
+  }
+
+  function grantDurationControl(choices) {
+    if (!Array.isArray(choices) || choices.length < 2 || choices.length > 12 ||
+        choices[0]?.minutes !== 10 || choices.at(-1) !== 'until_disconnect' ||
+        !choices.every((c,i) => grantDurationLabel(c) &&
+          (i === 0 || i === choices.length - 1 || c.minutes > choices[i-1].minutes))) return '';
+    const options = choices.map(c => c.minutes || 'until_disconnect').join(',');
+    const label = localText('时长','Time');
+    const value = grantDurationLabel(choices[0]);
+    return `<label class="grant-duration">
+        <span class="grant-head"><span>${label}</span><output aria-live="polite">${value}</output></span>
+        <span class="grant-rail"><span class="grant-track">
+          <span class="grant-ticks" aria-hidden="true">${'<i></i>'.repeat(choices.length)}</span>
+          <input class="grant-slider" type="range" min="0" step="1" max="${choices.length-1}" value="0"
+            aria-label="${localText('授权时长','Access duration')}" aria-valuetext="${value}" data-choices="${options}" oninput="updateGrantDuration(this)">
+        </span><span class="infinity" aria-hidden="true">∞</span></span>
+      </label>`;
+  }
+
+  function grantDuration(slider) {
+    const selected = slider.dataset.choices.split(',')[slider.valueAsNumber];
+    return selected === 'until_disconnect' ? selected : {minutes:Number(selected)};
+  }
+
+  function updateGrantDuration(slider) {
+    const label = grantDurationLabel(grantDuration(slider));
+    slider.setAttribute('aria-valuetext', label);
+    slider.closest('.grant-duration').querySelector('output').textContent = label;
+    slider.parentElement.style.setProperty('--fill', (slider.valueAsNumber / Number(slider.max) * 100) + '%');
   }
 
   function operationCard(item) {
@@ -5135,6 +5211,7 @@
         </div></div>`;
     }
     let detail;
+    const picker = session ? grantDurationControl(item.duration_options) : '';
     if (op.kind === 'session' && typeof tool === 'string') {
       detail = tool + ' · ' + localText('仅控制自己的副屏，敏感操作需另行确认。','Control own displays only. Sensitive actions need separate approval.');
     } else if (op.kind === 'viewer') {
@@ -5158,9 +5235,10 @@
       <div class="rule-top"><strong class="agent-name">${escapeHtml(item.name)}</strong>
         <span class="time-left" data-until="${Date.now()+Number(item.seconds)*1000}">${Math.max(0,Number(item.seconds))} s</span></div>
       <div class="rule-summary">${detail}</div>
+      ${picker}
       <div class="btn-row">
         <button class="btn btn-tonal" onclick="decideOperation(this,false)">${localText('拒绝','Deny')}</button>
-        <button class="btn btn-primary" onclick="decideOperation(this,true)">${session ? localText('允许 10 分钟','Allow 10 min') : localText('仅允许这次','Allow once')}</button>
+        <button class="btn btn-primary" onclick="decideOperation(this,true)">${picker ? localText('允许','Allow') : session ? localText('允许 10 分钟','Allow 10 min') : localText('仅允许这次','Allow once')}</button>
       </div></div>`;
   }
 
@@ -5175,22 +5253,53 @@
     document.getElementById('requestBadge').textContent = count > 99 ? '99+' : count;
     document.getElementById('requestCount').textContent = count;
     document.querySelector('.review-link').classList.toggle('pending', count > 0);
-    document.getElementById('noRequests').classList.toggle('hidden', count > 0);
+    // Keep the toolbar count global. A duration shortcut can never fall
+    // through to another request, even if this one expires during launch.
+    const single = !!durationRequest;
+    let matched = false;
+    for (const card of document.getElementById('operationList').children) {
+      const visible = !single || (card.dataset.request === durationRequest && !!card.querySelector('.grant-slider'));
+      card.classList.toggle('hidden', !visible);
+      matched ||= visible;
+    }
+    document.getElementById('enrollmentList').classList.toggle('hidden', single);
+    const empty = document.getElementById('noRequests');
+    empty.classList.toggle('hidden', single ? matched : count > 0);
+    empty.textContent = single ? localText('这条请求已失效或暂不可用','This request has expired or is unavailable') : tr('no_requests');
   }
 
   function renderOperations(items) {
     const list = document.getElementById('operationList');
-    const cards = Array.isArray(items) ? items.map(operationCard).join('') : '';
-    list.innerHTML = cards;
+    // A countdown tick or another Agent's request must not reset a slider
+    // under the owner's finger. Never reuse a draft across cards or pins.
+    const previous = new Map(Array.from(list.children, el => [el.dataset.request, el]));
+    let count = 0;
+    for (const item of Array.isArray(items) ? items : []) {
+      const key = JSON.stringify([resolvedLang, item.name, item.sha384, item.operation, item.duration_options]);
+      let row = previous.get(item.request);
+      if (row?.approvalKey !== key) {
+        const html = operationCard(item);
+        if (!html) continue;
+        const template = document.createElement('template');
+        template.innerHTML = html;
+        row = template.content.firstElementChild;
+        row.approvalKey = key;
+      } else {
+        previous.delete(item.request);
+      }
+      if (list.children[count] !== row) list.insertBefore(row, list.children[count] || null);
+      ++count;
+    }
+    for (const stale of previous.values()) stale.remove();
     updateRequestCount();
-    clearInterval(operationClock);
-    if (cards) operationClock = setInterval(() => {
+    if (!count) { clearInterval(operationClock); operationClock = 0; }
+    if (count && !operationClock) operationClock = setInterval(() => {
       for (const badge of list.querySelectorAll('.time-left')) {
         const remaining = Math.ceil((Number(badge.dataset.until) - Date.now()) / 1000);
         if (remaining > 0) badge.textContent = remaining + ' s';
         else badge.closest('.approval-request').remove();
       }
-      if (!list.childElementCount) clearInterval(operationClock);
+      if (!list.childElementCount) { clearInterval(operationClock); operationClock = 0; }
       updateRequestCount();
     }, 1000);
   }
@@ -5205,15 +5314,19 @@
 
   async function decideOperation(button, allow, helpAction) {
     if (agentSaving) return;
-    const {request, pin} = button.closest('.approval-request').dataset;
+    const card = button.closest('.approval-request');
+    const {request, pin} = card.dataset;
     agentSaving = true;
     ++agentGeneration;
     agentLoading = false;
     try {
       const decision = helpAction ? {help_action:helpAction} : {allow};
+      const slider = allow && !helpAction && card.querySelector('.grant-slider');
+      if (slider) decision.duration = grantDuration(slider);
       const res = await callRpc('decide_operation', {request, sha384:pin, ...decision});
       if (res.ok) {
         renderOperations(res.data.operations);
+        if (request === durationRequest) closeUtility(document.getElementById('requestsScrim'));
         showToast(helpAction === 'take' ? localText('已接手，请打开气泡','You have control. Open the Bubble.')
           : helpAction === 'return' ? localText('副屏已交还','Display handed back')
           : allow ? localText('已允许','Approved') : localText('已拒绝','Denied'));
@@ -5230,12 +5343,54 @@
   }
 
 
+  function temporaryAccess(item) {
+    const grants = item.temporary_grants;
+    if (!grants || !['phone','allowed_apps'].includes(item.policy?.approval)) return '';
+    const active = grants.mcp + grants.viewer;
+    const count = (name, n) => n > 1 ? name + ' × ' + n : n ? name : '';
+    const clients = [count('MCP', grants.mcp),count(localText('投屏','Viewer'), grants.viewer)]
+      .filter(Boolean).join(' · ');
+    const minutes = Math.ceil(grants.max_seconds / 60);
+    const summary = !active ? localText('暂无临时授权','No temporary access')
+      : grants.max_seconds === null ? localText('不限时 · 至断开','Until disconnect')
+      : active > 1 ? localText('最长剩余 ' + minutes + ' 分钟','Up to ' + minutes + ' min')
+      : localText('剩余 ' + minutes + ' 分钟', minutes + ' min left');
+    return `<div class="temporary-access"><span>
+        <strong>${active ? escapeHtml(clients) : localText('临时授权','Session access')}</strong>
+        <span class="access-sub">${summary}</span></span>
+        ${active ? `<button class="btn btn-tonal btn-sm" onclick="endTemporaryGrants()">${localText('结束授权','End access')}</button>` : ''}
+      </div>`;
+  }
+
+  function endTemporaryGrants() {
+    if (!editingAgent || agentSaving || pendingConfirmFn) return;
+    const agent = editingAgent;
+    openConfirm(localText('结束临时授权？','End temporary access?'), agent.name + localText(
+      ' 当前已获临时授权的操作和投屏控制连接将断开。保留配对、应用策略和消息共享。',' will lose its current temporary control connections. Pairing, app policy and shared chats stay in place.'),
+      async () => {
+        if (editingAgent !== agent || agentSaving) return;
+        agentSaving = true;
+        try {
+          const result = await callRpc('end_temporary_grants', {sha384:agent.sha384});
+          if (!result.ok) {
+            showToast(result.error === 'PHONE_LOCKED' ? tr('agent_locked') : localText('未能结束授权','Could not end access'));
+            return;
+          }
+          agent.temporary_grants = {mcp:0,viewer:0,max_seconds:0};
+          const row = document.querySelector('#agentEditor .temporary-access');
+          if (row && editingAgent === agent) row.outerHTML = temporaryAccess(agent);
+          showToast(localText('临时授权已结束','Temporary access ended'));
+        } finally { agentSaving = false; }
+      }, groupedFingerprint(agent.sha384));
+  }
+
   function agentDetails(item, capable) {
     const policy = item.policy || {};
     const packages = policy.packages || [];
     const last = item.last_ms ? new Date(item.last_ms).toLocaleString(resolvedLang === 'zh' ? 'zh-CN' : 'en',
       {dateStyle:'short', timeStyle:'short', hour12:false}) : '—';
     return `<div class="agent-policy" oninput="updateAccessEditor(this)">
+      ${capable ? temporaryAccess(item) : ''}
       ${capable ? approvalSelect(policy.approval || 'desktop', true) : ''}
       <label class="access-setting">
         <span><strong>${localText('限制可用应用','Limit apps')}</strong></span>
@@ -5248,8 +5403,8 @@
       </div>
       ${shareButton(policy)}
       <label class="access-setting renewal">
-        <span><strong>${localText('自动续期','Auto-renew')}</strong>
-          <span class="access-sub">${localText('允许在到期前 7 天内续期','Allow renewal in the last 7 days.')}</span>
+        <span><strong>${localText('证书自动续期','Certificate renewal')}</strong>
+          <span class="access-sub">${localText('允许在到期前 7 天内续证，不延长操作时长。','Renew in the final 7 days. Control time stays unchanged.')}</span>
         </span>
         <input type="checkbox" role="switch" class="renew" ${policy.auto_renew ? 'checked' : ''}>
       </label>
@@ -5792,12 +5947,12 @@
   }
 
   window.__bridgeConfigChanged = refreshAll;
-  window.__reviewOperations = () => {
+  window.__reviewOperations = (request = '') => {
     if (!lastMeta.local_uds || pendingConfirmFn) return;
     if (document.querySelector('.sheet-scrim.open')) window.__bridgeHandleBack();
     selectView('agents');
     window.scrollTo(0, 0);
-    showRequests();
+    showRequests(request);
     refreshAll();
   };
   window.__bridgeRefresh = () => {

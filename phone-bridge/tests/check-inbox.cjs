@@ -739,10 +739,75 @@ async function exercise(width, theme) {
   await decideOperation($('#operationList .btn-primary'),true)
   check(decision.allow && decision.request === queue[0].request && decision.sha384 === queue[0].sha384 &&
     !$('#operationList .approval-request'), 'approval bound to exact request and leaf')
+  const timed = {...queue[0],duration_options:[...[10,30,60,120,240,480].map(minutes=>({minutes})), 'until_disconnect']}
+  const pendingPeer = {...timed,request:'ca'.repeat(32)}
+  renderOperations([pendingPeer, timed])
+  durationRequest = timed.request
+  updateRequestCount()
+  openUtility('requestsScrim')
+  check(all('#operationList .approval-request:not(.hidden)').length === 1 &&
+    $('#operationList .approval-request:not(.hidden)').dataset.request === timed.request &&
+    $('#requestCount').textContent === '2', 'duration shortcut targets this request only')
+  renderOperations([pendingPeer])
+  check(!$('#operationList .approval-request:not(.hidden)') && $('#noRequests:not(.hidden)'),
+    'expired notification never redirects to another grant')
+  window.__bridgeHandleBack()
+  check($('#operationList .approval-request:not(.hidden)') && !durationRequest, 'normal review restored on close')
+  renderOperations([timed])
+  openUtility('requestsScrim')
+  const slider = $('#operationList .grant-slider')
+  check(slider && slider.value === '0' && slider.max === '6' && slider.step === '1' &&
+    slider.getAttribute('aria-valuetext').includes('10'), 'duration defaults to ten minutes')
+  const cardHeight = $('#operationList .approval-request').offsetHeight
+  const controlsTop = $('#operationList .btn-row').offsetTop
+  for (let i=0; i<=6; i++) {
+    slider.value = i
+    slider.dispatchEvent(new Event('input',{bubbles:true}))
+    check(slider.getAttribute('aria-valuetext') === $('#operationList output').textContent &&
+        $('#operationList .approval-request').offsetHeight === cardHeight &&
+        $('#operationList .btn-row').offsetTop === controlsTop &&
+        $('#operationList .grant-head').scrollWidth <= $('#operationList .grant-head').clientWidth,
+        'stable discrete duration control at step ' + i)
+  }
+  check($('#operationList output').textContent === 'Until disconnect', 'final step is connection only')
+  const other = {...timed,request:'ce'.repeat(32),operation:{kind:'viewer'}}
+  renderOperations([other, {...timed,seconds:44}])
+  check(all('.grant-slider')[1] === slider && slider.value === '6' && all('.grant-slider')[0].value === '0',
+    'same card preserves the gesture while another connection starts at ten')
+  await decideOperation(all('#operationList .btn-primary')[1],true)
+  check(decision.duration === 'until_disconnect' && decision.request === timed.request,
+    'approve only this MCP session until disconnect')
+  renderOperations([other])
+  $('#operationList .grant-slider').value = 1
+  await decideOperation($('#operationList .btn-primary'),true)
+  check(decision.request === other.request && decision.duration.minutes === 30,'viewer duration is independent')
+  renderOperations([timed])
+  $('#operationList .grant-slider').value = 6
+  await decideOperation($('#operationList .btn-tonal'),false)
+  check(!decision.allow && !('duration' in decision), 'denial carries no duration')
+  window.__bridgeHandleBack()
+  let ended
+  callRpc = async (method, query) => { if (method === 'end_temporary_grants') ended = query; return {ok:true} }
+  renderAgents({...inventory,agents:[{...agent,temporary_grants:{mcp:1,viewer:1,max_seconds:null}}]})
+  openAccessSheet(0)
+  check($('.temporary-access').textContent.includes('Until disconnect') && $('.temporary-access').textContent.includes('Viewer'),
+    'show live access in addition to configured policy')
+  $('.agent-policy .approval-mode[value=read_only]').click()
+  $('.temporary-access button').click()
+  check(!ended && $('#confirmSheetScrim.open'), 'confirm before ending access')
+  await runConfirmAction()
+  check(ended?.sha384 === agent.sha384 && !$('.temporary-access button') &&
+    $('.agent-policy .approval-mode[value=read_only]').checked && !$('#saveAccessBtn').disabled,
+    'end temporary controls on the selected identity without saving policy changes')
+  window.__bridgeHandleBack()
+  callRpc = async (method, query) => {
+    if (method === 'decide_operation') decision = query
+    return {ok:true, data:{operations:[]}}
+  }
   queue[0].operation = {kind:'swipe',display_id:1,package:'<img src=x>',points:5,duration_ms:1650,hold_ms:320}
-  renderOperations(queue)
+  renderOperations([{...queue[0],duration_options:timed.duration_options}])
   const gestureText = $('#operationList .rule-summary').textContent
-  check(!$('#operationList img') && gestureText.includes('1650 ms') && gestureText.includes('320 ms') &&
+  check(!$('#operationList img,.grant-slider') && gestureText.includes('1650 ms') && gestureText.includes('320 ms') &&
     gestureText.includes('5 ') && !$('#operationList .btn-primary').textContent.includes('10'),
     'continuous gesture shows point count, duration and hold for one-time approval')
   queue[0].operation = {kind:'tap',display_id:1,package:'<img src=x>',x:10,y:20}
@@ -792,6 +857,7 @@ async function exercise(width, theme) {
     name:'<img src=x>', outcome, at_ms:Date.now(),fingerprint:'ed'.repeat(6),
     action:{kind:['session','viewer','tap','input'][i],tool:'handoff'}
   }))
+  entries[0].duration = 'until_disconnect'
   let cleared = false
   callRpc = async method => {
     if (method === 'clear_approval_history') cleared = true
@@ -800,7 +866,7 @@ async function exercise(width, theme) {
   await showHistory()
   remoteHeader('behind history')
   check($('#historyScrim.open') && all('.history-entry').length === 4 && !$('#historyRows img') &&
-    $('#historyRows').textContent.includes('Manual display control') && $('#historyRows').textContent.includes('MCP · Display handoff'),
+    $('#historyRows').textContent.includes('Manual display control') && $('#historyRows').textContent.includes('MCP · Display handoff · Until disconnect'),
     'phone decisions have separate labels and escaped content')
   $('#clearHistory').click()
   remoteHeader('behind the nested confirmation')

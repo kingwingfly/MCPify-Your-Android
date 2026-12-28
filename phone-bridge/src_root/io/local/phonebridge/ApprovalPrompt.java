@@ -14,18 +14,22 @@ final class ApprovalPrompt {
     final String name;
     final Kind kind;
     private final long deadline;
+    private final int displayId;
     final String viewerCheck;
     final boolean viewOnly;
     private final String chatPackage;
     private final String detail;
+    final boolean chooseDuration;
 
-    private ApprovalPrompt(String request, String pin, String name, int seconds, Map<String, Object> op, boolean once) {
+    private ApprovalPrompt(String request, String pin, String name, int seconds, Map<String, Object> op, boolean once, boolean choices) {
         this.request = request;
         this.pin = pin;
         this.name = name;
         this.deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
         this.chatPackage = MiniJson.getString(op, "package");
+        this.displayId = MiniJson.getInt(op, "display_id", 0);
         this.kind = classify(op, once);
+        this.chooseDuration = this.kind == Kind.SESSION && choices;
         Object check = op.get("viewer_check");
         this.viewerCheck = this.kind == Kind.HELP && check instanceof String
                 && ((String) check).matches("[0-9]{6}") ? (String) check : null;
@@ -38,6 +42,9 @@ final class ApprovalPrompt {
     }
 
     long remainingMillis() {
+        // The 55-second deadline ends at takeover. The daemon rotates the card
+        // and keeps it in the authenticated queue until handback or teardown.
+        if (kind == Kind.ASSISTING) return Long.MAX_VALUE;
         return Math.max(0, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
     }
 
@@ -107,9 +114,9 @@ final class ApprovalPrompt {
                 if ("verification".equals(detail)) return zh ? "请在手机上完成验证" : "Verify on your phone";
                 return zh ? "请在手机上手动输入" : "Type on your phone";
             case ASSISTING:
-                if (viewOnly) return zh ? "你已接手 · 电脑可观看" : "You have control · Desktop viewing enabled";
-                return zh ? "你正在接手副屏 · 点此交还" : "You have control · Tap to hand back";
-            case SESSION: return summary(zh) + (zh ? " · 请求控制 10 分钟" : " · 10 min control");
+                String held = zh ? "你已接手副屏 " + displayId : "You control display " + displayId;
+                return viewOnly ? held + (zh ? " · 电脑可观看" : " · Desktop viewing on") : held;
+            case SESSION: return summary(zh);
             case SEND: action = zh ? "发送消息" : "Send message"; break;
             case REPLY: action = zh ? "回复消息" : "Reply to message"; break;
             case SUBMIT: action = zh ? "输入并提交" : "Type and submit"; break;
@@ -154,7 +161,10 @@ final class ApprovalPrompt {
                     name == null || name.isEmpty() || (!privateDisplay && (seconds < 1 || seconds > 56)) ||
                     !(help || privateDisplay || "session".equals(kind) || "viewer".equals(kind) ||
                       "tap".equals(kind) || "double_tap".equals(kind) || "swipe".equals(kind) || "input".equals(kind))) continue;
-            result.put(request, new ApprovalPrompt(request, pin, name, seconds, op, Boolean.TRUE.equals(row.get("allow_once"))));
+            List<Object> choices = MiniJson.getList(row, "duration_options");
+            ApprovalPrompt prompt = new ApprovalPrompt(request, pin, name, seconds, op,
+                    Boolean.TRUE.equals(row.get("allow_once")), choices != null && choices.size() > 1);
+            result.put(request, prompt);
         }
         return result;
     }
@@ -163,11 +173,14 @@ final class ApprovalPrompt {
     static String decision(Map<String, ApprovalPrompt> current, String key, String action) {
         ApprovalPrompt prompt = current.get(key);
         if (prompt == null || action == null) return null;
-        // Handing a private display back always requires opening Manager.
-        if (prompt.kind == Kind.ASSISTING) return null;
         Map<String, Object> reply = new LinkedHashMap<>();
         reply.put("request", prompt.request);
         reply.put("sha384", prompt.pin);
+        if (prompt.kind == Kind.ASSISTING) {
+            if (!ApprovalReceiver.HAND_BACK.equals(action)) return null;
+            reply.put("help_action", "return");
+            return MiniJson.stringify(reply);
+        }
         if (prompt.kind == Kind.HELP) {
             if (ApprovalReceiver.WATCH.equals(action) && prompt.viewerCheck != null) {
                 reply.put("help_action", "take_with_viewer");

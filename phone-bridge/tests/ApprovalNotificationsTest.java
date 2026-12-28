@@ -76,6 +76,62 @@ public final class ApprovalNotificationsTest extends Context {
         worker.submit(() -> {}).get(3, TimeUnit.SECONDS);
     }
 
+    private void durations(ApprovalNotifications alerts, ExecutorService worker) throws Exception {
+        BridgeIpcServer ipc = new BridgeIpcServer();
+        String id = ApprovalPromptTest.ID;
+        Map<String, Object> card = new java.util.HashMap<>(ApprovalPromptTest.row(Map.of("kind", "session")));
+        card.put("duration_options", List.of(Map.of("minutes", 10), Map.of("minutes", 30),
+                Map.of("minutes", 60), "until_disconnect"));
+        alerts.update(List.of(card));
+        drain(worker);
+        Notification.Action[] buttons = lastAlert.actions;
+        if (buttons.length != 3 || !buttons[1].isAuthenticationRequired() || !buttons[2].isAuthenticationRequired()
+                || !buttons[2].title.toString().contains("10")) throw new AssertionError("Duration buttons missing");
+        // The chooser is navigation only. A stale change-duration broadcast
+        // must be ignored, and the quick approval always keeps the default.
+        alerts.handle(ipc, "io.local.phonebridge.CHANGE_DURATION", id, new BroadcastReceiver.PendingResult());
+        drain(worker);
+        if (ipc.decisions != 0 || active != 1) throw new AssertionError("Picker changed access");
+        alerts.handle(ipc, ApprovalReceiver.ALLOW, id, new BroadcastReceiver.PendingResult());
+        drain(worker);
+        if (ipc.decisions != 1 || ipc.last.containsKey("duration"))
+            throw new AssertionError("Notification must keep the ten-minute default");
+        alerts.update(List.of());
+        drain(worker);
+    }
+
+    private void handBack(ApprovalNotifications alerts, ExecutorService worker) throws Exception {
+        BridgeIpcServer ipc = new BridgeIpcServer();
+        String id = "89".repeat(32);
+        alerts.update(List.of(Map.of("name", "demo", "request", id, "sha384", ApprovalPromptTest.PIN,
+                "operation", Map.of("kind", "assisting", "display_id", 7, "reason", "verification"))));
+        drain(worker);
+        Notification held = lastAlert;
+        if (active != 1 || held.timeoutAfter != 0 || (held.flags & Notification.FLAG_ONGOING_EVENT) == 0
+                || held.visibility != Notification.VISIBILITY_PRIVATE || held.publicVersion.actions != null
+                || held.actions.length != 2 || !held.actions[1].isAuthenticationRequired()
+                || !List.of("Hand back", "交还副屏").contains(held.actions[1].title))
+            throw new AssertionError("Missing private, authenticated handback action");
+        // An uncertain response must leave a usable button without sending a second decision.
+        blockedChecks = 2;
+        deviceChecks = 2;
+        ipc.result = "{\"ok\":false,\"error\":\"rpc_timeout\"}";
+        alerts.handle(ipc, ApprovalReceiver.HAND_BACK, id, new BroadcastReceiver.PendingResult());
+        drain(worker);
+        if (blockedChecks != 0 || deviceChecks != 0 || ipc.decisions != 1 || lastAlert == held
+                || lastAlert.timeoutAfter != 0 || active != 1 || !ipc.last.equals(Map.of("request", id,
+                        "sha384", ApprovalPromptTest.PIN, "help_action", "return")))
+            throw new AssertionError("Handback did not wait for unlock or rearm safely");
+        ipc.result = "{\"ok\":true}";
+        alerts.handle(ipc, ApprovalReceiver.HAND_BACK, id, new BroadcastReceiver.PendingResult());
+        drain(worker);
+        if (ipc.decisions != 2) throw new AssertionError("Explicit handback failed");
+        alerts.update(List.of());
+        alerts.handle(ipc, ApprovalReceiver.HAND_BACK, id, new BroadcastReceiver.PendingResult());
+        drain(worker);
+        if (ipc.decisions != 2 || active != 0) throw new AssertionError("Retired handback action");
+    }
+
     public static void main(String[] args) throws Exception {
         ApprovalNotificationsTest app = new ApprovalNotificationsTest();
         ApprovalNotifications alerts = new ApprovalNotifications(app);
@@ -139,7 +195,7 @@ public final class ApprovalNotificationsTest extends Context {
                 alerts.handle(ipc, action, next, new BroadcastReceiver.PendingResult());
             }
             drain(worker);
-            if (ipc.decisions != 6 || app.active != 1) throw new AssertionError("Notification handed back a display");
+            if (ipc.decisions != 6 || app.active != 1) throw new AssertionError("Wrong action handed back a display");
             alerts.update(rows);
             drain(worker);
             Notification original = app.lastAlert;
@@ -165,7 +221,9 @@ public final class ApprovalNotificationsTest extends Context {
             alerts.update(List.of());
             drain(worker);
             if (ipc.decisions != 9 || app.active != 0) throw new AssertionError("Request expired during unlock");
-            System.out.println("Notification permissions, unlock, callback, stale actions and recovery passed");
+            app.handBack(alerts, worker);
+            app.durations(alerts, worker);
+            System.out.println("Notification permissions, unlock, handback, stale actions and recovery passed");
         } finally {
             worker.shutdownNow();
         }

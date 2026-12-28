@@ -823,7 +823,7 @@ async fn handle_ui_rpc(
             }
             UiRpcCmd::SetRetention => state.set_retention(payload).await,
             UiRpcCmd::ListApprovalHistory | UiRpcCmd::ClearApprovalHistory |
-            UiRpcCmd::ListAgents | UiRpcCmd::DecideOperation | UiRpcCmd::DecideAgent | UiRpcCmd::SetAgentPolicy |
+            UiRpcCmd::ListAgents | UiRpcCmd::DecideOperation | UiRpcCmd::EndTemporaryGrants | UiRpcCmd::DecideAgent | UiRpcCmd::SetAgentPolicy |
             UiRpcCmd::PairAgent | UiRpcCmd::StartLan | UiRpcCmd::StopLan | UiRpcCmd::RotateServer => {
                 if role != PeerRole::Bridge || state.mode != RuntimeMode::Root || state.is_agent() {
                     bail!("IPC_CMD_FORBIDDEN: signed root Manager required");
@@ -836,6 +836,11 @@ async fn handle_ui_rpc(
                         let clear = cmd == UiRpcCmd::ClearApprovalHistory;
                         let rows = state.store.approval_history(clear).await.context("HISTORY_UNAVAILABLE")?;
                         return Ok(serde_json::json!({"entries":rows}));
+                    }
+                    UiRpcCmd::EndTemporaryGrants => {
+                        let pin = payload["sha384"].as_str().context("missing fingerprint")?;
+                        state.end_temporary_grants(pin)?;
+                        return Ok(serde_json::json!({}));
                     }
                     UiRpcCmd::DecideOperation => {
                         if payload.get("help_action").is_some() {
@@ -2937,6 +2942,7 @@ mod regressions {
             UiRpcCmd::ListApprovalHistory,
             UiRpcCmd::ClearApprovalHistory,
             UiRpcCmd::DecideOperation,
+            UiRpcCmd::EndTemporaryGrants,
         ] {
             for (role, mode, error) in [
                 (PeerRole::Bridge, RuntimeMode::Shell, "IPC_CMD_FORBIDDEN"),

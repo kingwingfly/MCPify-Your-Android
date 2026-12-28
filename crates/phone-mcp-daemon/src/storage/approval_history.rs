@@ -31,6 +31,14 @@ pub(crate) enum Action {
     Input,
 }
 
+/// The owner's selection, never an active grant or a connection identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GrantDuration {
+    Minutes(u16),
+    UntilDisconnect,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Entry {
     pub name: String,
@@ -38,6 +46,8 @@ pub(crate) struct Entry {
     pub at_ms: i64,
     pub action: Action,
     pub outcome: Outcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<GrantDuration>,
 }
 
 impl StorageActor {
@@ -101,6 +111,7 @@ mod tests {
                 at_ms: i as i64,
                 fingerprint: "a1".repeat(6),
                 action: Action::Viewer,
+                duration: None,
                 outcome: Outcome::Allowed,
             });
         }

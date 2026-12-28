@@ -89,6 +89,8 @@ final class ApprovalNotifications {
                 awaitSnapshot(until);
                 Map<String, ApprovalPrompt> snapshot = current;
                 if (snapshot != null && !ApprovalReceiver.WAKE.equals(action) && request != null && enabled()) {
+                    ApprovalPrompt prompt = snapshot.get(request);
+                    if (prompt == null || prompt.remainingMillis() == 0) return;
                     String reply = ApprovalPrompt.decision(snapshot, request, action);
                     if (reply != null) {
                         rearm = request;
@@ -129,11 +131,11 @@ final class ApprovalNotifications {
                 Integer id = shown.get(prompt.request);
                 if (id != null && !prompt.request.equals(rearm)) continue;
                 long remaining = prompt.remainingMillis();
-                if (remaining == 0 && prompt.kind != ApprovalPrompt.Kind.ASSISTING) continue;
+                if (remaining == 0) continue;
                 // Keep the notification ID and its original expiry, but replace
                 // the spent PendingIntents if this exact request is still live.
                 if (id == null) {
-                    do { id = random.nextInt(); } while (shown.containsValue(id));
+                    do { id = random.nextInt(); } while (id == 0 || shown.containsValue(id));
                 }
                 manager.notify(id, build(prompt, zh, id, remaining));
                 shown.put(prompt.request, id);
@@ -180,7 +182,13 @@ final class ApprovalNotifications {
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setPublicVersion(redacted);
         if (prompt.kind == ApprovalPrompt.Kind.ASSISTING) {
-            return notification.addAction(action(zh ? "查看" : "Review", review)).build();
+            // Opening or dismissing the card never restores remote access.
+            return notification.setOngoing(true)
+                    .setContentText(zh ? "交还后，" + prompt.name + " 可查看和操作副屏"
+                            : "Hand back to let " + prompt.name + " see and control this display")
+                    .addAction(action(zh ? "查看" : "Review", review))
+                    .addAction(action(zh ? "交还副屏" : "Hand back", button(prompt, ApprovalReceiver.HAND_BACK, id)))
+                    .build();
         }
         notification.setTimeoutAfter(remaining)
                 .addAction(action(zh ? "拒绝" : "Deny", button(prompt, ApprovalReceiver.DENY, id)));
@@ -197,11 +205,21 @@ final class ApprovalNotifications {
         }
         if (prompt.kind != ApprovalPrompt.Kind.SESSION) {
             notification.addAction(action(zh ? "查看" : "Review", review));
+        } else if (prompt.chooseDuration) {
+            // Some SystemUI builds collapse the shade after every action. Open
+            // exactly this card in one step. Navigation never grants access.
+            Intent picker = new Intent(context, MainActivity.class).setAction("android.intent.action.MAIN")
+                    .putExtra("io.local.phonebridge.REVIEW", true)
+                    .putExtra("io.local.phonebridge.DURATION_REQUEST", prompt.request);
+            PendingIntent choose = PendingIntent.getActivity(context, id, picker,
+                    PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_CANCEL_CURRENT);
+            notification.addAction(action(zh ? "选时长" : "Duration", choose));
         }
         String allow = prompt.allowAction();
         if (allow != null) {
             String label = prompt.kind == ApprovalPrompt.Kind.SESSION
-                    ? (zh ? "允许 10 分钟" : "Allow 10 min") : (zh ? "允许一次" : "Allow once");
+                    ? (zh ? "允许 10 分钟" : "Allow 10 min")
+                    : (zh ? "允许一次" : "Allow once");
             notification.addAction(action(label, button(prompt, allow, id)));
         }
         return notification.build();
