@@ -1438,6 +1438,10 @@ where
     let state = StdioSessionState::default();
     let _cancel = state.stop.clone().drop_guard();
     let session_state = Arc::new(Mutex::new(state));
+    #[cfg(target_os = "linux")]
+    if let Some(session) = activity {
+        session.attach(&session_state);
+    }
     let mut input = BufReader::new(input);
     let mut inflight = tokio::task::JoinSet::new();
     loop {

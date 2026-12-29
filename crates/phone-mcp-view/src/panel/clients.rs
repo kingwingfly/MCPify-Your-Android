@@ -5,12 +5,37 @@ use crate::panel::setup::Job;
 use gpui::{Context, Div, prelude::*, px, rgb};
 use phone_mcp_core::{
     client_config::ClientFormat,
-    desktop::{ConnectedClient, SubscriptionList},
+    desktop::{ConnectedClient, Connection, SessionGrant, SubscriptionList},
 };
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot::{Receiver, channel, error::TryRecvError};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Clients,
+    Bindings,
+}
+
+// Drop one-shot binding results when the route, identity or grants change.
+// Never hold a lookup across a paused or disconnected Gateway.
+#[derive(PartialEq, Eq)]
+enum Scope {
+    Offline,
+    NoAccess,
+    Online(Option<String>, Option<u8>),
+}
+
+fn scope(r: &RouteInfo) -> Scope {
+    match &r.connection {
+        Connection::Online(p) if p.shared_conversations == Some(false) => Scope::NoAccess,
+        Connection::Online(p) => Scope::Online(p.identity.clone(), p.chat_grants),
+        _ => Scope::Offline,
+    }
+}
+
 pub(in crate::panel) struct Clients {
+    tab: Tab,
+    scope: Scope,
     route: String,
     uid: u32,
     rows: Option<Vec<ConnectedClient>>,
@@ -22,8 +47,10 @@ pub(in crate::panel) struct Clients {
 }
 
 impl Clients {
-    fn new(r: &RouteInfo) -> Self {
+    fn new(r: &RouteInfo, tab: Tab) -> Self {
         Self {
+            tab,
+            scope: scope(r),
             route: r.name.clone(),
             uid: r.client_uid,
             rows: None,
@@ -36,11 +63,13 @@ impl Clients {
     }
 
     fn matches(&self, r: &RouteInfo) -> bool {
-        !r.paused && self.uid == r.client_uid && self.route == r.name
+        !r.paused && self.uid == r.client_uid && self.route == r.name && self.scope == scope(r)
     }
 
-    fn has_bindings(&self) -> bool {
-        self.rows.iter().flatten().any(|c| c.binding.is_some())
+    fn needs_bindings(&self) -> bool {
+        matches!(self.scope, Scope::Online(..))
+            && (self.tab == Tab::Bindings
+                || self.rows.iter().flatten().any(|c| c.binding.is_some()))
     }
 }
 
@@ -77,9 +106,9 @@ impl Panel {
         if receive(&mut view.lookup, &mut view.names) {
             cx.notify();
         }
-        // Resolve defaults on demand, not on each poll. Reopening or
-        // refreshing this block fetches renamed and paused bindings.
-        if !view.requested && view.has_bindings() {
+        // One lookup per opening or explicit refresh. Client polls never
+        // trigger a second subscription request.
+        if !view.requested && view.needs_bindings() {
             let (reply, result) = channel();
             if self
                 .manager
@@ -96,7 +125,8 @@ impl Panel {
                 view.lookup = Some(result);
             }
         }
-        if view.pending.is_none()
+        if view.tab == Tab::Clients
+            && view.pending.is_none()
             && view
                 .last
                 .is_none_or(|t| t.elapsed() >= Duration::from_millis(1500))
@@ -123,26 +153,39 @@ impl Panel {
         self.clients.as_ref().filter(|v| v.matches(r))
     }
 
-    pub(super) fn clients_toggle(
+    pub(super) fn details_toggles(&self, r: &RouteInfo, t: Palette, cx: &Context<Self>) -> Div {
+        row()
+            .gap(px(6.))
+            .flex_shrink_0()
+            .child(self.tab_toggle(r, Tab::Bindings, t, cx))
+            .child(self.tab_toggle(r, Tab::Clients, t, cx))
+    }
+
+    fn tab_toggle(
         &self,
         r: &RouteInfo,
+        tab: Tab,
         t: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let open = self.clients_for(r).is_some();
+        let open = self.clients_for(r).is_some_and(|v| v.tab == tab);
+        let (id, title) = match tab {
+            Tab::Clients => ("toggle-clients", self.tr("客户端", "Clients")),
+            Tab::Bindings => ("toggle-bindings", self.tr("绑定", "Bindings")),
+        };
         let route = r.name.clone();
         let uid = r.client_uid;
         row()
-            .id("toggle-clients")
+            .id(id)
             .gap(px(7.))
             .h(px(32.))
             .px(px(12.))
             .flex_shrink_0()
             .rounded(px(9.))
             .cursor_pointer()
-            .bg(rgb(t.soft))
+            .bg(rgb(if open { t.soft } else { t.rail }))
             .hover(move |s| s.bg(rgb(t.hover)))
-            .child(bold(self.tr("客户端", "Clients"), 14., t.accent))
+            .child(bold(title, 14., if open { t.accent } else { t.muted }))
             .child(icon(
                 if open {
                     "panel/up.svg"
@@ -150,7 +193,7 @@ impl Panel {
                     "panel/down.svg"
                 },
                 17.,
-                t.accent,
+                if open { t.accent } else { t.muted },
             ))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.clients = if open {
@@ -163,7 +206,7 @@ impl Panel {
                                 .iter()
                                 .find(|r| !r.paused && r.name == route && r.client_uid == uid)
                         })
-                        .map(Clients::new)
+                        .map(|r| Clients::new(r, tab))
                 };
                 this.poll_clients(cx);
                 cx.notify();
@@ -189,6 +232,9 @@ impl Panel {
         let Some(id) = &c.binding else {
             return "—".into();
         };
+        if !view.needs_bindings() {
+            return self.tr("不可用", "Unavailable").into();
+        }
         if view.lookup.is_some() || !view.requested {
             return "…".into();
         }
@@ -202,6 +248,117 @@ impl Panel {
         }
     }
 
+    fn binding_rows(&self, view: &Clients, t: Palette) -> Div {
+        let heading = row()
+            .gap(px(12.))
+            .h(px(24.))
+            .flex_shrink_0()
+            .child(label(self.tr("绑定名称", "Binding"), 13., t.muted).flex_1())
+            .child(label(self.tr("待处理", "Pending"), 13., t.muted).w(px(80.)))
+            .child(label(self.tr("上次确认", "Last confirmed"), 13., t.muted).w(px(110.)))
+            .child(label(self.tr("订阅状态", "Status"), 13., t.muted).w(px(146.)));
+        let message = match &view.scope {
+            Scope::Offline => {
+                Some(self.tr("连接手机后可查看绑定", "Connect the phone to view bindings"))
+            }
+            Scope::NoAccess => {
+                Some(self.tr("此配对身份未共享会话", "No chats shared with this identity"))
+            }
+            Scope::Online(..) if view.lookup.is_some() || !view.requested => {
+                Some(self.tr("正在读取绑定", "Loading bindings"))
+            }
+            _ => match &view.names {
+                None => Some(self.tr(
+                    "无法读取绑定，请检查连接或刷新",
+                    "Could not load bindings. Check the connection or refresh.",
+                )),
+                Some(list) if list.subscriptions.is_empty() => {
+                    Some(self.tr("未找到可读取的绑定", "No readable bindings"))
+                }
+                Some(_) => None,
+            },
+        };
+        let rows = col()
+            .id("route-bindings")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .when_some(message, |s, text| {
+                s.child(label(text, 14., t.muted).pt(px(16.)))
+            })
+            .children(
+                view.names
+                    .iter()
+                    .flat_map(|list| &list.subscriptions)
+                    .map(|entry| {
+                        let status = match (entry.paused, entry.gap) {
+                            (true, true) => self.tr("暂停 · 有缺口", "Paused · Gap"),
+                            (true, false) => self.tr("已暂停", "Paused"),
+                            (false, true) => self.tr("历史有缺口", "History gap"),
+                            (false, false) => self.tr("正常", "Active"),
+                        };
+                        let last = entry
+                            .last_ack_ms
+                            .map(|v| self.age(v / 1000))
+                            .unwrap_or_else(|| self.tr("尚未确认", "Never").to_owned());
+                        row()
+                            .h(px(36.))
+                            .flex_shrink_0()
+                            .gap(px(12.))
+                            .child(
+                                bold(entry.name.clone(), 15., t.text)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate(),
+                            )
+                            .child(
+                                bold(
+                                    entry.pending.to_string(),
+                                    15.,
+                                    if entry.pending == 0 {
+                                        t.muted
+                                    } else {
+                                        t.accent
+                                    },
+                                )
+                                .w(px(80.))
+                                .truncate(),
+                            )
+                            .child(label(last, 14., t.muted).w(px(110.)).truncate())
+                            .child(
+                                row()
+                                    .w(px(146.))
+                                    .gap(px(7.))
+                                    .child(dot(if entry.gap {
+                                        t.amber
+                                    } else if entry.paused {
+                                        t.muted
+                                    } else {
+                                        t.green
+                                    }))
+                                    .child(label(status, 14., t.text)),
+                            )
+                    }),
+            );
+        col().min_h_0().flex_1().child(heading).child(rows)
+    }
+
+    fn grant_label(&self, c: &ConnectedClient) -> String {
+        if !c.role.allows_act() {
+            return "—".into();
+        }
+        match c.grant {
+            Some(SessionGrant::Inactive) => self.tr("未授权", "Not granted").into(),
+            Some(SessionGrant::UntilDisconnect) => self.tr("至断开", "Until disconnect").into(),
+            Some(SessionGrant::Seconds(s)) if s >= 3600 => {
+                format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+            }
+            Some(SessionGrant::Seconds(s)) => format!("{}:{:02}", s / 60, s % 60),
+            None if c.waiting => self.tr("待确认", "Pending").into(),
+            None => "—".into(),
+        }
+    }
+
     pub(super) fn clients_view(&self, view: &Clients, t: Palette, cx: &Context<Self>) -> Div {
         let caption = row()
             .gap(px(8.))
@@ -210,17 +367,24 @@ impl Panel {
             .flex_shrink_0()
             .child(
                 label(
-                    self.tr(
-                        "名称由客户端报告，同一路由共享手机身份",
-                        "Client-reported names · one shared phone identity",
-                    ),
+                    if view.tab == Tab::Clients {
+                        self.tr(
+                            "名称由客户端报告，授权按连接计算",
+                            "Client-reported names · grants per session",
+                        )
+                    } else {
+                        self.tr(
+                            "仅显示可读取的绑定，刷新时更新",
+                            "Readable bindings · updated on refresh",
+                        )
+                    },
                     13.,
                     t.muted,
                 )
                 .min_w_0()
                 .truncate(),
             )
-            .when(view.has_bindings(), |s| {
+            .when(view.needs_bindings(), |s| {
                 s.child(
                     bold(self.tr("刷新绑定", "Refresh bindings"), 13., t.accent)
                         .id("reload-bindings")
@@ -230,6 +394,7 @@ impl Panel {
                             if let Some(view) = &mut this.clients
                                 && view.lookup.is_none()
                             {
+                                view.names = None;
                                 view.requested = false;
                                 this.poll_clients(cx);
                                 cx.notify();
@@ -237,13 +402,24 @@ impl Panel {
                         })),
                 )
             });
+        let frame = col()
+            .rounded(px(14.))
+            .bg(rgb(t.rail))
+            .py(px(10.))
+            .px(px(16.))
+            .h(px(180.))
+            .flex_shrink_0();
+        if view.tab == Tab::Bindings {
+            return frame.child(self.binding_rows(view, t)).child(caption);
+        }
         let heading = row()
             .h(px(24.))
             .flex_shrink_0()
             .gap(px(10.))
-            .child(label(self.tr("客户端", "Client"), 13., t.muted).w(px(104.)))
-            .child(label(self.tr("端点", "Endpoint"), 13., t.muted).w(px(78.)))
+            .child(label(self.tr("客户端", "Client"), 13., t.muted).w(px(78.)))
+            .child(label(self.tr("端点", "Endpoint"), 13., t.muted).w(px(66.)))
             .child(label(self.tr("默认绑定", "Default binding"), 13., t.muted).flex_1())
+            .child(label(self.tr("临时授权", "Time left"), 13., t.muted).w(px(114.)))
             .child(label(self.tr("当前状态", "Status"), 13., t.muted).flex_1());
         let empty = match &view.rows {
             Some(data) if !data.is_empty() => None,
@@ -271,19 +447,19 @@ impl Panel {
                         t.amber,
                     )
                 } else if let Some(task) = c.current {
+                    use phone_mcp_core::desktop::ToolAction;
+                    let action = match task.action {
+                        ToolAction::ReadMessages => self.tr("读消息", "Reading chats"),
+                        ToolAction::ConfirmProgress => self.tr("确认进度", "Confirming"),
+                        ToolAction::Display => self.tr("管理副屏", "Displays"),
+                        _ => self.action_label(task.action),
+                    };
                     let count = if task.concurrent > 1 {
                         format!(" ×{}", task.concurrent)
                     } else {
                         String::new()
                     };
-                    (
-                        format!(
-                            "{}{count} · {}s",
-                            self.action_label(task.action),
-                            task.seconds
-                        ),
-                        t.green,
-                    )
+                    (format!("{action}{count} · {}s", task.seconds), t.green)
                 } else {
                     (self.tr("空闲", "Idle").to_owned(), t.muted)
                 };
@@ -293,14 +469,19 @@ impl Panel {
                     .gap(px(10.))
                     .child(
                         bold(self.client_name(c.client), 14., t.text)
-                            .w(px(104.))
+                            .w(px(78.))
                             .truncate(),
                     )
-                    .child(label(role, 14., t.muted).w(px(78.)))
+                    .child(label(role, 14., t.muted).w(px(66.)))
                     .child(
                         label(self.binding_name(view, c), 14., t.text)
                             .flex_1()
                             .min_w_0()
+                            .truncate(),
+                    )
+                    .child(
+                        label(self.grant_label(c), 14., t.text)
+                            .w(px(114.))
                             .truncate(),
                     )
                     .child(
@@ -316,15 +497,6 @@ impl Panel {
                             ),
                     )
             }));
-        col()
-            .rounded(px(14.))
-            .bg(rgb(t.rail))
-            .py(px(10.))
-            .px(px(16.))
-            .h(px(174.))
-            .flex_shrink_0()
-            .child(heading)
-            .child(rows)
-            .child(caption)
+        frame.child(heading).child(rows).child(caption)
     }
 }

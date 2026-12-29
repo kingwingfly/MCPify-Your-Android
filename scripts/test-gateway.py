@@ -173,6 +173,9 @@ transport = "direct"
         require((a["readers"], a["controllers"]) == (1, 1), "wrong session counts")
         require(a["connection"]["Online"].get("identity") == "alpha" and a["name"] != "alpha",
                 "panel confused the local route alias with the paired identity")
+        scope = a["connection"]["Online"]
+        require(scope["app_scope"] == "global" and scope["chat_grants"] is None
+                and not scope["shared_conversations"], "shell pairing advertised phone-only chat access")
         require(not any(term in json.dumps(state) for term in ["pki/", "token", "proxy.toml", "session_id",
                                                                 "127.0.0.1", "sha384", "request.json"]), "unsafe panel data")
         require(panel(cfg, "open_viewer", name + "-observer")["outcome"] == "ReadOnly", "readonly viewer allowed")
@@ -427,6 +430,7 @@ def check_headless(root, binaries, wait_for_expiry=False):
             ("codex", "readonly", binding_a), ("agy", "readonly", binding_b)},
             "client names, roles or binding IDs crossed sockets")
         require(connections(route, os.geteuid()+1) is None, "client lookup crossed accounts")
+        require(all(c.get("grant") is None for c in rows), "reads inherited a temporary Act grant")
         require(all(x not in json.dumps(panel(cfg)) for x in ("subscriptions", binding_a, binding_b, "codex", "agy")),
                 "regular snapshots leaked client details")
         run(proxy, "gateway", "--config", cfg, "--print-for", str(os.geteuid()),
@@ -471,6 +475,17 @@ def check_headless(root, binaries, wait_for_expiry=False):
         else:
             raise RuntimeError("panel did not reflect pending phone approval")
         rows = connections(prefix + "-old")
+        report_status = next(r for r in state["routes"] if r["name"] == prefix + "-report")
+        policy = report_status["connection"]["Online"]
+        require(policy["app_scope"] == {"listed": 1} and policy["chat_grants"] == 1
+                and policy["shared_conversations"] and policy["acknowledge"]
+                and policy["display_access"] == "off", "independent access flags missing from panel")
+        require(all(secret not in json.dumps(state) for secret in (
+            TEST_THREAD, "org.example.calculator", "mcp-session-id", "until_disconnect", '"grant"')),
+            "route snapshot included private policy or session data")
+        require([c["client"] for c in rows if c.get("grant") == "inactive"] == ["agy"]
+                and all(c.get("grant") is None for c in rows if c["waiting"]),
+                "one Act session inherited another client's approval state")
         require(len(rows) == 2 and [c["client"] for c in rows if c["waiting"]] == ["codex"]
                 and [c["client"] for c in rows if c["current"]] == ["codex"]
                 and all(c["role"] == "act" and not c["binding"] for c in rows),

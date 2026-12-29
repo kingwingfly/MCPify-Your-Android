@@ -9,7 +9,7 @@ use phone_mcp_core::{client_config::ClientFormat, desktop::ConnectedClient, type
 use phone_mcp_core::{
     desktop::{
         Activity, Connection, CurrentTask, Event, MAX_COMMAND, MAX_REPLY, Outcome, Request,
-        RouteInfo, Snapshot, ToolAction,
+        RouteInfo, SessionGrant, Snapshot, ToolAction,
     },
     enrollment::certificate_expiry,
     pqc::write_secret_file,
@@ -76,7 +76,10 @@ pub(super) async fn resolve_binding(
 
 pub(super) const PREFERENCE_PREFIX: &str = "prism-binding-v1 ";
 
+type StdioState = tokio::sync::Mutex<crate::StdioSessionState>;
+
 struct SessionInfo {
+    stdio: OnceLock<Weak<StdioState>>,
     upstream: Weak<PqcMtlsClient>,
     client: OnceLock<Option<ClientFormat>>,
     binding: OnceLock<Option<BindingId>>,
@@ -102,33 +105,64 @@ fn client_family(name: &str) -> Option<ClientFormat> {
     }
 }
 
-// A cloned H2 sender can only address the already authenticated Act
-// connection. No re-dial, shared grant, connector write or HTTP/1 blocking.
-async fn waiting_on_phone(client: &PqcMtlsClient) -> Option<bool> {
+fn session_grant(headers: &http::HeaderMap) -> Option<SessionGrant> {
+    let mut values = headers.get_all("x-prism-mcp-grant").iter();
+    let field = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    match field {
+        "inactive" => Some(SessionGrant::Inactive),
+        "until-disconnect" => Some(SessionGrant::UntilDisconnect),
+        seconds => seconds
+            .parse::<u32>()
+            .ok()
+            .filter(|n| (1..=28_800).contains(n) && n.to_string() == seconds)
+            .map(SessionGrant::Seconds),
+    }
+}
+
+// Probe only the already connected HTTP/2 sender. No dial, approval request,
+// session recovery or signable action can result from opening the panel.
+async fn on_phone(
+    client: &PqcMtlsClient,
+    token: &SessionInfo,
+) -> Option<(bool, Option<SessionGrant>)> {
     if !client.role.allows_act() {
         return None;
     }
-    let mut sender = {
+    let state = token.stdio.get()?.upgrade()?;
+    let id = state.try_lock().ok()?.session_id.clone()?;
+    let (mut sender, transport) = {
         let conn = client.conn.try_lock().ok()?;
-        let crate::UpstreamSender::Http2(sender) = &conn.as_ref()?.sender else {
+        let active = conn.as_ref()?;
+        let crate::UpstreamSender::Http2(sender) = &active.sender else {
             return None;
         };
-        sender.clone()
+        (sender.clone(), active.exporter_key.clone())
     };
     let host = &client.config.server_name;
+    let mut sid = http::HeaderValue::from_str(&id).ok()?;
+    sid.set_sensitive(true);
     let request = http::Request::head(format!("https://{host}/internal/agent/approval"))
         .header(http::header::HOST, host)
+        .header("mcp-session-id", sid)
         .body(http_body_util::Full::new(hyper::body::Bytes::new()))
         .ok()?;
     sender.ready().await.ok()?;
     let reply = sender.send_request(request).await.ok()?;
-    Some(
-        reply.status() == http::StatusCode::NO_CONTENT
-            && reply
-                .headers()
-                .get("x-prism-approval-pending")
-                .is_some_and(|v| v == "1"),
-    )
+    if reply.status() != http::StatusCode::NO_CONTENT
+        || sender.is_closed()
+        || client.conn.try_lock().ok()?.as_ref()?.exporter_key.as_ref() != transport.as_ref()
+        || state.try_lock().ok()?.session_id.as_deref() != Some(id.as_str())
+    {
+        return None;
+    }
+    let pending = reply
+        .headers()
+        .get("x-prism-approval-pending")
+        .is_some_and(|v| v == "1");
+    Some((pending, session_grant(reply.headers())))
 }
 
 pub(crate) struct InFlight {
@@ -234,6 +268,7 @@ impl Control {
     pub(super) fn register(&self, role: ClientRole, upstream: Weak<PqcMtlsClient>) -> Session<'_> {
         let mut local = self.0.lock();
         let token = Arc::new(SessionInfo {
+            stdio: OnceLock::new(),
             upstream,
             client: OnceLock::new(),
             binding: OnceLock::new(),
@@ -260,24 +295,23 @@ impl Control {
             let local = self.0.lock();
             for (role, token) in &local.sessions {
                 if role.allows_act()
-                    && local.current_for(Some(token)).is_some()
                     && let Some(client) = token.upstream.upgrade()
                 {
                     let token = token.clone();
                     probes.spawn(async move {
-                        let waiting = matches!(
-                            timeout(Duration::from_millis(800), waiting_on_phone(&client)).await,
-                            Ok(Some(true))
-                        );
-                        (token, waiting)
+                        let status = timeout(Duration::from_millis(800), on_phone(&client, &token))
+                            .await
+                            .ok()
+                            .flatten();
+                        (token, status)
                     });
                 }
             }
         }
-        let mut waiting = Vec::new();
+        let mut observed = Vec::new();
         while let Some(result) = probes.join_next().await {
-            if let Ok((token, true)) = result {
-                waiting.push(token);
+            if let Ok((token, Some(status))) = result {
+                observed.push((token, status));
             }
         }
         let local = self.0.lock();
@@ -286,12 +320,18 @@ impl Control {
             .iter()
             .map(|(role, token)| {
                 let current = local.current_for(Some(token));
+                let (pending, grant) = observed
+                    .iter()
+                    .find(|(v, _)| Arc::ptr_eq(v, token))
+                    .map(|(_, v)| *v)
+                    .unwrap_or_default();
                 ConnectedClient {
                     role: *role,
                     client: token.client.get().copied().flatten(),
                     binding: token.binding.get().cloned().flatten(),
                     current,
-                    waiting: current.is_some() && waiting.iter().any(|v| Arc::ptr_eq(v, token)),
+                    waiting: current.is_some() && pending,
+                    grant,
                 }
             })
             .collect()
@@ -299,6 +339,10 @@ impl Control {
 }
 
 impl Session<'_> {
+    pub(crate) fn attach(&self, state: &Arc<StdioState>) {
+        let _ = self.token.stdio.set(Arc::downgrade(state));
+    }
+
     pub(crate) fn preference(&self, line: &str) -> Result<bool> {
         if let Some(value) = line.strip_prefix(PREFERENCE_PREFIX) {
             ensure!(value.len() == 34, "invalid connector metadata");
@@ -675,6 +719,26 @@ pub(super) async fn serve(listener: UnixListener, routes: Vec<Arc<Route>>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn grant_header_keeps_unknown_and_inactive_separate() {
+        let mut h = http::HeaderMap::new();
+        assert_eq!(session_grant(&h), None);
+        for (raw, expected) in [
+            ("inactive", Some(SessionGrant::Inactive)),
+            ("until-disconnect", Some(SessionGrant::UntilDisconnect)),
+            ("28800", Some(SessionGrant::Seconds(28800))),
+            ("0", None),
+            ("28801", None),
+            ("001", None),
+            ("untrusted", None),
+        ] {
+            h.insert("x-prism-mcp-grant", raw.parse().unwrap());
+            assert_eq!(session_grant(&h), expected);
+        }
+        h.append("x-prism-mcp-grant", "inactive".parse().unwrap());
+        assert!(session_grant(&h).is_none());
+    }
+
     #[test]
     fn agy_reports_antigravity_client_on_initialize() {
         assert_eq!(client_family("antigravity-client"), Some(ClientFormat::Agy));

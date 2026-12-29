@@ -532,6 +532,26 @@ impl DaemonState {
 }
 
 impl ConnectionPermit {
+    /// Called after check() on the live Act transport. Never wait behind a
+    /// prompt, renew a deadline, or report another session's grant.
+    pub(crate) fn mcp_grant_status(&self, state: &DaemonState, session: &[u8]) -> Option<String> {
+        if session.is_empty() || self.approval(state) != AgentApproval::Phone {
+            return None;
+        }
+        let slot = self.mcp_grant.try_lock().ok()?;
+        let now = Instant::now();
+        let Some(grant) = slot
+            .as_ref()
+            .filter(|g| g.session == Session::Mcp(sha384(session)) && g.live(now))
+        else {
+            return Some("inactive".into());
+        };
+        Some(match grant.until {
+            None => "until-disconnect".into(),
+            Some(t) => (t - now).as_secs().max(1).to_string(),
+        })
+    }
+
     // new() allocates one client Arc per TLS connection. All HTTP/2 streams
     // on it clone that Arc, while another connection with the same pin cannot.
     pub(crate) fn waiting_for_owner(&self, state: &DaemonState) -> bool {
@@ -1118,12 +1138,19 @@ pub(super) mod tests {
             old
         });
         first.unwrap();
+        let status = |id: &[u8]| connection.mcp_grant_status(&agent, id);
+        assert_eq!(status(b"same").as_deref(), Some("600"));
+        assert_eq!(status(b"other").as_deref(), Some("inactive"));
+        assert!(status(b"").is_none());
         tokio::time::advance(Duration::from_secs(599)).await;
+        assert_eq!(status(b"same").as_deref(), Some("1"));
         request().await.unwrap();
         assert!(owner.approval_list().is_empty());
         tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(status(b"same").as_deref(), Some("inactive"));
         let (second, ()) = tokio::join!(request(), async {
             let current = pending(&owner, true).await;
+            assert!(status(b"same").is_none());
             assert_ne!(current.request, stale.request);
             assert!(owner.resolve_approval(stale).await.is_err());
             assert!(agent.approval_pending());
@@ -1184,11 +1211,19 @@ pub(super) mod tests {
         tokio::join!(tool(), decide(true)).0.unwrap();
         tokio::time::advance(Duration::from_secs(7 * 86400)).await;
         tool().await.unwrap();
+        assert_eq!(
+            connection.mcp_grant_status(&agent, b"same").as_deref(),
+            Some("until-disconnect")
+        );
         let other = ConnectionPermit::new(
             CancellationToken::new(),
             connection.client.as_deref().cloned(),
         );
         for (conn, session) in [(&connection, "new"), (&other, "same")] {
+            assert_eq!(
+                conn.mcp_grant_status(&agent, session.as_bytes()).as_deref(),
+                Some("inactive")
+            );
             let call = conn.authorize_tool(&agent, Some(session.as_bytes()), "tap");
             assert!(tokio::join!(call, decide(false)).0.is_err());
         }

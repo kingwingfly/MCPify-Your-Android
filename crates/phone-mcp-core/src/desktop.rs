@@ -143,7 +143,7 @@ pub enum Request {
         route: String,
         client_uid: u32,
     },
-    /// One-shot lookup for the selected route in the client's export form.
+    /// One-shot lookup for the selected route's bindings or the export form.
     /// Returns a SubscriptionList, independently of regular status snapshots.
     Subscriptions {
         route: String,
@@ -260,6 +260,25 @@ pub struct ConnectedClient {
     pub binding: Option<crate::types::BindingId>,
     pub current: Option<CurrentTask>,
     pub waiting: bool,
+    /// Display only. Applies to the existing Act transport and its current
+    /// MCP session. Absence means unavailable, never an authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<SessionGrant>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionGrant {
+    Inactive,
+    UntilDisconnect,
+    Seconds(u32),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppScope {
+    Global,
+    Listed(u8),
 }
 
 /// Only fixed categories and relative time cross the local panel socket.
@@ -309,7 +328,15 @@ pub struct Phone {
     #[serde(default)]
     pub display_access: Option<crate::config::DisplayAccess>,
     #[serde(default)]
-    pub acknowledge: bool,
+    pub acknowledge: Option<bool>,
+    /// Never treat a phone that omits this capability as a confirmed denial.
+    #[serde(default)]
+    pub shared_conversations: Option<bool>,
+    /// Counts of configured grants, not a query for retained messages.
+    #[serde(default)]
+    pub chat_grants: Option<u8>,
+    #[serde(default)]
+    pub app_scope: Option<AppScope>,
     pub battery_pct: Option<u8>,
     pub charging: Option<bool>,
     pub act_paused: bool,

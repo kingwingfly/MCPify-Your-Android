@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use http::{HeaderMap, HeaderValue, Method};
 use http_body_util::{BodyExt, Limited};
 use phone_mcp_core::{
-    desktop::{Display, Phone, SubscriptionInfo, SubscriptionList},
+    desktop::{AppScope, Display, Phone, SubscriptionInfo, SubscriptionList},
     types::VirtualDisplayInfo,
 };
 use serde_json::{Value, json};
@@ -44,7 +44,10 @@ fn summary(status: Value) -> Result<Phone> {
         approval_pending: status["approval_pending"].as_bool().unwrap_or(false),
         approval: serde_json::from_value(status["approval"].clone()).ok(),
         display_access: serde_json::from_value(status["display_access"].clone()).ok(),
-        acknowledge: status["acknowledge"].as_bool().unwrap_or(false),
+        acknowledge: status["acknowledge"].as_bool(),
+        shared_conversations: status["shared_conversations"].as_bool(),
+        chat_grants: None,
+        app_scope: None,
         battery_pct: status["battery_pct"]
             .as_u64()
             .filter(|p| *p <= 100)
@@ -64,6 +67,24 @@ fn attach_identity(phone: &mut Phone, headers: &HeaderMap) {
         return;
     };
     phone.identity = Some(identity.to_owned());
+    let field = |key: &'static str| {
+        let mut values = headers.get_all(key).iter();
+        let first = values.next()?.to_str().ok()?;
+        values.next().is_none().then_some(first)
+    };
+    let count = |s: &str| {
+        s.parse::<u8>()
+            .ok()
+            .filter(|n| *n <= 64 && n.to_string() == s)
+    };
+    phone.app_scope = match field("x-prism-app-scope") {
+        Some("global") => Some(AppScope::Global),
+        Some(s) => count(s).map(AppScope::Listed),
+        None => None,
+    };
+    phone.chat_grants = field("x-prism-chat-grants")
+        .and_then(count)
+        .filter(|n| phone.shared_conversations == Some(*n > 0));
     phone.model = headers
         .get("x-prism-model")
         .and_then(|v| v.to_str().ok())
@@ -310,6 +331,29 @@ mod tests {
     }
 
     #[test]
+    fn scope_counts_are_bounded_consistent_and_never_carry_names() {
+        let mut phone =
+            summary(json!({"virtual_displays":[], "shared_conversations":true})).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-prism-identity", "sample".parse().unwrap());
+        for (scope, chats, expected, granted) in [
+            ("global", "64", Some(AppScope::Global), Some(64)),
+            ("0", "1", Some(AppScope::Listed(0)), Some(1)),
+            ("2", "0", Some(AppScope::Listed(2)), None),
+            ("PRIVATE", "-1", None, None),
+            ("65", "65", None, None),
+        ] {
+            headers.insert("x-prism-app-scope", scope.parse().unwrap());
+            headers.insert("x-prism-chat-grants", chats.parse().unwrap());
+            attach_identity(&mut phone, &headers);
+            assert_eq!((phone.app_scope, phone.chat_grants), (expected, granted));
+        }
+        headers.append("x-prism-app-scope", "global".parse().unwrap());
+        attach_identity(&mut phone, &headers);
+        assert!(phone.app_scope.is_none());
+    }
+
+    #[test]
     fn panel_subscriptions_only_expose_owner_progress_summaries() {
         let reply = |items: Value| {
             json!({"content":[{"type":"text","text":
@@ -339,6 +383,20 @@ mod tests {
         let mut denied = reply(json!([]));
         denied["isError"] = true.into();
         assert!(subscription_summary(&denied).is_err());
+    }
+
+    #[test]
+    fn separates_message_reads_from_confirmation_and_missing_fields() {
+        for (read, ack) in [(true, false), (true, true), (false, false)] {
+            let phone = summary(json!({"virtual_displays":[], "shared_conversations":read,
+                "acknowledge":ack, "shared_threads":["PRIVATE"]}))
+            .unwrap();
+            assert_eq!(phone.shared_conversations, Some(read));
+            assert_eq!(phone.acknowledge, Some(ack));
+            assert!(!serde_json::to_string(&phone).unwrap().contains("PRIVATE"));
+        }
+        let older = summary(json!({"virtual_displays":[], "shared_conversations":42})).unwrap();
+        assert!(older.shared_conversations.is_none() && older.acknowledge.is_none());
     }
 
     #[test]

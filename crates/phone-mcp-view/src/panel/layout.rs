@@ -7,6 +7,8 @@ use gpui::{
 use phone_mcp_core::config::AgentApproval;
 use phone_mcp_core::desktop::{Connection, Event, Outcome, Request, RouteInfo, ToolAction};
 use std::time::{SystemTime, UNIX_EPOCH};
+#[path = "access.rs"]
+mod access;
 #[path = "clients.rs"]
 mod clients;
 pub(super) use clients::Clients;
@@ -270,6 +272,9 @@ impl Panel {
                                 if !this.manager.home() || this.manager.busy {
                                     return;
                                 }
+                                if this.selected.as_ref() != Some(&name) {
+                                    this.clients = None;
+                                }
                                 this.selected = Some(name.clone());
                                 this.notice = None;
                                 this.manager.problem = None;
@@ -450,18 +455,40 @@ impl Panel {
         let count = r.readers + r.controllers;
         let (state, fg, bg) = self.state(r, t);
         let approval = phone.and_then(|p| p.approval);
-        let control = r.act
-            && approval != Some(AgentApproval::ReadOnly)
-            && phone
-                .and_then(|p| p.display_access)
-                .is_none_or(|d| d == phone_mcp_core::config::DisplayAccess::Control);
-        let progress = r.act && phone.is_some_and(|p| p.acknowledge);
-        let label_access = match (control, progress) {
-            (true, true) => self.tr("操作副屏和确认进度", "Display control & progress"),
-            (true, false) if phone.is_some() => self.tr("操作副屏", "Display control"),
-            (true, false) => self.tr("只读和操作端点", "Readonly + Act"),
-            (false, true) => self.tr("读取和确认进度", "Read & confirm progress"),
-            (false, false) => self.tr("只读", "Read only"),
+        let caps = access::Capabilities::for_route(r.act, phone);
+        let control = caps.controls();
+        let label_access = if !r.act {
+            self.tr("只读端点", "Readonly endpoint")
+        } else if !control && caps.display.is_some() && caps.confirm == Some(false) {
+            self.tr("手机仅允许读取", "Read only on phone")
+        } else {
+            match approval {
+                Some(AgentApproval::Phone) => {
+                    self.tr("只读和操作 · 手机确认", "Readonly + Act · Phone approval")
+                }
+                Some(AgentApproval::AllowedApps) => {
+                    self.tr("只读和操作 · 指定应用", "Readonly + Act · Listed apps")
+                }
+                Some(AgentApproval::Client) => self.tr(
+                    "只读和操作 · 客户端确认",
+                    "Readonly + Act · Client approval",
+                ),
+                Some(AgentApproval::ReadOnly) => self.tr("手机仅允许读取", "Read only on phone"),
+                None => self.tr("只读和操作端点", "Readonly + Act"),
+            }
+        };
+        let approval_label = match approval {
+            _ if !r.act || approval == Some(AgentApproval::ReadOnly) => {
+                self.tr("只读", "Read only")
+            }
+            _ if phone.is_none() => "—",
+            _ if !control && caps.display.is_some() && caps.confirm == Some(false) => {
+                self.tr("只读", "Read only")
+            }
+            Some(AgentApproval::Phone) => self.tr("手机确认", "Phone"),
+            Some(AgentApproval::AllowedApps) => self.tr("指定应用", "App list"),
+            Some(AgentApproval::Client) => self.tr("客户端", "Client"),
+            _ => "—",
         };
         let main_title = row()
             .gap(px(12.))
@@ -596,32 +623,33 @@ impl Panel {
                     .child(label(title, 14., t.muted))
                     .child(bold(value, 16., t.text).min_w_0().truncate())
             }));
-        let summary = row()
+        let summary = col()
             .bg(rgb(t.surface))
             .rounded(px(15.))
             .border_1()
             .border_color(rgb(t.border))
-            .py(px(18.))
-            .children(
-                highlights
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (glyph, title, value))| {
-                        col()
-                            .gap(px(6.))
-                            .flex_1()
-                            .min_w_0()
-                            .px(px(16.))
-                            .when(i != 0, |s| s.border_l_1().border_color(rgb(t.border)))
-                            .child(
-                                row()
-                                    .gap(px(7.))
-                                    .child(icon(glyph, 16., t.muted))
-                                    .child(label(title, 14., t.muted)),
-                            )
-                            .child(bold(value, 20., t.text))
-                    }),
-            );
+            .child(
+                row()
+                    .py(px(12.))
+                    .children(highlights.into_iter().enumerate().map(
+                        |(i, (glyph, title, value))| {
+                            col()
+                                .gap(px(6.))
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(16.))
+                                .when(i != 0, |s| s.border_l_1().border_color(rgb(t.border)))
+                                .child(
+                                    row()
+                                        .gap(px(7.))
+                                        .child(icon(glyph, 16., t.muted))
+                                        .child(label(title, 14., t.muted)),
+                                )
+                                .child(bold(value, 20., t.text))
+                        },
+                    )),
+            )
+            .child(self.access_row(caps, t));
         let screens = phone.map(|p| p.displays.as_slice()).unwrap_or_default();
         let screen_header = row()
             .gap(px(10.))
@@ -632,9 +660,12 @@ impl Panel {
                     .gap(px(8.))
                     .child(bold(self.tr("虚拟副屏", "Virtual displays"), 19., t.text))
                     .child(label(screens.len().to_string(), 16., t.muted))
-                    .when(control && r.can_set_auto_preview, |s| {
-                        s.child(self.preview_switch(r, t, cx))
-                    }),
+                    .when(
+                        r.act
+                            && r.can_set_auto_preview
+                            && (!matches!(r.connection, Connection::Online(_)) || control),
+                        |s| s.child(self.preview_switch(r, t, cx)),
+                    ),
             )
             .when(r.viewer, |s| {
                 s.child(self.button(
@@ -692,6 +723,18 @@ impl Panel {
                         )
                     },
                 ),
+                Connection::Online(_)
+                    if caps.display == Some(phone_mcp_core::config::DisplayAccess::Off) =>
+                {
+                    (
+                        "panel/off.svg",
+                        self.tr("副屏权限已关闭", "Display access is off"),
+                        self.tr(
+                            "可在手机的配对身份中调整权限",
+                            "Manage access for this paired identity in Prism Manager",
+                        ),
+                    )
+                }
                 Connection::Online(_) => (
                     "panel/screen.svg",
                     self.tr("暂无运行中的副屏", "No active displays"),
@@ -811,14 +854,18 @@ impl Panel {
             } else {
                 t.muted
             }))
-            .child(bold(action, 16., if active { t.text } else { t.muted }).flex_shrink_0())
+            .child(
+                bold(action, 16., if active { t.text } else { t.muted })
+                    .min_w_0()
+                    .truncate(),
+            )
             .child(label(detail, 14., t.muted).flex_1().min_w_0().truncate())
-            .when(!r.paused, |s| s.child(self.clients_toggle(r, t, cx)));
+            .when(!r.paused, |s| s.child(self.details_toggles(r, t, cx)));
         let access = col()
             .flex_1()
             .gap(px(13.))
             .min_w_0()
-            .child(bold(self.tr("访问权限", "Access"), 18., t.text))
+            .child(bold(self.tr("路由详情", "Route details"), 18., t.text))
             .children(
                 [
                     (
@@ -829,19 +876,7 @@ impl Panel {
                         self.tr("操作连接", "Act sessions"),
                         r.controllers.to_string(),
                     ),
-                    (
-                        self.tr("操作授权", "Approval"),
-                        match (control || progress, approval) {
-                            (false, _) => self.tr("只读", "Read only"),
-                            (true, Some(AgentApproval::Phone)) => self.tr("手机", "Phone"),
-                            (true, Some(AgentApproval::AllowedApps)) => {
-                                self.tr("指定应用", "App list")
-                            }
-                            (true, Some(_)) => self.tr("客户端", "Client"),
-                            _ => "—",
-                        }
-                        .to_owned(),
-                    ),
+                    (self.tr("操作授权", "Approval"), approval_label.to_owned()),
                     (
                         self.tr("自动续期", "Auto-renewal"),
                         if r.auto_renew {

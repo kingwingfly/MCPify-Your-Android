@@ -453,6 +453,15 @@ async fn dispatch_authed_http(
         };
         if identity {
             reply = reply.header("x-prism-identity", &leaf.label);
+            let scope = leaf
+                .policy
+                .packages
+                .as_ref()
+                .map_or_else(|| "global".to_owned(), |apps| apps.len().to_string());
+            reply = reply.header("x-prism-app-scope", scope);
+            if state.mode == RuntimeMode::Root {
+                reply = reply.header("x-prism-chat-grants", leaf.policy.shared_threads.len());
+            }
             if let Some(model) = model {
                 reply = reply.header("x-prism-model", model);
             }
@@ -542,6 +551,11 @@ async fn dispatch_authed_http(
                 "0"
             },
         );
+        if let Some(session) = req.headers().get("mcp-session-id")
+            && let Some(value) = connection.mcp_grant_status(&state, session.as_bytes())
+        {
+            reply = reply.header("x-prism-mcp-grant", value);
+        }
         return Ok(reply
             .status(StatusCode::NO_CONTENT)
             .body(Body::empty())
