@@ -500,7 +500,7 @@ async function exercise(width, theme) {
     long_press_ms:120, keyword:'Delete <img src=x>'}}])
   check(!$('#operationList img') && $('#operationList').textContent.includes('Delete') &&
     $('#operationList').textContent.includes('120 ms'), 'sensitive operation details are escaped')
-  const agent = {name:'workstation',sha384:'bc'.repeat(48),policy:{approval:'phone'}}
+  const agent = {name:'workstation',policy_revision:'7',sha384:'bc'.repeat(48),policy:{approval:'phone'}}
   const inventory = {managed:true,phone_approval:true,operations:[],pending:[],agents:[],server_sha384:'ab'.repeat(48)}
   {
     const earlier = callRpc
@@ -642,7 +642,7 @@ async function exercise(width, theme) {
   }
   renderAgents({managed:true, phone_approval:true, split_permissions:true, conversation_sharing:true, message_subscriptions:true, resolved_groups:true, operations:queue,
     pending:[{name:'new',sha384:'ef'.repeat(48)}], server_sha384:'ab'.repeat(48), agents:[{
-    name:'desktop',sha384:'cd'.repeat(48),online:true,last_ms:Date.now(),
+    name:'desktop',policy_revision:'32',sha384:'cd'.repeat(48),online:true,last_ms:Date.now(),
     displays:[{id:1,package:'<img src=x>'}],policy:{packages:['org.example.chat'],auto_renew:true}
   }]})
   check($('#agentList .agent-line').textContent.includes('desktop'), 'paired identity')
@@ -949,7 +949,7 @@ async function exercise(width, theme) {
   }
   await runConfirmAction()
   check(saved?.policy.shared_threads?.join() === grant && saved.policy.approval === 'phone' && saved.policy.auto_renew && saved.policy.packages.length === 2 &&
-    saved.sha384 === 'cd'.repeat(48) && !$('#accessScrim.open') && !scrollLocked(),
+    saved.sha384 === 'cd'.repeat(48) && saved.policy_revision==='32' && !$('#accessScrim.open') && !scrollLocked(),
     'new mode committed to the displayed identity, other settings preserved')
   {
     const profile = {...agent,policy:{approval:'phone',packages:['org.example.chat']}}
@@ -1513,7 +1513,8 @@ async function exercise(width, theme) {
     callRpc=async (method,q)=>{
       if (method==='set_agent_policy') {
         granted.push(q)
-        return {ok:true,data:{...info,agents:[{...sharedAgent,policy:q.policy}]}}
+        return {ok:true,data:{...info,agents:[{...sharedAgent,policy_revision:'8',
+          policy:{...sharedAgent.policy,shared_threads:[grant,...q.chats.add]}}]}}
       }
       const res=await mock(method,q)
       if (method==='manage_subscriptions' && q.op==='list' && granted.length)
@@ -1564,19 +1565,18 @@ async function exercise(width, theme) {
     closeConfirm()
     check(!granted.length && draft.form.additions.length===1 && !$('#confirmChats').childNodes.length,'cancel preserves pending additions')
     const ownerRpc=callRpc
-    for (const change of ['policy','source','revision']) {
+    for (const error of ['POLICY_CHANGED','SOURCE_UNAVAILABLE','DEFINITION_CHANGED']) {
+      let attempts=0
       callRpc=async(method,q)=>{
-        const res=await ownerRpc(method,q)
-        if (change==='policy' && method==='list_agents') res.data={...info,agents:[guarded]}
-        if (change==='source' && method==='list_inbox' && !q.is_group) res.data.threads=[]
-        if (change==='revision' && method==='manage_subscriptions' && q.op==='catalog')
-          res.data={...data,definitions:[{...def,revision:'rNew'}]}
-        return res
+        if(method!=='set_agent_policy') return ownerRpc(method,q)
+        attempts++
+        check(q.policy_revision==='7' && q.chats.subscription.revision==='r1','pin the original approval')
+        return {ok:false,error}
       }
       $('#saveAccessBtn').click()
       await runConfirmAction()
-      check(!granted.length && !draft.busy && $('#subscriptionName')===field && !$('#saveAccessBtn').disabled,
-        'stop a stale approval before saving a changed '+change)
+      check(attempts===1 && !granted.length && !draft.busy && $('#subscriptionName')===field && !$('#saveAccessBtn').disabled &&
+        $('#toast').textContent.includes('changed'),'stale approval stops without automatic retry '+error)
     }
     callRpc=async(method,q)=>method==='manage_subscriptions' && q.op==='list' ? {ok:false} : ownerRpc(method,q)
     $('#saveAccessBtn').click()
@@ -1585,8 +1585,8 @@ async function exercise(width, theme) {
       'failed refresh after saving keeps the form and offers only a read retry')
     callRpc=ownerRpc
     await commitAccessSheet()
-    check(granted.length===1 && granted[0].policy.shared_threads.includes(other) && granted[0].policy.shared_threads.includes(grant) &&
-      granted[0].policy.acknowledge && granted[0].policy.display_access==='control' &&
+    check(granted.length===1 && granted[0].chats.add.join()===other && !granted[0].chats.remove.length &&
+      granted[0].chats.subscription.definition_id===def.id && !granted[0].policy && editingAgent.policy_revision==='8' &&
       granted[0].sha384===agent.sha384 && $('#subscriptionName')===field && field.value==='project' &&
       subscriptionPage.form.start==='history' && commands.length===3 && $('#saveAccessBtn').textContent==='Bind' &&
       !$('.binding-pending') && !$('.review-chats'),'stay in the same binding draft after granting, bind separately')
@@ -1647,6 +1647,103 @@ async function exercise(width, theme) {
     drag($('#inboxTabs'),178)
     check($('#navDrawer.open'),'only leftmost pane can open drawer')
     closeDrawer()
+    // Chat details are a read-only snapshot until one specific change is confirmed.
+    await loadMessages()
+    const key=grant.slice(2)
+    const row={...sharedAgent,active:true,readable:true,conversation_id:grant,ends_ack:true}
+    const source={...def,conversation_id:grant,source_count:2,bindings:[
+      {name:'daily',identity:agent.name,pending:0},{name:'周报',identity:'other',pending:21,paused:true,gap:true},
+      {name:'<img src=x>',identity:'blocked',pending:null}]}
+    const details={count:23,through_id:29,grants:[row],sources:[source]}
+    const changes=[]
+    let stale=true
+    const roster={...info,chat_access:true}
+    const detailMock=async(method,q)=>{
+      if(method==='manage_subscriptions' && q.op==='chat_access') {
+        check(q.thread_id===key && !q.sha384,'exact owner thread')
+        return {ok:true,data:JSON.parse(JSON.stringify(details))}
+      }
+      if(method==='list_agents')return {ok:true,data:roster}
+      if(method==='set_agent_policy'){
+        changes.push(q)
+        if(stale){
+          stale=false
+          row.policy_revision='8'
+          return {ok:false,error:'POLICY_CHANGED'}
+        }
+        details.grants=[]
+        return {ok:true,data:roster}
+      }
+      if(method==='manage_subscriptions' && ['remove_source','delete_definition'].includes(q.op)){
+        changes.push(q)
+        details.sources=[]
+        return {ok:true}
+      }
+      if(method==='delete_event'){
+        changes.push(q)
+        return {ok:true,data:{deleted:23}}
+      }
+      return mock(method,q)
+    }
+    callRpc=detailMock
+    renderAgents(roster)
+    activeThreadKey=key
+    renderMessagesView(false)
+    check(!$('#threadInfo').disabled && !canInspectChat({sourceId:''}),'only captured chats have access details')
+    $('#threadInfo').click()
+    await Promise.resolve()
+    const box=$('#chatRows')
+    check($('#chatScrim.open') && $('#chatSummary').textContent.includes('23') &&
+      !$('#chatScrim img') && !box.textContent.includes(grant) && !box.textContent.includes(agent.sha384) &&
+      box.scrollWidth===box.clientWidth && !changes.length,'safe detail sheet for the selected chat')
+    check(all('#chatRows .pending-badge').length===2 && $('#chatRows .pending-badge.done') &&
+      box.textContent.includes('21 pending') && box.textContent.includes('No access') &&
+      box.textContent.includes('Paused') && box.textContent.includes('History gap'),'per-chat binding progress and unavailable grants')
+    const height=box.offsetHeight
+    $('#chatDelete').click()
+    check($('#confirmDesc').textContent.includes('23'),'history impact count')
+    window.__bridgeHandleBack()
+    check($('#chatScrim.open') && !changes.length,'cancel returns to the same chat sheet')
+    $('#chatRows .catalog-item button').click()
+    check($('#confirmDesc').textContent.includes('last grant') && !$('#confirmIdentity.hidden'),'show final grant impact')
+    await runConfirmAction()
+    check(changes.length===1 && changes[0].policy_revision==='7' && chatPage.data.grants[0].policy_revision==='8',
+      're-read after conflicts without replay')
+    $('#chatRows .catalog-item button').click()
+    await runConfirmAction()
+    check(changes.length===2 && changes[1].policy_revision==='8' && changes[1].sha384===agent.sha384 &&
+      !changes[1].policy && !changes[1].chats.add.length && changes[1].chats.remove.join()===grant &&
+      !chatPage.data.grants.length && chatPage.data.sources.length===1,'only revoke this exact grant')
+    $('#chatRows .chat-action button').click()
+    check($('#confirmDesc').textContent.includes('3 bindings'),'source impact includes all bindings')
+    await runConfirmAction()
+    check(changes.length===3 && changes[2].op==='remove_source' && changes[2].definition_id===def.id &&
+      changes[2].revision===def.revision && changes[2].conversation_id===grant && height===box.offsetHeight,
+      'remove one source without moving footer')
+    details.sources=[{...source,source_count:1,revision:'final'}]
+    await loadChatDetails()
+    $('#chatRows .chat-action button').click()
+    check($('#confirmTitle').textContent.includes('Delete subscription'),'no implicit last source deletion')
+    await runConfirmAction()
+    check(changes.length===4 && changes[3].op==='delete_definition' && changes[3].revision==='final',
+      'explicit delete only for a sole source')
+    drag($('#chatTitle'),0,220)
+    check(!chatPage && !box.textContent && activeThreadKey===key,'dismiss details without leaving chat')
+    let resolveDetail
+    callRpc=()=>new Promise(resolve=>{resolveDetail=resolve})
+    const delayed=openChatDetails(key)
+    window.__bridgeHandleBack()
+    callRpc=detailMock
+    await promptDeleteThread(key)
+    resolveDetail({ok:true,data:{...details,through_id:100}})
+    await delayed
+    check(chatPage.data.through_id===29 && !pendingConfirmFn,'stale reads do not overwrite the new snapshot')
+    $('#chatDelete').click()
+    details.through_id=30
+    await runConfirmAction()
+    check(changes.length===5 && changes[4].thread_id===key && changes[4].through_id===29 &&
+      !chatPage && !activeThreadKey,'delete history only through the reviewed boundary')
+    callRpc=mock
   }
 
 }

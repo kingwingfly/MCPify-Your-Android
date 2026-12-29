@@ -84,6 +84,17 @@ impl Ledger {
         Ok(buf)
     }
 
+    pub(super) fn check_sources(&self, id: &str, rev: &str, additions: &[String]) -> Result<()> {
+        let definition = self.lookup(id, rev)?;
+        ensure!(
+            additions
+                .iter()
+                .all(|grant| definition.sources.contains_key(grant)),
+            "SOURCE_UNAVAILABLE"
+        );
+        Ok(())
+    }
+
     fn lookup(&self, id: &str, rev: &str) -> Result<&Definition> {
         self.definitions
             .get(id)
@@ -213,6 +224,81 @@ impl StorageActor {
         }
     }
 
+    // Narrow summary for a single local notification thread. A thread can
+    // contain several grant kinds. Never derive one grant from another.
+    pub(super) fn chat_access(
+        &self,
+        thread: &str,
+        ledger: &Ledger,
+        clients: &AllowedClients,
+    ) -> Result<Value> {
+        ensure!(
+            thread.len() == 32 && thread.bytes().all(|c| c.is_ascii_hexdigit()),
+            "INVALID_THREAD"
+        );
+        let (count, through_id): (i64, Option<i64>) = self.mem.query_row(
+            "SELECT count(*),max(id) FROM mem_events WHERE source='notification' AND local_thread=?1",
+            [thread], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let through_id = through_id.context("SOURCE_UNAVAILABLE")?;
+        let ids = ["r_", "g_", "c_"].map(|kind| format!("{kind}{thread}"));
+        let now = crate::state::now_epoch_ms();
+        let mut grants = Vec::new();
+        let mut sources = Vec::new();
+        let identities: Vec<_> = clients
+            .clients
+            .iter()
+            .filter(|c| c.role == ClientRole::Act)
+            .collect();
+        for id in ids {
+            let app: Option<String> = self
+                .mem
+                .prepare_cached(&format!("SELECT m.package {SHARED_ROWS} LIMIT 1"))?
+                .query_row(params![thread, &id[..2], now], |r| r.get(0))
+                .optional()?;
+            for leaf in &identities {
+                if !leaf.policy.shared_threads.contains(&id) {
+                    continue;
+                }
+                let active = leaf.is_current();
+                let readable = active
+                    && app.as_ref().is_some_and(|pkg| {
+                        leaf.policy.allows(pkg) && !safety::is_capture_denied_package(pkg)
+                    });
+                grants.push(json!({"name":leaf.label,"sha384":leaf.sha384,"policy_revision":leaf.policy.revision().to_string(),
+                    "conversation_id":id,"active":active,"readable":readable,
+                    "ends_ack":leaf.policy.shared_threads.len()==1 && leaf.policy.can_ack()}));
+            }
+            for (key, def) in ledger
+                .definitions
+                .iter()
+                .filter(|(_, d)| d.sources.contains_key(&id))
+            {
+                let mut bindings = Vec::new();
+                for leaf in &identities {
+                    let Some(entries) = ledger.bindings.get(leaf.scope()) else {
+                        continue;
+                    };
+                    for (name, sub) in entries.iter().filter(|(_, s)| s.definition_id == *key) {
+                        let progress = sub.threads.get(&id).context("SOURCE_UNAVAILABLE")?;
+                        let pending = if leaf.is_current() && progress.readable(&id, &leaf.policy) {
+                            Some(self.pending_count(&id, progress, now)?)
+                        } else {
+                            None
+                        };
+                        bindings.push(
+                            json!({"name":name,"identity":leaf.label,"paused":sub.paused,
+                           "pending":pending,"gap":progress.gap}),
+                        );
+                    }
+                }
+                sources.push(json!({"id":key,"revision":def.revision,"title":def.title,
+                    "conversation_id":id,"source_count":def.sources.len(),"bindings":bindings}));
+            }
+        }
+        Ok(json!({"grants":grants,"sources":sources,"count":count,"through_id":through_id}))
+    }
+
     pub(super) fn catalog(&self, ledger: &Ledger, clients: &AllowedClients) -> Result<Value> {
         let mut bindings = Vec::new();
         for leaf in clients.clients.iter().filter(|c| c.role == ClientRole::Act) {
@@ -239,6 +325,34 @@ impl StorageActor {
             Change::Define { title, threads } => {
                 validate_title(&title)?;
                 ledger.insert(title, self.source_set(threads, None)?)?;
+            }
+            Change::RemoveSource {
+                definition_id,
+                revision,
+                conversation_id,
+            } => {
+                let old = ledger.lookup(&definition_id, &revision)?;
+                ensure!(
+                    old.sources.contains_key(&conversation_id),
+                    "SOURCE_UNAVAILABLE"
+                );
+                ensure!(old.sources.len() > 1, "LAST_SOURCE");
+                let threads = old
+                    .sources
+                    .keys()
+                    .filter(|id| **id != conversation_id)
+                    .cloned()
+                    .collect();
+                let title = old.title.clone();
+                return self.change_catalog(
+                    ledger,
+                    Change::EditDefinition {
+                        definition_id,
+                        revision,
+                        title,
+                        threads,
+                    },
+                );
             }
             Change::EditDefinition {
                 definition_id: id,

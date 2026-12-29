@@ -132,19 +132,19 @@ impl DaemonState {
         &self,
         foreground: &std::collections::HashMap<u32, String>,
     ) -> Result<serde_json::Value> {
-        let mut report = crate::authority::inventory(&self.paths)?;
+        let (mut report, clients) = crate::authority::inventory(&self.paths)?;
         report["operations"] = serde_json::Value::Array(self.approval_list());
         report["phone_approval"] = true.into();
         report["split_permissions"] = true.into();
         report["message_subscriptions"] =
             (self.mode == phone_mcp_core::types::RuntimeMode::Root).into();
         report["subscription_catalog"] = report["message_subscriptions"].clone();
+        report["chat_access"] = report["message_subscriptions"].clone();
         report["binding_counts"] = report["message_subscriptions"].clone();
         report["conversation_sharing"] =
             (self.mode == phone_mcp_core::types::RuntimeMode::Root).into();
         report["resolved_groups"] = (self.mode == phone_mcp_core::types::RuntimeMode::Root).into();
         report["approval_history"] = (self.mode == phone_mcp_core::types::RuntimeMode::Root).into();
-        let clients = AllowedClients::load(&self.paths.allowed_clients_path)?;
         let displays = self.active_vds();
         if let Some(rows) = report["agents"].as_array_mut() {
             let activity = self.activity.lock();
@@ -153,7 +153,10 @@ impl DaemonState {
                     continue;
                 };
                 let scope = c.scope();
-                row["policy"] = serde_json::to_value(&c.policy)?;
+                row["policy_revision"] = c.policy.revision().to_string().into();
+                if let Some(policy) = row["policy"].as_object_mut() {
+                    policy.remove("revision");
+                }
                 row["policy"]["approval"] = serde_json::json!(c.policy.approval.managed(self.mode));
                 row["policy"]["display_access"] = serde_json::json!(c.policy.display());
                 row["policy"]["acknowledge"] = c.policy.can_ack().into();

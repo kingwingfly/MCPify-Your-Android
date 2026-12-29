@@ -193,6 +193,10 @@ pub enum DisplayAccess {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityPolicy {
+    /// Changed by the phone on each policy write, even when a later edit restores
+    /// the old permissions. Included in live session and receipt comparisons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
     #[serde(default)]
     pub approval: AgentApproval,
     /// Missing only on pre-split policies or when enrolling a device.
@@ -212,6 +216,10 @@ pub struct IdentityPolicy {
 }
 
 impl IdentityPolicy {
+    pub fn revision(&self) -> u64 {
+        self.revision.unwrap_or_default()
+    }
+
     pub fn display(&self) -> DisplayAccess {
         self.display_access
             .unwrap_or(if self.approval == AgentApproval::ReadOnly {

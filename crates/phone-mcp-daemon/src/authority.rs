@@ -209,7 +209,7 @@ pub fn run(paths: &ModePaths, operation: Operation) -> Result<()> {
             set_shared_threads,
         } => {
             let mut policy: IdentityPolicy = serde_json::from_slice(&input(32768)?)?;
-            // An old Manager or app-policy CLI cannot reset split permissions.
+            // A local app-policy edit preserves independent permissions.
             {
                 let clients = AllowedClients::load(&paths.allowed_clients_path)?;
                 let current = &active(&clients, &name, ClientRole::Act)?.policy;
@@ -254,14 +254,38 @@ pub fn server_pin(paths: &ModePaths) -> Result<String> {
 }
 
 fn update_policy(paths: &ModePaths, name: &str, pin: &str, policy: IdentityPolicy) -> Result<()> {
-    policy.validate()?;
     let mut clients = AllowedClients::load(&paths.allowed_clients_path)?;
-    ensure!(
-        active(&clients, name, ClientRole::Act)?.sha384 == pin,
-        "agent changed"
+    let revision = active(&clients, name, ClientRole::Act)?.policy.revision();
+    save_policy_locked(paths, &mut clients, name, pin, revision, policy)
+}
+
+/// Called only while the phone PKI directory is locked. Publish the two leaves
+/// together. A fresh revision invalidates old forms and cached MCP sessions.
+pub(crate) fn save_policy_locked(
+    paths: &ModePaths,
+    clients: &mut AllowedClients,
+    name: &str,
+    pin: &str,
+    revision: u64,
+    mut policy: IdentityPolicy,
+) -> Result<()> {
+    let current = clients
+        .find_by_sha384(&parse_sha384_hex(pin)?)
+        .filter(|c| c.role == ClientRole::Act && c.label == name)
+        .context("AGENT_INACTIVE")?;
+    ensure!(current.policy.revision() == revision, "POLICY_CHANGED");
+    policy.revision = Some(
+        revision
+            .checked_add(1)
+            .context("policy revision exhausted")?,
     );
-    for c in clients.clients.iter_mut().filter(|c| c.label == name) {
-        c.policy = policy.clone();
+    policy.validate()?;
+    for leaf in clients
+        .clients
+        .iter_mut()
+        .filter(|c| c.act_pin.eq_ignore_ascii_case(pin))
+    {
+        leaf.policy.clone_from(&policy);
     }
     clients.save(&paths.allowed_clients_path)
 }
@@ -348,51 +372,6 @@ pub async fn local_command(
     .await??;
     ensure!(out.status.success(), "AGENT_DECISION_FAILED");
     Ok(out.stdout)
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PolicyChange {
-    name: String,
-    sha384: String,
-    policy: IdentityPolicy,
-}
-
-pub async fn change_policy(paths: &ModePaths, value: serde_json::Value) -> Result<()> {
-    let change_approval = value["policy"].get("approval").is_some();
-    let change_sharing = value["policy"].get("shared_threads").is_some();
-    // A split editor must submit a complete snapshot. Legacy callers may
-    // update app scope without replacing either independent permission.
-    if value["policy"].get("display_access").is_some()
-        || value["policy"].get("acknowledge").is_some()
-    {
-        ensure!(
-            change_approval
-                && change_sharing
-                && value["policy"]["acknowledge"].is_boolean()
-                && value["policy"]["display_access"].is_string(),
-            "incomplete access policy"
-        );
-    }
-    let p: PolicyChange = serde_json::from_value(value)?;
-    validate_name(&p.name)?;
-    parse_sha384_hex(&p.sha384)?;
-    p.policy.validate()?;
-    let mut args = vec!["policy", "--name", &p.name, "--sha384", &p.sha384];
-    if change_approval {
-        args.push("--set-approval");
-    }
-    if change_sharing {
-        args.push("--set-shared-threads");
-    }
-    local_command(
-        paths,
-        phone_mcp_core::types::RuntimeMode::Root,
-        &args,
-        &serde_json::to_vec(&p.policy)?,
-    )
-    .await?;
-    Ok(())
 }
 
 fn init(paths: &ModePaths) -> Result<()> {
@@ -537,7 +516,7 @@ fn decide(
 }
 
 /// Metadata only. No certificate, key, or arbitrary request text reaches the WebView.
-pub fn inventory(paths: &ModePaths) -> Result<serde_json::Value> {
+pub fn inventory(paths: &ModePaths) -> Result<(serde_json::Value, AllowedClients)> {
     ensure!(
         paths.pki_dir.join("authority.json").is_file(),
         "phone authority required"
@@ -569,9 +548,10 @@ pub fn inventory(paths: &ModePaths) -> Result<serde_json::Value> {
     }
     pending.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     let server_expiry = certificate_expiry(&fs::read(&paths.server_cert_path)?)?;
-    Ok(
+    Ok((
         serde_json::json!({"managed": true, "pending":pending, "agents":agents,"server_expires_at":server_expiry,"server_sha384":server_pin(paths)?}),
-    )
+        clients,
+    ))
 }
 
 fn approve(
@@ -863,7 +843,13 @@ mod tests {
         update_policy(&paths, name, &act, policy.clone()).unwrap();
         let prior = AllowedClients::load(&paths.allowed_clients_path).unwrap();
         for c in &prior.clients {
-            assert_eq!(c.policy, policy);
+            assert_eq!(
+                c.policy,
+                IdentityPolicy {
+                    revision: Some(1),
+                    ..policy.clone()
+                }
+            );
             assert!(c.policy.allows("org.example.chat"));
             assert!(!c.policy.allows("org.example.chat.other"));
         }
@@ -898,7 +884,12 @@ mod tests {
                 .unwrap()
                 .clients
                 .iter()
-                .all(|c| c.policy == policy && c.scope() == act.as_str())
+                .all(|c| c.policy
+                    == IdentityPolicy {
+                        revision: Some(3),
+                        ..policy.clone()
+                    }
+                    && c.scope() == act.as_str())
         );
     }
 
@@ -921,7 +912,7 @@ mod tests {
         submit(&paths, name, &digest, second.as_bytes()).unwrap();
         assert!(decide(&paths, name, &old, Decision::Approve, AgentApproval::Client).is_err());
         assert!(decide(&paths, name, &old, Decision::Reject, AgentApproval::Client).is_err());
-        let view = inventory(&paths).unwrap();
+        let (view, _) = inventory(&paths).unwrap();
         assert_eq!(view["pending"][0]["sha384"], digest);
         assert!(!view.to_string().contains("public_key"));
         decide(
@@ -945,7 +936,7 @@ mod tests {
         assert!(collect(&paths, name, &old).is_err());
         let grant = collect(&paths, name, &digest).unwrap();
         let pin = leaf_pin(&grant.act_cert_pem).unwrap();
-        let view = inventory(&paths).unwrap();
+        let (view, _) = inventory(&paths).unwrap();
         assert_eq!(view["pending"], serde_json::json!([]));
         assert_eq!(view["agents"][0]["sha384"], pin);
         assert!(view["agents"][0]["expires_at"].is_number());

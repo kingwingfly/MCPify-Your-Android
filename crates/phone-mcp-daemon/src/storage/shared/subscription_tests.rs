@@ -1012,3 +1012,209 @@ fn cross_chat_receipts_commit_once_or_not_at_all() {
     assert_eq!(lab.read(1, None).unwrap()["subscriptions"][0]["pending"], 1);
     assert_eq!(lab.db.handle_stats().unwrap().unread_events, 3);
 }
+
+impl Lab {
+    fn edit(&self, n: usize, revision: &str, mut args: Value) -> Result<Value> {
+        args["sha384"] = json!(self.clients.clients[n].sha384);
+        args["name"] = json!(self.clients.clients[n].label);
+        args["policy_revision"] = json!(revision);
+        self.db.subscriptions(Request::policy(&self.paths, args)?)
+    }
+}
+
+#[test]
+fn manager_policy_changes_are_versioned_per_pair_and_never_rebased() {
+    let mut lab = Lab::new();
+    let second = lab.other();
+    let old = json!({"policy":{"approval":"phone","packages":null,"display_access":"control",
+        "auto_renew":true,"shared_threads":[lab.id,second],"acknowledge":true}});
+    lab.create(0, "work", "history");
+    let batch = lab.pull(1, "work", 1).unwrap();
+    let remove = json!({"chats":{"add":[],"remove":[second]}});
+    let lock = File::open(&lab.paths.pki_dir).unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(
+        lab.edit(0, "0", remove.clone()).unwrap_err().to_string(),
+        "PKI_BUSY"
+    );
+    drop(lock);
+    assert!(lab.edit(1, "0", remove.clone()).is_err());
+    lab.edit(0, "0", remove).unwrap();
+    assert_eq!(
+        lab.edit(0, "0", old.clone()).unwrap_err().to_string(),
+        "POLICY_CHANGED"
+    );
+    let snapshot = AllowedClients::load(&lab.paths.allowed_clients_path).unwrap();
+    assert_eq!(snapshot.clients[0].policy, snapshot.clients[1].policy);
+    assert_eq!(snapshot.clients[0].policy.shared_threads, [lab.id.clone()]);
+    assert_eq!(snapshot.clients[0].policy.revision(), 1);
+    assert_eq!(snapshot.clients[2..], lab.clients.clients[2..]);
+    assert!(lab.ack(0, "work", &batch).is_err());
+    lab.edit(0, "1", json!({"chats":{"add":[second],"remove":[]}}))
+        .unwrap();
+    assert!(lab.edit(0, "0", old.clone()).is_err());
+    lab.edit(0, "2", old).unwrap();
+    lab.edit(0, "3", json!({"chats":{"add":[],"remove":[lab.id,second]}}))
+        .unwrap();
+    let saved = AllowedClients::load(&lab.paths.allowed_clients_path).unwrap();
+    let policy = &saved.clients[0].policy;
+    assert!(policy.shared_threads.is_empty() && !policy.can_ack());
+    assert!(policy.auto_renew && policy.can_control());
+    assert_eq!(policy.revision(), 4);
+    assert_eq!(&saved.clients[1].policy, policy);
+    assert_eq!(saved.clients[2..], lab.clients.clients[2..]);
+    lab.edit(0, "4", json!({"chats":{"add":[second],"remove":[]}}))
+        .unwrap();
+    assert!(
+        !AllowedClients::load(&lab.paths.allowed_clients_path)
+            .unwrap()
+            .clients[0]
+            .policy
+            .can_ack()
+    );
+}
+
+#[test]
+fn binding_adds_only_live_sources_from_the_reviewed_definition() {
+    let mut lab = Lab::new();
+    let second = lab.other();
+    let first = lab
+        .catalog(json!({"op":"define","title":"Example","threads":[second]}))
+        .unwrap();
+    let def = &first["definitions"][0];
+    let delta = |row: &Value, id: &str| {
+        json!({"chats":{"add":[id],"remove":[],"subscription":{
+        "definition_id":row["id"],"revision":row["revision"]}}})
+    };
+    let stale = delta(def, &second);
+    lab.attach(0, "work", "history");
+    assert_eq!(
+        lab.edit(2, "0", stale).unwrap_err().to_string(),
+        "DEFINITION_CHANGED"
+    );
+    let current = lab.catalog_snapshot();
+    let def = &current["definitions"][0];
+    assert!(
+        lab.edit(2, "0", delta(def, &format!("c_{}", "e".repeat(32))))
+            .is_err()
+    );
+    for invalid in [
+        json!({"chats":{"add":[second,second],"remove":[]}}),
+        json!({"chats":{"add":[second],"remove":[second]}}),
+        json!({"chats":{"add":["r_bad"],"remove":[]}}),
+        json!({"policy":{"shared_threads":[]}}),
+        json!({"chats":{"add":[second],"remove":[]},"policy":{}}),
+    ] {
+        assert!(lab.edit(2, "0", invalid).is_err());
+    }
+    let add = delta(def, &second);
+    let mut blocked = lab.clients.clone();
+    for leaf in &mut blocked.clients[2..] {
+        leaf.policy.packages = Some(vec![PKG.into()]);
+    }
+    blocked.save(&lab.paths.allowed_clients_path).unwrap();
+    assert!(lab.edit(2, "0", add.clone()).is_err());
+    lab.clients.save(&lab.paths.allowed_clients_path).unwrap();
+    lab.db
+        .handle_delete_events(InboxDeleteRequest {
+            thread_id: Some(second[2..].into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(lab.edit(2, "0", add.clone()).is_err());
+    lab.db
+        .handle_insert(event("org.example.second", false, "again", 26))
+        .unwrap();
+    lab.edit(2, "0", add).unwrap();
+    let saved = AllowedClients::load(&lab.paths.allowed_clients_path).unwrap();
+    assert_eq!(saved.clients[2].policy.shared_threads, [lab.id, second]);
+    assert_eq!(saved.clients[2].policy, saved.clients[3].policy);
+    assert_eq!(saved.clients[..2], lab.clients.clients[..2]);
+}
+
+#[test]
+fn chat_details_are_per_source_and_do_not_grant_or_consume_messages() {
+    let mut lab = Lab::new();
+    let second = lab.other();
+    lab.catalog(json!({"op":"define","title":"Test list","threads":[lab.id,second]}))
+        .unwrap();
+    lab.attach(0, "same", "now");
+    lab.attach(2, "same", "history");
+    lab.post("private sample", 20);
+    lab.db
+        .handle_insert(event("org.example.second", false, "unrelated", 30))
+        .unwrap();
+    let request = json!({"op":"chat_access","thread_id":&lab.id[2..]});
+    assert!(lab.admin(0, request.clone()).is_err());
+    assert!(
+        lab.catalog(json!({"op":"chat_access","thread_id":"bogus"}))
+            .is_err()
+    );
+    let before = lab.db.handle_stats().unwrap().unread_events;
+    let view = lab.catalog(request.clone()).unwrap();
+    assert_eq!(view["grants"].as_array().unwrap().len(), 2);
+    assert_eq!(view["count"], 2);
+    let source = &view["sources"][0];
+    assert_eq!(source["bindings"][0]["pending"], 1);
+    assert_eq!(source["bindings"][1]["pending"], 2);
+    assert_eq!(lab.read(1, None).unwrap()["subscriptions"][0]["pending"], 2);
+    for value in ["private sample", "unrelated", &second] {
+        assert!(!view.to_string().contains(value));
+    }
+    assert_eq!(lab.db.handle_stats().unwrap().unread_events, before);
+    let detach = json!({"op":"remove_source","definition_id":source["id"],
+        "revision":source["revision"],"conversation_id":lab.id});
+    lab.edit(2, "0", json!({"chats":{"add":[],"remove":[lab.id]}}))
+        .unwrap();
+    let view = lab.catalog(request.clone()).unwrap();
+    assert_eq!(view["grants"].as_array().unwrap().len(), 1);
+    assert!(view["sources"][0]["bindings"][1]["pending"].is_null());
+    assert_eq!(view["sources"][0]["bindings"][0]["pending"], 1);
+    lab.catalog(detach.clone()).unwrap();
+    assert!(lab.catalog(detach).is_err());
+    let view = lab.catalog(request).unwrap();
+    assert_eq!(view["sources"], json!([]));
+    assert_eq!(view["grants"].as_array().unwrap().len(), 1);
+    assert_eq!(lab.read(1, None).unwrap()["subscriptions"][0]["pending"], 1);
+    let only = &lab.catalog_snapshot()["definitions"][0];
+    assert!(
+        lab.catalog(
+            json!({"op":"remove_source","definition_id":only["id"],"revision":only["revision"],
+        "conversation_id":second})
+        )
+        .is_err()
+    );
+    assert_eq!(lab.db.handle_stats().unwrap().unread_events, before);
+}
+
+#[test]
+fn deleting_observed_chat_history_preserves_new_arrivals_sources_and_grants() {
+    let mut lab = Lab::new();
+    lab.create(0, "daily", "history");
+    let thread = lab.id[2..].to_owned();
+    let req = json!({"op":"chat_access","thread_id":thread});
+    let view = lab.catalog(req.clone()).unwrap();
+    lab.post("new arrival", 25);
+    let deleted = lab
+        .db
+        .handle_delete_events(InboxDeleteRequest {
+            thread_id: Some(thread),
+            through_id: view["through_id"].as_i64(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(deleted.deleted, 1);
+    let after = lab.catalog(req).unwrap();
+    assert_eq!(after["grants"], view["grants"]);
+    assert_eq!(after["count"], 1);
+    assert_eq!(after["sources"][0]["bindings"][0]["pending"], 1);
+    assert_eq!(after["sources"][0]["bindings"][0]["gap"], true);
+    assert_eq!(
+        lab.pull(1, "daily", 5).unwrap()["messages"][0]["text"],
+        "new arrival"
+    );
+    assert_eq!(
+        AllowedClients::load(&lab.paths.allowed_clients_path).unwrap(),
+        lab.clients
+    );
+}

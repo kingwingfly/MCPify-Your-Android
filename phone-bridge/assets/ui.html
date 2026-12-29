@@ -723,7 +723,30 @@
     justify-content: center;
     flex-shrink: 0;
   }
-  .thread-meta { min-width: 0; }
+  .thread-meta {
+    min-width:0; display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center;
+    column-gap:4px; padding:0; min-height:44px; border:0; background:none; text-align:start; font:inherit;
+  }
+  .thread-meta .glyph { grid-area:1 / 2 / 3; width:18px; color:var(--muted); }
+  .thread-meta:disabled { opacity:1; }
+  .thread-meta:disabled .glyph { display:none; }
+  .thread-meta:not(:disabled):active .thread-title { color:var(--primary); }
+  #chatScrim .access-heading { gap:8px; }
+  #chatScrim .access-heading > div { flex:1; }
+  #chatTitle { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow-wrap:anywhere; overflow:hidden; }
+  #chatSummary { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
+  #chatScrim.open ~ #confirmSheetScrim #confirmDesc { white-space:pre-line; }
+  #chatRows { height:min(53dvh,500px); }
+  #chatRows .binding-title { margin:4px 0 12px; font-weight:650; }
+  #chatRows .binding-title:not(:first-child) { margin-top:22px; }
+  #chatRows .binding-title:first-child .glyph { color:var(--primary); }
+  #chatRows .binding-rows + .binding-rows { margin-top:10px; }
+  #chatRows .catalog-item { text-align:start; }
+  #chatRows .catalog-item .btn { flex:none; margin-inline-end:-6px; padding-inline:8px; color:var(--danger); }
+  #chatRows .chat-action { border-top:1px solid var(--border); text-align:end; }
+  #chatRows .chat-action .btn { color:var(--danger); padding:0 4px; min-height:44px; }
+  #chatRows .access-sub { overflow-wrap:anywhere; }
+  #chatRows .chat-empty { padding:12px 0; color:var(--muted); }
   .thread-title {
     font-size: 1.0625rem;
     font-weight: 650;
@@ -1619,10 +1642,11 @@
               </svg>
             </button>
             <span class="thread-avatar" id="threadAvatar">?</span>
-            <div class="thread-meta">
-              <div class="thread-title" id="threadTitle">--</div>
-              <div class="thread-sub" id="threadSub">--</div>
-            </div>
+            <button class="thread-meta" id="threadInfo" onclick="openChatDetails(activeThreadKey)" disabled>
+              <span class="thread-title" id="threadTitle">--</span>
+              <span class="thread-sub" id="threadSub">--</span>
+              <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+            </button>
           </div>
           <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
             <button id="threadRead" class="circle-action sm hidden" onclick="markThreadRead()">
@@ -1979,6 +2003,25 @@
       <div id="sharePicker" class="access-body hidden"></div>
       <div class="access-footer">
         <button class="btn btn-primary btn-full" id="saveAccessBtn" onclick="commitAccessSheet()"></button>
+      </div>
+    </section>
+  </div>
+
+  <div class="sheet-scrim" id="chatScrim" onclick="if(event.target===this)closeUtility(this)">
+    <section class="sheet access-sheet" role="dialog" aria-modal="true" aria-labelledby="chatTitle">
+      <div class="sheet-handle"></div>
+      <div class="access-heading">
+        <div><div class="card-title" id="chatTitle"></div><div class="access-sub" id="chatSummary"></div></div>
+        <button class="icon-btn" id="chatRefresh" data-label="btn_refresh" onclick="loadChatDetails()">
+          <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4v6h-6M4 20v-6h6M4.6 9a8 8 0 0 1 15-1L20 10M4 14a8 8 0 0 0 15 1"/></svg>
+        </button>
+        <button class="icon-btn" data-label="close" onclick="closeUtility(this.closest('.sheet-scrim'))">
+          <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></svg>
+        </button>
+      </div>
+      <div class="access-body" id="chatRows"></div>
+      <div class="access-footer">
+        <button class="btn btn-danger btn-full" id="chatDelete" onclick="confirmChatChange('history')" disabled></button>
       </div>
     </section>
   </div>
@@ -2655,6 +2698,10 @@
 
   function closeUtility(scrim) {
     scrim.classList.remove('open');
+    if (scrim.id === 'chatScrim') {
+      chatPage = null;
+      for (const id of ['chatTitle','chatSummary','chatRows']) document.getElementById(id).replaceChildren();
+    }
     if (scrim.id === 'definitionScrim') {
       definitionDraft = null;
       document.getElementById('definitionRows').replaceChildren();
@@ -4789,6 +4836,7 @@
     avEl.style.color = av.fg;
     document.getElementById('threadTitle').textContent = th.title;
     document.getElementById('threadSub').textContent = tr('thread_sub')(th.appLabel, th.count);
+    document.getElementById('threadInfo').disabled = !canInspectChat(th);
 
     updateThreadReadButton(th.unread);
     const stream = document.getElementById('chatStream');
@@ -4876,21 +4924,142 @@
     }
   }
 
+  let supportsChatAccess=false, chatPage=null;
+  const canInspectChat = th => supportsChatAccess && lastMeta.local_uds && shareId.test(th?.sourceId);
+  const chatRows = () => document.getElementById('chatRows');
+  const chatSheet = () => document.getElementById('chatScrim');
+
+  function openChatDetails(key) {
+    closeRowActions();
+    const th=conversationRows().find(t=>t.key===key);
+    if (!canInspectChat(th) || document.querySelector('.sheet-scrim.open')) return;
+    chatPage={key,app:th.appLabel,title:th.title,busy:false,data:null};
+    document.getElementById('chatTitle').textContent=th.title;
+    document.getElementById('chatDelete').textContent=localText('仅清除历史','Clear history only');
+    chatRows().scrollTop=0;
+    openUtility('chatScrim');
+    return loadChatDetails();
+  }
+
+  function chatBusy(busy) {
+    chatPage.busy=busy;
+    document.getElementById('chatRefresh').disabled=busy;
+    document.getElementById('chatDelete').disabled=busy || !chatPage.data;
+    chatRows().inert=busy;
+  }
+
+  async function loadChatDetails() {
+    const page=chatPage;
+    if (!page || page.busy || pendingConfirmFn) return;
+    chatBusy(true);
+    const box=chatRows();
+    if (!page.data) box.textContent=tr('msg_loading');
+    const res=await callRpc('manage_subscriptions',{op:'chat_access',thread_id:page.key});
+    if (page!==chatPage) return;
+    const data=res.data;
+    page.data=res.ok && lastMeta.local_uds && Number.isSafeInteger(data?.through_id) && data.through_id>0 ? data : null;
+    document.getElementById('chatSummary').textContent=page.data ? tr('thread_sub')(page.app,data.count) : page.app;
+    if (page.data) box.innerHTML=chatDetailsMarkup(data);
+    else box.textContent=res.error==='SOURCE_UNAVAILABLE' ? localText('此会话已没有保留的消息。','No messages remain in this chat.') : accessFailure(res.error);
+    chatBusy(false);
+  }
+
+  function chatScope(id) {
+    if (id.startsWith('g_')) return localText('仅带群聊标记','Marked group messages only');
+    return id.startsWith('r_') ? localText('群聊','Group') : localText('联系人','Contact');
+  }
+
+  function chatDetailsMarkup(data) {
+    const grants=data.grants.map((g,i)=>{
+      const status=!g.active ? localText('身份已失效','Inactive identity') : g.readable
+        ? localText('可读取','Can read') : localText('当前不可读取','No readable messages');
+      return `<div class="catalog-item"><span><strong>${escapeHtml(g.name)}</strong>
+        <span class="access-sub">${chatScope(g.conversation_id)} · ${status}</span></span>
+        ${g.active ? `<button class="btn btn-ghost btn-sm" onclick="confirmChatChange('revoke',${i})">${localText('撤销','Revoke')}</button>` : ''}</div>`;
+    }).join('');
+    const sources=data.sources.map((s,i)=>{
+      const rows=s.bindings.map(b=>{
+        const status=[b.paused && localText('已暂停','Paused'),b.gap && localText('历史有缺失','History gap'),
+          b.pending===null && localText('无读取权限','No access')].filter(Boolean);
+        return `<div class="catalog-item"><span>${escapeHtml(b.identity)}
+          <span class="access-sub">${escapeHtml(b.name)}${status.length?' · '+status.join(' · '):''}</span></span>
+          ${b.pending===null ? '' : `<b class="pending-badge${b.pending?'':' done'}">${localText(b.pending+' 条待处理',b.pending+' pending')}</b>`}</div>`;
+      }).join('');
+      const single=s.source_count===1;
+      return `<div class="binding-rows"><div class="catalog-item"><span><strong>${escapeHtml(s.title)}</strong>
+        <span class="access-sub">${chatScope(s.conversation_id)} · ${single ? localText('唯一来源','Only source') : labelChats(s.source_count)} · ${labelBindings(s.bindings.length)}</span></span></div>
+        ${rows}<div class="chat-action"><button class="btn btn-ghost btn-sm" onclick="confirmChatChange('source',${i})">
+        ${single?localText('删除订阅','Delete subscription'):localText('移除来源','Remove chat')}</button></div></div>`;
+    }).join('');
+    return `<div class="binding-title">${accessIcon('shield')}${localText('读取权限','Chat access')}</div>
+      ${grants?`<div class="binding-rows">${grants}</div>`:`<div class="chat-empty">${localText('未共享给任何身份','Not shared with any identity')}</div>`}
+      <div class="binding-title">${accessIcon('sources')}${tr('subscriptions')}</div>
+      ${sources||`<div class="chat-empty">${localText('没有订阅包含此会话','No subscriptions include this chat')}</div>`}`;
+  }
+
+  function confirmChatChange(action,index) {
+    const page=chatPage;
+    if (!page?.data || page.busy || pendingConfirmFn || !lastMeta.local_uds) return;
+    const data=page.data;
+    const run=fn=>async()=>{
+      if (page!==chatPage || data!==page.data || page.busy || !lastMeta.local_uds) return;
+      chatBusy(true);
+      await fn();
+      if (chatPage!==page) return;
+      chatBusy(false);
+      await loadChatDetails();
+    };
+    if (action==='history') {
+      const desc=localText('清除此会话中已保存的 '+data.count+' 条消息，包括筛选外的消息。保留新到的消息、读取权限和订阅。未处理的消息也会被清除。',
+        'Clear all '+data.count+' saved messages in this chat, including pending and filtered messages. Keep new arrivals, access and subscriptions.');
+      openConfirm(localText('清除历史','Clear history')+' · '+page.title,desc,
+        run(()=>deleteThreadHistory(page.key,page)));
+    } else if (action==='revoke') {
+      const g=data.grants[index];
+      if (!g?.active) return;
+      const desc=localText('该身份下的所有客户端将无法再读取此会话的历史和新消息。保留消息、订阅和进度。',
+        'All clients using this identity lose access to past and new messages in this chat. Messages, subscriptions and progress stay.')
+        +(g.ends_ack ? localText('这是最后一项共享，确认进度权限也将关闭。',' This is its last grant. Progress confirmation will also turn off.') : '');
+      openConfirm(localText('撤销读取权限','Revoke access')+' · '+g.name,chatScope(g.conversation_id)+' · '+page.title+'\n'+desc,
+        run(()=>saveAccess('set_agent_policy',accessChange(g,{chats:{add:[],remove:[g.conversation_id]}}),true)),groupedFingerprint(g.sha384));
+    } else if (action==='source') {
+      const s=data.sources[index];
+      if (!s) return;
+      const single=s.source_count===1;
+      const change={definition_id:s.id,revision:s.revision,op:single?'delete_definition':'remove_source'};
+      if (!single) change.conversation_id=s.conversation_id;
+      const title=single ? localText('删除订阅','Delete subscription') : localText('移除来源','Remove chat');
+      const desc=single ? localText('这是唯一来源。删除整个订阅及其所有绑定和进度。','This is the only source. Delete the entire subscription, all bindings and their progress.')
+        : localText('所有绑定将停止接收此会话，并清除它在各绑定中的进度。其他会话不变。','Stop delivery and remove progress for this chat across all bindings. Other chats stay unchanged.');
+      openConfirm(title+' · '+s.title,chatScope(s.conversation_id)+' · '+page.title+' · '+labelBindings(s.bindings.length)+'\n'+desc+
+        localText('保留消息和读取权限。',' Messages and access stay.'),run(async()=>{
+          const res=await callRpc('manage_subscriptions',change);
+          showToast(res.ok ? localText('订阅已更新','Subscriptions updated') : accessFailure(res.error));
+        }));
+    }
+  }
+
   function promptDeleteThread(key) {
     closeRowActions();
-    const th = conversationRows().find(t => t.key === key);
+    const th=conversationRows().find(t=>t.key===key);
     if (!th) return;
-    openConfirm(tr('confirm_del_group_t')(th.title), tr('confirm_del_group_d'), async () => {
-      const res = await callRpc('delete_event', {thread_id:key});
-      if (res.ok && res.data) {
-        if (pinnedThreads.has(key)) setPinned(key, false);
-        if (activeThreadKey === key) closeMsgThread();
-        showToast(tr('toast_deleted')(res.data.deleted || 0));
-        await loadMessages();
-      } else {
-        showToast(res.error || 'error');
-      }
-    });
+    if (canInspectChat(th)) return openChatDetails(key);
+    if (lastMeta.local_uds && shareId.test(th.sourceId)) {
+      return showToast(localText('会话详情还未就绪，请刷新后重试。','Chat details unavailable. Refresh and try again.'));
+    }
+    openConfirm(tr('confirm_del_group_t')(th.title),tr('confirm_del_group_d'),()=>deleteThreadHistory(key));
+  }
+
+  async function deleteThreadHistory(key,page) {
+    const request={thread_id:key};
+    if (page) request.through_id=page.data.through_id;
+    const res=await callRpc('delete_event',request);
+    if (!res.ok || !res.data) return showToast(page ? accessFailure(res.error) : res.error || 'error');
+    if (page && chatPage===page) closeUtility(chatSheet());
+    if (activeThreadKey===key) closeMsgThread();
+    showToast(tr('toast_deleted')(res.data.deleted || 0));
+    await loadMessages();
+    if (pinnedThreads.has(key) && (!page || !summaries.some(t=>t.thread_id===key))) setPinned(key,false);
   }
 
   async function clearReadMessages() {
@@ -5609,29 +5778,35 @@
     if (button) return openSharePicker(button,page);
   }
 
-  // The policy RPC replaces a complete snapshot. Check that the original
-  // identity and subscription still match before adding any chat grants.
-  async function bindingAccessMatches(agent,form,current) {
-    const {def,additions}=form;
-    const snapshot={entries:new Map(),groupPrefix:resolvesGroups?'r_':'g_'};
-    await loadSourceEntries(snapshot,current);
-    if (!current()) return false;
-    const scope=new Set(def.threads);
-    const listed=new Map(shareCards(snapshot.entries).map(row=>[choiceId(row,scope),row]));
-    const [roster,catalog]=await Promise.all([callRpc('list_agents',{}),getCatalog()]);
-    const live=roster.ok && roster.data?.agents?.find(a=>a.sha384===agent.sha384 && a.name===agent.name);
-    const source=catalog?.definitions.find(d=>d.id===def.id && d.revision===def.revision);
-    return live && source && JSON.stringify(live.policy)===JSON.stringify(agent.policy) &&
-      additions.every(row=>source.threads.includes(row.id) && listed.get(row.id)?.pkg===row.pkg &&
-        listed.get(row.id)?.title===row.title);
+  // Never copy display, renewal or acknowledgement settings into a chat-only edit.
+  function accessChange(agent,change) {
+    return {name:agent.name,sha384:agent.sha384,policy_revision:agent.policy_revision,...change};
+  }
+
+  function permissionEdit(agent,policy) {
+    const initial=JSON.parse(initialAccess);
+    const before=initial.shared_threads || [], after=policy.shared_threads || [];
+    const chats={add:after.filter(id=>!before.includes(id)),remove:before.filter(id=>!after.includes(id))};
+    if ((chats.add.length || chats.remove.length) &&
+        JSON.stringify({...initial,shared_threads:after})===JSON.stringify(policy)) {
+      return accessChange(agent,{chats});
+    }
+    return accessChange(agent,{policy});
+  }
+
+  function accessFailure(error) {
+    if (error==='POLICY_CHANGED' || error==='AGENT_INACTIVE')
+      return localText('身份授权已更改，请重新打开核对。','Access changed. Reopen to review.');
+    if (error==='SOURCE_UNAVAILABLE' || error==='DEFINITION_CHANGED')
+      return localText('会话或订阅已更改，请重新选择。','Chats or subscription changed. Select again.');
+    return tr(error==='PHONE_LOCKED'?'agent_locked':'agent_failure');
   }
 
   function saveBindingAccess(page) {
     const agent=editingAgent;
     const {name,sha384}=agent;
-    const {additions}=page.form;
-    const policy=policyDraft(page.card);
-    if (agentSaving || pendingConfirmFn || JSON.stringify(policy)!==initialAccess) return;
+    const {def,additions}=page.form;
+    if (agentSaving || pendingConfirmFn) return;
     const note=localText('此身份下的所有客户端都可随时读取以下会话的历史和新消息。现有授权不变，绑定需另行确认。',
       'All clients using this identity can read past and new messages in these chats without prompts. Existing access stays unchanged. Binding is a separate step.');
     const sameDraft=()=>subscriptionPage===page && editingAgent===agent && page.form?.additions===additions;
@@ -5641,13 +5816,9 @@
       page.busy=page.panel.inert=true;
       document.getElementById('saveAccessBtn').disabled=true;
       try {
-        const matches=await bindingAccessMatches(agent,page.form,current);
-        if (!current()) return;
-        if (!matches) {
-          return showToast(localText('授权或会话已更改，请重新打开核对。','Access or chats changed. Reopen to review.'));
-        }
-        policy.shared_threads=policy.shared_threads.concat(additions.map(row=>row.id)).sort();
-        const ok=await saveAccess('set_agent_policy',{name,sha384,policy},true);
+        const chats={add:additions.map(row=>row.id),remove:[],
+          subscription:{definition_id:def.id,revision:def.revision}};
+        const ok=await saveAccess('set_agent_policy',accessChange(agent,{chats}),true);
         if (!ok || !current()) return;
         const fresh=registeredAgents.find(a=>a.sha384===sha384 && a.name===name);
         if (!fresh || !supportsCatalog) return leaveSubscriptions();
@@ -6885,7 +7056,12 @@
         renderAgents(res.data);
       }
       else if (cmd === 'pair_agent') document.getElementById('agentList').textContent = tr('agent_failure');
-      showToast(tr(res.ok ? 'agent_saved' : res.error === 'PHONE_LOCKED' ? 'agent_locked' : 'agent_failure'));
+      showToast(res.ok ? tr('agent_saved') : accessFailure(res.error));
+      if (!res.ok && (res.error==='POLICY_CHANGED' || res.error==='AGENT_INACTIVE')) {
+        // Refresh the roster for the next open. Never rebase a stale draft.
+        const roster=await callRpc('list_agents',{});
+        if (roster.ok) renderAgents(roster.data);
+      }
       if (res.ok && (cmd === 'pair_agent' || cmd === 'rotate_server')) {
         if (currentView !== 'system') selectView('system');
         const certificate = document.querySelector('.agent-server details');
@@ -6926,7 +7102,7 @@
       const scroll = card.closest('.access-body').scrollTop;
       card.inert = true;
       try {
-        const ok = await saveAccess('set_agent_policy', {name, sha384, policy}, continueToSubscriptions);
+        const ok = await saveAccess('set_agent_policy',permissionEdit(agent,policy),continueToSubscriptions);
         if (!ok || !continueToSubscriptions || editingAgent !== agent || !card.isConnected) return;
         // Use the daemon's updated grants. A dismissed sheet or a replacement
         // identity must never receive a late navigation or subscription query.
@@ -7010,6 +7186,9 @@
     registeredAgents = inventoryAvailable ? data.agents : [];
     supportsSubscriptions = inventoryAvailable && lastMeta.local_uds && data.message_subscriptions === true;
     supportsCatalog = supportsSubscriptions && data.subscription_catalog === true;
+    supportsChatAccess = supportsCatalog && data.chat_access === true;
+    if (activeThreadKey) document.getElementById('threadInfo').disabled =
+      !canInspectChat(conversationRows().find(t => t.key === activeThreadKey));
     document.querySelector('[data-pane=subscriptions]').classList.toggle('hidden', !supportsCatalog);
     document.getElementById('inboxTabs').classList.toggle('three', supportsCatalog);
     document.getElementById('subscriptionLink').classList.toggle('hidden', !supportsSubscriptions || supportsCatalog);
@@ -7125,7 +7304,12 @@
           if (action === 'revoke') closeAccessSheet();
           renderAgents(res.data);
         } else if (action !== 'revoke') renderAgents(null);
-        showToast(tr(res.ok ? 'agent_saved' : res.error === 'PHONE_LOCKED' ? 'agent_locked' : 'agent_failure'));
+        showToast(res.ok ? tr('agent_saved') : accessFailure(res.error));
+      if (!res.ok && (res.error==='POLICY_CHANGED' || res.error==='AGENT_INACTIVE')) {
+        // Refresh the roster for the next open. Never rebase a stale draft.
+        const roster=await callRpc('list_agents',{});
+        if (roster.ok) renderAgents(roster.data);
+      }
       } finally {
         agentSaving = false;
       }

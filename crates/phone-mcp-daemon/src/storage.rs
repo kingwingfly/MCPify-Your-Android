@@ -1512,6 +1512,15 @@ impl StorageActor {
 
         let mut conds: Vec<String> = Vec::new();
         let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(through) = req.through_id {
+            anyhow::ensure!(
+                req.thread_id.is_some() && through > 0,
+                "INVALID_THREAD_SNAPSHOT"
+            );
+            binds.push(through.into());
+            conds.push("source = 'notification'".to_owned());
+            conds.push(format!("id <= ?{}", binds.len()));
+        }
         if let Some(key) = req.thread_id {
             binds.push(key.into());
             conds.push(format!("local_thread = ?{}", binds.len()));

@@ -858,7 +858,10 @@ async fn handle_ui_rpc(
                         }
                         return Ok(serde_json::json!({"operations":state.approval_list()}));
                     }
-                    UiRpcCmd::SetAgentPolicy => crate::authority::change_policy(&state.paths,payload).await?,
+                    UiRpcCmd::SetAgentPolicy => {
+                        let req = crate::storage::shared::subscriptions::Request::policy(&state.paths, payload)?;
+                        state.store.subscriptions(req).await?;
+                    }
                     UiRpcCmd::DecideAgent=>crate::authority::apply_local_decision(&state.paths,serde_json::from_value(payload)?).await?,
                     UiRpcCmd::RotateServer=>{
                         let pin=payload["sha384"].as_str().context("missing fingerprint")?;
@@ -1203,6 +1206,9 @@ async fn handle_ui_rpc(
             UiRpcCmd::DeleteEvent => {
                 let p: DeleteEventPayload =
                     serde_json::from_value(payload).context("invalid delete_event payload")?;
+                if p.through_id.is_some() && crate::gate::probe_keyguard_locked().await {
+                    bail!("PHONE_LOCKED");
+                }
                 let res = state.store.delete_events(p).await?;
                 let _ = state.write_health_file().await;
                 Ok(serde_json::to_value(res)?)

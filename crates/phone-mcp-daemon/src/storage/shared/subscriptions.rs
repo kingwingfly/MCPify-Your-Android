@@ -2,6 +2,7 @@
 //! SQLite actor. Pulls are observations. Only a signed Act request can advance
 //! progress, and only the phone owner can create, rename, reset or remove a binding.
 mod catalog;
+mod policy;
 use super::{Cursors, DbCmd, EventStore, Position, ReadMessages, SHARED_ROWS, StorageActor};
 use crate::state::ActCommit;
 use anyhow::{Context, Result, bail, ensure};
@@ -43,6 +44,14 @@ pub(crate) struct Management {
 enum Change {
     Catalog,
     BindingCounts,
+    ChatAccess {
+        thread_id: String,
+    },
+    RemoveSource {
+        definition_id: String,
+        revision: String,
+        conversation_id: String,
+    },
     Define {
         title: String,
         threads: Vec<String>,
@@ -164,6 +173,7 @@ pub(crate) struct BatchReceipt {
 enum Action {
     Catalog(Change),
     Manage(Change),
+    Policy(Box<policy::Edit>),
     Status,
     Pull(Pull),
     Ack(ActCommit, Ack),
@@ -185,6 +195,8 @@ impl Request {
             action: match m.action {
                 Change::Catalog
                 | Change::BindingCounts
+                | Change::ChatAccess { .. }
+                | Change::RemoveSource { .. }
                 | Change::Define { .. }
                 | Change::EditDefinition { .. }
                 | Change::DeleteDefinition { .. } => Action::Catalog(m.action),
@@ -379,11 +391,19 @@ impl StorageActor {
         if !reader {
             lock.try_lock().context("PKI_BUSY")?;
         }
-        let clients =
+        let mut clients =
             AllowedClients::load(&paths.allowed_clients_path).context("AGENT_UNAVAILABLE")?;
+        if let Action::Policy(edit) = req.action {
+            self.apply_policy_locked(paths, &mut clients, *edit)?;
+            return Ok(Value::Null);
+        }
         let mut ledger = self.ledger()?;
         if let Action::Catalog(change) = req.action {
             ensure!(req.pin.is_none(), "INVALID_CATALOG_TARGET");
+            if let Change::ChatAccess { thread_id } = &change {
+                drop(lock);
+                return self.chat_access(thread_id, &ledger, &clients);
+            }
             if matches!(change, Change::BindingCounts) {
                 // The unlocked Manager's identity list needs counts only.
                 // Avoid reading message rows or sending names and sources.
@@ -432,7 +452,7 @@ impl StorageActor {
         };
         let entries = ledger.bindings.entry(scope.to_owned()).or_default();
         match req.action {
-            Action::Catalog(_) => unreachable!(),
+            Action::Catalog(_) | Action::Policy(_) => unreachable!(),
             Action::Status => self.subscription_status(entries, &identity, false),
             Action::Pull(mut p) => {
                 resolve(entries, &mut p.subscription)?;
@@ -493,32 +513,36 @@ impl StorageActor {
         save(&self.disk, &self.seal_ledger(ledger)?)
     }
 
+    fn pending_count(&self, id: &str, p: &Progress, now: i64) -> Result<i64> {
+        let (kind, thread) = id.split_at(2);
+        let mut count=self.mem.prepare_cached(&format!(
+            "SELECT COUNT(*) {SHARED_ROWS} AND m.package=?4 AND (max(m.id,coalesce(witness.id,m.id)),m.id)>(?5,?6)"
+        ))?;
+        Ok(count.query_row(
+            params![
+                thread,
+                kind,
+                now,
+                p.package,
+                p.position.visible,
+                p.position.row
+            ],
+            |r| r.get(0),
+        )?)
+    }
+
     fn conversation_status<'a>(
         &self,
         sub: &'a Subscription,
         policy: &IdentityPolicy,
     ) -> Result<Vec<ConversationStatus<'a>>> {
-        let mut count=self.mem.prepare_cached(&format!(
-            "SELECT COUNT(*) {SHARED_ROWS} AND m.package=?4 AND (max(m.id,coalesce(witness.id,m.id)),m.id)>(?5,?6)"
-        ))?;
         let now = crate::state::now_epoch_ms();
         let mut threads = Vec::new();
         for (id, p) in &sub.threads {
             if !p.readable(id, policy) {
                 continue;
             }
-            let (kind, thread) = id.split_at(2);
-            let pending = count.query_row(
-                params![
-                    thread,
-                    kind,
-                    now,
-                    p.package,
-                    p.position.visible,
-                    p.position.row
-                ],
-                |r| r.get(0),
-            )?;
+            let pending = self.pending_count(id, p, now)?;
             threads.push(ConversationStatus {
                 conversation_id: id,
                 pending,
