@@ -312,6 +312,71 @@ fn manager_binding_counts_only_expose_current_act_pins_and_totals() {
 }
 
 #[test]
+fn stable_id_follows_renames_and_never_resolves_to_a_reused_name() {
+    let mut lab = Lab::new();
+    let initial = lab.create(0, "daily", "history");
+    let row = &initial["subscriptions"][0];
+    let id = row["binding_id"].as_str().unwrap();
+    assert!(id.parse::<BindingId>().is_ok());
+    assert!(
+        id.parse::<phone_mcp_core::types::SubscriptionName>()
+            .is_err()
+    );
+    lab.create(2, "daily", "history");
+    assert!(lab.pull(3, id, 10).is_err());
+    let before = lab.pull(1, id, 1).unwrap();
+    assert_eq!(before["binding_id"], id);
+    let changed = lab.rename(0, row, "日报").unwrap();
+    assert_eq!(changed["subscriptions"][0]["binding_id"], id);
+    lab.reopen(0);
+    assert!(lab.ack(0, id, &before).is_err());
+    let after = lab.pull(1, id, 1).unwrap();
+    assert_eq!(after["subscription"], "日报");
+    assert!(lab.ack(2, id, &after).is_err());
+    lab.ack(0, id, &after).unwrap();
+    assert_eq!(lab.read(1, None).unwrap()["subscriptions"][0]["pending"], 0);
+    lab.admin(
+        0,
+        json!({"op":"delete","name":"日报","revision":changed["subscriptions"][0]["revision"]}),
+    )
+    .unwrap();
+    let replacement = lab.create(0, "日报", "history");
+    assert_ne!(replacement["subscriptions"][0]["binding_id"], id);
+    assert!(lab.pull(1, id, 1).is_err());
+    assert!(lab.ack(0, id, &after).is_err());
+    assert_eq!(lab.read(1, None).unwrap()["subscriptions"][0]["pending"], 1);
+}
+
+#[test]
+fn v2_binding_ids_are_stable_before_first_write_and_ambiguous_ids_fail_closed() {
+    let lab = Lab::new();
+    lab.create(0, "daily", "history");
+    lab.create(0, "alerts", "history");
+    let scope = lab.clients.clients[0].scope();
+    let mut old = serde_json::to_value(lab.db.ledger().unwrap()).unwrap();
+    for item in old["bindings"][scope].as_object_mut().unwrap().values_mut() {
+        item.as_object_mut().unwrap().remove("binding_id");
+    }
+    let raw = [
+        b"prism-subscriptions/2\n".as_slice(),
+        &serde_json::to_vec(&old).unwrap(),
+    ]
+    .concat();
+    let ledger = Ledger::decode(&raw).unwrap();
+    let id = &ledger.bindings[scope]["daily"].binding_id;
+    assert_eq!(
+        &Ledger::decode(&raw).unwrap().bindings[scope]["daily"].binding_id,
+        id
+    );
+    let mut migrated = Ledger::decode(&ledger.encode().unwrap()).unwrap();
+    assert_eq!(&migrated.bindings[scope]["daily"].binding_id, id);
+    let entries = migrated.bindings.get_mut(scope).unwrap();
+    assert_ne!(entries["alerts"].binding_id, *id);
+    entries.get_mut("alerts").unwrap().binding_id = id.clone();
+    assert!(Ledger::decode(&migrated.encode().unwrap()).is_err());
+}
+
+#[test]
 fn rename_preserves_progress_per_identity_and_invalidates_stale_receipts() {
     let mut lab = Lab::new();
     lab.catalog(json!({"op":"define","title":"Private list","threads":[lab.id]}))

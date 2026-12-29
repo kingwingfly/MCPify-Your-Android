@@ -13,7 +13,7 @@ use phone_mcp_core::{
         random_bytes, sha384_hex,
     },
     safety,
-    types::ClientRole,
+    types::{BindingId, ClientRole},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use schemars::JsonSchema;
@@ -104,7 +104,7 @@ enum Start {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Pull {
-    /// Exact owner-created subscription name. Use list_message_subscriptions if unknown.
+    /// Use the exact binding_id (b:…) or the current binding name from list_message_subscriptions.
     pub subscription: String,
     /// Omit for a named subscription. If prompted, copy a returned conversation_id exactly.
     #[serde(default, deserialize_with = "explicit_value")]
@@ -134,6 +134,7 @@ fn explicit_value<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Ack {
+    /// Prefer the exact binding_id from the pull. A current binding name is also accepted.
     pub subscription: String,
     /// One completed chat. Use this with receipt or pass batches instead.
     #[serde(default, deserialize_with = "explicit_value")]
@@ -244,6 +245,8 @@ struct Progress {
 #[derive(Serialize, Deserialize)]
 struct Subscription {
     #[serde(default)]
+    binding_id: String,
+    #[serde(default)]
     definition_id: String,
     revision: String,
     paused: bool,
@@ -278,6 +281,19 @@ impl Progress {
 
 fn revision() -> Result<String> {
     Ok(hex_encode(random_bytes::<16>()?.as_ref()))
+}
+
+// Resolve inside the actor, after selecting this enrollment. A missing ID
+// must never fall through to lookup by name, even when a label was reused.
+fn resolve(entries: &Entries, selector: &mut String) -> Result<()> {
+    if selector.starts_with("b:") {
+        let (name, _) = entries
+            .iter()
+            .find(|(_, sub)| sub.binding_id == *selector)
+            .context("SUBSCRIPTION_UNAVAILABLE")?;
+        selector.clone_from(name);
+    }
+    Ok(())
 }
 
 fn active<'a>(entries: &'a Entries, name: &str) -> Result<&'a Subscription> {
@@ -418,7 +434,10 @@ impl StorageActor {
         match req.action {
             Action::Catalog(_) => unreachable!(),
             Action::Status => self.subscription_status(entries, &identity, false),
-            Action::Pull(p) => self.pull(entries, &identity, p),
+            Action::Pull(mut p) => {
+                resolve(entries, &mut p.subscription)?;
+                self.pull(entries, &identity, p)
+            }
             Action::Manage(change) => {
                 if !matches!(change, Change::List) {
                     self.change_binding(&mut ledger, &identity, change)?;
@@ -433,8 +452,9 @@ impl StorageActor {
                 result["definitions"] = json!(ledger.summaries());
                 Ok(result)
             }
-            Action::Ack(permit, ack) => {
+            Action::Ack(permit, mut ack) => {
                 ensure!(leaf.policy.can_ack(), "AGENT_READ_ONLY");
+                resolve(entries, &mut ack.subscription)?;
                 let advanced = self.acknowledge(entries, &identity, ack)?;
                 if advanced {
                     let sealed = self.seal_ledger(&ledger)?;
@@ -521,7 +541,7 @@ impl StorageActor {
                 continue;
             }
             let pending: i64 = threads.iter().map(|t| t.pending).sum();
-            let mut item = json!({"subscription":name,"paused":sub.paused,"pending":pending,"last_ack_ms":sub.last_ack_ms,"conversations":threads});
+            let mut item = json!({"binding_id":sub.binding_id,"subscription":name,"paused":sub.paused,"pending":pending,"last_ack_ms":sub.last_ack_ms,"conversations":threads});
             if manager {
                 item["confirmed_batches"] = json!(sub.confirmed_batches);
                 item["definition_id"] = json!(&sub.definition_id);
@@ -565,7 +585,9 @@ impl StorageActor {
                 let quota = total / ids.len() + usize::from(i < total % ids.len());
                 batches.push(self.pull_one(sub, who, &req.subscription, id, Some(quota as u32))?);
             }
-            return Ok(json!({"subscription":req.subscription,"batches":batches}));
+            return Ok(
+                json!({"binding_id":sub.binding_id,"subscription":req.subscription,"batches":batches}),
+            );
         }
         let id = match req.conversation_id.as_deref() {
             Some(id) => id,
@@ -578,7 +600,7 @@ impl StorageActor {
                     [only] => only.conversation_id,
                     _ => {
                         return Ok(json!({
-                            "status":"choose_conversation","subscription":req.subscription,
+                            "status":"choose_conversation","binding_id":sub.binding_id,"subscription":req.subscription,
                             "conversations":threads,
                             "next":"Call pull_shared_messages with this subscription and up to 8 requested pending IDs in conversation_ids. Report any gaps."
                         }));
@@ -619,7 +641,7 @@ impl StorageActor {
             None
         };
         Ok(
-            json!({"subscription":name,"conversation_id":id,"messages":page["messages"].take(),
+            json!({"binding_id":sub.binding_id,"subscription":name,"conversation_id":id,"messages":page["messages"].take(),
             "has_more":page["has_more"],"receipt":receipt,
             "coverage":{"source":"captured_notifications","chat_history_complete":"unknown","gap":progress.gap}}),
         )

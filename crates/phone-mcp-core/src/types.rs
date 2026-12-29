@@ -9,7 +9,43 @@ fn default_true() -> bool {
     true
 }
 
-/// A binding name is scoped to the paired Agent. Preserve case and spelling
+/// Stable within a pairing. The reserved prefix cannot collide with an
+/// owner-entered name. This is a selector, never an authorization credential.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct BindingId(String);
+
+impl BindingId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for BindingId {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.strip_prefix("b:").is_some_and(|hex| {
+            hex.len() == 32
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        }) {
+            Ok(Self(value))
+        } else {
+            Err("expected b: followed by 32 lowercase hex digits")
+        }
+    }
+}
+
+impl FromStr for BindingId {
+    type Err = &'static str;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value.to_owned())
+    }
+}
+
+/// A binding name is scoped to the paired identity. Preserve case and spelling
 /// exactly. Keep the same character set and code point limit in Manager.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubscriptionName(String);

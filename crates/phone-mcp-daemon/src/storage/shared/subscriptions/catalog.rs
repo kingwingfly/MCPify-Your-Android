@@ -1,9 +1,10 @@
 //! Owner-only subscription definitions. A binding is addressed by its local
-//! name under a stable enrollment. No definition metadata goes to MCP.
+//! name or opaque ID under a stable enrollment. No definition metadata goes to MCP.
 use super::*;
 
 const MAX_DEFINITIONS: usize = 128;
-const HEADER: &[u8] = b"prism-subscriptions/2\n";
+const V2: &[u8] = b"prism-subscriptions/2\n";
+const HEADER: &[u8] = b"prism-subscriptions/3\n";
 type Sources = BTreeMap<String, String>;
 
 #[derive(Serialize, Deserialize)]
@@ -21,9 +22,32 @@ pub(super) struct Ledger {
 
 impl Ledger {
     pub(super) fn decode(bytes: &[u8]) -> Result<Self> {
-        if let Some(v2) = bytes.strip_prefix(HEADER) {
-            return Ok(serde_json::from_slice(v2)?);
+        let mut ledger: Self = if let Some(v3) = bytes.strip_prefix(HEADER) {
+            serde_json::from_slice(v3)?
+        } else if let Some(v2) = bytes.strip_prefix(V2) {
+            serde_json::from_slice(v2)?
+        } else {
+            Self::from_v1(bytes)?
+        };
+        // Read-only calls never write. Two readers and the first writer must
+        // agree on each migrated ID, including if that write renames it.
+        for (scope, entries) in &mut ledger.bindings {
+            let mut seen = std::collections::BTreeSet::new();
+            for (name, sub) in entries {
+                if !bytes.starts_with(HEADER) {
+                    let seed = serde_json::to_vec(&("binding-v1", scope, name, &sub.revision))?;
+                    sub.binding_id = format!("b:{}", &sha384_hex(&seed)[..32]);
+                }
+                ensure!(
+                    sub.binding_id.parse::<BindingId>().is_ok() && seen.insert(&sub.binding_id),
+                    "invalid or duplicate binding ID"
+                );
+            }
         }
+        Ok(ledger)
+    }
+
+    fn from_v1(bytes: &[u8]) -> Result<Self> {
         // v1 has one source set per binding. Preserve even identically named
         // subscriptions independently. Stable IDs across reads until next save.
         let mut bindings: BTreeMap<String, Entries> = serde_json::from_slice(bytes)?;
@@ -145,6 +169,7 @@ impl Subscription {
     fn bind(id: String, sources: &Sources, position: Position) -> Result<Self> {
         Ok(Self {
             definition_id: id,
+            binding_id: format!("b:{}", revision()?),
             revision: revision()?,
             paused: false,
             last_ack_ms: None,

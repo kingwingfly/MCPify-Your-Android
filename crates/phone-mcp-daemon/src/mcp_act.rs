@@ -443,7 +443,7 @@ fn map_elicitation_error(err: ElicitationError) -> McpError {
 impl ActMcpServer {
     #[tool(
         name = "ack_shared_messages",
-        description = "Confirm completed pull_shared_messages results for one binding. Provide conversation_id and receipt or batches containing 1 to 8 distinct {conversation_id, receipt} pairs. A failed check commits none. Only use after the requested work succeeds and the user wants subscription progress advanced. Changes only this subscription. On a stale or uncertain result check subscription status before continuing. Never retry a write automatically.",
+        description = "Confirm completed pull_shared_messages results for one binding. Set subscription to the returned binding_id or current binding name. Provide conversation_id and receipt or batches containing 1 to 8 distinct {conversation_id, receipt} pairs. A failed check commits none. Only use after the requested work succeeds and the user wants subscription progress advanced. Changes only this subscription. On a stale or uncertain result check subscription status before continuing. Never retry a write automatically.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
