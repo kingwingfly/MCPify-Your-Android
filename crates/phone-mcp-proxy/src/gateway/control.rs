@@ -89,7 +89,9 @@ fn client_family(name: &str) -> Option<ClientFormat> {
     match name.to_ascii_lowercase().as_str() {
         "codex" | "codex-cli" | "codex_cli_rs" | "codex-mcp-client" | "codex_client"
         | "codex-tui" => Some(ClientFormat::Codex),
-        "antigravity" | "antigravity-cli" | "agy" | "google-antigravity" => Some(ClientFormat::Agy),
+        "antigravity" | "antigravity-cli" | "antigravity-client" | "agy" | "google-antigravity" => {
+            Some(ClientFormat::Agy)
+        }
         "claude" | "claude-code" | "claude-desktop" | "claude-ai" => Some(ClientFormat::Claude),
         "deepseek" | "dsh" => Some(ClientFormat::Dsh),
         "gemini" | "gemini-cli" | "gemini-cli-mcp-client" => Some(ClientFormat::Gemini),
@@ -673,6 +675,12 @@ pub(super) async fn serve(listener: UnixListener, routes: Vec<Arc<Route>>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn agy_reports_antigravity_client_on_initialize() {
+        assert_eq!(client_family("antigravity-client"), Some(ClientFormat::Agy));
+        assert_eq!(client_family("antigravity-client-custom"), None);
+    }
+
     #[tokio::test]
     async fn client_details_are_connection_local_and_drop_arbitrary_labels() {
         let control = Control::new(false);
