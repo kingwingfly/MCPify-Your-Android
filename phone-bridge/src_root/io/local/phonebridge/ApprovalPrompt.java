@@ -17,6 +17,8 @@ final class ApprovalPrompt {
     private final int displayId;
     final String viewerCheck;
     final boolean viewOnly;
+    private final boolean mainInput;
+    private final boolean onPhone;
     private final String chatPackage;
     private final String detail;
     final boolean chooseDuration;
@@ -30,10 +32,12 @@ final class ApprovalPrompt {
         this.displayId = MiniJson.getInt(op, "display_id", 0);
         this.kind = classify(op, once);
         this.chooseDuration = this.kind == Kind.SESSION && choices;
+        this.mainInput = "main_screen_input".equals(MiniJson.getString(op, "reason"));
+        this.onPhone = this.kind == Kind.ASSISTING && Boolean.TRUE.equals(op.get("on_phone"));
         Object check = op.get("viewer_check");
-        this.viewerCheck = this.kind == Kind.HELP && check instanceof String
+        this.viewerCheck = this.kind == Kind.HELP && !mainInput && check instanceof String
                 && ((String) check).matches("[0-9]{6}") ? (String) check : null;
-        this.viewOnly = this.kind == Kind.ASSISTING && Boolean.TRUE.equals(op.get("view_only"));
+        this.viewOnly = this.kind == Kind.ASSISTING && !mainInput && !onPhone && Boolean.TRUE.equals(op.get("view_only"));
         String type = MiniJson.getString(op, "kind");
         if ("session".equals(type)) this.detail = MiniJson.getString(op, "tool");
         else if ("help".equals(type)) this.detail = MiniJson.getString(op, "reason");
@@ -111,10 +115,17 @@ final class ApprovalPrompt {
         String action;
         switch (kind) {
             case HELP:
+                if (mainInput) return (zh ? "请在主屏输入" : "Type on the main screen") + appSuffix(zh);
                 if ("login".equals(detail)) return zh ? "请在手机上登录" : "Sign-in needed on your phone";
                 if ("verification".equals(detail)) return zh ? "请在手机上完成验证" : "Verify on your phone";
                 return zh ? "请在手机上手动输入" : "Type on your phone";
             case ASSISTING:
+                if (onPhone) return (zh ? "正在主屏操作" : "You have control on your phone") + appSuffix(zh);
+                if (mainInput) {
+                    String app = chatApp(zh);
+                    if (app == null) app = zh ? "原应用" : "the app";
+                    return zh ? "请在主屏打开" + app : "Open " + app + " on the main screen";
+                }
                 String held = zh ? "你已接手副屏 " + displayId : "You control display " + displayId;
                 return viewOnly ? held + (zh ? " · 电脑可观看" : " · Desktop viewing on") : held;
             case SESSION: return summary(zh);
@@ -125,6 +136,20 @@ final class ApprovalPrompt {
             default: return summary(zh) + (zh ? " · 请在棱镜管理中确认" : " · Review in Prism Manager");
         }
         return chatApp(zh) + " · " + action;
+    }
+
+    private String appSuffix(boolean zh) {
+        String app = chatApp(zh);
+        return app == null ? "" : " · " + app;
+    }
+
+    String handbackHint(boolean zh) {
+        if (onPhone || mainInput) {
+            return zh ? "完成后回桌面，再交还给 " + name + " 继续操作"
+                    : "Go Home when done. Hand back to let " + name + " continue.";
+        }
+        return zh ? "交还后，" + name + " 可查看和操作副屏"
+                : "Hand back to let " + name + " see and control this display";
     }
 
     String allowAction() {
@@ -155,7 +180,10 @@ final class ApprovalPrompt {
             if (help || privateDisplay) {
                 String reason = MiniJson.getString(op, "reason");
                 if (MiniJson.getInt(op, "display_id", 0) <= 0 || !("login".equals(reason)
-                        || "verification".equals(reason) || "manual_input".equals(reason))) continue;
+                        || "verification".equals(reason) || "manual_input".equals(reason)
+                        || "main_screen_input".equals(reason))) continue;
+                if (op.containsKey("on_phone") && !(op.get("on_phone") instanceof Boolean)) continue;
+                if (help && Boolean.TRUE.equals(op.get("on_phone"))) continue;
             }
             if (request == null || !request.matches("[0-9a-f]{64}") ||
                     pin == null || !pin.matches("[0-9a-f]{96}") ||

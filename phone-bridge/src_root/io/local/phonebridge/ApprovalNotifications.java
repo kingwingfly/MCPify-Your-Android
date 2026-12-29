@@ -184,8 +184,7 @@ final class ApprovalNotifications {
         if (prompt.kind == ApprovalPrompt.Kind.ASSISTING) {
             // Opening or dismissing the card never restores remote access.
             return notification.setOngoing(true)
-                    .setContentText(zh ? "交还后，" + prompt.name + " 可查看和操作副屏"
-                            : "Hand back to let " + prompt.name + " see and control this display")
+                    .setContentText(prompt.handbackHint(zh))
                     .addAction(action(zh ? "查看" : "Review", review))
                     .addAction(action(zh ? "交还副屏" : "Hand back", button(prompt, ApprovalReceiver.HAND_BACK, id)))
                     .build();

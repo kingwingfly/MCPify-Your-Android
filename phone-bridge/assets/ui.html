@@ -6409,27 +6409,37 @@
     const packageDisplay = escapeHtml(op.package || '') + ' · #' + Number(op.display_id);
     if (op.kind === 'help' || op.kind === 'assisting') {
       const active = op.kind === 'assisting';
-      const reason = op.reason === 'manual_input' ? localText('手动输入','Type on phone')
+      const mainInput = op.reason === 'main_screen_input';
+      const moved = op.on_phone === true;
+      if ((moved && !active) || (op.on_phone != null && typeof op.on_phone !== 'boolean')) return '';
+      const reason = mainInput ? localText('请在主屏输入','Type on the main screen')
+        : op.reason === 'manual_input' ? localText('手动输入','Type on phone')
         : op.reason === 'verification' ? localText('完成验证','Verify on phone')
         : op.reason === 'login' ? localText('登录','Sign in') : '';
       if (!reason || !Number.isInteger(op.display_id) || op.display_id <= 0) return '';
       const seconds = Number(item.seconds);
       if (!active && !(seconds >= 1 && seconds <= 56)) return '';
-      const badge = active ? localText('你已接手','You have control')
+      const badge = moved ? localText('主屏操作中','On your phone')
+        : active ? localText('你已接手','You have control')
         : `<span class="time-left" data-until="${Date.now()+seconds*1000}">${seconds} s</span>`;
-      const note = active && op.view_only === true
+      const note = moved
+        ? localText('完成后回到桌面，再从通知交还。对方只能在副屏继续。','When done, go Home and hand back from the notification. Work can resume on the virtual display.')
+        : mainInput
+        ? (active ? localText('请从主屏打开原应用。输入完成后回到桌面，从通知交还。','Open the app from the main screen. After typing, go Home and hand back from the notification.')
+          : localText('接手后请从主屏打开原应用输入。期间投屏暂停。','Take over, then open the app on the main screen to type. Casting stays paused.'))
+        : active && op.view_only === true
         ? localText('已允许原电脑观看。请勿输入密码或验证码。','The approved desktop can watch. Keep passwords and codes off this display.')
         : active
         ? localText('请在气泡中操作。交还前请离开含有隐私信息的页面。','Use the Bubble. Leave private screens before handing back.')
         : localText('接手期间，远程客户端无法查看或操作这个副屏。','While you have control, remote clients cannot see or use this display.');
-      return `<div class="rule-card approval-request" data-request="${item.request}" data-pin="${item.sha384}">
+      return `<div class="rule-card approval-request" data-request="${item.request}" data-pin="${item.sha384}" data-main="${moved || mainInput}" data-moved="${moved}">
         <div class="rule-top"><strong class="agent-name">${escapeHtml(item.name)}</strong>${badge}</div>
         <div class="rule-summary">${reason} · ${packageDisplay}</div>
         <div class="rule-summary">${note}</div>
         <div class="btn-row">${active ?
           `<button class="btn btn-primary" onclick="decideHelp(this,'return')">${localText('交还副屏','Hand back')}</button>`
           : `<button class="btn btn-tonal" onclick="decideHelp(this,'decline')">${localText('拒绝','Decline')}</button>
-             <button class="btn btn-primary" onclick="decideHelp(this,'take')">${op.viewer_check ? localText('私密接手','Take over privately') : localText('接手','Take over')}</button>`}
+             <button class="btn btn-primary" onclick="decideHelp(this,'take')">${op.viewer_check && !mainInput ? localText('私密接手','Take over privately') : localText('接手','Take over')}</button>`}
         </div></div>`;
     }
     let detail;
@@ -6529,9 +6539,12 @@
 
   function decideHelp(button, action) {
     if (action !== 'return') return decideOperation(button, false, action);
-    const name = button.closest('.approval-request').querySelector('.agent-name').textContent;
+    const card = button.closest('.approval-request');
+    const name = card.querySelector('.agent-name').textContent;
     openConfirm(localText('交还副屏？','Hand back this display?'),
-      name + localText(' 将重新看到并操作此副屏。请确认已离开私密页面。',' will regain access to this display. Check that private details are hidden.'),
+      name + (card.dataset.moved === 'true'
+        ? localText(' 可在副屏重新打开原应用。请确认操作已完成，私密信息已隐藏。',' may reopen the app on a virtual display. Finish your work and hide private details first.')
+        : localText(' 将重新看到并操作此副屏。请确认已离开私密页面。',' will regain access to this display. Check that private details are hidden.')),
       () => decideOperation(button, false, action), '', true);
   }
 
@@ -6550,9 +6563,12 @@
       if (res.ok) {
         renderOperations(res.data.operations);
         if (request === durationRequest) closeUtility(document.getElementById('requestsScrim'));
-        showToast(helpAction === 'take' ? localText('已接手，请打开气泡','You have control. Open the Bubble.')
+        showToast(helpAction === 'take' && card.dataset.main === 'true' ? localText('已接手，请从主屏打开原应用','Open the app on the main screen.')
+          : helpAction === 'take' ? localText('已接手，请打开气泡','You have control. Open the Bubble.')
           : helpAction === 'return' ? localText('副屏已交还','Display handed back')
           : allow ? localText('已允许','Approved') : localText('已拒绝','Denied'));
+      } else if (helpAction === 'return' && card.dataset.main === 'true' && res.error !== 'PHONE_LOCKED') {
+        showToast(localText('尚未交还。请返回桌面后从通知交还。','Still private. Go Home and hand back from the notification.'));
       } else if (helpAction === 'return' && res.error !== 'PHONE_LOCKED') {
         showToast(localText('未交还。请回到原应用的普通页面再试，或关闭副屏。','Still private. Return to a safe screen in the original app or close the display.'));
       } else {

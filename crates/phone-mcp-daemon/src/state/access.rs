@@ -108,17 +108,21 @@ impl DaemonState {
         !self.identity_policy().is_ok_and(|p| p.packages.is_none())
     }
     pub fn check_app(&self, pkg: &str) -> Result<()> {
-        ensure!(self.identity_policy()?.allows(pkg), "APP_NOT_ALLOWED");
+        ensure!(
+            self.identity_policy()?.allows(pkg) && !self.phone_holds_app(pkg),
+            "APP_NOT_ALLOWED"
+        );
         Ok(())
     }
     pub fn check_window_apps(&self, w: &DeviceWindowState) -> Result<()> {
         let policy = self.identity_policy()?;
+        let allowed = |pkg: &str| policy.allows(pkg) && !self.phone_holds_app(pkg);
         ensure!(
-            policy.allows(&w.foreground_pkg)
+            allowed(&w.foreground_pkg)
                 && w.visible_windows
                     .iter()
                     .filter(|v| v.display_id == w.display_id && v.is_on_screen)
-                    .all(|v| policy.allows(&v.package)),
+                    .all(|v| allowed(&v.package)),
             "APP_NOT_ALLOWED"
         );
         Ok(())

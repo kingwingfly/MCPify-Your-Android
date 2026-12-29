@@ -1,4 +1,4 @@
-//! Phone-owned handoffs on a live, private display. No user-supplied strings,
+//! Phone-owned handoffs from a private display. No user-supplied strings,
 //! credentials, or continuations go into a request.
 use super::{
     ActCommit, DaemonState, ManagedVdEntry, StreamStopReason, approval::ConnectionPermit,
@@ -6,7 +6,7 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use phone_mcp_core::{
-    pqc::{hex_encode, random_bytes},
+    pqc::{hex_encode, random_bytes, sha384},
     types::RuntimeMode,
 };
 use schemars::JsonSchema;
@@ -21,6 +21,8 @@ const WAIT: Duration = Duration::from_secs(55);
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Reason {
     ManualInput,
+    /// The editor cannot be verified on this display. The owner opens the app.
+    MainScreenInput,
     Login,
     Verification,
 }
@@ -57,6 +59,7 @@ pub(crate) struct Help {
     viewer: Option<Viewer>,
     id: String,
     card: String,
+    phone_card: String,
     reason: Reason,
     package: String,
     epoch: u64,
@@ -117,11 +120,56 @@ impl Help {
 
     pub(crate) fn status(&self, id: u32, requester: &ConnectionPermit) -> Value {
         let pending = self.until.is_some();
-        json!({
+        let mut status = json!({
             "display_id": id, "status": if pending {"help_requested"} else {"owner_assisting"},
             "request_id": (pending && self.access.same_connection(requester)).then_some(&self.id),
             "can_reopen": false, "next":"handoff_wait",
             "handoff":{"op":"wait","display_id":id}
+        });
+        if matches!(self.reason, Reason::MainScreenInput) {
+            status["owner_action"] = "main_screen_input".into();
+        }
+        if self.access.same_connection(requester) {
+            status["handoff"]["request_id"] = self.id.clone().into();
+        }
+        status
+    }
+
+    fn card(&self, id: u32, moved: bool) -> Option<Value> {
+        let client = self.access.client.as_ref()?;
+        Some(json!({
+            "request":if moved { &self.phone_card } else { &self.card },
+            "sha384":client.sha384, "name":client.label,
+            "seconds":self.until.map(|t|t.saturating_duration_since(Instant::now()).as_secs()+1),
+            "operation":{"kind":if self.until.is_some() {"help"} else {"assisting"},
+                "reason":self.reason,"display_id":id,"package":self.package,
+                "on_phone":moved,
+                "viewer_check":self.viewer().filter(|_|self.until.is_some() && !moved).map(|v|v.check.as_str()),
+                "view_only":!moved && self.until.is_none() && self.viewer().is_some()}
+        }))
+    }
+}
+
+// A request can outlive both the Android display and the original connection.
+// Only an accepted request for this exact application may survive the move.
+impl super::VdTombstone {
+    pub(crate) fn phone_help_returned(&self) -> bool {
+        self.handoff
+            .as_ref()
+            .is_some_and(|v| v.input.help_result == Some("returned"))
+    }
+
+    pub(super) fn phone_help(&self) -> Option<&Arc<Help>> {
+        self.handoff.as_ref()?.input.help.as_ref()
+    }
+}
+
+impl ManagedVdEntry {
+    pub(super) fn movable_help(&self) -> bool {
+        self.input.help.as_ref().is_none_or(|h| {
+            h.until.is_none()
+                && h.epoch == self.app_epoch
+                && self.foreground_pkg.as_ref() == Some(&h.package)
         })
     }
 }
@@ -201,21 +249,69 @@ impl DaemonState {
     // Called from the authenticated Manager queue only. The notification and
     // Agent receive independent IDs. Taking control rotates the Manager ID.
     pub(super) fn assistance_cards(&self) -> Vec<Value> {
-        self.vds.read().values().filter_map(|v|{
-            let h=v.input.help.as_ref()?;
-            if v.worker_gen!=self.android.worker_generation() || (h.until.is_some() && !h.valid_pending(v)) {
-                return None;
+        let live = self.vds.read();
+        let closed = self.vd_tombstones.read();
+        live.values()
+            .filter_map(|v| {
+                let h = v.input.help.as_ref()?;
+                if v.worker_gen != self.android.worker_generation()
+                    || (h.until.is_some() && !h.valid_pending(v))
+                {
+                    return None;
+                }
+                h.card(v.display_id, false)
+            })
+            .chain(
+                closed
+                    .iter()
+                    .filter_map(|t| t.phone_help()?.card(t.display_id, true)),
+            )
+            .collect()
+    }
+
+    pub(crate) fn phone_help_status(&self, id: u32, access: &ConnectionPermit) -> Option<Value> {
+        let tomb = self.recent_vd_tombstone(id)?;
+        let mut status = tomb.phone_help()?.status(id, access);
+        status["on_phone"] = true.into();
+        Some(status)
+    }
+
+    pub(super) fn phone_holds_app(&self, pkg: &str) -> bool {
+        self.vd_tombstones
+            .read()
+            .iter()
+            .any(|t| t.phone_help().is_some_and(|h| h.package == pkg))
+    }
+
+    // Disconnecting a client is not a handback. A revoked pin, changed
+    // policy or lost Android worker invalidates the whole recovery instead.
+    pub(crate) fn retire_stale_phone_help(&self, clients: &phone_mcp_core::config::AllowedClients) {
+        let mut changed = false;
+        {
+            let mut tombs = self.vd_tombstones.write();
+            for tomb in tombs.iter_mut() {
+                let Some(help) = tomb.phone_help() else {
+                    continue;
+                };
+                if !help
+                    .access
+                    .client
+                    .as_ref()
+                    .is_some_and(|c| c.is_current() && clients.clients.contains(c))
+                    || tomb
+                        .handoff
+                        .as_ref()
+                        .is_some_and(|v| v.worker_gen != self.android.worker_generation())
+                {
+                    tomb.handoff = None;
+                    changed = true;
+                }
             }
-            let client=h.access.client.as_ref()?;
-            Some(json!({
-                "request":h.card, "sha384":client.sha384, "name":client.label,
-                "seconds":h.until.map(|t|t.saturating_duration_since(Instant::now()).as_secs()+1),
-                "operation":{"kind":if h.until.is_some() {"help"} else {"assisting"},
-                  "reason":h.reason,"display_id":v.display_id,"package":h.package,
-                  "viewer_check":h.viewer().filter(|_|h.until.is_some()).map(|v|v.check.as_str()),
-                  "view_only":h.until.is_none() && h.viewer().is_some()}
-            }))
-        }).collect()
+        }
+        if changed {
+            self.vd_ready_notify.notify_waiters();
+            self.approvals_changed();
+        }
     }
 
     fn refresh_help(&self, id: u32) {
@@ -238,28 +334,51 @@ impl DaemonState {
         id: u32,
         access: &ConnectionPermit,
         timeout: Duration,
+        request: Option<&str>,
     ) -> Result<Option<Value>> {
         let deadline = Instant::now() + timeout;
         let mut original = None;
+        ensure!(request.is_none_or(|s| s.len() == 64), "HELP_EXPIRED");
+        let expected = request.map(|s| sha384(s.as_bytes()));
         loop {
             let changed = self.vd_ready_notify.notified();
             access.check(self)?;
-            let Some(vd) = self.active_vd(id) else {
+            let live = self.active_vd(id);
+            let moved = live.is_none();
+            let Some(vd) = live.or_else(|| self.recent_vd_tombstone(id)?.handoff) else {
+                ensure!(request.is_none(), "HELP_EXPIRED");
                 return Ok(None);
             };
-            if let Some((seq, request)) = &original {
-                ensure!(*seq == vd.created_seq, "DISPLAY_CHANGED");
+            let ticket = vd
+                .input
+                .help
+                .as_ref()
+                .map(|h| sha384(h.id.as_bytes()))
+                .or(vd.input.completed_help);
+            if let Some(expected) = expected {
                 ensure!(
-                    vd.input.help.as_ref().is_none_or(|h| &h.id == request),
+                    ticket == Some(expected)
+                        && vd
+                            .input
+                            .help
+                            .as_ref()
+                            .is_none_or(|h| h.access.same_connection(access)),
                     "HELP_EXPIRED"
                 );
+            }
+            if let Some((seq, first)) = original {
+                ensure!(seq == vd.created_seq, "DISPLAY_CHANGED");
+                ensure!(ticket == first, "HELP_EXPIRED");
             }
             let Some(help) = vd.input.help else {
                 return Ok(None);
             };
-            original.get_or_insert_with(|| (vd.created_seq, help.id.clone()));
+            original.get_or_insert((vd.created_seq, ticket));
             if Instant::now() >= deadline {
                 let mut status = help.status(id, access);
+                if moved {
+                    status["on_phone"] = true.into();
+                }
                 status["wait_timed_out"] = true.into();
                 return Ok(Some(status));
             }
@@ -298,6 +417,19 @@ impl DaemonState {
         access.check(self)?;
         let help = commit.run(|| {
             let mut all = self.vds.write();
+            // Reserve a slot before accepting a request. New closures can
+            // evict ordinary history, never an owner-held application.
+            let live = all.values().filter(|v| v.input.help.is_some()).count();
+            let moved = self
+                .vd_tombstones
+                .read()
+                .iter()
+                .filter(|t| t.phone_help().is_some())
+                .count();
+            ensure!(
+                live + moved < super::MAX_VIRTUAL_DISPLAYS,
+                "HELP_CAPACITY_REACHED"
+            );
             let vd = all
                 .get_mut(&id)
                 .filter(|v| {
@@ -310,11 +442,17 @@ impl DaemonState {
                 .context("DISPLAY_CHANGED")?;
             let ticket = nonce()?;
             let card = nonce()?;
+            let phone_card = nonce()?;
             vd.invalidate_layout();
             let help = Arc::new(Help {
-                viewer: self.existing_viewer(id, &access),
+                viewer: if matches!(reason, Reason::MainScreenInput) {
+                    None
+                } else {
+                    self.existing_viewer(id, &access)
+                },
                 id: ticket,
                 card,
+                phone_card,
                 access: access.clone(),
                 commit: commit.clone(),
                 package,
@@ -325,6 +463,7 @@ impl DaemonState {
             });
             vd.input.help = Some(help.clone());
             vd.input.help_result = None;
+            vd.input.completed_help = None;
             vd.last_used_ms = now_epoch_ms();
             self.snapshots.clear_display(id);
             Ok(help)
@@ -384,6 +523,7 @@ impl DaemonState {
                 .context("HELP_EXPIRED")?;
             vd.input.help = None;
             vd.input.help_result = Some(result);
+            vd.input.completed_help = Some(sha384(expected.id.as_bytes()));
             vd.input.needs_observation = result == "returned";
             vd.last_used_ms = now_epoch_ms();
             vd.invalidate_layout();
@@ -416,6 +556,15 @@ impl DaemonState {
             "IPC_CMD_FORBIDDEN"
         );
         let _guard = self.vd_lifecycle.lock().await;
+        let moved = self
+            .vd_tombstones
+            .read()
+            .iter()
+            .find(|t| t.phone_help().is_some_and(|h| h.phone_card == d.request))
+            .cloned();
+        if let Some(tomb) = moved {
+            return self.return_from_phone(&tomb, &d).await;
+        }
         let vd = self
             .active_vds()
             .into_iter()
@@ -442,6 +591,9 @@ impl DaemonState {
                 "HELP_TARGET_CHANGED"
             );
             agent.check_window_apps(&w)?;
+            if returning && matches!(h.reason, Reason::MainScreenInput) {
+                self.check_owner_left_app(&h.package).await?;
+            }
         }
         #[cfg(not(test))]
         ensure!(!crate::gate::probe_keyguard_locked().await, "PHONE_LOCKED");
@@ -497,6 +649,87 @@ impl DaemonState {
         }
     }
 
+    // Some apps open a second task on the phone. Check the main screen
+    // even if the original display has not been retired by Android.
+    async fn check_owner_left_app(&self, pkg: &str) -> Result<()> {
+        #[cfg(test)]
+        let main = self
+            .test_window_states
+            .lock()
+            .as_ref()
+            .and_then(|m| m.get(&0))
+            .cloned()
+            .context("HELP_TARGET_UNAVAILABLE")?;
+        #[cfg(not(test))]
+        let main = crate::gate::probe_display_window_state(0)
+            .await
+            .map_err(|_| anyhow::anyhow!("HELP_TARGET_UNAVAILABLE"))?;
+        ensure!(
+            main.display_id == 0 && !main.locked && main.screen_on && main.ce_unlocked,
+            "PHONE_LOCKED"
+        );
+        ensure!(
+            !main.foreground_pkg.is_empty()
+                && main
+                    .visible_windows
+                    .iter()
+                    .any(|w| w.display_id == 0 && w.is_on_screen),
+            "HELP_TARGET_UNAVAILABLE"
+        );
+        crate::gate::check_main_display_foreground_conflict(&main, pkg)
+            .map_err(|_| anyhow::anyhow!("FOREGROUND_CONFLICT"))
+    }
+
+    // Called under vd_lifecycle. The primary display is only used for the
+    // anti-steal check. No frame, window or input target is returned to MCP.
+    async fn return_from_phone(&self, tomb: &super::VdTombstone, d: &Decision) -> Result<()> {
+        let h = tomb.phone_help().context("HELP_EXPIRED")?;
+        let client = h.access.client.as_ref().context("HELP_EXPIRED")?;
+        ensure!(
+            d.help_action == Action::Return
+                && d.viewer_check.is_none()
+                && h.until.is_none()
+                && d.sha384 == client.sha384
+                && tomb.owner.as_deref() == Some(client.scope()),
+            "APPROVAL_MISMATCH"
+        );
+        self.check_owner_left_app(&h.package).await?;
+        #[cfg(not(test))]
+        ensure!(!crate::gate::probe_keyguard_locked().await, "PHONE_LOCKED");
+        {
+            let dir = std::fs::File::open(&self.paths.pki_dir)?;
+            dir.try_lock().context("PKI_BUSY")?;
+            super::approval::current(&self.paths, client)?;
+            ensure!(
+                client.policy.can_control() && client.policy.allows(&h.package),
+                "APP_NOT_ALLOWED"
+            );
+            let policy = self.policy.read();
+            ensure!(!policy.0.act_paused, "ACT_PAUSED_BY_USER");
+            let mut closed = self.vd_tombstones.write();
+            let entry = closed
+                .iter_mut()
+                .find(|t| {
+                    t.display_id == tomb.display_id
+                        && t.closed_at_ms == tomb.closed_at_ms
+                        && t.phone_help().is_some_and(|held| Arc::ptr_eq(held, h))
+                })
+                .and_then(|t| t.handoff.as_mut())
+                .context("HELP_EXPIRED")?;
+            ensure!(
+                entry.worker_gen == self.android.worker_generation() && entry.movable_help(),
+                "HELP_TARGET_CHANGED"
+            );
+            entry.input.help = None;
+            entry.input.help_result = Some("returned");
+            entry.input.completed_help = Some(sha384(h.id.as_bytes()));
+        }
+        // A separate, signed reopen checks the original key and revalidates
+        // all window gates. Handback itself must never launch an application.
+        self.refresh_help(tomb.display_id);
+        Ok(())
+    }
+
     async fn help_window(&self, id: u32) -> Result<crate::gate::DeviceWindowState> {
         #[cfg(test)]
         if let Some(w) = self
@@ -524,13 +757,13 @@ impl DaemonState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{actuation::InputIntent, gate::DeviceWindowState, state::approval::tests::setup};
     use phone_mcp_core::config::AgentApproval;
     use tokio_util::sync::CancellationToken;
 
-    fn phone() -> (
+    pub(crate) fn phone() -> (
         tempfile::TempDir,
         DaemonState,
         DaemonState,
@@ -575,20 +808,110 @@ mod tests {
         }
     }
 
+    pub(crate) fn main_screen(owner: &DaemonState, pkg: &str, locked: bool) {
+        let mut windows = owner.test_window_states.lock();
+        let windows = windows.as_mut().unwrap();
+        let mut main = windows[&7].clone();
+        main.display_id = 0;
+        main.foreground_pkg = pkg.into();
+        main.locked = locked;
+        main.visible_windows = vec![crate::gate::VisibleWindow {
+            display_id: 0,
+            title: String::new(),
+            package: pkg.into(),
+            is_on_screen: true,
+            flag_secure: false,
+        }];
+        windows.insert(0, main);
+    }
+
+    #[tokio::test]
+    async fn disconnected_owner_hold_survives_history_eviction_but_not_revocation() {
+        let (_tmp, owner, agent, client) = phone();
+        let old = agent.active_vd(7).unwrap();
+        ask(&agent, &client).await.unwrap();
+        let pending = owner.approval_list().pop().unwrap();
+        owner
+            .decide_help(decision(&pending, Action::Take))
+            .await
+            .unwrap();
+        owner
+            .destroy_vd_by_id(Some(7), false, crate::state::VdCloseReason::HandedOffToUser)
+            .await
+            .unwrap();
+        let moved = owner.approval_list().pop().unwrap();
+        client.stop.cancel();
+        owner.retire_stale_phone_help(
+            &phone_mcp_core::config::AllowedClients::load(&owner.paths.allowed_clients_path)
+                .unwrap(),
+        );
+        for id in 10..30 {
+            let mut other = old.clone();
+            other.owner = Some("other".into());
+            other.display_id = id;
+            owner.record_vd_tombstone(&other, crate::state::VdCloseReason::ExplicitDestroy);
+        }
+        assert!(agent.insert_vd_entry(old).is_err());
+        assert!(owner.phone_holds_app("org.example.calculator"));
+        assert_eq!(owner.approval_list(), vec![moved.clone()]);
+        assert_eq!(
+            owner.vd_tombstones.read().len(),
+            super::super::MAX_VD_TOMBSTONES
+        );
+        owner.retire_stale_phone_help(&Default::default());
+        assert!(!owner.phone_holds_app("org.example.calculator"));
+        assert!(owner.approval_list().is_empty());
+        assert!(
+            owner
+                .decide_help(decision(&moved, Action::Return))
+                .await
+                .is_err()
+        );
+        assert!(agent.last_phone_handoff().is_none());
+    }
+
+    #[tokio::test]
+    async fn move_before_takeover_cannot_convert_an_unanswered_request_to_a_return() {
+        let (_tmp, owner, agent, client) = phone();
+        let ticket = ask(&agent, &client).await.unwrap();
+        let pending = owner.approval_list().pop().unwrap();
+        owner
+            .destroy_vd_by_id(Some(7), false, crate::state::VdCloseReason::HandedOffToUser)
+            .await
+            .unwrap();
+        assert!(owner.approval_list().is_empty());
+        assert!(
+            owner
+                .decide_help(decision(&pending, Action::Take))
+                .await
+                .is_err()
+        );
+        assert!(agent.last_phone_handoff().is_none());
+        assert!(
+            agent
+                .wait_for_help(7, &client, Duration::ZERO, ticket["request_id"].as_str())
+                .await
+                .is_err()
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn bounded_wait_survives_takeover_and_completes_only_on_handback() {
         let (_tmp, owner, agent, client) = phone();
         let request = ask(&agent, &client).await.unwrap();
-        assert_eq!(request["handoff"], json!({"op":"wait", "display_id":7}));
+        assert_eq!(
+            request["handoff"],
+            json!({"op":"wait", "display_id":7,"request_id":request["request_id"]})
+        );
         let short = Duration::from_millis(10);
         let timed = agent
-            .wait_for_help(7, &client, short)
+            .wait_for_help(7, &client, short, None)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(timed["wait_timed_out"], true);
         assert_eq!(timed["status"], "help_requested");
-        let wait = agent.wait_for_help(7, &client, Duration::from_secs(30));
+        let wait = agent.wait_for_help(7, &client, Duration::from_secs(30), None);
         tokio::pin!(wait);
         assert!(tokio::time::timeout(short, &mut wait).await.is_err());
         let card = owner.approval_list().pop().unwrap();
@@ -611,7 +934,7 @@ mod tests {
         );
         assert!(
             agent
-                .wait_for_help(7, &client, short)
+                .wait_for_help(7, &client, short, None)
                 .await
                 .unwrap()
                 .is_none()
@@ -626,7 +949,7 @@ mod tests {
         let (_tmp, owner, agent, client) = phone();
         let original = ask(&agent, &client).await.unwrap();
         let short = Duration::from_millis(10);
-        let wait = agent.wait_for_help(7, &client, Duration::from_secs(10));
+        let wait = agent.wait_for_help(7, &client, Duration::from_secs(10), None);
         tokio::pin!(wait);
         assert!(tokio::time::timeout(short, &mut wait).await.is_err());
         agent
@@ -640,7 +963,7 @@ mod tests {
             .decide_help(decision(&card, Action::Take))
             .await
             .unwrap();
-        let wait = agent.wait_for_help(7, &client, Duration::from_secs(10));
+        let wait = agent.wait_for_help(7, &client, Duration::from_secs(10), None);
         tokio::pin!(wait);
         assert!(tokio::time::timeout(short, &mut wait).await.is_err());
         client.stop.cancel();

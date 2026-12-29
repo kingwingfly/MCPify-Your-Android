@@ -1,4 +1,4 @@
-"""Build and exercise a permission-free input fixture exclusively on a fresh test AVD."""
+"""Build and exercise two permission-free input fixtures exclusively on a fresh test AVD."""
 import contextlib
 import io
 import json
@@ -17,6 +17,8 @@ from mcp_test import BIN, INIT, ROOT, call, process, require
 
 PACKAGE = "io.local.prisminputprobe"
 APK = CACHE / "input-probe.apk"
+PRIMARY = "io.local.prismprimaryprobe"
+PRIMARY_APK = CACHE / "primary-input-probe.apk"
 
 
 def build_probe():
@@ -24,39 +26,51 @@ def build_probe():
     # from all release components and never enter a dist directory.
     sys.path.insert(0, str(ROOT / "phone-vd-host"))
     import build as apk
-    from apk_resources import single_xml_table
 
     archive = io.BytesIO()
     with tarfile.open(fileobj=archive, mode="w") as inputs:
         inputs.add(ROOT / "android-common/stubs", arcname="common")
         inputs.add(apk.STUBS_DIR, arcname="stubs")
         inputs.add(apk.HOST_DIR / "tests/stubs", arcname="stubs")
-        inputs.add(apk.HOST_DIR / "tests/InputProbe.java", arcname="InputProbe.java")
-        inputs.add(apk.HOST_DIR / "tests/KeyboardProbe.java", arcname="KeyboardProbe.java")
+        for name in ("InputProbe", "KeyboardProbe", "DisplayImeProbe", "PasswordProbe"):
+            inputs.add(apk.HOST_DIR / f"tests/{name}.java", arcname=f"{name}.java")
+        for name in ("EditorTarget", "MiniJson"):
+            inputs.add(apk.SRC_DIR / f"io/local/vdhost/{name}.java", arcname=f"{name}.java")
         inputs.add(apk.R8_JAR, arcname="r8.jar")
     script = """
         cd /tmp
         tar xf -
         mkdir api app out
         javac --release 11 -d api $(find common stubs -name '*.java') >&2
-        javac --release 11 -cp api -d app InputProbe.java KeyboardProbe.java >&2
+        javac --release 11 -cp api -d app ./*.java >&2
         java -cp r8.jar com.android.tools.r8.D8 --release --min-api 31 --output out $(find app -name '*.class') >&2
         cat out/classes.dex
     """
     dex = subprocess.run(["podman", "run", "--rm", "-i", "--network=none", apk.PODMAN_IMAGE,
                           "sh", "-ec", script], input=archive.getvalue(), stdout=subprocess.PIPE, check=True).stdout
     require(dex.startswith(b"dex"), "Invalid input fixture")
+    # Distinct packages keep the two editors in separate tasks and processes.
+    with tempfile.TemporaryDirectory() as temp:
+        apk.SHARED_CACHE = Path(temp)
+        for package, output in ((PACKAGE, APK), (PRIMARY, PRIMARY_APK)):
+            sections = probe_sections(apk, dex, package)
+            output.write_bytes(apk.sign_apk_v2_v3(*sections))
+
+
+def probe_sections(apk, dex, package):
+    from apk_resources import single_xml_table
+
     manifest = apk.AxmlBuilder(sorted([*apk.MANIFEST_ATTR_RES_IDS, ("resource", 0x01010025)],
                                       key=lambda attr: attr[1]))
     ns = apk.ANDROID_NS
     string, number, flag = apk.TYPE_STRING, apk.TYPE_INT_DEC, apk.TYPE_INT_BOOLEAN
     manifest.start_ns("android", ns)
-    manifest.start_tag("manifest", [(None, "package", string, PACKAGE),
+    manifest.start_tag("manifest", [(None, "package", string, package),
                                     (ns, "versionCode", number, 1), (ns, "versionName", string, "0.1.0")])
     manifest.start_tag("uses-sdk", [(ns, "minSdkVersion", number, 31), (ns, "targetSdkVersion", number, 37)])
     manifest.end_tag("uses-sdk")
     manifest.start_tag("application", [(ns, "allowBackup", flag, False)])
-    manifest.start_tag("activity", [(ns, "name", string, ".InputProbe"),
+    manifest.start_tag("activity", [(ns, "name", string, PACKAGE + ".InputProbe"),
                                     (ns, "theme", apk.TYPE_REFERENCE, apk.THEME_MATERIAL_NO_ACTION_BAR),
                                     (ns, "exported", flag, True), (ns, "allowEmbedded", flag, True),
                                     (ns, "resizeableActivity", flag, True), (ns, "excludeFromRecents", flag, True)])
@@ -66,6 +80,12 @@ def build_probe():
         manifest.end_tag(tag)
     manifest.end_tag("intent-filter")
     manifest.end_tag("activity")
+    if package == PRIMARY:
+        manifest.end_tag("application")
+        manifest.end_tag("manifest")
+        manifest.end_ns("android", ns)
+        return apk.build_aligned_zip([("AndroidManifest.xml", manifest.build(), False),
+                                      ("classes.dex", dex, False)])
     # Only the system may bind the height-only panel. The fixture never queries editor text.
     manifest.start_tag("service", [(ns, "name", string, ".KeyboardProbe"),
                                    (ns, "permission", string, "android.permission.BIND_INPUT_METHOD"),
@@ -82,12 +102,9 @@ def build_probe():
     ime = apk.AxmlBuilder([])
     ime.start_tag("input-method", [])
     ime.end_tag("input-method")
-    sections = apk.build_aligned_zip([("AndroidManifest.xml", manifest.build(), False),
-                                      ("resources.arsc", single_xml_table(PACKAGE, "ime"), False),
-                                      ("res/xml/ime.xml", ime.build(), False), ("classes.dex", dex, False)])
-    with tempfile.TemporaryDirectory() as temp:
-        apk.SHARED_CACHE = Path(temp)
-        APK.write_bytes(apk.sign_apk_v2_v3(*sections))
+    return apk.build_aligned_zip([("AndroidManifest.xml", manifest.build(), False),
+                                  ("resources.arsc", single_xml_table(PACKAGE, "ime"), False),
+                                  ("res/xml/ime.xml", ime.build(), False), ("classes.dex", dex, False)])
 
 
 @contextlib.contextmanager
@@ -124,16 +141,133 @@ def events(guest):
     return re.findall(r"PRISM_PROBE ([a-zA-Z0-9 ]+)", output)
 
 
-def ime_status(guest):
-    # The current IME input editor, not the history of previously served apps.
-    marker = guest.shell("""dumpsys input_method | awk '
+def ime_binding(guest):
+    # Extract only the current fields. The transient connection identity is
+    # compared in memory and never included in logs or the test report.
+    lines = guest.shell("""dumpsys input_method | awk '
       /^  mInputEditorInfo:/ {editor=1;next}
       /^  m[A-Z]/ {editor=0}
-      editor && /packageName=io[.]local[.]prisminputprobe([ ,]|$)/ {probe=1}
-      /^  mStartedInputConnection=/ && !/mStartedInputConnection=null/ {connected=1}
-      END { print (connected && probe) ? "yes" : "no" }'""")
-    require(marker in ("yes", "no"), "No IME status")
-    return marker == "yes"
+      editor && /packageName=io[.]local[.]prisminputprobe([ ,]|$)/ {owner="probe"}
+      editor && /packageName=io[.]local[.]prismprimaryprobe([ ,]|$)/ {owner="primary"}
+      /^  mStartedInputConnection=/ {connection=$0}
+      /^ +mCurTokenDisplayId=/ {split($1,a,"=");display=a[2]}
+      /^ +mInputShown=true/ {shown=1}
+      END {print owner ? owner : "other";print display;print shown ? "yes" : "no";print connection}'""").splitlines()
+    require(len(lines) == 4 and lines[3].startswith("  mStartedInputConnection="), "Missing IME status")
+    owner, display, shown, connection = lines
+    if connection.endswith("=null"):
+        return None, display, False, None
+    return owner, display, shown == "yes", connection
+
+
+def active_keyboard(guest, display, *, private=None):
+    """Check system focus, per-display windows, keyboard placement and binding independently."""
+    windows = guest.shell("dumpsys window displays | grep -E 'Display: mDisplayId=|mCurrentFocus='")
+    focused = {}
+    current = None
+    for line in windows.splitlines():
+        match = re.search(r"Display: mDisplayId=(\d+)", line)
+        if match:
+            current = int(match[1])
+        elif "mCurrentFocus=" in line:
+            focused[current] = line
+    top = guest.shell("dumpsys input | grep 'FocusedDisplayId:'")
+    expected = "control" if display else "primary"
+    require(top == f"FocusedDisplayId: {display}", f"System focus missing on {expected} display")
+    if private is not None:
+        require(PACKAGE + "/" in focused.get(private, ""), "Prism editor lost its own window focus")
+    if display:
+        require(PRIMARY + "/" not in focused.get(0, ""), "Control did not move focus off the primary")
+    package, owner = (PACKAGE, "probe") if display else (PRIMARY, "primary")
+    require(package + "/" in focused.get(display, ""), "Test editor window lost focus")
+    served, token_display, shown, connection = ime_binding(guest)
+    require(served == owner and shown and token_display == str(display), "Keyboard did not follow system focus")
+    return connection
+
+
+def ime_policy(guest, did, *, overlay_policy=None):
+    require(type(did) is int and did > 0, "Cannot probe this display")
+    guest.verify()
+    args = str(did) if overlay_policy is None else f"{did} {overlay_policy}"
+    result = guest.shell(f"CLASSPATH=$(pm path {PACKAGE} | cut -d: -f2) "
+                         f"app_process64 /system/bin {PACKAGE}.DisplayImeProbe {args}")
+    require(result in ("policy=0", "policy=1"), "Unknown fixture display policy")
+    return int(result[-1])
+
+
+@contextlib.contextmanager
+def local_keyboard_control(guest):
+    # The guest starts without external displays. Only the stock Android
+    # simulated display gets a temporary policy change, never Prism's display.
+    guest.verify()
+    require(guest.shell("settings get global overlay_display_devices") == "null", "Existing guest overlay")
+    guest.shell("settings put global overlay_display_devices "
+                "'720x1280/300,own_content_only,should_show_system_decorations'")
+    try:
+        time.sleep(1)
+        displays = guest.shell("dumpsys window displays | grep 'Display: mDisplayId='")
+        ids = re.findall(r"Display: mDisplayId=([1-9]\d*) ", displays)
+        require(len(ids) == 1, "Expected one simulated display")
+        did = int(ids[0])
+        previous = ime_policy(guest, did)
+        try:
+            require(ime_policy(guest, did, overlay_policy=0) == 0, "Control requires local IME policy")
+            yield did
+        finally:
+            require(ime_policy(guest, did, overlay_policy=previous) == previous, "Control policy not restored")
+    finally:
+        guest.verify()
+        guest.shell(f"am force-stop {PACKAGE}; settings delete global overlay_display_devices")
+
+
+def check_concurrent_ime(guest, invoke):
+    """Keep a primary editor active while MCP targets a different synthetic app."""
+    guest.verify()
+    require(b"Success" in guest.adb("install", PRIMARY_APK), "Primary editor installation failed")
+    try:
+        guest.shell(f"am force-stop {PACKAGE}; am start -W --display 0 -n {PRIMARY}/{PACKAGE}.InputProbe >/dev/null; "
+                    "sleep 1; input -d 0 tap 210 200; sleep 1")
+        require("editorPasswordTypes" in events(guest), "A revealed password field escaped classification")
+        original = active_keyboard(guest, 0)
+        created = invoke("manage_virtual_display", op="create", name="ime-test",
+                         package=PACKAGE, width=720, height=1280, dpi=300)
+        did = created["virtual_display"]["display_id"]
+        require(did > 0 and created["launch"]["ready"], "IME display unavailable")
+        try:
+            require(ime_policy(guest, did) == 0, "Prism display did not receive local IME policy")
+            require(active_keyboard(guest, 0, private=did) == original, "Display launch changed the keyboard")
+            start = len(events(guest))
+            invoke("tap", display_id=did, expected_package=PACKAGE, x=210, y=200)
+            time.sleep(1)
+            markers = events(guest)[start:]
+            require({"editorTapped", "editorCreated", "editorRequested"} <= set(markers),
+                    "Private editor did not receive the tap, create a connection and request the IME")
+            require(active_keyboard(guest, 0, private=did) == original, "MCP displaced the primary keyboard")
+            start = len(events(guest))
+            guest.shell("input -d 0 tap 290 195; sleep .6")
+            require("editorPrimaryTapped" in events(guest)[start:], "Primary editor missed the return tap")
+            require(active_keyboard(guest, 0, private=did) == original, "Primary keyboard was rebound")
+        finally:
+            invoke("manage_virtual_display", op="destroy", display_id=did)
+
+        # Positive control with the same editor, local policy and geometry.
+        # The simulated display can take top focus. Only the guest driver taps it.
+        with local_keyboard_control(guest) as control:
+            # Android may focus the secondary launcher as soon as the display
+            # appears. Establish the primary baseline after that transition.
+            guest.shell(f"am force-stop {PACKAGE}; input -d 0 tap 800 190; sleep 1")
+            before_control = active_keyboard(guest, 0)
+            start = len(events(guest))
+            guest.shell(f"am start -W --display {control} -n {PACKAGE}/.InputProbe >/dev/null; "
+                        f"sleep 1; input -d {control} tap 210 200; sleep 1")
+            require("editorRequested" in events(guest)[start:], "Control editor did not request the keyboard")
+            active_keyboard(guest, control)
+            # The right edge of the primary editor is outside the simulated display.
+            guest.shell("input -d 0 tap 800 190; sleep 1")
+            require(active_keyboard(guest, 0) != before_control, "Expected a fresh connection after focus returned")
+    finally:
+        guest.verify()
+        require(b"Success" in guest.adb("uninstall", PRIMARY), "Primary editor removal failed")
 
 
 def check_input(guest, home):
@@ -142,15 +276,37 @@ def check_input(guest, home):
     try:
         with tempfile.TemporaryDirectory(dir=home) as temp, agent_service(guest, Path(temp)) as cfg:
             with contextlib.ExitStack() as stack:
-                def connect():
+                def connect(role="act"):
                     client = stack.enter_context(process(BIN / "phone-mcp-proxy", "stdio", "--config", cfg,
-                                                         "--endpoint", "act", "--preview", "silent"))
+                                                         "--endpoint", role, "--preview", "silent"))
                     require("result" in call(client, "initialize", INIT, 1), "Input test handshake failed")
                     call(client, "notifications/initialized", {})
                     return client
 
                 client = connect()
-                ids = iter(range(2, 20))
+                reader = connect("readonly")
+                ids = iter(range(2, 40))
+
+                def tree(*, blocked=False, **opts):
+                    query = {"name": "get_screen_tree", "arguments": {"display_id": did, **opts}}
+                    reply = call(reader, "tools/call", query, next(ids), timeout=30)
+                    result = reply.get("result", {})
+                    content = result.get("content", [])
+                    failed = "error" in reply or result.get("isError")
+                    if failed and not blocked and not opts and "SCREEN_TREE_UNAVAILABLE" in json.dumps(reply):
+                        require(not any(part.get("type") == "image" for part in content),
+                                "Unexpected frame on missing tree")
+                        return {"tree_status": "unavailable"}, []
+                    if blocked:
+                        require(failed and "BLOCKED_SENSITIVE_CONTEXT" in json.dumps(reply)
+                                and not any(part.get("type") == "image" for part in content),
+                                "Protected surface did not block observation")
+                        return
+                    require(content and not failed, "Screen tree request failed")
+                    info = json.loads(content[0]["text"])
+                    require(info["display_id"] == did and info["display"] == [720, 1280],
+                            "Tree escaped the fixture")
+                    return info, content[1:]
 
                 def invoke(name, /, expected=None, **args):
                     reply = call(client, "tools/call", {"name": name, "arguments": args}, next(ids), timeout=30)
@@ -176,7 +332,17 @@ def check_input(guest, home):
                 invoke("tap", x=210, y=200, **args)
                 time.sleep(.8)
                 require("editorTapped" in events(guest), "Private display missed editor")
-                vd_ime = ime_status(guest)
+                vd_ime = ime_binding(guest)[0] == "probe"
+                info, images = tree(image_if_sparse=True)
+                if info["tree_status"] == "unavailable":
+                    require(info["snapshot_id"] is None and not info["elements"] and len(images) == 1,
+                            "Missing root yielded a usable snapshot")
+                    invoke("input_text", text="probe", **args, expected="EDITOR_TREE_UNAVAILABLE")
+                else:
+                    require(info["tree_status"] == "ready" and not images and "image" not in info,
+                            "Normal editor should not trigger a screenshot")
+                    require(invoke("input_text", text="probe", clear_first=True, **args)["executed"],
+                            "Focused edit failed")
 
                 path = dict(x1=130, y1=780, x2=130, y2=810, hold_ms=320, duration_ms=1650,
                             via=[dict(x=600, y=790, at_ms=650), dict(x=130, y=795, at_ms=955),
@@ -238,12 +404,32 @@ def check_input(guest, home):
                             "Double tap changed location or pointer identity")
                     intervals.append(int(taps[2].split()[1]))
                     trace = markers
+                # Switch our local fixture to a drawing surface. A screenshot
+                # should be opt-in, tied to this display, and never permit a blind edit.
+                guest.verify()
+                guest.shell(f"input -d {did} tap 180 420; sleep .5")
+                sparse, images = tree()
+                require(sparse["tree_status"] in ("empty", "no_targets", "unavailable") and not images
+                        and "image" not in sparse, "Unrequested frame or unexpected controls")
+                frame, images = tree(image_if_sparse=True)
+                require(frame["tree_status"] == sparse["tree_status"] and frame["layout_id"] == info["layout_id"]
+                        and frame["image"]["orig_size"] == [720, 1280] and frame["image"]["out_size"] == [576, 1024]
+                        and len(images) == 1 and images[0]["type"] == "image" and images[0]["mimeType"] == "image/jpeg"
+                        and images[0]["data"].startswith("/9j/"), "Missing or misaligned sparse frame")
+                invoke("input_text", **args, text="probe", expected=(
+                    "EDITOR_TREE_UNAVAILABLE" if frame["tree_status"] == "unavailable" else "NO_FOCUSED_EDITOR"))
+                guest.shell(f"input -d {did} tap 540 420; sleep 1")
+                tree(image_if_sparse=True, blocked=True)
+                guest.shell(f"input -d {did} tap 180 420; sleep 1")
                 invoke("manage_virtual_display", op="destroy", display_id=did)
+                check_concurrent_ime(guest, invoke)
         guest.verify()
+        previous_taps = events(guest).count("editorTapped")
         guest.shell(f"am force-stop {PACKAGE}; am start -W --display 0 -n {PACKAGE}/.InputProbe >/dev/null; "
                     "sleep 1; input tap 210 200; sleep 1")
-        require(events(guest).count("editorTapped") == 2, "Physical display missed editor")
-        return {"virtual_ime_bound": vd_ime, "primary_ime_bound": ime_status(guest),
+        require(events(guest).count("editorTapped") == previous_taps + 1, "Physical display missed editor")
+        return {"virtual_ime_bound": vd_ime, "primary_ime_bound": ime_binding(guest)[0] == "probe",
+                "editor_tree": info["tree_status"], "canvas_tree": frame["tree_status"],
                 "double_tap_ms": intervals, "moves": int(moves), "reversals": int(turns), "elapsed_ms": int(elapsed)}
     finally:
         guest.verify()

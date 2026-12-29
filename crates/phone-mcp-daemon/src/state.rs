@@ -137,6 +137,7 @@ pub(crate) struct InputState {
     pub layout: Arc<tokio::sync::RwLock<()>>,
     pub help: Option<Arc<assistance::Help>>,
     pub help_result: Option<&'static str>,
+    pub completed_help: Option<[u8; 48]>,
     pub needs_observation: bool,
     desktop_until_ms: i64,
 }
@@ -516,8 +517,14 @@ impl DaemonState {
         drop(policy);
         self.clear_vd_gate_cache(None);
         if next.act_paused {
+            let mut ended_help = false;
             for tomb in self.vd_tombstones.write().iter_mut() {
+                ended_help |= tomb.phone_help().is_some();
                 tomb.handoff = None;
+            }
+            if ended_help {
+                self.vd_ready_notify.notify_waiters();
+                self.approvals_changed();
             }
         }
         if invalidate {
@@ -919,19 +926,27 @@ impl DaemonState {
                 entry.name
             );
         }
+        let new_id = entry.display_id;
+        let mut tombs = self.vd_tombstones.write();
+        if tombs
+            .iter()
+            .any(|t| t.display_id == new_id && t.phone_help().is_some())
+        {
+            bail!("DISPLAY_CHANGED");
+        }
         if let Some(old_id) = existing_same_name
             && old_id != entry.display_id
         {
             guard.remove(&old_id);
             self.snapshots.clear_display(old_id);
         }
-        let new_id = entry.display_id;
         guard.insert(new_id, entry);
-        drop(guard);
         // Clear any stale tombstone if Android reuses this display_id for a newly created VD.
-        let mut tombs = self.vd_tombstones.write();
         tombs.retain(|t| t.display_id != new_id);
-        for tomb in tombs.iter_mut().filter(|t| t.owner == self.identity_scope) {
+        for tomb in tombs
+            .iter_mut()
+            .filter(|t| t.owner == self.identity_scope && t.phone_help().is_none())
+        {
             tomb.handoff = None;
         }
         Ok(())
@@ -941,7 +956,11 @@ impl DaemonState {
         let mut tombs = self.vd_tombstones.write();
         tombs.retain(|t| t.display_id != entry.display_id);
         while tombs.len() >= MAX_VD_TOMBSTONES {
-            tombs.pop_front();
+            // Owner-held requests are reserved separately from ordinary history.
+            let Some(index) = tombs.iter().position(|t| t.phone_help().is_none()) else {
+                return;
+            };
+            tombs.remove(index);
         }
         tombs.push_back(VdTombstone {
             owner: entry.owner.clone(),
@@ -951,6 +970,7 @@ impl DaemonState {
             reason,
             closed_at_ms: now_epoch_ms(),
             handoff: (reason == VdCloseReason::HandedOffToUser
+                && entry.movable_help()
                 && !entry.app_exited
                 && !entry.human_locked
                 && entry.foreground_pkg.as_deref().is_some_and(|pkg| {
@@ -959,6 +979,13 @@ impl DaemonState {
             .then(|| ManagedVdEntry {
                 icon_png_b64: None,
                 icon_sha256: None,
+                // Reopening creates a new display. Never carry a previous
+                // handback or permission to act on the retired frame across.
+                input: InputState {
+                    help: entry.input.help.clone(),
+                    needs_observation: true,
+                    ..Default::default()
+                },
                 ..entry.clone()
             }),
         });
@@ -972,6 +999,9 @@ impl DaemonState {
             .iter()
             .rev()
             .find(|t| t.owner == self.identity_scope)?;
+        if tomb.phone_help().is_some() {
+            return None;
+        }
         Some((
             VdHandoff {
                 display_id: tomb.display_id,
@@ -989,7 +1019,7 @@ impl DaemonState {
 
     /// An explicit, signed request from the original owner. The retired ID
     /// is only a reference. Never send input to it or to the phone display.
-    pub async fn reopen_handoff(&self, key: VdHandoff) -> Result<u32> {
+    pub async fn reopen_handoff(&self, key: VdHandoff) -> Result<(u32, String)> {
         let permit = self.act_permit()?;
         let _launch = self.launch_lock.lock().await;
         let _lifecycle = self.vd_lifecycle.lock().await;
@@ -1007,7 +1037,9 @@ impl DaemonState {
         self.prepare_vd_host(true).await;
         let _ = self.write_health_file().await;
         self.notify_vd_state_changed().await;
-        Ok(id)
+        // Keep the intended app from the validated handoff. The caller
+        // probes readiness after releasing the launch and lifecycle locks.
+        Ok((id, package.to_owned()))
     }
 
     /// Look up the most recent tombstone recorded for `display_id` (bounded to last 10 destroyed VDs).
@@ -1303,6 +1335,11 @@ impl DaemonState {
                     vd.name
                 );
             }
+        }
+        // Read live entries first. A handoff publishes the retired entry
+        // before dropping the live display lock.
+        if self.phone_holds_app(pkg) {
+            bail!("VD_APP_CONFLICT: package is already in use");
         }
         Ok(())
     }
@@ -2258,13 +2295,19 @@ impl DaemonState {
 
         let removed_entry = {
             let mut guard = self.vds.write();
-            guard.remove(&target_id)
-        };
-        if let Some(ref entry) = removed_entry {
-            if entry.input.help.is_some() {
-                self.approvals_changed();
+            let removed = guard.remove(&target_id);
+            // Publish the handoff before releasing the display lock. A concurrent
+            // waiter or launcher must not see a gap between the two states.
+            if let Some(entry) = &removed {
+                self.record_vd_tombstone(entry, reason);
             }
-            self.record_vd_tombstone(entry, reason);
+            removed
+        };
+        if removed_entry
+            .as_ref()
+            .is_some_and(|entry| entry.input.help.is_some())
+        {
+            self.approvals_changed();
         }
         drop(turn);
         let had_local = removed_entry.is_some();

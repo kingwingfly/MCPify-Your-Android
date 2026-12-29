@@ -780,6 +780,7 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                     }
                     keep
                 });
+                state.retire_stale_phone_help(&latest);
                 clients_tx.send_replace(latest);
             }
             _ = lan_rx.changed() => {

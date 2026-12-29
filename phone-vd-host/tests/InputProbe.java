@@ -2,10 +2,14 @@ package io.local.prisminputprobe;
 
 import android.app.Activity;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.GestureDetector;
 import android.view.MotionEvent;
+import android.view.View;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 
@@ -24,15 +28,27 @@ public final class InputProbe extends Activity {
         pad.setOrientation(LinearLayout.VERTICAL);
         pad.setPadding(0, 100, 0, 0);
         pad.setFocusableInTouchMode(true);
+        boolean primary = "io.local.prismprimaryprobe".equals(getPackageName());
+        if (primary) io.local.vdhost.PasswordProbe.check(this);
+        String marker = primary ? "PRISM_PROBE editorPrimary" : "PRISM_PROBE editor";
         EditText field = new EditText(this) {
             @Override public InputConnection onCreateInputConnection(EditorInfo attrs) {
                 InputConnection connection = super.onCreateInputConnection(attrs);
-                if (connection != null) System.out.println("PRISM_PROBE editorCreated");
+                if (connection != null) System.out.println(marker + "Created");
                 return connection;
             }
         };
         field.setOnTouchListener((v, e) -> {
-            if (e.getActionMasked() == MotionEvent.ACTION_UP) System.out.println("PRISM_PROBE editorTapped");
+            if (e.getActionMasked() == MotionEvent.ACTION_UP) {
+                System.out.println(marker + "Tapped");
+                // Allow the normal touch handler to focus this editor first.
+                new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                    if (v.getWindowToken() == null) return;
+                    InputMethodManager ime = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                    ime.showSoftInput(v, 0);
+                    System.out.println(marker + "Requested");
+                }, 150);
+            }
             return false;
         });
         pad.addView(field, new LinearLayout.LayoutParams(-1, 160));
@@ -46,6 +62,14 @@ public final class InputProbe extends Activity {
             }
         });
         pad.setOnTouchListener((v, e) -> {
+            // Separate from the gesture lanes. The guest can switch to an
+            // unlabeled drawing surface and toggle FLAG_SECURE locally.
+            if (e.getActionMasked() == MotionEvent.ACTION_UP && e.getY() > 300 && e.getY() < 470) {
+                field.setVisibility(View.GONE);
+                pad.setBackgroundColor(0xff204864);
+                int secure = 0x00002000;
+                getWindow().setFlags(e.getX() > 360 ? secure : 0, secure);
+            }
             detector.onTouchEvent(e);
             return record(e);
         });

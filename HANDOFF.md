@@ -12,7 +12,7 @@
 - [GPUI 面板](README.md#gpui-管理面板) 与投屏共用可选的 `phone-mcp-view` 可执行文件。面板使用单独的桌面账号 Unix socket。Gateway 通过独立只读会话检查每个身份可见的状态，ADB 路由仅在完成手机认证后补充电量。暂停会断开现有连接，在路由配置目录保存 `desktop-paused`，重启后仍拒绝接入。暂停只影响本机 Gateway，投屏可由桌面用户手动开启和关闭。
 - [Linux 安装包](README.md#linux-安装包)包括 CLI、Gateway、配置示例和用户服务，面板与投屏可选。桌面用户明确启用 `phone-mcp-gateway.service` 后，它由用户的 `default.target` 启动，读取 `%E/phone-mcp/gateway.toml`，默认只读、无窗口。
 - 手机本地为每个配对身份签发只读和操作证书。两张证书指向同一个身份，副屏、事件、图标、输入和接手记录都按归属过滤。最多三个副屏。所有人仍共用手机上的应用数据。手机主人可在 root 版 Manager 查看、批准、拒绝和撤销配对。管理 ADB 上的 `agent approve` 和 `agent enroll` 仍有直接签发权。
-- 主屏接手时停止副屏视频并移除气泡。用户离开主屏应用后可从 GPUI 重新打开。切换锁屏策略会重建合适的副屏。锁屏许可每次服务启动默认关闭，全局暂停状态持久化。
+- 主屏接手时停止副屏视频并移除气泡。已接受的协助请求会跟随应用移到主屏，机主需明确交还。普通接管时，用户离开主屏应用后可从 GPUI 重新打开。切换锁屏策略会重建合适的副屏。锁屏许可每次服务启动默认关闭，全局暂停状态持久化。
 - Manager 只做管理。Capture 负责系统通知、分享和自身电池状态，Display 负责副屏交互。规则、是否清除通知、脱敏和加密存储都由 daemon 决定。root 服务按三个独立的 APK 签名指纹验证身份，必须保留配套的独立 DEX。
 - root daemon 用 inotify 监听 Manager 的 `bridge.sock` 创建事件，保留定时重试和每次连接的签名核验。一次性 `PeerIdentity` 输出完整结果后主动退出。更新启动逻辑时需同时部署 `shell_helper.dex`。Manager 通过一次 `get_status` 取得今日捕获、机主未读数、副屏和检查结果，未收到结果时不计为失败。只有 Manager 能从该接口取得这两个消息计数。root Manager 再异步调用 `list_agents` 获取已连接身份和副屏归属。总览不读取收件箱正文。
 - Manager 的导航分为总览、收件箱、远程访问和设置。随手记、保留策略及审批在独立底部面板。总览显示手机本地当天保留的通知数、在线身份 和活跃副屏。活动列表限制高度。「远程访问 → 配对身份」标题旁的「＋」接受新配对链接，原有连接无需重新配对。开关亮起表示功能开启，写入时仍使用 daemon 的暂停字段。非 root 版不请求 配对身份清单。
@@ -93,6 +93,69 @@ Gateway 可在[导出客户端配置](README.md#客户端配置)时为单条路�
 - [paste](https://rustsec.org/advisories/RUSTSEC-2024-0436.html) 出现在查看器锁文件中，未进入这次 Linux 或 Android 的常规和构建依赖树。以上均为间接依赖，暂未强制替换。
 
 ## 验证记录
+
+2026-12-29 **从气泡转到主屏输入，等待机主交还**
+
+- [操作步骤](README.md#请机主接手)和[主屏接手测试](crates/phone-mcp-daemon/src/mcp_flow.rs)覆盖私密接手、任务移动、通知更换、交还与重新观察。使用模拟的 root 身份、主屏窗口和任务事件，核对旧卡、其他配对身份、错误请求编号、锁屏与前台冲突均不能释放保护。另测断线、历史淘汰和撤销。
+- 独立 Android 16 模拟器里，用测试 APK 运行 Manager 的实际通知类。应用名取自模拟请求，审批回复来自模拟 IPC。系统通知没有保持投屏入口。接手后切换为主屏卡片，第一次交还模拟前台冲突，按钮恢复，无自动重发。第二次点按提交给当前请求，通知撤下，未启动管理界面。
+- Rust 工作区 262 项通过，7 项按默认配置跳过。格式、Clippy、Java、Shizuku 协议、两个语言的请求卡片、三种宽度的 WebView 以及六个 APK 检查通过。ARM64 静态 daemon 构建成功。Android 16 非 root 模拟器两次完整回归均通过 17 组，包括私有副屏输入、主屏接管、显式重开、读取新画面前禁止点按和冷启动。隔离验证结束后，经机主确认进入真机验收。
+- Android 17 正式手机在副屏空闲、无待审批通知时更新了 daemon、Manager、Display 与独立 DEX。Capture 保留原包。已核对三方签名、UID、通知及电池策略、配对证书与授权文件、订阅进度和消息库。通知监听和三个应用均已重连，服务仅监听回环地址，锁屏副屏关闭。通过原有 linux-ai 路由重新握手，操作端识别主屏输入请求，只读端识别空树附图选项。
+- 首次真机验收使用微信「文件传输助手」。机主接手后，原连接在第 21、28 和 35 秒均收到 `owner_assisting`、`on_phone=true` 和 `can_reopen=false`。第 35 秒收到 `last_help=returned` 后，原连接按给定参数重开一次，机主确认气泡恢复。立即检查前台时收到 `BLOCKED_SENSITIVE_CONTEXT`，稍后对同一新副屏检查成功。已关闭本次副屏。仅核对应用和副屏状态，未获取画面或聊天记录，未输入或发送文字。
+- 发现 `reopen` 在 Android 接受启动请求后就报告可以观察。改为释放启动及生命周期锁后复用新建副屏的前台核对。两次安全检查间隔 120 毫秒，副屏实例和布局须保持不变，前台应用须为原应用，且前台 Activity 一致，才报告 `launch.ready=true`。未就绪时返回新编号和等待条件，不重启应用。前台核对不会解除重新观察的要求。
+- 补丁通过 Rust 工作区 263 项测试，默认跳过 7 项，格式和 Clippy 通过。Android 16 模拟器 17 组通过。重开时钟后立即核对前台，再等气泡出现，未重新读屏的点按仍被拒绝。Android 17 真机仅更新 daemon，复核三个 APK、独立 DEX、配对、消息库和订阅状态，两个 MCP 端点均握手成功。
+- 真机复测微信「文件传输助手」。接手后第 7、14、21 秒均无法重开，原连接第 25 秒收到明确交还。单次 `reopen` 用时 1.11 秒，返回新编号及 `launch.ready=true`。立即用只读端 `wait_for(condition=foreground)` 核对前台，首次调用耗时 0.10 秒且成功。机主确认气泡恢复。测试仅查询状态，未截图、读聊天、代为输入或发送。收尾时活动副屏为 0，接手通知已撤下，三个组件和通知监听均在线，局域网与锁屏副屏保持关闭。
+
+2026-12-28 **缺少控件树时能否核验编辑器**
+
+在两台临时 Android 16 AOSP 模拟器上用空输入框对照。测试页面将子控件从无障碍遍历中排除。临时[自动填充服务](https://developer.android.com/reference/android/service/autofill/AutofillService)只检查测试页面当前请求的焦点 ID、窗口所在屏幕和输入类型，不读取表单值，始终回复无建议。这个服务只用于本次实验，未加入项目 APK。实验结束时恢复原自动填充设置并卸载测试包。
+
+| 测试页面 | 系统输入法 | 自动填充结果 |
+| --- | --- | --- |
+| 主屏 | 能识别普通文本和密码类型 | 首次点按可以区分普通框、密码框 |
+| Android 自带的模拟显示器取得顶层焦点 | 随焦点移到模拟显示器 | 同样可以区分两类输入框 |
+| Prism 私有副屏 | 继续服务主屏，或在主屏无输入时保持未连接 | 系统拒绝请求，测试应用主动调用 `requestAutofill` 也未取得结果 |
+
+第二台模拟器上，私有副屏点普通框、点密码框，以及测试应用在改变输入类型前后主动请求，四次均记录到目标不在顶层的系统拒绝。AOSP 的[自动填充请求](https://raw.githubusercontent.com/aosp-mirror/platform_frameworks_base/master/services/core/java/com/android/server/wm/ActivityTaskManagerService.java#L2980-L2984)要求[目标活动位于当前顶层](https://raw.githubusercontent.com/aosp-mirror/platform_frameworks_base/master/services/core/java/com/android/server/wm/ActivityTaskManagerService.java#L3195-L3215)。即使在主屏，同一输入框保持焦点从文本切换成密码时，输入法更新了类型，已回复无建议的自动填充服务没有收到更新。测试应用再次主动请求才取得新类型。因此不能沿用旧请求给 MCP 放行。未验证微信的内部实现，未对正式手机进行操作。
+
+另用 Android 的空 `EditText` 复现密码显示状态变化。[TextView](https://raw.githubusercontent.com/aosp-mirror/platform_frameworks_base/master/core/java/android/widget/TextView.java#L13210-L13227)会分别提供遮挡标志和输入类型。取消遮挡后，普通密码、网页密码和数字密码的 `isPassword()` 都变成假，可见密码从一开始就是假。四者仍保留[密码输入类型](https://developer.android.com/reference/android/text/InputType)。[EditorTarget](phone-vd-host/src/io/local/vdhost/EditorTarget.java)现在同时检查两种信号，绑定输入类别和子类型，忽略多行等附加标志。已识别的密码框不返回节点文字和描述，不允许 MCP 写入、提交，也不转入手动输入的剪贴板回退。此检查不对画面像素脱敏。
+
+[真实空密码框测试](phone-vd-host/tests/PasswordProbe.java)已加入模拟器回归。Android 16 完整回归 17 组通过。Java 测试直接核对控件树序列化和文字写入，密码控件的文字读取、描述读取与动作调用均为零。两个 Display 包及独立 DEX 已重新构建，六个正式 APK 检查通过。未安装到正式手机。
+
+2026-12-28 **主屏与副屏同时请求系统键盘**
+
+在全新的 Android 16 AOSP 模拟器上使用两个独立包，均运行同一份普通输入框代码。先让主屏输入框连上系统键盘，再点副屏输入框。副屏尺寸均为 720 × 1280、300 dpi。[测试探针](phone-vd-host/tests/DisplayImeProbe.java)回读了两块副屏的本地输入法策略。它只能在模拟器里修改 Android 自带的模拟显示器，不能修改 Prism 副屏或主屏。
+
+| 场景 | 系统顶层焦点 | 系统键盘和正在服务的编辑器 |
+| --- | --- | --- |
+| MCP 在 Prism 私有副屏点输入框 | 主屏，两屏各有焦点窗口 | 键盘仍在主屏，副屏创建、点按和主屏再次点按后的主屏输入连接标识均与操作前相同 |
+| 在 Android 自带的模拟显示器点相同输入框 | 模拟显示器，主屏窗口失焦 | 键盘和输入连接一起切到模拟显示器 |
+| 点回主屏输入框 | 主屏 | 主屏重新建立输入连接 |
+
+私有副屏上的应用收到触摸，`onCreateInputConnection` 返回了非空对象，随后显式调用了 `showSoftInput`。这些回调不足以证明系统输入法已绑定这个编辑器。[回归测试](scripts/emulator_input.py)同时检查每屏的焦点窗口、顶层输入焦点、键盘所在屏幕和输入法的当前连接。报告不保存连接标识。
+
+这符合 [Android 多屏输入法说明](https://source.android.com/docs/core/display/multi_display/ime-support)和 [AOSP 的输入法焦点检查](https://raw.githubusercontent.com/aosp-mirror/platform_frameworks_base/master/services/core/java/com/android/server/wm/WindowManagerService.java#L7699-L7741)。AOSP 给虚拟设备[选择自定义输入法](https://raw.githubusercontent.com/aosp-mirror/platform_frameworks_base/master/services/core/java/com/android/server/inputmethod/InputMethodManagerService.java#L2023-L2031)时也会切换当前输入法，启动输入前仍会[校验窗口和屏幕焦点](https://raw.githubusercontent.com/aosp-mirror/platform_frameworks_base/master/services/core/java/com/android/server/inputmethod/InputMethodManagerService.java#L3547-L3569)。
+
+保留主屏焦点保护和气泡代理键盘。当前实验没有证明 Android 17 真机上的微信会以相同方式创建输入连接，也没有验证无障碍节点缺失的原因。
+
+Android 16 完整回归 16 组通过，Java 测试通过。首次联跑发现系统模拟显示器创建时可能先取得顶层焦点。测试现在等它创建完再点主屏输入框，核对主屏已经绑定，才启动对照应用。六个正式 APK 和独立 DEX 均不含测试探针。本轮没有改动正式服务或真机。
+
+2026-12-28 **微信输入对照复测**
+
+- 正式手机保留已安装的 daemon、Display 和独立 DEX。临时检测程序编入工作区当前的 `EditorTarget`，在同一页面分别跑两轮压缩、完整和不预取刷新检查。只统计窗口、控件和输入法状态。机主操作空输入框，测试未截屏、读取正文、输入或发送消息。结束后通过原 MCP 连接关闭本轮副屏，核对活动副屏和临时检测目录均为零。
+- 主屏和私有副屏各有一个获得本屏焦点的微信窗口。两边的六次采样都仅有一个不可见根节点，子节点数为零，找不到焦点编辑器。根节点未标记为敏感，无法由此推断子节点缺失的原因。临时检测程序的新焦点识别逻辑和气泡键盘判断都未找到目标。
+- 主屏点按后，微信的输入连接在检测前、检测中和检测后都保持绑定。机主看到了光标和键盘。副屏点按后，微信没有输入法目标，主屏系统的输入法目标为 Display 窗口，但代理没有活动的编辑连接，系统报告键盘未显示。机主也没看到光标和键盘。
+- Android 16 隔离模拟器使用同一个无权限应用的普通输入框对照。分别点按私有副屏和主屏，测试应用都记录到触摸，窗口均在各自屏幕获得焦点。两次系统顶层焦点都在主屏。副屏测试时输入法没有绑定测试应用，主屏测试时绑定成功。此处仅验证输入连接，不能据此判断微信如何生成控件树。
+- [气泡探测](phone-vd-host/src/io/local/vdhost/VdBubbleActivity.java)只在检测到编辑焦点后才主动调起代理键盘。ShellHelper 创建副屏时已尝试设置[本地输入法策略](https://raw.githubusercontent.com/aosp-mirror/platform_frameworks_base/master/core/java/android/view/WindowManager.java#L654-L664)，未读取设置结果。AOSP 的[输入法焦点检查](https://raw.githubusercontent.com/aosp-mirror/platform_frameworks_base/master/services/core/java/com/android/server/wm/WindowManagerService.java#L7699-L7741)还区分系统顶层焦点和本屏窗口焦点。不能把 AOSP 的检查直接认定为这台手机上微信缺失控件的原因。
+- 对未公开可核验编辑器的页面，保留写入限制。若气泡也无法调起键盘，请机主在主屏处理。Agent 等待主屏释放应用后再显式恢复，重新观察结果，不重放输入或发送。
+
+2026-12-28 **副屏控件与按需附图，隔离验证**
+
+- 在无权限的测试应用里放置一个普通输入框。同一台 Android 16 模拟器上，主屏的压缩树有 3 个节点，完整树有 6 个节点，都能定位到唯一可设置文字的焦点编辑器。相同应用在私有副屏上收到了触摸，UiAutomation 两种模式均返回 0 个应用窗口，系统输入法也未绑定。主屏对照由独立的计数程序采集，MCP 始终只访问它的副屏。此前微信返回的是一个不可见的根节点，两个现象不能据此判定为同一原因。
+- 使用仅限模拟器的测试身份调用只读 `get_screen_tree`。无根节点时，默认请求仍报告 `SCREEN_TREE_UNAVAILABLE`。指定 `image_if_sparse=true` 后，返回 `tree_status=unavailable`、空的 `snapshot_id` 和一张 576 × 1024 的 JPEG。原始副屏为 720 × 1280。开启测试窗口的 `FLAG_SECURE` 后，原请求被拒且没有画面。两次缺少根节点的输入均返回 `EDITOR_TREE_UNAVAILABLE`。空树或截断树不能证明元素已消失。
+- 气泡键盘探测复用临时编辑连接，只取本屏最上层的焦点应用窗口。在 JVM 验证了非编辑宿主内唯一的焦点编辑器、过期宿主、残缺节点、密码和歧义目标。机主键盘探测只返回布尔值，MCP 仍禁止写入密码控件。
+- 首轮旋转复测中，测试请求回到竖屏后，气泡和副屏都保持横屏 1544 × 656。[Android 的 UiAutomationConnection](https://raw.githubusercontent.com/aosp-mirror/platform_frameworks_base/master/core/java/android/app/UiAutomationConnection.java) 会在断开时恢复之前的旋转设置。为缩短重叠时间，气泡独立探测只取一次完整树，复查由 Activity 延迟调度，配置变化取消待执行的探测。未修改手机旋转偏好。模拟器脚本在读到不一致的尺寸时只重读一次，仍检查精确尺寸、实际图像和布局变化。机主点按后的拒绝检查使用当前布局编号。
+- Android 16 模拟器完整回归 15 组通过，含非 root Shizuku 启动、横竖屏切换、键盘重排、旧坐标拒绝、机主操作优先、画中画、跨身份附图拒绝、撤销及冷重启。回归期间曾遇到授权按钮定位失败，测试增加了按包名、文字和边界核验按钮的路径。另有一次点按未取得预期的机主优先错误，旧脚本没有保留实际错误类别。以当前布局编号重新运行完整用例后返回预期拒绝。
+- Linux 工作区 259 项、GPUI 28 项、额外两项续期测试通过。格式、Clippy、Java、6 个 APK、无头依赖、ARM64 静态构建和桌面文件检查通过。未在正式手机上打开聊天应用或安装此次副屏改动。后续部署须在副屏空闲时一起更新 daemon、独立 DEX 和 Prism Display。
 
 2026-12-28 **安装后验收**
 
@@ -448,6 +511,8 @@ Android 17 真机覆盖安装 root Manager 后，配对、授权和开关状态�
 
 - 等待 55 秒。拒绝、取消、超时、连接终止或布局变化会使待处理请求失效。只接受预设原因，不存待执行动作或私密输入。通知和 Agent 使用不同的随机编号。Manager 接手时再次更换编号。
 - `handoff` 的 `wait` 操作等同一副屏上的同一次请求结束。默认 20 秒，单次最长 30 秒。等待不占用副屏输入锁，接手不会结束等待。`wait_timed_out` 只结束本次调用，客户端可继续等待。交还后检查 `last_help=returned` 和人工操作状态，重新观察再决定如何继续。关闭、拒绝、过期或取消后停止。
+- 主屏输入用 `main_screen_input`。Android 移动任务时，在同一次生命周期变更中移除副屏、保留已接手的请求并更新通知编号。Agent 继续等待原请求。副屏历史淘汰、客户端断开或等待超时不会释放机主控制。应用仍在主屏可见时拒绝交还。暂停远程操作、撤销原身份或丢失原工作进程会作废主屏协助记录，旧按钮和旧编号均不能恢复。
+- 交还只更新授权状态。符合重开条件时，`handoff.wait` 给出一次显式重开所需的参数。重新检查应用范围、主屏冲突和窗口保护后创建新副屏。旧控件编号和旧布局无效，空树和前台状态都不能解除输入限制。应用是否保留草稿或回到相同页面由应用决定。非 root 版本继续返回 `PHONE_HELP_UNAVAILABLE`。
 - 通过正式 USB 路由实测计算器。Agent 点 4，机主接手点 2。第一次等待 20.01 秒返回 `owner_assisting`，第二次等了 16.02 秒，在机主从管理页面交还时返回 `active` 和 `returned`。Agent 重新读取控件、确认 42、点 6，核对 426 后关闭副屏。没有要求机主给客户端发送继续消息。结束时活动副屏和审批通知均为 0。
 - 普通接手期间保持遮罩。只有正在取流的独立 TLS 连接能收到本次核对码，且须与请求者使用同一操作证书。通过通知明确选择保持投屏后，daemon 仅向该连接开放原应用的视频。断线、应用切换或窗口保护都会阻断画面。核对码不授予权限，MCP 读写和桌面输入仍冻结。GPUI 对浮动窗口按实测可用区域和解码帧比例修正尺寸，不改变平铺、最大化和全屏窗口。
 - Android 17 真机通过 USB 在计算器上验证私密接手。等待决定期间读屏已受限，接手时投屏暂停，Agent 的读取和点按均被拒绝。原连接退出后保护仍在。机主交还后投屏恢复，直接操作收到 `SCREEN_REFRESH_REQUIRED`，重新观察后点按成功。测试副屏已关闭。

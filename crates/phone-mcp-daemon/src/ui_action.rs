@@ -89,6 +89,9 @@ fn find_target(
     cached: Option<(&CachedSnapshot, u32)>,
     selector: Option<&Selector>,
 ) -> Result<Option<UiElement>, McpError> {
+    if live.elements.is_empty() && (cached.is_some() || selector.is_some()) {
+        return Err(invalid(ui_query::TREE_UNAVAILABLE));
+    }
     let target = if let Some((snap, eid)) = cached {
         let old = resolve_eid_from_snapshot(snap, eid, &live.foreground_pkg)
             .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
@@ -260,6 +263,11 @@ impl ActionScreen {
                     if id > 0 && state.check_vd_human_control(id).is_err() {
                         break;
                     }
+                    if after.elements.is_empty() || before.elements.is_empty() {
+                        value["feedback"] = json!({"available":false,"reason":"SCREEN_TREE_UNAVAILABLE",
+                            "next":"inspect_result_do_not_replay"});
+                        break;
+                    }
                     let matched = options.selector.as_ref().map_or_else(
                         || ui_query::changed(&before, &after),
                         |selector| after.elements.iter().any(|el| selector.matches(el)),
@@ -382,6 +390,22 @@ mod tests {
             })
             .collect();
         make_snapshot("s".into(), 0, 2, "test.clock".into(), 600, 800, elements)
+    }
+
+    #[test]
+    fn an_empty_tree_never_proves_a_missing_element() {
+        let empty = tree(&[]);
+        let selector = Selector {
+            editable: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            find_target(&empty, None, Some(&selector))
+                .unwrap_err()
+                .message,
+            ui_query::TREE_UNAVAILABLE
+        );
+        assert!(find_target(&empty, None, None).unwrap().is_none());
     }
 
     #[test]

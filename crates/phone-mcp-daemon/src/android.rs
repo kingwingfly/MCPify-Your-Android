@@ -1532,12 +1532,13 @@ impl AndroidBridge {
                         display_id == 0 || resp.truncated.is_some(),
                         "SCREEN_TREE_UNAVAILABLE: update ShellHelper"
                     );
-                    let elements = prune_shell_nodes(&resp.nodes, opts);
+                    let (elements, clipped) = prune_shell_nodes(&resp.nodes, opts);
+                    let truncated = resp.truncated.unwrap_or(true) || clipped;
                     return Ok(ScreenDumpResult {
                         package: resp.pkg,
                         source: "shell_helper",
                         elements,
-                        truncated: resp.truncated.unwrap_or(true),
+                        truncated,
                     });
                 }
                 let err_msg = resp.error.unwrap_or_else(|| "unknown".into());
@@ -1563,19 +1564,19 @@ impl AndroidBridge {
             }
         }
 
-        let (package, elements) = self.fallback_uiautomator_dump(opts).await?;
+        let (package, elements, truncated) = self.fallback_uiautomator_dump(opts).await?;
         Ok(ScreenDumpResult {
             package,
             source: "uiautomator",
             elements,
-            truncated: false,
+            truncated,
         })
     }
 
     async fn fallback_uiautomator_dump(
         &self,
         opts: PruneOptions,
-    ) -> Result<(String, Vec<UiElement>)> {
+    ) -> Result<(String, Vec<UiElement>, bool)> {
         let out = tokio::time::timeout(
             UIAUTOMATOR_FALLBACK_TIMEOUT,
             Command::new("/system/bin/uiautomator")

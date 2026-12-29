@@ -57,14 +57,16 @@ class Agent:
         response = self.send("tools/call", {"name": method, "arguments": args})
         result = response.get("result", {})
         failed = "error" in response or result.get("isError")
-        if expected_error:
-            require(failed and expected_error in json.dumps(response), f"Expected {expected_error}")
-            return
         if failed or not result.get("content"):
+            if failed and expected_error and expected_error in json.dumps(response):
+                return
             codes = ("HUMAN_ACTIVE_YIELD", "VD_HUMAN_LOCKED", "LOCKSCREEN_VD_DISABLED",
-                     "INVALID_DISPLAY_ID", "APP_NOT_ALLOWED", "429", "ACT_PAUSED_BY_USER")
+                     "INVALID_DISPLAY_ID", "APP_NOT_ALLOWED", "429", "ACT_PAUSED_BY_USER",
+                     "LAYOUT_CHANGED", "DISPLAY_CHANGED", "BLOCKED_SENSITIVE_CONTEXT",
+                     "SHELL_HELPER_TIMEOUT", "INPUT_BUSY")
             code = next((key for key in codes if key in json.dumps(response)), "unexpected response")
             raise RuntimeError(f"MCP {method} {args.get('op', '')} failed ({code})")
+        require(not expected_error, f"MCP {method} succeeded despite expected {expected_error}")
         return result["content"][0]["text"]
 
     def display(self, op, **kw):
@@ -202,10 +204,29 @@ def manager(guest, report, *, first_boot):
     wait(lambda: "uid=2000" in guest.shell("logcat -d -s PrismShizuku:I | grep bindApplication || true"),
          "Manager did not attach to Shizuku")
 
+    def enabled_button(package, label):
+        if package + "/" not in guest.shell("dumpsys window | grep mCurrentFocus || true"):
+            return None
+        xml = guest.shell("p=/data/local/tmp/prism-grant-$$.xml; "
+                          "uiautomator dump $p >/dev/null 2>&1 && cat $p; unlink $p 2>/dev/null || true")
+        if not xml:
+            return None
+        nodes = [node for node in ET.fromstring(xml).iter("node")
+                 if node.get("package") == package and node.get("enabled") == "true"
+                 and node.get("text", "").casefold() == label.casefold()]
+        if len(nodes) != 1:
+            return None
+        left, top, right, bottom = map(int, re.findall(r"-?\d+", nodes[0].get("bounds")))
+        if 0 <= left < right <= 900 and 0 <= top < bottom <= 1860:
+            return (left + right) // 2, (top + bottom) // 2
+        return None
+
     def press_starter(ready):
         # Binder attachment precedes the WebView redraw. The grant action is
         # tonal and the enabled Start button is blue. Ignore disabled buttons.
         target = (49, 87, 203) if ready else (231, 237, 255)
+
+        started = time.monotonic()
 
         def visible():
             pixel = screen(guest)
@@ -213,9 +234,18 @@ def manager(guest, report, *, first_boot):
                 abs(channel - expected) < 8
                 for x in (145, 755) for channel, expected in zip(pixel(x, y), target)
             )]
-            if not 12 <= len(rows) <= 25 or rows[-1] - rows[0] > 125:
+            if 12 <= len(rows) <= 25 and rows[-1] - rows[0] <= 125:
+                guest.shell(f"input tap 450 {rows[len(rows) // 2]}")
+                return True
+            if time.monotonic() - started < 3:
                 return False
-            guest.shell(f"input tap 450 {rows[len(rows) // 2]}")
+            # Scroll momentum depends on guest load. If the button rested
+            # outside the sampling band, require its exact label and bounds.
+            label = "Start phone service" if ready else "Allow Shizuku"
+            button = enabled_button("io.local.phonebridge", label)
+            if button is None:
+                return False
+            guest.shell(f"input tap {button[0]} {button[1]}")
             return True
 
         wait(visible, "Manager did not render the enabled Shizuku button")
@@ -225,21 +255,11 @@ def manager(guest, report, *, first_boot):
         # The system reports focus before Shizuku has drawn its dialog.
         # Locate the real grant button on this disposable guest.
         def grant_ready():
-            package = "moe.shizuku.privileged.api"
-            if package + "/" not in guest.shell("dumpsys window | grep mCurrentFocus || true"):
+            button = enabled_button("moe.shizuku.privileged.api", "Allow all the time")
+            if button is None:
                 return False
-            xml = guest.shell("p=/data/local/tmp/prism-grant-$$.xml; "
-                              "uiautomator dump $p >/dev/null 2>&1 && cat $p; unlink $p 2>/dev/null || true")
-            if not xml:
-                return False
-            nodes = [node for node in ET.fromstring(xml).iter("node")
-                     if node.get("package") == package and node.get("enabled") == "true"
-                     and node.get("text", "").lower() == "allow all the time"]
-            if len(nodes) != 1:
-                return False
-            left, top, right, bottom = map(int, re.findall(r"\d+", nodes[0].get("bounds")))
             snapshot(guest, report, "permission")
-            guest.shell(f"input tap {(left + right) // 2} {(top + bottom) // 2}")
+            guest.shell(f"input tap {button[0]} {button[1]}")
             return True
 
         wait(grant_ready, "Expected Shizuku grant button", 20)
@@ -317,22 +337,33 @@ def bubble_control(guest, report, agent, reader, did):
         return item
 
     def viewport(landscape):
-        windows = guest.shell("dumpsys window windows").split("Window #")
-        bubble = next(w for w in windows if "VdBubbleActivity" in w.split("\n")[0])
-        frame = re.search(r" frame=\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bubble)
-        require(frame, "Missing Bubble window geometry")
-        x, y, right, bottom = map(int, frame.groups())
-        size = [(right - x) & ~1, (bottom - y) & ~1]
-        item = display()
-        require((size[0] > size[1]) == landscape and size == [item["width"], item["height"]],
-                "Guest failed to fill the Bubble viewport")
+        # SystemUI rotation and the daemon's debounced resize settle separately.
+        # Re-read a mismatched pair once, after one Act list credit refills.
+        for attempt in range(2):
+            if attempt:
+                time.sleep(2.1)
+            windows = guest.shell("dumpsys window windows").split("Window #")
+            bubble = next((w for w in windows if "VdBubbleActivity" in w.split("\n")[0]), "")
+            frame = re.search(r" frame=\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bubble)
+            if not frame:
+                continue
+            x, y, right, bottom = map(int, frame.groups())
+            size = [(right - x) & ~1, (bottom - y) & ~1]
+            item = display()
+            actual = [item["width"], item["height"]]
+            if (size[0] > size[1]) == landscape and size == actual:
+                break
+        else:
+            require(frame, "Missing Bubble window geometry")
+            raise RuntimeError(f"Bubble viewport mismatch ({landscape=}, host={size}, display={actual})")
         meta = check_image(reader, "get_screen_image", display_id=did, max_long_edge=480, size=size)
         require(item["layout_id"] == meta.get("layout_id"), "MCP image uses a stale layout")
         return meta["layout_id"]
 
     args = dict(display_id=did, expected_package=CLOCK, x=235, y=75)
-    agent.tool("tap", **args, expected_error="HUMAN_ACTIVE_YIELD")
     portrait = viewport(False)
+    # Submit a current layout so only active human control should stop this tap.
+    agent.tool("tap", **args, layout_id=portrait, expected_error="HUMAN_ACTIVE_YIELD")
     guest.shell("wm set-ignore-orientation-request true; wm fixed-to-user-rotation enabled; "
                 "wm user-rotation lock 1; sleep 1.5")
     try:
@@ -481,7 +512,7 @@ def check_batch(agent, did):
             "Incorrect batch progress")
 
 
-def check_handoff(guest, agent, other, reader, did):
+def check_handoff(guest, agent, other, reader, did, size):
     # Simulate the owner opening Clock from the launcher's icon. Only the
     # guest shell interacts with the main display, never a delegated agent.
     guest.verify()
@@ -501,9 +532,20 @@ def check_handoff(guest, agent, other, reader, did):
     new = json.loads(agent.tool("handoff", **key))
     fresh = new["display_id"]
     require(new["status"] == "reopened" and fresh > 0 and fresh != did, "Reopen reused the retired display")
-    wait(lambda: has_bubble(guest, fresh), "Reopen did not restore the Bubble")
+    launch = new["launch"]
+    require(launch["package"] == CLOCK, "Reopen verified the wrong app")
+    if launch["ready"]:
+        require(new["next"] == "refresh_screen_before_continuing" and launch["source"] == "foreground",
+                "Reopen readiness lacks a checked foreground")
+    else:
+        require(new["next"] == "wait_for" and launch["condition"] == "foreground" and launch["do_not_relaunch"],
+                "A delayed window should wait without another launch")
+    # Probe immediately. Waiting for the Bubble first hides the window startup race.
     visible = json.loads(reader.tool("wait_for", condition="foreground", package=CLOCK, display_id=fresh))
     require(visible["matched"], "Clock missing on reopened display")
+    wait(lambda: has_bubble(guest, fresh), "Reopen did not restore the Bubble")
+    agent.tool("tap", display_id=fresh, x=235, y=75, expected_error="SCREEN_REFRESH_REQUIRED")
+    check_image(reader, "get_screen_image", display_id=fresh, max_long_edge=480, size=size)
     agent.tool("handoff", **key, expected_error="HANDOFF_EXPIRED")
     return fresh
 
@@ -522,8 +564,9 @@ def sessions(guest, home, report, passed):
         require(created["launch"]["ready"] and created["launch"]["package"] == CLOCK,
                 "No gated launch confirmation")
         require(did > 0, "Invalid Clock display")
-        alpha.tool("handoff", op="request_help", reason="manual_input", display_id=did,
-                   expected_error="PHONE_HELP_UNAVAILABLE")
+        for reason in ("manual_input", "main_screen_input"):
+            alpha.tool("handoff", op="request_help", reason=reason, display_id=did,
+                       expected_error="PHONE_HELP_UNAVAILABLE")
         passed("Shell mode declines phone assistance without changing the display")
         visible = json.loads(reader.tool("wait_for", condition="foreground", package=CLOCK, display_id=did))
         require(visible["matched"], "Clock not visible")
@@ -554,10 +597,11 @@ def sessions(guest, home, report, passed):
         # Let two credits refill (30/min) even if the user has already released.
         time.sleep(max(remaining / 1000, 4) + .25)
         passed("Clock, Timer, Bubble rotation and keyboard reflow, stale coordinates, manual takeover and PiP")
-        did = check_handoff(guest, alpha, beta, reader, did)
-        passed("Phone takeover, refusal while active, explicit reopen and stale handoff rejection")
+        did = check_handoff(guest, alpha, beta, reader, did, (clock["width"], clock["height"]))
+        passed("Phone takeover, explicit reopen, fresh-read requirement and stale handoff rejection")
         require(not beta.display("list")["virtual_displays"], "Foreign display visible")
         observer.tool("get_screen_tree", expected_error="INVALID_DISPLAY_ID", display_id=did)
+        observer.tool("get_screen_tree", expected_error="INVALID_DISPLAY_ID", display_id=did, image_if_sparse=True)
         observer.tool("wait_for", expected_error="INVALID_DISPLAY_ID", display_id=did,
                       condition="foreground", package=CLOCK)
         second = beta.display("create", **args)["virtual_display"]["display_id"]
@@ -611,6 +655,9 @@ def main():
                 passed("Fresh Android 16 AOSP, SELinux enforcing, shell UID 2000")
                 summary["input"] = check_input(guest, home)
                 passed("Continuous path, double tap, invalid batch, client disconnect and IME comparison")
+                passed("Same local IME policy, primary binding preserved on Prism and moved on control focus")
+                passed("Empty text, visible, web and numeric password fields remain protected after unmasking")
+                passed("Optional sparse image, no blind text entry and secure window rejection")
                 install(guest, home)
                 passed("Deploy, local CA and two enrolled agents")
                 manager(guest, report, first_boot=True)

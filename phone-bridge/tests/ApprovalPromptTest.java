@@ -136,6 +136,24 @@ public final class ApprovalPromptTest {
             check(!ApprovalPrompt.decision(queue, ID, ApprovalReceiver.TAKE).contains("viewer_check"));
             check(ApprovalPrompt.decision(queue, ID, ApprovalReceiver.HAND_BACK) == null);
         }
+        Map<String, Object> main = new HashMap<>(Map.of("kind", "help", "display_id", 3,
+                "reason", "main_screen_input", "package", "com.tencent.mm", "viewer_check", "012345"));
+        Map<String, ApprovalPrompt> mainQueue = ApprovalPrompt.parse(List.of(row(main)));
+        ApprovalPrompt ask = mainQueue.get(ID);
+        check(ask.title(true).contains("主屏输入") && ask.title(false).contains("WeChat"));
+        check(ask.viewerCheck == null && ApprovalPrompt.decision(mainQueue, ID, ApprovalReceiver.WATCH) == null);
+        main.put("on_phone", true);
+        check(ApprovalPrompt.parse(List.of(row(main))).isEmpty());
+        main.put("kind", "assisting");
+        main.put("view_only", true);
+        for (boolean moved : List.of(false, true)) {
+            main.put("on_phone", moved);
+            ApprovalPrompt card = ApprovalPrompt.parse(List.of(row(main))).get(ID);
+            check(!card.viewOnly && card.viewerCheck == null);
+            check(card.title(true).contains(moved ? "正在主屏操作" : "主屏打开微信"));
+            check(card.title(false).contains(moved ? "You have control" : "Open WeChat"));
+            check(card.handbackHint(true).contains("回桌面") && card.handbackHint(false).contains("Go Home"));
+        }
         for (boolean watching : List.of(false, true)) {
             Map<String, Object> held = new HashMap<>(row(Map.of("kind", "assisting", "display_id", 3,
                     "reason", "verification", "view_only", watching)));

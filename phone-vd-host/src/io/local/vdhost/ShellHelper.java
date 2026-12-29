@@ -895,12 +895,12 @@ public final class ShellHelper {
     }
 
     /**
-     * Unified 3-Tier Zero-Clipboard Text Engine shared by Bubble IME
-     * and Agent MCP `input_text` (`{"cmd":"input-text",...}`):
+     * Manual text entry for the Bubble keyboard and desktop viewer.
+     * MCP input_text uses a separate, node-bound EditSession.
      * - Tier 1 (`key_events`): !clearFirst && pure printable ASCII/\n/\t -> KeyCharacterMap (~1ms/char, zero clipboard, lockscreen-safe).
      * - Tier 2 (`action_set_text`): transient UiAutomation ACTION_SET_TEXT + cursor splice + ACTION_SET_SELECTION
-     *   (zero clipboard CJK/Emoji & atomic clearFirst, skips isPassword(), respects isShowingHintText(), lockscreen-safe).
-     * - Tier 3 (`clip_paste_fallback`): ONLY when Tier 2 fails -> CLIP_LOCK fail-closed lockscreen + EXTRA_IS_SENSITIVE=true
+     *   (zero clipboard CJK/Emoji & atomic clearFirst, skips password fields, respects isShowingHintText(), lockscreen-safe).
+     * - Tier 3 (`clip_paste_fallback`): only when Tier 2 permits fallback -> CLIP_LOCK fail-closed lockscreen + EXTRA_IS_SENSITIVE=true
      *   temp clip + 1-hop KEYCODE_PASTE (279) + atomic restore.
      */
     private static CommitResult commitTextUnified(int displayId, String text, boolean clearFirst) {
@@ -927,9 +927,8 @@ public final class ShellHelper {
         }
 
         // Tier 2: Zero-clipboard CJK/Emoji/clearFirst via transient UiAutomation ACTION_SET_TEXT
-        if (commitTextViaActionSetText(displayId, text, clearFirst)) {
-            return CommitResult.ok("action_set_text");
-        }
+        CommitResult edit = commitTextViaActionSetText(displayId, text, clearFirst);
+        if (edit != null) return edit;
 
         // Tier 3: Sensitive-marked atomic clipboard paste fallback (fails closed if device is locked!)
         synchronized (CLIP_LOCK) {
@@ -1015,35 +1014,11 @@ public final class ShellHelper {
             return null;
         }
 
-        List<AccessibilityWindowInfo> wins = null;
-        for (int r = 0; r < 6; r++) {
-            SparseArray<List<AccessibilityWindowInfo>> all = ua.getWindowsOnAllDisplays();
-            if (all != null) {
-                List<AccessibilityWindowInfo> cands = all.get(displayId);
-                if (cands != null && !cands.isEmpty()) {
-                    wins = cands;
-                    break;
-                }
-            }
-            Thread.sleep(10);
-        }
-        if (wins == null) return null;
-        for (int i = 0; i < wins.size(); i++) {
-            AccessibilityWindowInfo w = wins.get(i);
-            if (w == null) continue;
-            AccessibilityNodeInfo root = w.getRoot();
-            if (root == null) continue;
-            AccessibilityNodeInfo foc = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-            if (foc != null && isNodeEditable(foc)) {
-                return foc;
-            }
-            int[] budget = new int[] { 500 };
-            AccessibilityNodeInfo rec = findFocusedEditableNodeRec(root, 0, budget);
-            if (rec != null) {
-                return rec;
-            }
-        }
-        return null;
+        AccessibilityNodeInfo root = awaitApplicationRoot(ua, displayId, true);
+        if (root == null || root.getPackageName() == null) return null;
+        AccessibilityNodeInfo node = EditorTarget.keyboardTarget(root);
+        if (node != null) return node;
+        return EditorTarget.keyboardTarget(expandSameWindow(ua, root, displayId, true));
     }
 
     // Accessibility window IDs can change on every connect. Keep one short-lived
@@ -1171,6 +1146,8 @@ public final class ShellHelper {
     }
 
     private static boolean setEditorText(AccessibilityNodeInfo node, String text, boolean clearFirst) {
+        // Both the local keyboard and MCP use this path. Never splice a password.
+        if (EditorTarget.isPassword(node)) return false;
         boolean isHint = false;
         try {
             isHint = node.isShowingHintText();
@@ -1216,8 +1193,8 @@ public final class ShellHelper {
         return true;
     }
 
-    /** Tier 2: Zero-clipboard CJK/Emoji/clearFirst via transient UiAutomation ACTION_SET_TEXT. */
-    private static boolean commitTextViaActionSetText(int displayId, String text, boolean clearFirst) {
+    /** A null result allows the manual fallback. A known password must never reach it. */
+    private static CommitResult commitTextViaActionSetText(int displayId, String text, boolean clearFirst) {
         synchronized (UIA_LOCK) {
             closeEditorLocked();
             UiAutomation ua = new UiAutomation(ensureUiaLooperLocked(), new UiAutomationConnection());
@@ -1232,13 +1209,11 @@ public final class ShellHelper {
                     ua.setServiceInfo(info);
                 }
                 AccessibilityNodeInfo node = findFocusedEditableNodeLocked(ua, displayId);
-                if (node == null) return false;
-                // Never read/splice password fields via ACTION_SET_TEXT (would echo masked dots!)
-                if (node.isPassword()) return false;
-
-                return setEditorText(node, text, clearFirst);
+                if (node == null) return null;
+                if (EditorTarget.isPassword(node)) return CommitResult.err("PASSWORD_CLIPBOARD_PROTECTED");
+                return setEditorText(node, text, clearFirst) ? CommitResult.ok("action_set_text") : null;
             } catch (Throwable ignored) {
-                return false;
+                return null;
             } finally {
                 try { ua.disconnect(); } catch (Throwable ignored) {}
                 try { ua.destroy(); } catch (Throwable ignored) {}
@@ -1323,22 +1298,33 @@ public final class ShellHelper {
 
     private static boolean isFocusedEditableOnDisplay(int displayId) {
         synchronized (UIA_LOCK) {
-            closeEditorLocked();
-            UiAutomation ua = new UiAutomation(ensureUiaLooperLocked(), new UiAutomationConnection());
+            // The delayed Bubble probe may run between agent focus and write.
+            // Borrow the open session without changing flags or closing it.
+            boolean borrowed = sEdit != null;
+            UiAutomation ua = borrowed ? sEdit.ua :
+                    new UiAutomation(ensureUiaLooperLocked(), new UiAutomationConnection());
             try {
-                ua.connect();
-                AccessibilityServiceInfo info = ua.getServiceInfo();
-                if (info != null) {
-                    info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
-                    info.flags &= ~AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
+                if (borrowed) {
+                    refreshAutomation(ua);
+                } else {
+                    ua.connect();
+                    AccessibilityServiceInfo info = ua.getServiceInfo();
+                    if (info == null) return false;
+                    info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                            | AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
                     ua.setServiceInfo(info);
                 }
-                return findFocusedEditableNodeLocked(ua, displayId) != null;
+                // The Bubble already schedules a bounded follow-up. Do not
+                // sleep with a transient UiAutomation open across rotation:
+                // its disconnect restores the original rotation lock.
+                return EditorTarget.needsKeyboard(applicationRoot(ua, displayId, true));
             } catch (Throwable ignored) {
                 return false;
             } finally {
-                try { ua.disconnect(); } catch (Throwable ignored) {}
-                try { ua.destroy(); } catch (Throwable ignored) {}
+                if (!borrowed) {
+                    try { ua.disconnect(); } catch (Throwable ignored) {}
+                    try { ua.destroy(); } catch (Throwable ignored) {}
+                }
             }
         }
     }
@@ -3666,19 +3652,18 @@ public final class ShellHelper {
         ua.setServiceInfo(ua.getServiceInfo());
     }
 
+    private static AccessibilityNodeInfo applicationRoot(UiAutomation ua, int displayId, boolean forInput) {
+        if (displayId == 0 && !forInput) return ua.getRootInActiveWindow();
+        SparseArray<List<AccessibilityWindowInfo>> all = ua.getWindowsOnAllDisplays();
+        return EditorTarget.appRoot(all == null ? null : all.get(displayId), displayId, forInput);
+    }
+
     private static AccessibilityNodeInfo awaitApplicationRoot(UiAutomation ua, int displayId,
                                                                boolean forInput) throws InterruptedException {
         for (int r = 0; r < 15; r++) {
             if (r > 0) Thread.sleep(15);
-            if (displayId == 0 && !forInput) {
-                AccessibilityNodeInfo root = ua.getRootInActiveWindow();
-                if (root != null) return root;
-            } else {
-                SparseArray<List<AccessibilityWindowInfo>> all = ua.getWindowsOnAllDisplays();
-                AccessibilityNodeInfo root = EditorTarget.appRoot(
-                        all == null ? null : all.get(displayId), displayId, forInput);
-                if (root != null) return root;
-            }
+            AccessibilityNodeInfo root = applicationRoot(ua, displayId, forInput);
+            if (root != null) return root;
         }
         return null;
     }
@@ -3791,7 +3776,7 @@ public final class ShellHelper {
         Rect r = new Rect();
         n.getBoundsInScreen(r);
         boolean visible = n.isVisibleToUser() && r.right > r.left && r.bottom > r.top;
-        boolean expose = visible && !n.isPassword();
+        boolean expose = visible && !EditorTarget.isPassword(n);
         String text = expose ? cs(n.getText()) : null;
         String description = expose ? cs(n.getContentDescription()) : null;
         if (visible && (n.isEditable() || n.isClickable() || n.isScrollable()

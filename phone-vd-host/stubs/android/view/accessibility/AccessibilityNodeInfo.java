@@ -28,6 +28,7 @@ public class AccessibilityNodeInfo {
     public boolean isEditable() { return false; }
     public boolean isFocused() { return false; }
     public boolean isPassword() { return false; }
+    public int getInputType() { return 0; }
     public boolean isShowingHintText() { return false; }
     public int getTextSelectionStart() { return -1; }
     public int getTextSelectionEnd() { return -1; }

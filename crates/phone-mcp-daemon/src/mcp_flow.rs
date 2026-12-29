@@ -358,16 +358,16 @@ fn suggest_help(data: &mut serde_json::Value, id: Option<u32>) {
         return;
     }
     match data["reason"].as_str() {
-        Some("EDITOR_TREE_UNAVAILABLE" | "NO_FOCUSED_EDITOR" | "EDITOR_FOCUS_FAILED") => {
+        Some("EDITOR_TREE_UNAVAILABLE") => {
+            data["next"] = "handoff_request_help".into();
+            data["handoff"] =
+                json!({"op":"request_help", "display_id":display_id, "reason":"main_screen_input"});
+        }
+        Some("NO_FOCUSED_EDITOR" | "EDITOR_FOCUS_FAILED") => {
             data["handoff"] =
                 json!({"op":"request_help", "display_id":display_id, "reason":"manual_input"});
         }
-        Some(
-            "OWNER_ASSISTANCE"
-            | "VD_HANDED_OFF_TO_USER"
-            | "HELP_ALREADY_REQUESTED"
-            | "HELP_EXPIRED",
-        ) => {
+        Some("OWNER_ASSISTANCE" | "VD_HANDED_OFF_TO_USER" | "HELP_ALREADY_REQUESTED") => {
             data["handoff"] = json!({"op":"status", "display_id":display_id});
         }
         _ => {}
@@ -449,10 +449,10 @@ impl Stop {
         match self.reason {
             _ if self.uncertain => (false, "inspect_result_do_not_replay"),
             "HUMAN_ACTIVE_YIELD" | "VD_HUMAN_LOCKED" => (true, "wait_for_user_then_refresh"),
-            "VD_HANDED_OFF_TO_USER"
-            | "OWNER_ASSISTANCE"
-            | "HELP_ALREADY_REQUESTED"
-            | "HELP_EXPIRED" => (false, "handoff_status"),
+            "VD_HANDED_OFF_TO_USER" | "OWNER_ASSISTANCE" | "HELP_ALREADY_REQUESTED" => {
+                (false, "handoff_status")
+            }
+            "HELP_EXPIRED" => (false, "stop"),
             "PHONE_APPROVAL_TIMEOUT" => (false, "notify_owner_request_expired"),
             "PHONE_APPROVAL_PENDING" => (false, "wait_for_pending_approval"),
             "PHONE_APPROVAL_UNAVAILABLE" => (false, "ask_owner_to_check_manager"),
@@ -617,7 +617,7 @@ pub(super) struct HandoffParams {
     closed_at_ms: Option<i64>,
     /// Required only for request_help. Never include credentials or message contents.
     reason: Option<crate::state::assistance::Reason>,
-    /// Required only for cancel_help on the original connection while still pending.
+    /// Copy from handoff for wait. Required for cancel_help on the original connection.
     request_id: Option<String>,
     /// Only for wait. Default 20000 ms. A timeout ends this call, never the handoff.
     #[schemars(range(min = 1, max = 30000))]
@@ -655,11 +655,30 @@ fn handoff_status(state: &DaemonState, id: u32) -> Result<CallToolResult, McpErr
     // expose the current main-screen app to determine availability.
     let moved = tomb.reason == VdCloseReason::HandedOffToUser;
     let available = moved && state.has_handoff(key);
-    Ok(CallToolResult::structured(json!({
+    let mut status = json!({
         "status": if moved {"on_phone"} else {"closed"},
         "display_id": id, "closed_at_ms": available.then_some(key.closed_at_ms),
         "can_reopen": available
-    })))
+    });
+    // Only an explicit handback authorizes suggesting a reopen. A normal
+    // move to the phone can mean the owner still wants to use the app.
+    if tomb.phone_help_returned() {
+        status["last_help"] = "returned".into();
+        status["next"] = if available { "handoff_reopen" } else { "stop" }.into();
+        if available {
+            status["handoff"] =
+                json!({"op":"reopen", "display_id":id,"closed_at_ms":key.closed_at_ms});
+        }
+    }
+    Ok(CallToolResult::structured(status))
+}
+
+fn reopened_result(previous: u32, current: u32, launch: serde_json::Value) -> CallToolResult {
+    let ready = launch["ready"] == true;
+    CallToolResult::structured(json!({
+        "status":"reopened", "display_id":current, "previous_display_id":previous,
+        "launch":launch, "next":if ready {"refresh_screen_before_continuing"} else {"wait_for"}
+    }))
 }
 
 pub(super) async fn handoff(
@@ -679,13 +698,18 @@ pub(super) async fn handoff(
         return Err(invalid("timeout_ms is only valid for wait"));
     }
     let key = match (p.op, p.closed_at_ms, p.reason, p.request_id) {
-        (HandoffOp::Wait, None, None, None) => {
+        (HandoffOp::Wait, None, None, request) => {
             let timeout = p.timeout_ms.unwrap_or(20_000);
             if !(1..=30_000).contains(&timeout) {
                 return Err(invalid("timeout_ms must be between 1 and 30000"));
             }
             if let Some(pending) = state
-                .wait_for_help(p.display_id, access, Duration::from_millis(timeout.into()))
+                .wait_for_help(
+                    p.display_id,
+                    access,
+                    Duration::from_millis(timeout.into()),
+                    request.as_deref(),
+                )
                 .await
                 .map_err(super::input_error)?
             {
@@ -700,6 +724,9 @@ pub(super) async fn handoff(
                 return Ok(CallToolResult::structured(
                     help.status(p.display_id, access),
                 ));
+            }
+            if let Some(held) = state.phone_help_status(p.display_id, access) {
+                return Ok(CallToolResult::structured(held));
             }
             return handoff_status(state, p.display_id);
         }
@@ -728,7 +755,7 @@ pub(super) async fn handoff(
         },
         _ => {
             return Err(invalid(
-                "Use reason only for request_help, request_id only for cancel_help, closed_at_ms only for reopen",
+                "Use reason only for request_help, request_id only for wait or cancel_help, closed_at_ms only for reopen",
             ));
         }
     };
@@ -741,10 +768,13 @@ pub(super) async fn handoff(
     // Reuse the signed viewer path's launch lock, ownership, anti-steal and
     // stale-key checks. The MCP grant remains separate from the viewer grant.
     match state.reopen_handoff(key).await {
-        Ok(new_id) => Ok(CallToolResult::structured(json!({
-            "status": "reopened", "display_id": new_id, "previous_display_id": p.display_id,
-            "next": "refresh_screen_before_continuing"
-        }))),
+        Ok((new_id, package)) => {
+            // Android can acknowledge the launch before there is a visible
+            // app window. A late frame never justifies another reopen.
+            let launch = super::launch_status(state, new_id, &package).await;
+            access.check(state).map_err(super::input_error)?;
+            Ok(reopened_result(p.display_id, new_id, launch))
+        }
         Err(error) => {
             let code = match error.to_string().split(':').next() {
                 Some("HANDOFF_EXPIRED") => "HANDOFF_EXPIRED",
@@ -759,9 +789,32 @@ pub(super) async fn handoff(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_slow_reopen_waits_on_the_new_display_without_relaunching() {
+        for (ready, next) in [
+            (false, "wait_for"),
+            (true, "refresh_screen_before_continuing"),
+        ] {
+            let launch = if ready {
+                json!({"ready":true,"package":"example.clock","source":"foreground"})
+            } else {
+                json!({"ready":false,"package":"example.clock","condition":"foreground","next":"wait_for","do_not_relaunch":true})
+            };
+            let result = reopened_result(7, 11, launch.clone())
+                .structured_content
+                .unwrap();
+            assert_eq!(result["previous_display_id"], 7);
+            assert_eq!(result["display_id"], 11);
+            assert_eq!(result["next"], next);
+            assert_eq!(result["launch"], launch);
+            assert!(result.get("handoff").is_none());
+        }
+    }
+
+    #[test]
     fn observations_and_actions_agree_on_recovery_and_keep_existing_details() {
         for (code, next) in [
             ("OWNER_ASSISTANCE", "handoff_status"),
+            ("HELP_EXPIRED", "stop"),
             ("PHONE_APPROVAL_PENDING", "wait_for_pending_approval"),
             ("PHONE_APPROVAL_TIMEOUT", "notify_owner_request_expired"),
             ("PHONE_APPROVAL_DECLINED", "stop"),
@@ -795,6 +848,19 @@ mod tests {
             .data
             .unwrap();
         assert_eq!(manual["handoff"]["reason"], "manual_input");
+        let missing = || Stop::before("EDITOR_TREE_UNAVAILABLE");
+        let report = missing().report_for(7, 1, true).structured_content.unwrap();
+        assert_eq!(report["handoff"]["reason"], "main_screen_input");
+        assert_eq!(report["completed"], 1);
+        assert_eq!(report["auto_retry"], false);
+        assert!(
+            missing()
+                .report_for(7, 1, false)
+                .structured_content
+                .unwrap()
+                .get("handoff")
+                .is_none()
+        );
         let batch = Stop::before("OWNER_ASSISTANCE")
             .report_for(7, 1, true)
             .structured_content
@@ -991,6 +1057,163 @@ mod tests {
         assert!(!serde_json::to_string(&report).unwrap().contains("private"));
         assert_eq!(report.structured_content.unwrap()["can_resume"], true);
         assert_eq!(reason("PRIVATE_CONTENT"), "STEP_FAILED");
+    }
+
+    #[tokio::test]
+    async fn main_input_wait_follows_the_original_task_until_private_handback() {
+        use crate::state::assistance::{
+            Reason,
+            tests::{main_screen, phone},
+        };
+        let (_tmp, owner, agent, client) = phone();
+        let viewer = ConnectionPermit::new(
+            tokio_util::sync::CancellationToken::new(),
+            client.subscription_client().cloned(),
+        );
+        let (sid, _, _) = agent.register_vd_stream(7);
+        agent.attach_viewer(7, sid, &viewer);
+        let req = agent
+            .request_help(
+                7,
+                Reason::MainScreenInput,
+                client.clone(),
+                agent.act_commit(client.stop.clone()).unwrap(),
+            )
+            .await
+            .unwrap();
+        let ticket = req["request_id"].as_str();
+        let params: HandoffParams = serde_json::from_value(req["handoff"].clone()).unwrap();
+        assert_eq!(params.request_id.as_deref(), ticket);
+        assert!(ticket.is_some());
+        let decision = |card: &serde_json::Value, action: &str| {
+            serde_json::from_value(json!({
+                "request":card["request"], "sha384":card["sha384"], "help_action":action
+            }))
+            .unwrap()
+        };
+        let pending = owner.approval_list().pop().unwrap();
+        assert!(pending["operation"]["viewer_check"].is_null());
+        assert_eq!(pending["operation"]["reason"], "main_screen_input");
+        assert!(
+            owner
+                .decide_help(decision(&pending, "take_with_viewer"))
+                .await
+                .is_err()
+        );
+        let short = Duration::from_millis(10);
+        let wait = agent.wait_for_help(7, &client, Duration::from_secs(30), ticket);
+        tokio::pin!(wait);
+        assert!(tokio::time::timeout(short, &mut wait).await.is_err());
+        owner.decide_help(decision(&pending, "take")).await.unwrap();
+        let live = owner.approval_list().pop().unwrap();
+        let app = "org.example.calculator";
+        main_screen(&owner, app, false);
+        assert_eq!(
+            owner
+                .decide_help(decision(&live, "return"))
+                .await
+                .unwrap_err()
+                .to_string(),
+            "FOREGROUND_CONFLICT"
+        );
+        owner
+            .handle_shell_event(ShellHelperEvent::VdTaskHandoff {
+                display_id: 7,
+                task_id: 11,
+                new_display_id: 0,
+            })
+            .await;
+        assert!(agent.active_vds().is_empty());
+        let moved = owner.approval_list().pop().unwrap();
+        assert_ne!(live["request"], moved["request"]);
+        assert_eq!(moved["operation"]["on_phone"], true);
+        assert_eq!(moved["operation"]["view_only"], false);
+        assert!(owner.decide_help(decision(&live, "return")).await.is_err());
+        let mut bad = moved.clone();
+        bad["sha384"] = "00".repeat(48).into();
+        assert!(owner.decide_help(decision(&bad, "return")).await.is_err());
+        assert!(owner.decide_help(decision(&moved, "take")).await.is_err());
+        let other = owner.for_identity(Some("other".into()));
+        assert!(other.phone_help_status(7, &client).is_none());
+        assert!(other.check_tracked_vd_app_conflict(app, None).is_err());
+        assert!(agent.check_app(app).is_err());
+        let old_key = VdHandoff {
+            display_id: 7,
+            closed_at_ms: agent.recent_vd_tombstone(7).unwrap().closed_at_ms,
+        };
+        assert!(!agent.has_handoff(old_key));
+        assert!(agent.reopen_handoff(old_key).await.is_err());
+        assert!(
+            agent
+                .wait_for_help(7, &client, short, Some(&"00".repeat(32)))
+                .await
+                .is_err()
+        );
+        assert!(
+            agent
+                .wait_for_help(7, &viewer, short, ticket)
+                .await
+                .is_err()
+        );
+        let held = agent
+            .wait_for_help(7, &client, short, ticket)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(held["status"], "owner_assisting");
+        assert_eq!(held["on_phone"], true);
+        assert_eq!(held["can_reopen"], false);
+        assert_eq!(held["handoff"], req["handoff"]);
+        assert!(!held.to_string().contains(app));
+        assert!(agent.phone_help_status(7, &viewer).unwrap()["handoff"]["request_id"].is_null());
+        for (pkg, locked, err) in [
+            (app, false, "FOREGROUND_CONFLICT"),
+            ("example.home", true, "PHONE_LOCKED"),
+        ] {
+            main_screen(&owner, pkg, locked);
+            assert_eq!(
+                owner
+                    .decide_help(decision(&moved, "return"))
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                err
+            );
+            assert!(tokio::time::timeout(short, &mut wait).await.is_err());
+        }
+        main_screen(&owner, "example.home", false);
+        owner.decide_help(decision(&moved, "return")).await.unwrap();
+        assert!(
+            tokio::time::timeout(short, wait)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        assert!(owner.approval_list().is_empty());
+        assert!(owner.decide_help(decision(&moved, "return")).await.is_err());
+        assert!(agent.active_vds().is_empty());
+        let returned = handoff_status(&agent, 7)
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(returned["last_help"], "returned");
+        assert_eq!(returned["next"], "handoff_reopen");
+        assert_eq!(
+            returned["handoff"],
+            json!({"op":"reopen","display_id":7,"closed_at_ms":old_key.closed_at_ms})
+        );
+        assert!(agent.has_handoff(old_key));
+        assert!(!other.has_handoff(old_key));
+        assert!(agent.check_app(app).is_ok());
+        assert!(
+            agent
+                .wait_for_help(7, &client, short, ticket)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!returned.to_string().contains("example.home"));
     }
 
     #[tokio::test]

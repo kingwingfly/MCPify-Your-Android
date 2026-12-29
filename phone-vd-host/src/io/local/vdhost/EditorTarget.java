@@ -1,6 +1,7 @@
 package io.local.vdhost;
 
 import android.graphics.Rect;
+import android.text.InputType;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 import java.util.List;
@@ -14,18 +15,40 @@ final class EditorTarget {
     private final long source;
     private final String viewId;
     private final String className;
+    private final int inputKind;
 
     EditorTarget(AccessibilityNodeInfo node) {
         window = node.getWindowId();
         source = node.getSourceNodeId();
         viewId = node.getViewIdResourceName();
         className = String.valueOf(node.getClassName());
+        inputKind = inputKind(node);
     }
 
     boolean matches(AccessibilityNodeInfo node) {
         return window == node.getWindowId() && source == node.getSourceNodeId()
                 && Objects.equals(viewId, node.getViewIdResourceName())
-                && className.equals(String.valueOf(node.getClassName()));
+                && className.equals(String.valueOf(node.getClassName()))
+                && inputKind == inputKind(node);
+    }
+
+    private static int inputKind(AccessibilityNodeInfo node) {
+        return node.getInputType() & (InputType.TYPE_MASK_CLASS | InputType.TYPE_MASK_VARIATION);
+    }
+
+    // TextView can clear isPassword() when the owner reveals a password.
+    // The declared input type can veto an edit, never authorize one by itself.
+    static boolean isPassword(AccessibilityNodeInfo node) {
+        if (node.isPassword()) return true;
+        switch (inputKind(node)) {
+            case InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD:
+            case InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD:
+            case InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD:
+            case InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD:
+                return true;
+            default:
+                return false;
+        }
     }
 
     // Rank before fetching roots. An input method can cover part of the focused
@@ -76,8 +99,33 @@ final class EditorTarget {
 
     static AccessibilityNodeInfo resolve(AccessibilityNodeInfo root, String pkg,
                                           Map<String, Object> target) {
-        if (root == null || !belongs(root, pkg, root.getWindowId())) return null;
+        return resolve(root, pkg, target, false);
+    }
+
+    // A manual keyboard can have a password target. Only report availability
+    // to the Bubble. The local text path also needs to veto clipboard fallback.
+    static boolean needsKeyboard(AccessibilityNodeInfo root) {
+        return keyboardTarget(root) != null;
+    }
+
+    static AccessibilityNodeInfo keyboardTarget(AccessibilityNodeInfo root) {
+        if (root == null || root.getPackageName() == null) return null;
+        return resolve(root, root.getPackageName().toString(), null, true);
+    }
+
+    private static AccessibilityNodeInfo resolve(AccessibilityNodeInfo root, String pkg,
+                                                 Map<String, Object> target, boolean keyboardOnly) {
+        if (root == null || pkg == null || pkg.isEmpty() || root.getWindowId() < 0
+                || !belongs(root, pkg, root.getWindowId())) return null;
         AccessibilityNodeInfo node = target == null ? root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) : null;
+        // Some virtual providers identify their non-editable host as the
+        // input focus. Accept a single focused child only within that host.
+        if (node != null && !node.isEditable()) {
+            if (!sameRoot(root, node) || !node.refresh() || !sameRoot(root, node)
+                    || node.isEditable() || node.getChildCount() == 0 || isPassword(node) || !node.isVisibleToUser()
+                    || !node.isFocused() || !node.isEnabled()) return null;
+            node = null;
+        }
         if (node == null) {
             // Some providers omit findFocus even though the visible child
             // exposes input focus. A partial or ambiguous walk cannot prove it.
@@ -87,7 +135,7 @@ final class EditorTarget {
         }
         if (!belongs(node, pkg, root.getWindowId()) || !node.refresh()
                 || !belongs(node, pkg, root.getWindowId()) || !node.isVisibleToUser()
-                || !node.isEditable() || !node.isEnabled() || node.isPassword()
+                || !node.isEditable() || !node.isEnabled() || (!keyboardOnly && isPassword(node))
                 || (int) node.getSourceNodeId() == Integer.MAX_VALUE) return null;
         if (target == null ? !node.isFocused() : !at(node, target)) return null;
         return node;

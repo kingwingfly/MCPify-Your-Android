@@ -264,6 +264,8 @@ public final class VdBubbleActivity extends Activity implements SurfaceHolder.Ca
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        // Ignore a delayed keyboard decision for the previous viewport.
+        cancelPendingEditableProbe();
         detectSystemAppearanceAndLocale(newConfig);
         configureAdaptiveWindow();
         mInsets.reset();

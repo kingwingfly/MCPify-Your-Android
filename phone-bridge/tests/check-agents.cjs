@@ -61,6 +61,15 @@ async function check() {
     const warning = lang === 'zh' ? '已允许原电脑观看' : 'The approved desktop can watch'
     assert(assistance('assisting', {view_only:true}).includes(warning))
     assert(!held.includes(warning))
+    const main = {reason:'main_screen_input',viewer_check:'012345'}
+    const mainCard = assistance('help',main)
+    assert(mainCard.includes(lang === 'zh' ? '请在主屏输入' : 'Type on the main screen'))
+    assert(!mainCard.includes('012345') && !mainCard.includes('<script>'))
+    assert.equal(assistance('help',{...main,on_phone:true}),'')
+    assert(assistance('assisting',main).includes(lang === 'zh' ? '请从主屏打开' : 'Open the app'))
+    const moved = assistance('assisting',{...main,on_phone:true,view_only:true})
+    assert(moved.includes(lang === 'zh' ? '回到桌面' : 'go Home') && moved.includes('data-moved="true"'))
+    assert(!moved.includes(warning) && !moved.includes('time-left'))
     const button = {closest:()=>({dataset:{request,pin},querySelector:()=>({textContent:'Agent A'})})}
     await methods.decideHelp(button,'take')
     assert.equal(rpc.args.help_action,'take')
@@ -70,6 +79,10 @@ async function check() {
     await confirm.callback()
     assert.equal(rpc.args.help_action,'return')
     assert.equal(rpc.args.request, request)
+    methods.decideHelp({closest:()=>({...button.closest(),dataset:{pin,request,moved:'true'}})},'return')
+    assert(confirm.description.includes(lang === 'zh' ? '重新打开原应用' : 'reopen the app'))
+    await confirm.callback()
+    assert.equal(rpc.args.help_action,'return')
     assert(card.includes(lang === 'zh' ? '仅允许这次' : 'Allow once'))
     await methods.loadAgents()
     assert.equal(rpc.method, 'list_agents')

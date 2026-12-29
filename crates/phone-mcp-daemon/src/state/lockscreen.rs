@@ -96,7 +96,10 @@ impl DaemonState {
                 allow_lockscreen_vd: response.allow_lockscreen,
                 app_epoch: entry.app_epoch.wrapping_add(1),
                 created_seq: 0,
-                input: Default::default(),
+                input: super::InputState {
+                    needs_observation: entry.input.needs_observation,
+                    ..Default::default()
+                },
                 last_used_ms: now_epoch_ms(),
                 ..entry.clone()
             })

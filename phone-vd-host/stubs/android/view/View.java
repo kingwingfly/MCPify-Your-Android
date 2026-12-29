@@ -37,6 +37,7 @@ public class View {
     public void setContentDescription(CharSequence contentDescription) {}
     public void setElevation(float elevation) {}
     public boolean requestFocus() { return false; }
+    public android.view.accessibility.AccessibilityNodeInfo createAccessibilityNodeInfo() { return null; }
     public boolean onCheckIsTextEditor() { return false; }
     public InputConnection onCreateInputConnection(EditorInfo outAttrs) { return null; }
     public IBinder getWindowToken() { return null; }

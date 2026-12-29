@@ -132,6 +132,36 @@ public final class ApprovalNotificationsTest extends Context {
         if (ipc.decisions != 2 || active != 0) throw new AssertionError("Retired handback action");
     }
 
+    private void moveToPhone(ApprovalNotifications alerts, ExecutorService worker) throws Exception {
+        BridgeIpcServer ipc = new BridgeIpcServer();
+        String old = "ac".repeat(32), moved = "ba".repeat(32);
+        for (String request : List.of(old, moved)) {
+            alerts.update(List.of(Map.of("name", "demo", "request", request, "sha384", ApprovalPromptTest.PIN,
+                    "operation", Map.of("kind", "assisting", "display_id", 7, "reason", "main_screen_input",
+                            "on_phone", moved.equals(request)))));
+            drain(worker);
+            if (active != 1 || lastAlert.actions.length != 2 || lastAlert.publicVersion.actions != null
+                    || !lastAlert.actions[1].isAuthenticationRequired() || lastAlert.timeoutAfter != 0)
+                throw new AssertionError("Main-screen takeover notification lost privacy or handback");
+        }
+        alerts.handle(ipc, ApprovalReceiver.HAND_BACK, old, new BroadcastReceiver.PendingResult());
+        drain(worker);
+        if (ipc.decisions != 0) throw new AssertionError("Stale handback after move");
+        Notification first = lastAlert;
+        ipc.result = "{\"ok\":false,\"error\":\"FOREGROUND_CONFLICT\"}";
+        alerts.handle(ipc, ApprovalReceiver.HAND_BACK, moved, new BroadcastReceiver.PendingResult());
+        drain(worker);
+        if (ipc.decisions != 1 || lastAlert == first || active != 1)
+            throw new AssertionError("Failed handback must rearm, never replay");
+        ipc.result = "{\"ok\":true}";
+        alerts.handle(ipc, ApprovalReceiver.HAND_BACK, moved, new BroadcastReceiver.PendingResult());
+        drain(worker);
+        if (ipc.decisions != 2 || !ipc.last.equals(Map.of("request", moved, "sha384",
+                ApprovalPromptTest.PIN, "help_action", "return"))) throw new AssertionError("Wrong handback");
+        alerts.update(List.of());
+        drain(worker);
+    }
+
     public static void main(String[] args) throws Exception {
         ApprovalNotificationsTest app = new ApprovalNotificationsTest();
         ApprovalNotifications alerts = new ApprovalNotifications(app);
@@ -222,6 +252,7 @@ public final class ApprovalNotificationsTest extends Context {
             drain(worker);
             if (ipc.decisions != 9 || app.active != 0) throw new AssertionError("Request expired during unlock");
             app.handBack(alerts, worker);
+            app.moveToPhone(alerts, worker);
             app.durations(alerts, worker);
             System.out.println("Notification permissions, unlock, handback, stale actions and recovery passed");
         } finally {

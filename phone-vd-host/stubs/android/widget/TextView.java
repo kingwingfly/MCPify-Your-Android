@@ -11,4 +11,6 @@ public class TextView extends View {
     public void setTextSize(float size) {}
     public void setGravity(int gravity) {}
     public void setSingleLine(boolean singleLine) {}
+    public void setInputType(int type) {}
+    public void setTransformationMethod(android.text.method.TransformationMethod method) {}
 }

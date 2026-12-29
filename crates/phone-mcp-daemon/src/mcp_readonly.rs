@@ -21,7 +21,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::image_som::{OutputImageFormat, process_screenshot};
+use crate::image_som::{OutputImageFormat, ProcessedScreenshot, process_screenshot};
 use crate::screen_tree::PruneOptions;
 use crate::state::{DaemonState, now_epoch_ms};
 use crate::ui_query::{self, WaitForParams};
@@ -31,6 +31,11 @@ pub struct GetScreenTreeParams {
     /// Required ID of your active managed virtual display.
     #[serde(default)]
     pub display_id: Option<u32>,
+    /// Include one gated JPEG if there is no app root, the tree is empty
+    /// or incomplete, or no enabled editor or labeled tap target is visible.
+    /// Off by default.
+    #[serde(default)]
+    pub image_if_sparse: bool,
     /// Optional maximum UI tree depth to retain.
     #[serde(default)]
     pub max_depth: Option<u32>,
@@ -80,6 +85,27 @@ fn default_78() -> u8 {
     78
 }
 
+// Describe only the requested projection. A scrollable surface or an
+// unlabeled canvas does not identify a target inside it. This heuristic
+// never authorizes an action or asserts that an editor has focus.
+fn tree_status(snapshot: &crate::screen_tree::CachedSnapshot) -> &'static str {
+    if snapshot.truncated {
+        return "incomplete";
+    }
+    if snapshot.elements.is_empty() {
+        return "empty";
+    }
+    if snapshot.elements.iter().any(|el| {
+        el.enabled
+            && (el.editable
+                || el.clickable && (el.text.is_some() || el.desc.is_some() || el.res_id.is_some()))
+    }) {
+        "ready"
+    } else {
+        "no_targets"
+    }
+}
+
 #[derive(Clone)]
 pub struct ReadonlyMcpServer {
     state: DaemonState,
@@ -110,6 +136,56 @@ impl ReadonlyMcpServer {
             tool_router,
             sharing,
         }
+    }
+
+    async fn capture_image(
+        &self,
+        capture: &ui_query::CaptureContext,
+        p: &GetScreenImageParams,
+        expected_size: Option<(u32, u32)>,
+        som_elements: Option<Vec<phone_mcp_core::types::UiElement>>,
+    ) -> Result<ProcessedScreenshot, McpError> {
+        let display_id = capture.window.display_id;
+        let max_edge = p.max_long_edge;
+        let quality = p.quality;
+        let fmt = match p.format.trim().to_ascii_lowercase().as_str() {
+            "png" => OutputImageFormat::Png,
+            _ => OutputImageFormat::Jpeg,
+        };
+
+        let raw_png = self
+            .state
+            .android
+            .capture_screenshot_png(display_id)
+            .await
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("BLOCKED_SENSITIVE_CONTEXT") || msg.contains("FLAG_SECURE") {
+                    McpError::invalid_request(msg, None)
+                } else if msg.starts_with("SHELL_HELPER_TIMEOUT:") {
+                    McpError::internal_error(msg, None)
+                } else {
+                    McpError::internal_error(format!("screencap failed: {msg}"), None)
+                }
+            })?;
+
+        let processed = tokio::task::spawn_blocking(move || {
+            process_screenshot(&raw_png, max_edge, fmt, quality, som_elements.as_deref())
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("image worker join error: {e}"), None))?
+        .map_err(|e| McpError::internal_error(format!("image processing failed: {e}"), None))?;
+
+        // A handoff, policy change or new secure window during capture must
+        // suppress both the image and any newly generated overlay snapshot.
+        capture.recheck(&self.state).await?;
+        if expected_size.is_some_and(|dims| dims != (processed.orig_w, processed.orig_h)) {
+            return Err(McpError::invalid_params(
+                "SNAPSHOT_DISPLAY_SIZE_CHANGED",
+                None,
+            ));
+        }
+        Ok(processed)
     }
 
     fn check_sharing(&self) -> Result<(&[u8; 48], &IdentityPolicy), McpError> {
@@ -261,7 +337,7 @@ impl ReadonlyMcpServer {
 
     #[tool(
         name = "get_screen_tree",
-        description = "Capture a pruned, read-only UI accessibility tree with element IDs (eid) tied to snapshot_id. An empty list does not prove that a field is absent or focused. Use a managed VirtualDisplay (display 0 is unavailable). Blocked on sensitive/bank/FLAG_SECURE screens.",
+        description = "Read your managed virtual display. For WebViews, games or unknown UIs, use image_if_sparse=true to include a JPEG in the same call if controls are scarce. Use eid with snapshot_id. Image coordinates need conversion to original pixels and the current layout_id. Empty elements do not prove absence or focus. Never infer a writable editor from pixels. If typing is needed and the tree is empty or unavailable, use Act handoff main_screen_input on a paired root phone. Secure screens remain blocked.",
         annotations(
             title = "Get Pruned Screen UI Tree",
             read_only_hint = true,
@@ -281,24 +357,85 @@ impl ReadonlyMcpServer {
             include_invisible: p.include_invisible,
             max_nodes: p.max_nodes.clamp(1, 1000) as usize,
         };
-        let (snapshot, source) =
-            ui_query::capture_with_options(&self.state, display_id, opts).await?;
-        let dto = ScreenTreeDto {
-            layout_id: snapshot.layout_id.clone(),
-            snapshot_id: snapshot.snapshot_id.clone(),
-            captured_at_ms: snapshot.captured_at_ms,
-            display_id,
-            foreground_pkg: snapshot.foreground_pkg.clone(),
-            display: [snapshot.display_w, snapshot.display_h],
-            source: source.to_owned(),
-            elements: snapshot.elements.clone(),
+        let capture = ui_query::begin_capture(&self.state, display_id).await?;
+        let tree = ui_query::capture_tree(&self.state, &capture, opts).await?;
+        let status = match &tree {
+            Some((snapshot, _)) => tree_status(snapshot),
+            None if p.image_if_sparse => "unavailable",
+            None => return Err(McpError::invalid_request(ui_query::TREE_UNAVAILABLE, None)),
         };
-        self.state.publish_snapshot(snapshot)?;
-        let json = serde_json::to_string(&dto)
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        self.state
-            .observed_screen(display_id, dto.layout_id.as_deref());
-        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+        // capture_tree rechecked this context after the tree read. Stay in
+        // it for both the screenshot and its final policy/window check.
+        let frame = if p.image_if_sparse && status != "ready" {
+            let opts = GetScreenImageParams {
+                display_id: Some(display_id),
+                max_long_edge: default_1024(),
+                format: default_jpeg(),
+                quality: default_78(),
+                som_overlay: false,
+                snapshot_id: None,
+            };
+            Some(
+                self.capture_image(&capture, &opts, capture.dimensions(), None)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let mut result = if let Some((snapshot, source)) = &tree {
+            let dto = ScreenTreeDto {
+                layout_id: snapshot.layout_id.clone(),
+                snapshot_id: snapshot.snapshot_id.clone(),
+                captured_at_ms: snapshot.captured_at_ms,
+                display_id,
+                foreground_pkg: snapshot.foreground_pkg.clone(),
+                display: [snapshot.display_w, snapshot.display_h],
+                source: (*source).to_owned(),
+                elements: snapshot.elements.clone(),
+            };
+            serde_json::to_value(&dto).map_err(|e| McpError::internal_error(e.to_string(), None))?
+        } else {
+            let image = frame
+                .as_ref()
+                .ok_or_else(|| McpError::invalid_request(ui_query::TREE_UNAVAILABLE, None))?;
+            serde_json::json!({
+                "display_id": display_id, "layout_id": capture.layout_id(), "snapshot_id": null,
+                "foreground_pkg": capture.window.foreground_pkg, "source": "image",
+                "display": [image.orig_w, image.orig_h], "elements": [], "captured_at_ms": now_epoch_ms(),
+            })
+        };
+        result["tree_status"] = status.into();
+        if status != "ready" {
+            result["next"] = if frame.is_some() {
+                "inspect_attached_image"
+            } else {
+                "get_screen_image"
+            }
+            .into();
+        }
+        if let Some(frame) = &frame {
+            result["image"] = serde_json::json!({
+                "orig_size":[frame.orig_w,frame.orig_h],"out_size":[frame.out_w,frame.out_h],
+                "scale":frame.scale,"mime_type":frame.mime_type,"captured_at_ms":now_epoch_ms()
+            });
+        }
+        // An empty tree alone cannot tell a caller what the owner already
+        // completed. Require actual display evidence before accepting input.
+        let observed = frame.is_some()
+            || tree
+                .as_ref()
+                .is_some_and(|(snapshot, _)| !snapshot.elements.is_empty());
+        if let Some((snapshot, _)) = tree {
+            self.state.publish_snapshot(snapshot)?;
+        }
+        if observed {
+            self.state.observed_screen(display_id, capture.layout_id());
+        }
+        let mut content = vec![ContentBlock::text(result.to_string())];
+        if let Some(image) = frame {
+            content.push(ContentBlock::image(image.base64_data, image.mime_type));
+        }
+        Ok(CallToolResult::success(content))
     }
 
     #[tool(
@@ -353,11 +490,6 @@ impl ReadonlyMcpServer {
             .unwrap_or(0);
         let capture = ui_query::begin_capture(&self.state, display_id).await?;
         let win_state = &capture.window;
-        let fmt = match p.format.trim().to_ascii_lowercase().as_str() {
-            "png" => OutputImageFormat::Png,
-            _ => OutputImageFormat::Jpeg,
-        };
-
         let mut resolved_snapshot_id = p.snapshot_id.clone();
         let mut expected_size = cached_for_sid.as_ref().map(|s| (s.display_w, s.display_h));
         if cached_for_sid
@@ -406,40 +538,9 @@ impl ReadonlyMcpServer {
             None
         };
 
-        let raw_png = self
-            .state
-            .android
-            .capture_screenshot_png(display_id)
-            .await
-            .map_err(|e| {
-                let msg = e.to_string();
-                if msg.contains("BLOCKED_SENSITIVE_CONTEXT") || msg.contains("FLAG_SECURE") {
-                    McpError::invalid_request(msg, None)
-                } else if msg.starts_with("SHELL_HELPER_TIMEOUT:") {
-                    McpError::internal_error(msg, None)
-                } else {
-                    McpError::internal_error(format!("screencap failed: {msg}"), None)
-                }
-            })?;
-
-        let max_edge = p.max_long_edge;
-        let quality = p.quality;
-        let processed = tokio::task::spawn_blocking(move || {
-            process_screenshot(&raw_png, max_edge, fmt, quality, som_elements.as_deref())
-        })
-        .await
-        .map_err(|e| McpError::internal_error(format!("image worker join error: {e}"), None))?
-        .map_err(|e| McpError::internal_error(format!("image processing failed: {e}"), None))?;
-
-        // A handoff, policy change or new secure window during capture must
-        // suppress both the image and any newly generated overlay snapshot.
-        capture.recheck(&self.state).await?;
-        if expected_size.is_some_and(|dims| dims != (processed.orig_w, processed.orig_h)) {
-            return Err(McpError::invalid_params(
-                "SNAPSHOT_DISPLAY_SIZE_CHANGED",
-                None,
-            ));
-        }
+        let processed = self
+            .capture_image(&capture, &p, expected_size, som_elements)
+            .await?;
         if let Some(snapshot) = pending_snapshot {
             self.state.publish_snapshot(snapshot)?;
         } else if let Some(sid) = resolved_snapshot_id.as_deref() {
@@ -674,6 +775,33 @@ mod review {
             .unwrap();
         let id = format!("g_{}", inbox.threads.unwrap()[0].thread_id);
         (dir, phone, clients, scope, id)
+    }
+
+    #[test]
+    fn sparse_frame_is_opt_in_and_distinguishes_an_empty_canvas_from_controls() {
+        let params: GetScreenTreeParams = serde_json::from_str(r#"{"display_id":3}"#).unwrap();
+        assert!(!params.image_if_sparse);
+        let mut snap =
+            crate::screen_tree::make_snapshot("s".into(), 0, 3, "sample".into(), 400, 800, vec![]);
+        assert_eq!(tree_status(&snap), "empty");
+        snap.elements.push(
+            serde_json::from_value(serde_json::json!({
+                "eid":1,"class_short":"View","bounds":[0,0,400,800],"center":[200,400],
+                "clickable":true,"editable":false,"scrollable":true,"enabled":true
+            }))
+            .unwrap(),
+        );
+        assert_eq!(tree_status(&snap), "no_targets");
+        snap.elements[0].text = Some("Next".into());
+        assert_eq!(tree_status(&snap), "ready");
+        snap.elements[0].enabled = false;
+        assert_eq!(tree_status(&snap), "no_targets");
+        snap.elements[0].enabled = true;
+        snap.elements[0].text = None;
+        snap.elements[0].editable = true;
+        assert_eq!(tree_status(&snap), "ready");
+        snap.truncated = true;
+        assert_eq!(tree_status(&snap), "incomplete");
     }
 
     #[tokio::test]

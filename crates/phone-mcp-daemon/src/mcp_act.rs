@@ -1037,7 +1037,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "input_text",
-        description = "Edit a verified, enabled, non-password field via ACTION_SET_TEXT. A unique live selector or eid uses ACTION_FOCUS. The active display, app and editor are checked again before writing and before optional submission. On NO_FOCUSED_EDITOR, only focus a verified field. If none is exposed, use handoff for manual input. On EDITOR_TREE_UNAVAILABLE stop tapping. If the error includes handoff arguments, use them to request manual input on the phone. Otherwise ask the user. High-risk targets and outbound submissions require confirmation.",
+        description = "Edit a verified, enabled, non-password field via ACTION_SET_TEXT. A unique live selector or eid uses ACTION_FOCUS. The active display, app and editor are checked again before writing and before optional submission. On NO_FOCUSED_EDITOR, only focus a verified field. If none is exposed, use handoff for manual input. On EDITOR_TREE_UNAVAILABLE stop tapping. Use the returned handoff arguments once to request private main-screen input when available. Otherwise ask the user. High-risk targets and outbound submissions require confirmation.",
         annotations(
             title = "Input Text",
             read_only_hint = false,
@@ -1413,7 +1413,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "handoff",
-        description = "On a live display request_help once for manual_input, login or verification on a paired root phone. Follow with op=wait on that display. Keep calling wait while help_requested or owner_assisting, even on wait_timed_out. Do not ask the user to message you to resume. Status returns immediately. Only cancel a pending request with cancel_help and its request_id. After last_help=returned read the screen again and check what was completed. Stop on decline, expiry or cancellation. For on_phone wait for the owner to leave the app before explicit reopen with display_id and closed_at_ms. Never repeat an uncertain action.",
+        description = "Request owner help once on a paired root phone. Use main_screen_input when the editor tree is unavailable. The owner opens the app on the phone, finishes input, goes Home and hands back. Use manual_input, login or verification for Bubble help. Never supply text or recipients. Call handoff with the returned wait arguments while help_requested or owner_assisting, including after wait_timed_out. No chat reply is needed. Use status for an immediate check. Only cancel pending requests with cancel_help and the original request_id. Stop on decline, expiry or cancellation. After last_help=returned follow the exact reopen arguments once if provided. If launch.ready is false, use wait_for foreground on the new display without relaunching. Read the current display again. Verify what the owner completed before continuing. Never repeat an uncertain write.",
         annotations(
             title = "Ask the Phone Owner for Help or Reopen a Display",
             read_only_hint = false,
@@ -1541,7 +1541,7 @@ impl ServerHandler for ActMcpServer {
     #[allow(deprecated)]
     fn get_info(&self) -> McpServerConfig {
         McpServerConfig::new(ServerCapabilities::builder().enable_tools().enable_logging().build())
-                .with_instructions("For chat summaries use the Readonly shared conversation tools. If unavailable, explain that the owner must share conversations in Prism Manager. Do not create displays, open apps or search local files as a fallback. For explicit screen tasks create your own display. Check launch.ready before acting and use wait_for if false. Pass display_id and the latest layout_id for coordinates when present. Use feedback for compact changes. For owner help request_help once. While help_requested or owner_assisting, stop input and use handoff op=wait until the owner finishes. After return, read the display again and check what was already completed. Follow error.data.next. Never repeat uncertain writes or automatically resend a denied or expired request. Phone-wide actions are reserved for the owner.")
+                .with_instructions("For chat summaries use the Readonly shared conversation tools. If unavailable, explain that the owner must share conversations in Prism Manager. Do not create displays, open apps or search local files as a fallback. For explicit screen tasks create your own display. Check launch.ready before acting and use wait_for if false. Pass display_id and the latest layout_id for coordinates when present. Use feedback for compact changes. For owner help request_help once. For EDITOR_TREE_UNAVAILABLE use the returned main_screen_input handoff. While help_requested or owner_assisting, stop input and follow the returned handoff wait arguments. After last_help=returned use the returned reopen arguments once if provided, then read the current display and check what the owner already completed. Follow error.data.next. Never repeat uncertain writes or automatically resend a denied or expired request. Phone-wide actions are reserved for the owner.")
     }
 
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
@@ -1685,12 +1685,12 @@ mod tests {
         let data = error.data.unwrap();
         assert_eq!(
             data["handoff"],
-            serde_json::json!({"op":"request_help","display_id":7,"reason":"manual_input"})
+            serde_json::json!({"op":"request_help","display_id":7,"reason":"main_screen_input"})
         );
         assert_eq!(data["reason"], "EDITOR_TREE_UNAVAILABLE");
         assert_eq!(data["uncertain"], false);
         assert_eq!(data["auto_retry"], false);
-        assert_eq!(data["next"], "ask_user_to_enter_text");
+        assert_eq!(data["next"], "handoff_request_help");
     }
 
     #[test]

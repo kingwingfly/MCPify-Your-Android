@@ -178,7 +178,8 @@ fn bounds_contains(outer: [i32; 4], inner: [i32; 4]) -> bool {
 /// Hoists clickable flag from parent containers onto contained text/desc nodes so
 /// interactive leaf labels stay clickable even when Android attaches OnClickListener
 /// to a surrounding LinearLayout/FrameLayout.
-pub fn prune_shell_nodes(raw: &[RawShellNode], opts: PruneOptions) -> Vec<UiElement> {
+/// Report truncation only when another node passes all the same filters.
+pub fn prune_shell_nodes(raw: &[RawShellNode], opts: PruneOptions) -> (Vec<UiElement>, bool) {
     let max_nodes = opts.max_nodes.clamp(1, 1000);
     let has_parent_links = raw.iter().any(|n| n.parent.is_some());
 
@@ -216,9 +217,6 @@ pub fn prune_shell_nodes(raw: &[RawShellNode], opts: PruneOptions) -> Vec<UiElem
 
     let mut out = Vec::with_capacity(raw.len().min(max_nodes));
     for (idx, n) in raw.iter().enumerate() {
-        if out.len() >= max_nodes {
-            break;
-        }
         if !opts.include_invisible && !n.vis {
             continue;
         }
@@ -289,6 +287,9 @@ pub fn prune_shell_nodes(raw: &[RawShellNode], opts: PruneOptions) -> Vec<UiElem
             }
         }
 
+        if out.len() >= max_nodes {
+            return (out, true);
+        }
         let eid = (out.len() + 1) as u32;
         out.push(UiElement {
             eid,
@@ -305,14 +306,14 @@ pub fn prune_shell_nodes(raw: &[RawShellNode], opts: PruneOptions) -> Vec<UiElem
             enabled: n.en,
         });
     }
-    out
+    (out, false)
 }
 
 /// Parse & prune fallback `/system/bin/uiautomator dump --compressed /dev/stdout` XML.
 pub fn parse_uiautomator_xml(
     xml_raw: &str,
     opts: PruneOptions,
-) -> Result<(String, Vec<UiElement>)> {
+) -> Result<(String, Vec<UiElement>, bool)> {
     let xml = xml_raw.trim_start();
     if !xml.starts_with("<?xml") && !xml.starts_with("<hierarchy") {
         bail!(
@@ -379,7 +380,8 @@ pub fn parse_uiautomator_xml(
         });
     }
 
-    Ok((pkg, prune_shell_nodes(&raw_nodes, opts)))
+    let (elements, truncated) = prune_shell_nodes(&raw_nodes, opts);
+    Ok((pkg, elements, truncated))
 }
 
 pub fn parse_bounds_str(s: &str) -> Option<[i32; 4]> {
@@ -450,7 +452,8 @@ mod tests {
             },
         ];
 
-        let elems = prune_shell_nodes(&nodes, PruneOptions::default());
+        let (elems, truncated) = prune_shell_nodes(&nodes, PruneOptions::default());
+        assert!(!truncated);
         assert_eq!(elems.len(), 1);
         assert_eq!(elems[0].eid, 1);
         assert_eq!(elems[0].class_short, "TextView");
@@ -458,6 +461,27 @@ mod tests {
         assert_eq!(elems[0].res_id.as_deref(), Some("label"));
         assert!(elems[0].clickable);
         assert_eq!(elems[0].center, [300, 250]);
+    }
+
+    #[test]
+    fn only_an_omitted_match_truncates_the_projection() {
+        let label: RawShellNode = serde_json::from_str(r#"{"t":"A","b":[0,0,9,9]}"#).unwrap();
+        for limit in [1, 1000] {
+            let opts = PruneOptions {
+                max_nodes: limit,
+                ..Default::default()
+            };
+            let mut nodes = vec![label.clone(); limit];
+            nodes.push(RawShellNode {
+                vis: false,
+                ..label.clone()
+            });
+            assert!(!prune_shell_nodes(&nodes, opts).1);
+            nodes.push(label.clone());
+            let (visible, truncated) = prune_shell_nodes(&nodes, opts);
+            assert!(truncated);
+            assert_eq!(visible.len(), limit);
+        }
     }
 
     #[test]
@@ -469,7 +493,8 @@ mod tests {
   </node>
 </hierarchy>UI hierchary dumped to: /dev/stdout"#;
 
-        let (pkg, elems) = parse_uiautomator_xml(xml, PruneOptions::default()).unwrap();
+        let (pkg, elems, truncated) = parse_uiautomator_xml(xml, PruneOptions::default()).unwrap();
+        assert!(!truncated);
         assert_eq!(pkg, "com.android.launcher3");
         assert_eq!(elems.len(), 1);
         assert_eq!(elems[0].text.as_deref(), Some("微信"));

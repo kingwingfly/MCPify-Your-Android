@@ -139,6 +139,10 @@ pub(crate) struct CaptureContext {
 }
 
 impl CaptureContext {
+    pub(crate) fn dimensions(&self) -> Option<(u32, u32)> {
+        self.generation.as_ref().map(|vd| vd.dimensions)
+    }
+
     pub(crate) fn layout_id(&self) -> Option<&str> {
         self.generation.as_ref()?.layout_id.as_deref()
     }
@@ -225,7 +229,22 @@ pub(crate) async fn capture_with_options(
     options: PruneOptions,
 ) -> Result<(CachedSnapshot, &'static str), McpError> {
     let before = begin_capture(state, display_id).await?;
-    let (width, height) = resolve_display_dimensions(state, display_id).await;
+    capture_tree(state, &before, options)
+        .await?
+        .ok_or_else(|| McpError::invalid_request(TREE_UNAVAILABLE, None))
+}
+
+/// Keep the original display instance and foreground for an optional frame.
+pub(crate) async fn capture_tree(
+    state: &DaemonState,
+    before: &CaptureContext,
+    options: PruneOptions,
+) -> Result<Option<(CachedSnapshot, &'static str)>, McpError> {
+    let display_id = before.window.display_id;
+    let (width, height) = match before.dimensions() {
+        Some(dimensions) => dimensions,
+        None => resolve_display_dimensions(state, display_id).await,
+    };
     let dump = state
         .android
         .dump_screen_tree(display_id, options)
@@ -241,6 +260,11 @@ pub(crate) async fn capture_with_options(
         })?;
     before.recheck(state).await?;
     if dump.package.is_empty() {
+        // No application root on this display. Only the explicit image
+        // option can use the separately gated frame. Never mint a snapshot.
+        if dump.elements.is_empty() && !dump.truncated {
+            return Ok(None);
+        }
         return Err(McpError::invalid_request(TREE_UNAVAILABLE, None));
     }
     if safety::is_hard_denied_package(&dump.package) {
@@ -265,7 +289,7 @@ pub(crate) async fn capture_with_options(
     snapshot.layout_id = before.layout_id().map(str::to_owned);
     snapshot.options = options;
     snapshot.truncated = dump.truncated;
-    Ok((snapshot, dump.source))
+    Ok(Some((snapshot, dump.source)))
 }
 
 /// Use the largest visible tree for matching. An incomplete search cannot
@@ -371,9 +395,12 @@ impl WaitForParams {
             .package
             .as_ref()
             .is_none_or(|pkg| pkg == &snapshot.foreground_pkg);
-        // A successful but empty dump can also mean Android has not finished
-        // attaching the window. Never use that as evidence of disappearance.
-        if self.condition == Condition::Gone && snapshot.elements.is_empty() {
+        // Losing the tree during a transition is not evidence that the
+        // previous screen changed or that a particular control disappeared.
+        if snapshot.truncated || baseline.is_some_and(|s| s.truncated) {
+            return Err(McpError::invalid_request("SCREEN_TREE_INCOMPLETE", None));
+        }
+        if snapshot.elements.is_empty() || baseline.is_some_and(|s| s.elements.is_empty()) {
             return Err(McpError::invalid_request(TREE_UNAVAILABLE, None));
         }
         let mut count = 0;
@@ -734,6 +761,18 @@ mod tests {
             assert!(params(invalid).validate().is_err());
         }
         assert!(serde_json::from_value::<WaitForParams>(json!({"condition":"absent"})).is_err());
+    }
+
+    #[test]
+    fn an_unavailable_tree_cannot_prove_a_transition() {
+        let before = sample("old", &["Field"]);
+        let mut after = sample("new", &[]);
+        let q = params(json!({"condition":"changed","snapshot_id":"old"}));
+        assert!(q.evaluate(&after, Some(&before), Duration::ZERO).is_err());
+        assert!(q.evaluate(&before, Some(&after), Duration::ZERO).is_err());
+        after = sample("short", &["Other"]);
+        after.truncated = true;
+        assert!(q.evaluate(&after, Some(&before), Duration::ZERO).is_err());
     }
 
     #[test]
