@@ -846,14 +846,44 @@ async function exercise(width, theme) {
   check(!shareButton.dataset.ids, 'old group access is revocable from the same checkbox')
   shareButton.dataset.ids = unmarked
   await openSharePicker(shareButton)
-  const staleContact = $('.share-option input:checked')
-  check(staleContact.value === unmarked && !$('.share-option:last-child input').checked, 'old contact grant never selects the group')
-  staleContact.click()
-  check(staleContact.disabled, 'an obsolete grant cannot be reissued')
+  check(!$('.share-option input:checked') && $('#shareOptions .missing-chats') &&
+    !$('#shareOptions').textContent.includes('Chat unavailable') && !$('#shareOptions').textContent.includes(unmarked.slice(-8)) &&
+    !$('#accessSubtitle').textContent.includes('1 selected'), 'unlisted contact never selects a group or appears as a fake chat')
   $('#saveAccessBtn').click()
+  check(shareButton.dataset.ids===unmarked, 'an absent grant stays untouched by default')
+  await openSharePicker(shareButton)
+  $('#shareOptions .missing-chats button').click()
+  check(!$('#shareOptions .missing-chats') && !$('.share-option input:checked'), 'remove a missing grant without reissuing it')
+  window.__bridgeHandleBack()
+  check(shareButton.dataset.ids===unmarked,'cancelling discards the cleanup')
+  await openSharePicker(shareButton)
+  $('#shareOptions .missing-chats button').click()
+  $('#saveAccessBtn').click()
+  check(!shareButton.dataset.ids, 'only explicit cleanup removes the missing grant from the draft')
+  const duplicateMock=callRpc
+  const removed='c_'+'9'.repeat(32)
+  shareButton.dataset.ids=[grant,removed].join()
+  callRpc=async(method,q)=>q.is_group ? fetchOptions(method,q) : {ok:false}
+  await openSharePicker(shareButton)
+  check($('#saveAccessBtn').disabled && $('#clearShared').disabled && !$('#shareOptions .missing-chats') &&
+    !$('#shareOptions input') && $('#shareOptions').textContent.includes('Could not load'),
+    'a partial snapshot never produces deleted chats or editable grants')
+  window.__bridgeHandleBack()
+  callRpc=fetchOptions
+  await openSharePicker(shareButton)
+  check($('#accessSubtitle').textContent.includes('1 selected') && $('#shareOptions .missing-chats') &&
+    !$('#shareOptions').textContent.includes(removed.slice(-8)), 'count only listed chats after both classifications load')
+  $('#shareSearch').value='nomatch'
+  renderShareOptions()
+  check(!$('#shareOptions .missing-chats') && $('#accessSubtitle').textContent.includes('1 selected'),
+    'filtering does not change retained grants or offer hidden cleanup')
+  $('#saveAccessBtn').click()
+  check(chosenThreads(shareButton).includes(grant) && chosenThreads(shareButton).includes(removed),'a search is not a revocation')
+  shareButton.dataset.ids=''
+  callRpc=duplicateMock
   const sample = {pkg:'org.example.chat',title:mixedTitle,id:grant}
   const separate = [sample, {...sample,id:'c_'+'b'.repeat(32)}, {...sample,id:unmarked,pkg:'org.other'}]
-  check(shareCards(new Map(separate.map(row => [row.id,row])),new Set()).length === 3,
+  check(shareCards(new Map(separate.map(row => [row.id,row]))).length === 3,
     'matching titles cannot combine different apps or thread IDs')
   resolvesGroups = false
   await openSharePicker(shareButton)
@@ -1282,7 +1312,8 @@ async function exercise(width, theme) {
     $('#catalogRows .bind-subscription').click()
     await new Promise(r=>setTimeout(r,0))
     check(subscriptionPage?.form?.picking && $('.subscription-choice strong').textContent===def.title &&
-      !$('.subscription-options img') && $('#saveAccessBtn').textContent.includes('New subscription') &&
+      !$('.subscription-options img') && !$('#saveAccessBtn').offsetHeight && $('#saveAccessBtn').disabled &&
+      !$('#subscriptionPanel').textContent.includes('New subscription') &&
       $('#subscriptionPanel').scrollWidth===$('#subscriptionPanel').clientWidth,'choose existing subscriptions directly')
     $('.subscription-choice').click()
     check(subscriptionPage?.form?.def===def,'select listed subscription')
@@ -1373,6 +1404,35 @@ async function exercise(width, theme) {
     chooseSubscriber(0)
     check(!$('#definitionRows').textContent.includes(temporary.name),'revoked identity absent from binding picker')
     window.__bridgeHandleBack()
+    let attempts=0
+    callRpc=async(method,q)=>{
+      const res=await mock(method,q)
+      if(method==='manage_subscriptions' && q.op==='list') {
+        if (++attempts===1) return {ok:false}
+        res.data.definitions=[]
+      }
+      return res
+    }
+    await catalogAgent(agent.sha384,{pick:true})
+    await commitAccessSheet()
+    check(attempts===2 && $('#subscriptionPanel .empty-state') && !$('#saveAccessBtn').offsetHeight &&
+      !$('#subscriptionPanel button') && !$('#definitionScrim.open'), 'empty binding picker offers no creation shortcut')
+    await commitAccessSheet()
+    check(subscriptionPage.form?.picking && !$('#subscriptionName') && !commands.length,'empty picker cannot submit a subscription')
+    await leaveSubscriptions()
+    callRpc=mock
+    def.threads.push(removed)
+    await editDefinition(0)
+    check($('#definitionOptions .missing-chats') && $('#definitionSave').textContent.includes('1 chat') &&
+      !$('#definitionOptions').textContent.includes(removed.slice(-8)) && definitionDraft.selected.has(removed),
+      'absent sources stay separate and do not inflate the selection count')
+    $('#definitionOptions .missing-chats button').click()
+    saveDefinition()
+    check($('#confirmSheetScrim.open') && !definitionDraft.selected.has(removed) && !commands.length,
+      'removing an unavailable source still discloses binding impact')
+    closeConfirm()
+    window.__bridgeHandleBack()
+    def.threads.pop()
     const header=trackHeader('#inboxTabs')
     await editDefinition(0)
     header('while editing subscription')
@@ -1415,6 +1475,40 @@ async function exercise(width, theme) {
     window.__bridgeHandleBack()
     check(commands.length===3,'cancelled removal has no side effects')
     def.threads.push(other)
+    // An unrelated grant, a missing source and an app restriction must not leak into a bulk grant.
+    const restricted='c_'+'7'.repeat(32),outside='c_'+'8'.repeat(32)
+    const guarded={...sharedAgent,policy:{...sharedAgent.policy,packages:[sample.package],shared_threads:[grant,outside,removed]}}
+    info.agents=[guarded]
+    renderAgents(info)
+    def.threads.push(restricted,removed)
+    callRpc=async(method,q)=>{
+      const res=await mock(method,q)
+      if(method==='list_inbox' && !q.is_group) for(const id of [restricted,outside])
+        res.data.threads.push({thread_id:id.slice(2),latest:{...sample,title:id===restricted?'Blocked':'Other list',
+          package:id===restricted?'org.other':sample.package,is_group:false}})
+      return res
+    }
+    chooseSubscriber(0)
+    await catalogAgent(agent.sha384,{def})
+    await reviewBindingAccess()
+    check(all('#shareOptions input').length===2 && $('#shareOptions input:disabled').value===restricted &&
+      !$('#shareOptions').textContent.includes('Other list') && $('#shareOptions .missing-chats') &&
+      !$('#shareOptions .missing-chats button'),'scoped picker cannot change unrelated grants or remove sources')
+    $('#selectListed').click()
+    check([...sharePicker.selected].join()===other && $('#selectListed').textContent==='Deselect all','bulk choice honors app limits')
+    $('#shareSearch').value='Blocked'
+    renderShareOptions()
+    check($('#selectListed').disabled && sharePicker.selected.has(other), 'filtered-out selection is not a select-all target')
+    $('#saveAccessBtn').click()
+    check(subscriptionPage.form.additions.length===1 && commands.length===3 && !sharePicker,'scoped additions are draft only')
+    window.__bridgeHandleBack()
+    check($('#definitionScrim.open') && $('#definitionRows .catalog-item') && !$('#accessScrim.open'),
+      'list-first back returns to identity choice')
+    window.__bridgeHandleBack()
+    def.threads.splice(-2)
+    callRpc=mock
+    info.agents=[sharedAgent]
+    renderAgents(info)
     const granted=[]
     callRpc=async (method,q)=>{
       if (method==='set_agent_policy') {
@@ -1430,18 +1524,72 @@ async function exercise(width, theme) {
     $('.subscription-choice').click()
     $('#subscriptionName').value='project'
     $('#subscriptionPanel .sub-start button:last-child').click()
+    const draft=subscriptionPage
+    const field=$('#subscriptionName')
+    const review=$('.review-chats').getBoundingClientRect()
+    const measure=field.getBoundingClientRect()
+    check(Math.abs(review.left-measure.left)<1 && Math.abs(review.right-measure.right)<1 &&
+      review.height>=44,'review button aligns with binding form')
     await reviewBindingAccess()
-    check(all('#shareOptions .suggested input').length===2 &&
-      all('#shareOptions .suggested input:checked').length===1,'highlight list sources without granting')
-    selectListChats()
-    finishSharePicker(true)
-    check(!granted.length && commands.length===3,'selecting missing chats only changes a draft')
-    saveAgentPolicy()
-    check($('#confirmSheetScrim.open') && !granted.length,'review required before sharing')
+    check(all('#shareOptions input').length===1 && $('#shareOptions input').value===other &&
+      !$('#shareOptions input:checked') && !$('#clearShared') && !$('.chat-choices-head img') &&
+      $('.chat-choices-head strong').textContent===def.title && $('#subscriptionPanel.hidden') &&
+      $('#sharePicker').scrollWidth===$('#sharePicker').clientWidth, 'scope picker to missing chats in this list')
+    const select=$('#selectListed').getBoundingClientRect()
+    const title=$('.chat-choices-head strong').getBoundingClientRect()
+    check(Math.abs(select.top+select.bottom-title.top-title.bottom)<2 &&
+      Math.abs(select.right-$('#shareSearch').getBoundingClientRect().right)<1,'bulk selection aligned with its heading and search field')
+    $('#selectListed').click()
+    window.__bridgeHandleBack()
+    check(subscriptionPage===draft && $('#subscriptionName')===field && !draft.form.additions.length &&
+      !$('#subscriptionPanel.hidden') && !$('#agentEditor').offsetHeight,'system back cancels only the picker')
+    await reviewBindingAccess()
+    drag($('#accessTitle'),0,220)
+    check(subscriptionPage===draft && !sharePicker && !$('#subscriptionPanel.hidden'),'drag down only dismisses the picker')
+    await reviewBindingAccess()
+    $('#selectListed').click()
+    $('#saveAccessBtn').click()
+    check(!granted.length && commands.length===3 && $('#subscriptionName')===field && field.value==='project' &&
+      $('#accessTitle').textContent==='New binding' && $('.binding-pending') && !$('#agentEditor').offsetHeight &&
+      draft.form.start==='history' && $('#saveAccessBtn').textContent==='Save chat access',
+      'use selection returns to the same draft without jumping to permissions or writing access')
+    await reviewBindingAccess()
+    check($('#shareOptions input:checked')?.value===other,'review restores draft additions')
+    $('#selectListed').click()
+    $('#accessScrim .access-heading button').click()
+    check(draft.form.additions.length===1 && !sharePicker,'close cancels selection without abandoning a prior draft')
+    $('#saveAccessBtn').click()
+    check($('#confirmSheetScrim.open') && !granted.length && $('#confirmChats').textContent.includes('Other'),
+      'review required before sharing')
+    closeConfirm()
+    check(!granted.length && draft.form.additions.length===1 && !$('#confirmChats').childNodes.length,'cancel preserves pending additions')
+    const ownerRpc=callRpc
+    for (const change of ['policy','source','revision']) {
+      callRpc=async(method,q)=>{
+        const res=await ownerRpc(method,q)
+        if (change==='policy' && method==='list_agents') res.data={...info,agents:[guarded]}
+        if (change==='source' && method==='list_inbox' && !q.is_group) res.data.threads=[]
+        if (change==='revision' && method==='manage_subscriptions' && q.op==='catalog')
+          res.data={...data,definitions:[{...def,revision:'rNew'}]}
+        return res
+      }
+      $('#saveAccessBtn').click()
+      await runConfirmAction()
+      check(!granted.length && !draft.busy && $('#subscriptionName')===field && !$('#saveAccessBtn').disabled,
+        'stop a stale approval before saving a changed '+change)
+    }
+    callRpc=async(method,q)=>method==='manage_subscriptions' && q.op==='list' ? {ok:false} : ownerRpc(method,q)
+    $('#saveAccessBtn').click()
     await runConfirmAction()
-    check(granted.length===1 && granted[0].policy.shared_threads.includes(other) &&
-      granted[0].sha384===agent.sha384 && $('#subscriptionName')?.value==='project' &&
-      subscriptionPage.form.start==='history' && commands.length===3,'return to same binding draft after granting')
+    check(granted.length===1 && $('#subscriptionName')===field && $('#saveAccessBtn').textContent===tr('btn_refresh'),
+      'failed refresh after saving keeps the form and offers only a read retry')
+    callRpc=ownerRpc
+    await commitAccessSheet()
+    check(granted.length===1 && granted[0].policy.shared_threads.includes(other) && granted[0].policy.shared_threads.includes(grant) &&
+      granted[0].policy.acknowledge && granted[0].policy.display_access==='control' &&
+      granted[0].sha384===agent.sha384 && $('#subscriptionName')===field && field.value==='project' &&
+      subscriptionPage.form.start==='history' && commands.length===3 && $('#saveAccessBtn').textContent==='Bind' &&
+      !$('.binding-pending') && !$('.review-chats'),'stay in the same binding draft after granting, bind separately')
     await leaveSubscriptions()
     await leaveSubscriptions()
     const renameCalls=[]

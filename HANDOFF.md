@@ -94,6 +94,11 @@ Gateway 可在[导出客户端配置](README.md#客户端配置)时为单条路�
 
 ## 验证记录
 
+2026-12-29 **Manager 绑定流程和已删除会话**
+
+- [绑定入口](README.md#在手机上设置)只选择已有订阅。会话选择器保留原绑定表单，只允许新增本订阅的会话授权。保存授权和绑定分开提交。提交前重新读取配对策略、订阅版本和会话。删除捕获记录后，已不在列表中的授权和来源分别由机主移除，搜索和列表加载失败不会触发清理。
+- 两版 Manager 的打包页面通过 [Chromium 回归](phone-bridge/tests/check-inbox.cjs)，使用模拟会话覆盖 320、360、412 像素宽度、返回与下滑、空目录、筛选、失效来源、提交前变更和授权后的只读重试。六个 APK 签名和清单检查通过。正式手机仅覆盖更新 root Manager，核对了安装内容、签名、UID、通知和电池设置、IPC 重连及 daemon 启动时间。没有修改真实授权或绑定。
+
 2026-12-29 **用离线聊天应用检验机主交还后的操作**
 
 - `manage_virtual_display` 创建并启动应用、`launch_app` 和 `handoff.reopen` 可选 [首次观察](README.md#通过-mcp-操作副屏)。`observe=tree` 不截图。`observe=tree_or_image` 只在控件不足时补一张长边最多 720 像素的 JPEG。单独的 `get_screen_tree(image_if_sparse=true)` 保留 1024 像素。默认不读取画面。

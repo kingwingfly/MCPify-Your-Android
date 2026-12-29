@@ -311,7 +311,10 @@
   .catalog-item .access-sub.warning { color:var(--danger); }
   .catalog-item:disabled { opacity:.6; }
   #definitionRows { min-height:0; height:min(60dvh,500px); }
-  #definitionRows .search-input { margin:14px 0; padding-inline:14px; }
+  #definitionRows .search-input, .share-search input {
+    background:var(--surface-container); border-radius:20px; padding-inline:14px; min-width:0;
+  }
+  #definitionRows .search-input { width:100%; margin:14px 0; }
   #definitionRows .danger { color:var(--danger); margin-top:16px; }
   #definitionTitle { overflow-wrap:anywhere; }
   .binding-context { margin-bottom:16px; background:var(--surface-container); border-radius:16px; padding:12px 14px; }
@@ -1185,12 +1188,25 @@
   .subscription-choice strong { font-size:1.1rem; }
   .subscription-choice > .glyph { color:var(--primary); width:19px; }
   .subscription-choice .catalog-mark { background:var(--surface); }
-  #accessScrim:has(#subscriptionPanel:not(.hidden) .subscription-options) #saveAccessBtn {
-    background:transparent; color:var(--primary); font-weight:550;
+  #subscriptionPanel:has(.subscription-options) { padding-bottom:max(22px,env(safe-area-inset-bottom)); }
+  #subscriptionPanel:not(.hidden):has(.subscription-options) ~ .access-footer { display:none; }
+  .chat-access-head, .chat-choices-head, .missing-chats {
+    display:flex; align-items:center; justify-content:space-between; gap:10px;
   }
-  #accessScrim:has(#subscriptionPanel:not(.hidden) .subscription-options) #saveAccessBtn:disabled {
-    color:var(--muted);
-  }
+  .chat-access-head { margin:0 2px 10px; font-weight:600; }
+  .chat-access-head span { color:var(--muted); font-variant-numeric:tabular-nums; }
+  .review-chats { width:100%; justify-content:space-between; text-align:start; margin-bottom:10px; padding-inline:14px; }
+  .review-chats .glyph { width:18px; height:18px; }
+  .chat-choices-head { margin-left:2px; padding-bottom:8px; }
+  .chat-choices-head strong { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+  .chat-choices-head .btn, .missing-chats .btn { flex:none; padding-inline:10px; }
+  .missing-chats { padding:10px 6px 10px 14px; border-radius:15px; margin:10px 0; background:var(--surface-container); }
+  .missing-chats .access-sub { margin:2px 0 0; }
+  .missing-chats strong { font-weight:600; }
+  .chat-choices-head .btn { min-width:6em; }
+  html:lang(en) .chat-choices-head .btn { min-width:8em; }
+  .chat-choices-head .btn:disabled { opacity:.55; }
+  .binding-pending { color:var(--primary); font-weight:600; flex:none; margin-inline-start:auto; }
   .binding-chats { margin:0; padding:0 14px; list-style:none; background:var(--surface-container); border-radius:16px; }
   .binding-chats li { display:flex; gap:12px; align-items:center; padding:12px 0; overflow-wrap:anywhere; }
   .binding-chats li + li { border-top:1px solid var(--border); }
@@ -1223,13 +1239,17 @@
   .sub-chat { border-top:1px solid var(--border); padding:12px 0; }
   .sub-chat span:first-child { min-width:0; overflow-wrap:anywhere; }
   .sub-chat span:last-child { flex:none; }
-  #sharePicker { display: flex; flex-direction: column; min-height: 0; height: min(60dvh, 510px); }
-  .share-note { padding: 0 20px 12px; font-size: .9375rem; line-height: 1.45; color: var(--muted); }
-  .share-search { display: flex; align-items: center; gap: 6px; margin: 0 18px 12px; }
-  .share-search input { padding: 0 14px; background: var(--surface-container); border-radius: 20px; min-width: 0; }
+  #sharePicker { min-height:0; height:min(61dvh,530px); }
+  .share-note { padding: 0 2px 12px; font-size: .9375rem; line-height: 1.45; color: var(--muted); }
+  .share-tools { background:var(--surface); }
+  @media (min-height:580px) {
+    .share-tools { position:sticky; top:0; z-index:1; }
+    #sharePicker { scroll-padding-top:108px; }
+  }
+  .share-search { display:flex; align-items:center; gap:6px; padding-bottom:10px; }
   .share-search .btn { flex: none; padding-inline: 8px; }
   .share-search .btn:disabled { opacity: .45; }
-  #shareOptions { flex: 1; min-height: 0; }
+  #shareOptions { display:flow-root; }
   .share-option { margin-bottom: 6px; }
   .share-option strong { overflow-wrap: anywhere; }
   .share-option input { border-radius: 6px; }
@@ -1290,12 +1310,14 @@
   #confirmTitle { overflow-wrap: anywhere; }
   #confirmSheetScrim .sheet { padding-inline: 20px; }
   #confirmDesc { font-size: 1rem; margin-block: 10px 16px; line-height: 1.55; overflow-wrap: anywhere; }
+  #confirmChats:not(:empty) { max-height:25dvh; padding:0 14px; margin-bottom:16px; }
+  #confirmChats:empty { display:none; }
   #confirmSheetScrim .btn { border-radius: 24px; }
   #confirmSheetScrim .btn-ghost { background: var(--surface-container); color: var(--text); }
   @media (max-width: 23rem) {
     .agent-copy { margin-inline: 3px; }
     .approval-option { gap: 9px; }
-    .access-body { padding-inline: 14px; }
+    .access-body, .access-footer { padding-inline:14px; }
     .approval-option { padding: 12px; }
     .access-mark { width: 36px; height: 36px; border-radius: 12px; }
   }
@@ -1954,7 +1976,7 @@
         <div id="agentEditor"></div>
       </div>
       <div id="subscriptionPanel" class="access-body hidden"></div>
-      <div id="sharePicker" class="hidden"></div>
+      <div id="sharePicker" class="access-body hidden"></div>
       <div class="access-footer">
         <button class="btn btn-primary btn-full" id="saveAccessBtn" onclick="commitAccessSheet()"></button>
       </div>
@@ -2018,6 +2040,7 @@
       <div class="sheet-handle"></div>
       <div class="card-title" id="confirmTitle" style="margin-bottom:6px;">--</div>
       <p class="hint" id="confirmDesc">--</p>
+      <ul class="binding-chats access-body" id="confirmChats"></ul>
       <div id="confirmLan"></div>
       <div id="confirmIdentity" class="hidden">
         <div class="field-label" data-i18n="access_identity"></div>
@@ -4916,6 +4939,7 @@
     syncScrollLock();
   }
   function closeConfirm() {
+    document.getElementById('confirmChats').replaceChildren();
     document.getElementById('confirmLan').replaceChildren();
     document.getElementById('confirmOkBtn').disabled = false;
     document.getElementById('confirmSheetScrim').classList.remove('open');
@@ -5342,7 +5366,7 @@
       ${compact?accessIcon('link'):accessIcon('plus')+label}</button>`;
   }
 
-  async function catalogAgent(pin,{name='',def=null,pick=false}={}) {
+  function catalogAgent(pin,{name='',def=null,pick=false}={}) {
     if (!lastMeta.local_uds || !supportsCatalog || agentSaving) return;
     const i=registeredAgents.findIndex(a=>a.sha384===pin);
     if (i<0) return showToast(tr('agent_unavailable'));
@@ -5351,20 +5375,7 @@
     if (editingAgent?.sha384!==pin) return;
     const button=document.querySelector('#agentEditor .share-entry:not([data-ids])');
     if (!button) return;
-    const request=openSubscriptions(button);
-    const page=subscriptionPage;
-    if (!page) return;
-    page.fromCatalog=currentView==='subscriptions';
-    page.direct=pick;
-    await request;
-    if (subscriptionPage!==page || !page.data) return;
-    if (pick) return bindingPicker();
-    if (def) {
-      const fresh=page.data.definitions?.find(d=>d.id===def.id && d.revision===def.revision);
-      if (!fresh) return showToast(localText('订阅已更改，请刷新','Subscription changed. Refresh and try again.'));
-      return bindingForm(fresh);
-    }
-    expandBinding(page,name);
+    return openSubscriptions(button,{fromCatalog:currentView==='subscriptions',direct:pick,fromList:def,expand:name});
   }
 
   function expandBinding(page,name) {
@@ -5406,12 +5417,14 @@
       <div id="definitionOptions">${tr('msg_loading')}</div>
       ${def?`<button class="btn btn-ghost danger" onclick="deleteDefinition()">${localText('删除订阅','Delete subscription')}</button>`:''}`;
     draft.affected=affected;
+    draft.original=new Set(draft.selected);
     try { await loadSourceEntries(draft,current); }
     catch {
       if (current()) document.getElementById('definitionOptions').textContent=tr('offline_msgs');
       return;
     }
     if (!current()) return;
+    prepareChatChoices(draft);
     draft.ready=true;
     renderSources();
   }
@@ -5419,24 +5432,24 @@
   function renderSources() {
     const draft=definitionDraft;
     if (!draft?.ready) return;
-    const {selected,entries}=draft;
+    const {selected,choices}=draft;
     const filter=document.getElementById('definitionSearch').value.trim().toLowerCase();
-    const options=shareCards(entries,selected).filter(r=>!filter || [r.title,r.app,r.pkg].some(s=>s?.toLowerCase().includes(filter)));
-    document.getElementById('definitionOptions').innerHTML=options.map(row=>{
+    const options=choices.filter(r=>!filter || [r.title,r.app,r.pkg].some(s=>s?.toLowerCase().includes(filter)));
+    document.getElementById('definitionOptions').innerHTML=(filter?'':missingChatNotice(draft))+(options.map(row=>{
       // Never silently upgrade a marked-only source to a resolved group.
-      const legacy='g_'+row.id.slice(2);
-      const id=row.id.startsWith('r_') && selected.has(legacy)?legacy:row.id;
+      const id=choiceId(row,draft.original);
       return `<label class="approval-option share-option"><span><strong>${escapeHtml(row.title)}</strong>
         <span class="access-sub">${escapeHtml(row.app)} · ${id.startsWith('c_')?localText('联系人','Contact'):localText('群聊','Group')}</span></span>
         <input type="checkbox" value="${escapeHtml(id)}" ${selected.has(id)?'checked':''} onchange="selectSource(this)"></label>`;
-    }).join('') || `<div class="empty-state">${localText('没有匹配的会话','No matching chats')}</div>`;
+    }).join('') || `<div class="empty-state">${localText('没有匹配的会话','No matching chats')}</div>`);
     updateSourceCount();
   }
   function updateSourceCount() {
     const n=definitionDraft.selected.size;
     const button=document.getElementById('definitionSave');
+    const count=n-definitionDraft.missing.length;
     button.disabled=!n || n>64;
-    button.textContent=localText('保存','Save')+' · '+labelChats(n);
+    button.textContent=localText('保存','Save')+(count ? ' · '+labelChats(count) : '');
   }
   function selectSource(input) {
     const {selected}=definitionDraft;
@@ -5537,9 +5550,9 @@
     page.form={picking:true};
     document.getElementById('accessTitle').textContent=localText('选择订阅','Choose subscription');
     document.getElementById('accessSubtitle').textContent=editingAgent.name;
-    const create=document.getElementById('saveAccessBtn');
-    create.textContent='＋ '+localText('新建订阅','New subscription');
-    create.disabled=!available.length || full;
+    const save=document.getElementById('saveAccessBtn');
+    save.disabled=true;
+    save.textContent='';
     const choices=definitions.map((d,i)=>{
       const n=d.threads.length, shared=d.threads.filter(id=>granted.has(id)).length;
       const detail=shared===n ? labelChats(n) : localText('已共享 '+shared+' / '+n+' 个会话',shared+' of '+n+' chats shared');
@@ -5550,7 +5563,7 @@
     }).join('');
     page.panel.innerHTML=`${full?`<p class="subscription-warning">${localText('此身份的绑定数已达上限','Binding limit reached for this identity')}</p>`:''}
       <div class="subscription-options">${choices || `<div class="empty-state">${localText('还没有订阅，请先在收件箱中选择会话创建订阅。','Create a subscription in Inbox first.')}</div>`}</div>`;
-    page.panel.scrollTop=0;
+    page.panel.scrollTop=page.pickerScroll || 0;
   }
 
   // Same code point limit and allowed characters as SubscriptionName on the phone.
@@ -5558,36 +5571,104 @@
 
   function bindingForm(def) {
     const page=subscriptionPage;
-    if (!page || page.busy || !page.data || page.pin!==editingAgent?.sha384) return;
-    const {available,subscriptions,limit}=page.data;
-    const granted=new Set(available.map(c=>c.conversation_id));
-    const total=def.threads.length;
-    const missing=def.threads.filter(id=>!granted.has(id));
-    const shared=total-missing.length;
+    if (!page || page.busy || !page.data?.definitions?.includes(def) || page.pin!==editingAgent?.sha384) return;
+    if (page.form?.picking) page.pickerScroll=page.panel.scrollTop;
     subscriptionForm(undefined,def);
+    page.form.additions=[];
+    renderBindingAccess(page);
+  }
+
+  // The form stays mounted under the picker. Nothing in the permission editor
+  // changes until the owner confirms this separate, add-only access change.
+  function renderBindingAccess(page) {
+    const {def,additions}=page.form;
+    const {available,subscriptions,limit}=page.data;
+    const ids=new Set(def.threads);
+    const shared=available.filter(c=>ids.has(c.conversation_id));
+    const full=subscriptions.length>=limit;
     const save=document.getElementById('saveAccessBtn');
-    save.disabled=!shared || subscriptions.length>=limit;
-    page.panel.querySelector('.mode-heading').textContent=localText('可读取 ','Shared ')+shared+' / '+total;
-    if (subscriptions.length>=limit) page.panel.insertAdjacentHTML('afterbegin',
-      `<p class="subscription-warning">${localText('此身份的绑定数已达上限','Binding limit reached for this identity')}</p>`);
-    if (missing.length) page.panel.querySelector('.mode-heading').insertAdjacentHTML('afterend',
-      `<p class="access-sub">${localText('未共享或无记录的来源不会在这里显示。','Chats without access or retained messages are hidden.')}</p>
-       <button class="btn btn-tonal" onclick="reviewBindingAccess()">${localText('管理会话授权','Review chat access')}</button>`);
+    document.getElementById('accessTitle').textContent=localText('新建绑定','New binding');
+    document.getElementById('accessSubtitle').textContent='';
+    save.textContent=additions.length ? localText('保存会话授权','Save chat access') : localText('绑定','Bind');
+    save.disabled=full || (!shared.length && !additions.length);
+    const review=shared.length<ids.size && !full && hasConversationSharing;
+    const pending=additions.map(row=>({conversation_id:row.id,title:row.title,package:row.pkg,app:row.app,pendingAccess:true}));
+    document.getElementById('bindingAccess').innerHTML=`
+      ${full?`<p class="subscription-warning">${localText('此身份的绑定数已达上限','Binding limit reached for this identity')}</p>`:''}
+      <div class="chat-access-head">${localText('会话授权','Chat access')}<span>${localText('已共享 ','Shared ')}${shared.length} / ${ids.size}</span></div>
+      ${review?`<button class="btn btn-tonal review-chats" onclick="reviewBindingAccess()">
+        ${localText('管理会话授权','Review chat access')}${accessIcon('next')}</button>`:''}
+      ${subscriptionChats([...pending,...shared],ids)}
+      ${review && !additions.length?`<p class="access-sub">${localText('仅显示已授权且仍有记录的会话。','Only shared chats with saved messages appear here.')}</p>`:''}`;
   }
 
   function reviewBindingAccess() {
     const page=subscriptionPage;
-    if (!page?.form?.def || page.busy) return;
+    if (!page?.form?.def || page.busy || page.pin!==editingAgent?.sha384) return;
     const button=page.card.querySelector('.share-entry[data-ids]');
-    if (!button) return;
-    // Reuse the full owner review and save flow. A list is never a grant.
-    const resume={def:page.form.def,fromCatalog:page.fromCatalog,direct:page.direct,
-      name:document.getElementById('subscriptionName').value,start:page.form.start};
-    page.form=null;
-    page.fromCatalog=false;
-    page.direct=false;
-    leaveSubscriptions();
-    return openSharePicker(button,resume);
+    if (button) return openSharePicker(button,page);
+  }
+
+  // The policy RPC replaces a complete snapshot. Check that the original
+  // identity and subscription still match before adding any chat grants.
+  async function bindingAccessMatches(agent,form,current) {
+    const {def,additions}=form;
+    const snapshot={entries:new Map(),groupPrefix:resolvesGroups?'r_':'g_'};
+    await loadSourceEntries(snapshot,current);
+    if (!current()) return false;
+    const scope=new Set(def.threads);
+    const listed=new Map(shareCards(snapshot.entries).map(row=>[choiceId(row,scope),row]));
+    const [roster,catalog]=await Promise.all([callRpc('list_agents',{}),getCatalog()]);
+    const live=roster.ok && roster.data?.agents?.find(a=>a.sha384===agent.sha384 && a.name===agent.name);
+    const source=catalog?.definitions.find(d=>d.id===def.id && d.revision===def.revision);
+    return live && source && JSON.stringify(live.policy)===JSON.stringify(agent.policy) &&
+      additions.every(row=>source.threads.includes(row.id) && listed.get(row.id)?.pkg===row.pkg &&
+        listed.get(row.id)?.title===row.title);
+  }
+
+  function saveBindingAccess(page) {
+    const agent=editingAgent;
+    const {name,sha384}=agent;
+    const {additions}=page.form;
+    const policy=policyDraft(page.card);
+    if (agentSaving || pendingConfirmFn || JSON.stringify(policy)!==initialAccess) return;
+    const note=localText('此身份下的所有客户端都可随时读取以下会话的历史和新消息。现有授权不变，绑定需另行确认。',
+      'All clients using this identity can read past and new messages in these chats without prompts. Existing access stays unchanged. Binding is a separate step.');
+    const sameDraft=()=>subscriptionPage===page && editingAgent===agent && page.form?.additions===additions;
+    const current=()=>sameDraft() && !sharePicker && lastMeta.local_uds;
+    openConfirm(localText('共享给 ','Share with ')+name,note,async()=>{
+      if (!current() || page.busy || agentSaving) return;
+      page.busy=page.panel.inert=true;
+      document.getElementById('saveAccessBtn').disabled=true;
+      try {
+        const matches=await bindingAccessMatches(agent,page.form,current);
+        if (!current()) return;
+        if (!matches) {
+          return showToast(localText('授权或会话已更改，请重新打开核对。','Access or chats changed. Reopen to review.'));
+        }
+        policy.shared_threads=policy.shared_threads.concat(additions.map(row=>row.id)).sort();
+        const ok=await saveAccess('set_agent_policy',{name,sha384,policy},true);
+        if (!ok || !current()) return;
+        const fresh=registeredAgents.find(a=>a.sha384===sha384 && a.name===name);
+        if (!fresh || !supportsCatalog) return leaveSubscriptions();
+        editingAgent=fresh;
+        page.card=mountAgentPolicy(fresh);
+        page.form.additions=[];
+        page.busy=false;
+        return await subscriptionRequest({op:'list'});
+      } catch {
+        if (current()) showToast(tr('agent_failure'));
+      } finally {
+        if (sameDraft()) {
+          page.busy=page.panel.inert=false;
+          renderBindingAccess(page);
+        }
+      }
+    },groupedFingerprint(sha384),true);
+    const chats=document.getElementById('confirmChats');
+    chats.innerHTML=additions.map(row=>`<li>${accessIcon('messages')}<span><strong>${escapeHtml(row.title)}</strong>
+      <span class="access-sub">${escapeHtml(row.app)}</span></span></li>`).join('');
+    chats.scrollTop=0;
   }
 
   let supportsSubscriptions = false, subscriptionPage = null;
@@ -5659,14 +5740,14 @@
       <span class="access-sub"></span></span>
       ${accessIcon('next')}</button>`;
   }
-  function openSubscriptions(button) {
+  function openSubscriptions(button,origin={}) {
     if (!editingAgent || agentSaving || !lastMeta.local_uds || subscriptionPage || sharePicker ||
         !button?.isConnected || !button.closest('#accessScrim.open')) return;
     const card = button.closest('.agent-policy');
     if (JSON.stringify(policyDraft(card)) !== initialAccess) return saveAgentPolicy(true);
     const body = button.closest('.access-body');
     const panel = document.getElementById('subscriptionPanel');
-    subscriptionPage = {body, panel, scroll:body.scrollTop, pin:editingAgent.sha384, card, busy:false};
+    subscriptionPage = {...origin,body,panel,scroll:body.scrollTop,pin:editingAgent.sha384,card,busy:false};
     body.classList.add('hidden');
     panel.classList.remove('hidden');
     panel.textContent = tr('msg_loading');
@@ -5678,10 +5759,11 @@
   function leaveSubscriptions() {
     const page = subscriptionPage;
     if (!page) return;
-    if (page.form && !page.busy) {
+    const backToIdentities=page.fromList && page.form?.def && !page.busy;
+    if (page.data && page.form && !page.busy && !backToIdentities) {
       if (page.form.rename) return renderSubscriptions(page.form.rename.subscription);
+      if (page.form.def) return bindingPicker();
       if (!page.direct) return renderSubscriptions();
-      if (!page.form.picking) return bindingPicker();
     }
     subscriptionPage = null;
     page.panel.classList.add('hidden');
@@ -5690,6 +5772,10 @@
     page.body.scrollTop = page.scroll;
     if (page.fromCatalog || page.direct) {
       closeAccessSheet();
+      if (backToIdentities) {
+        const i=catalogData?.definitions.findIndex(d=>d.id===page.fromList.id && d.revision===page.fromList.revision);
+        if (i>=0) return chooseSubscriber(i);
+      }
       if (page.fromCatalog) return loadCatalog();
       return;
     }
@@ -5711,10 +5797,16 @@
     const reply = await callRpc('manage_subscriptions',{sha384:page.pin,...request});
     if (subscriptionPage !== page) return;
     page.busy = page.panel.inert = false;
-    if (!reply.ok || !Array.isArray(reply.data?.subscriptions)) {
-      page.form = null;
-      page.data = null;
-      page.panel.textContent = reply.error === 'PHONE_LOCKED' ?
+    const listing=request.op==='list';
+    const draft=listing && page.form?.def;
+    const first=listing && !page.data && !draft;
+    if (!reply.ok || !Array.isArray(reply.data?.subscriptions) || !Array.isArray(reply.data.available)) {
+      // A failed read after saving access may refresh the list, never replay
+      // the policy change or a binding write.
+      if (!draft) page.form=null;
+      page.data=null;
+      const error=draft ? document.getElementById('bindingAccess') : page.panel;
+      error.textContent = reply.error === 'PHONE_LOCKED' ?
         localText('请解锁手机后重试','Unlock the phone and try again') :
         localText('请刷新以核对当前订阅和会话授权。','Refresh to check subscriptions and access.');
       save.disabled = false;
@@ -5728,7 +5820,21 @@
     for (const el of document.querySelectorAll('#agentList .binding-summary')) {
       if (el.dataset.pin===page.pin) el.textContent=' · '+labelBindings(page.data.subscriptions.length);
     }
-    renderSubscriptions(request.new_name);
+    const def=draft || (first && page.fromList);
+    if (def) {
+      const fresh=page.data.definitions?.find(d=>d.id===def.id && d.revision===def.revision);
+      if (!fresh) {
+        showToast(localText('订阅已更改，请重新选择','Subscription changed. Select it again.'));
+        if (!page.fromList) return bindingPicker();
+        page.form=null;
+        return leaveSubscriptions();
+      }
+      if (!draft) return bindingForm(fresh);
+      page.form.def=fresh;
+      return renderBindingAccess(page);
+    }
+    if (first && page.direct) return bindingPicker();
+    renderSubscriptions(first ? page.expand : request.new_name);
   }
   function subscriptionName(entry) {
     return entry ? stripUnreadSuffix(entry.title || '') || appLabelFor(entry.package,entry.app)
@@ -5768,7 +5874,7 @@
     const save = document.getElementById('saveAccessBtn');
     save.disabled = false;
     save.textContent = localText('完成','Done');
-    const picking = !!page.data.definitions?.length;
+    const picking = supportsCatalog;
     const add = picking ? localText('绑定订阅','Bind subscription') : localText('新建订阅','New');
     const pending = n => n ? localText(n+' 条待处理', n+' pending') : localText('已处理完','Up to date');
     const labels = new Map(available.map(chat => [chat.conversation_id, subscriptionName(chat)]));
@@ -5871,6 +5977,7 @@
     const page=subscriptionPage;
     const {subscriptions,available}=page.data;
     const previous=subscriptions[index];
+    if (supportsCatalog && !previous && !def) return;
     const selected = def ? new Set(def.threads) : previous && new Set(previous.conversations.map(c=>c.conversation_id));
     page.form = {previous,def,start:'now'};
     // The list title is local to Manager. Only the binding name is visible to clients.
@@ -5890,15 +5997,17 @@
         <button class="seg-btn active" aria-pressed="true" onclick="subscriptionStart(this,'now')">${localText('从现在开始','From now')}</button>
         <button class="seg-btn" aria-pressed="false" onclick="subscriptionStart(this,'history')">${localText('含保留历史','Include history')}</button>
       </div>
-      <div class="access-section mode-heading">${localText('已共享会话','Shared chats')}</div>
-      ${subscriptionChats(available,selected)}`;
+      ${def ? '<section id="bindingAccess"></section>' :
+        `<div class="access-section mode-heading">${localText('已共享会话','Shared chats')}</div>
+        ${subscriptionChats(available,selected)}`}`;
     page.panel.scrollTop=0;
   }
 
   function subscriptionChats(available,selected) {
     const rows=available.filter(c=>shareId.test(c.conversation_id) && (!selected || selected.has(c.conversation_id))).map(c=>{
       const info=`<span><strong>${escapeHtml(subscriptionName(c))}</strong>
-        <span class="access-sub">${escapeHtml(appLabelFor(c.package,c.app))} · ${c.conversation_id.startsWith('c_')?localText('联系人','Contact'):localText('群聊','Group')}</span></span>`;
+        <span class="access-sub">${escapeHtml(appLabelFor(c.package,c.app))} · ${c.conversation_id.startsWith('c_')?localText('联系人','Contact'):localText('群聊','Group')}
+        </span></span>${c.pendingAccess?`<span class="binding-pending">${localText('待授权','Pending')}</span>`:''}`;
       if (selected) return `<li>${accessIcon('messages')}${info}</li>`;
       return `<label class="approval-option share-option">${info}<input type="checkbox" value="${c.conversation_id}" checked></label>`;
     }).join('');
@@ -5918,7 +6027,8 @@
     if (!page || page.busy || !lastMeta.local_uds || page.pin!==editingAgent?.sha384) return;
     if (!page.data) return subscriptionRequest({op:'list'});
     if (!page.form) return leaveSubscriptions();
-    if (page.form.picking) return subscriptionForm();
+    if (page.form.picking || document.getElementById('saveAccessBtn').disabled) return;
+    if (page.form.additions?.length) return saveBindingAccess(page);
     const {previous,start,def,rename}=page.form;
     const name=document.getElementById('subscriptionName').value.trim();
     const error=bindingNameError(name,previous ? [] : page.data.subscriptions);
@@ -5946,7 +6056,7 @@
   const shareId = /^[gcr]_[0-9a-f]{32}$/;
 
   function sharingLabel(count) {
-    return count ? localText('已选 ' + count + ' 个会话',count + ' selected')
+    return count ? localText(count+' 项会话授权',count===1?'1 chat grant':count+' chat grants')
       : localText('未共享','Off');
   }
 
@@ -5963,160 +6073,215 @@
   }
 
   function finishSharePicker(apply) {
-    if (!sharePicker) return;
-    const {button, selected, scroll, resume} = sharePicker;
-    sharePicker = null;
-    if (apply) {
-      button.dataset.ids = [...selected].sort().join(',');
-      if (resume) button.closest('.agent-policy').resumeBinding=resume;
-      button.querySelector('.access-sub').textContent = sharingLabel(selected.size);
-    }
-    const panel = document.getElementById('sharePicker');
+    const state=sharePicker;
+    if (!state || (apply && (state.loading || state.failed || !lastMeta.local_uds))) return;
+    const {button,selected,scroll,binding}=state;
+    sharePicker=null;
+    const panel=document.getElementById('sharePicker');
     panel.classList.add('hidden');
     panel.replaceChildren();
-    const body = button.closest('.access-body');
+    if (binding) {
+      if (subscriptionPage!==binding || binding.pin!==editingAgent?.sha384) return;
+      if (apply) binding.form.additions=state.choices.filter(row=>selected.has(row.id));
+      binding.panel.classList.remove('hidden');
+      renderBindingAccess(binding);
+      binding.panel.scrollTop=scroll;
+      return;
+    }
+    if (apply) {
+      button.dataset.ids=[...selected].sort().join(',');
+      button.querySelector('.access-sub').textContent=sharingLabel(selected.size);
+    }
+    const body=button.closest('.access-body');
     body.classList.remove('hidden');
-    body.scrollTop = scroll;
-    document.getElementById('accessTitle').textContent = editingAgent.name;
+    body.scrollTop=scroll;
+    document.getElementById('accessTitle').textContent=editingAgent.name;
     updateAccessEditor(button.closest('.agent-policy'));
   }
 
   function updateShareCount() {
-    const count = sharePicker.selected.size;
-    document.getElementById('accessSubtitle').textContent = editingAgent.name + ' · ' + sharingLabel(count);
-    document.getElementById('clearShared').disabled = !count;
+    const {binding,selected,missing,loading,failed}=sharePicker;
+    const ready=!loading && !failed;
+    const count=selected.size-(binding?0:missing.length);
+    const status=binding ? localText('新增 '+count+' 个会话',count+' to share') : localText('已选 '+count+' 个会话',count+' selected');
+    document.getElementById('accessSubtitle').textContent=editingAgent.name+(ready?' · '+status:'');
+    document.getElementById('saveAccessBtn').disabled=!ready;
+    const clear=document.getElementById('clearShared');
+    if (clear) clear.disabled=!ready || !count;
+    const select=document.getElementById('selectListed');
+    if (select) {
+      const inputs=Array.from(document.querySelectorAll('#shareOptions input:enabled'));
+      select.disabled=!inputs.length;
+      select.textContent=inputs.length && inputs.every(input=>input.checked)
+        ? localText('取消全选','Deselect all') : localText('全选','Select all');
+    }
   }
 
   function toggleShared(input) {
-    if (!sharePicker) return;
-    const {selected} = sharePicker;
+    if (!sharePicker || input.disabled) return;
+    const {selected,capacity}=sharePicker;
     if (!input.checked) {
       selected.delete(input.value);
-      // A legacy marked-only grant is still revocable on the same row.
-      if (input.value.startsWith('r_')) selected.delete('g_' + input.value.slice(2));
       if (input.dataset.revokeOnly !== undefined) input.disabled = true;
-    } else if (selected.size < 64) selected.add(input.value);
+    } else if (selected.size < capacity) selected.add(input.value);
     else {
-      input.checked = false;
-      showToast(localText('最多可选 64 个会话','Select up to 64 conversations'));
+      input.checked=false;
+      showToast(localText('此身份最多共享 64 个会话','Up to 64 chats per identity'));
     }
     updateShareCount();
   }
 
-  // Older daemons may return a group and a second row without a group
-  // marker. Prefer the group. A matching title alone is never a grant.
-  function shareCards(entries, selected) {
-    const rows = [];
-    const visible = new Set();
+  // Prefer a group to a duplicate unmarked row. Titles alone confer no access.
+  function shareCards(entries) {
+    const rows=[];
     for (const row of entries.values()) {
-      const thread = row.id.slice(2);
       if (row.id.startsWith('c_')) {
-        const group = entries.get('g_' + thread) || entries.get('r_' + thread);
-        if (group && group.pkg === row.pkg && group.title === row.title) continue;
+        const group=entries.get('g_'+row.id.slice(2)) || entries.get('r_'+row.id.slice(2));
+        if (group && group.pkg===row.pkg && group.title===row.title) continue;
       }
       rows.push(row);
-      visible.add(row.id);
-      if (row.id.startsWith('r_')) visible.add('g_' + thread);
     }
-    rows.sort((a,b) => b.latest - a.latest);
-    // A deleted chat or obsolete grant can still be revoked, never reissued.
-    for (const id of selected) {
-      if (!visible.has(id)) rows.unshift({id,title:localText('会话已不可用','Chat unavailable'),app:'#' + id.slice(-8)});
-    }
-    return rows;
+    return rows.sort((a,b)=>b.latest-a.latest);
   }
 
-  function shareCard({id, title, app, pkg}) {
-    const {selected, packages} = sharePicker;
-    const blocked = pkg && packages && !packages.includes(pkg);
-    const legacy = id.startsWith('r_') && selected.has('g_' + id.slice(2));
-    const checked = selected.has(id) || legacy;
-    const kind = id.startsWith('c_') ? localText('联系人','Contact') : localText('群聊','Group');
-    const detail = blocked ? localText('不在允许的应用中','Outside app limits') : kind;
+  function choiceId(row,ids) {
+    const legacy='g_'+row.id.slice(2);
+    return row.id.startsWith('r_') && ids.has(legacy) ? legacy : row.id;
+  }
+
+  // Only a complete, unfiltered snapshot can distinguish an unlisted source
+  // from a search miss. Keep its exact grant until the owner removes it.
+  function prepareChatChoices(state) {
+    const rows=shareCards(state.entries);
+    const def=state.binding?.form.def;
+    const scope=def ? new Set(def.threads) : state.selected;
+    const visible=new Set(rows.map(row=>choiceId(row,scope)));
+    state.missing=[...scope].filter(id=>!visible.has(id));
+    if (!def) {
+      state.choices=rows;
+      return;
+    }
+    // Never offer unrelated, already granted, or wider variants of a grant.
+    const grants=state.original;
+    state.choices=rows.filter(row=>scope.has(choiceId(row,scope)) && !grants.has(choiceId(row,grants)))
+      .map(row=>({...row,id:choiceId(row,scope)}));
+    state.selected=new Set(state.choices.filter(row=>state.selected.has(row.id) &&
+      (!state.packages || state.packages.includes(row.pkg))).map(row=>row.id));
+  }
+
+  function missingChatNotice(state) {
+    const n=state.missing.length;
+    if (!n) return '';
+    const sharing=state===sharePicker;
+    const title=localText(n+' 个会话已不在列表中',n===1?'1 unlisted chat':n+' unlisted chats');
+    const note=state.binding ? localText('可在编辑订阅时移除这些来源。','Edit the subscription to remove these sources.')
+      : sharing ? localText('移除并保存后才会撤销授权。','Access stays until removed and saved.')
+      : localText('移除并保存会清除对应进度。','Removing sources clears their progress on save.');
+    return `<div class="missing-chats"><span><strong>${title}</strong><span class="access-sub">${note}</span></span>
+      ${state.binding?'':`<button class="btn btn-ghost btn-sm" onclick="removeMissingChats(${sharing})">${localText('移除','Remove')}</button>`}</div>`;
+  }
+
+  function removeMissingChats(sharing) {
+    const state=sharing?sharePicker:definitionDraft;
+    if (!state || state.binding || state.loading || state.failed || state.busy) return;
+    for (const id of state.missing) state.selected.delete(id);
+    state.missing=[];
+    if (sharing) renderShareOptions();
+    else renderSources();
+  }
+
+  function shareCard(row) {
+    const {selected,packages,original}=sharePicker;
+    const {title,app,pkg}=row;
+    const id=choiceId(row,original);
+    const blocked=packages && !packages.includes(pkg);
+    const checked=selected.has(id);
+    const kind=id.startsWith('c_') ? localText('联系人','Contact') : localText('群聊','Group');
+    const detail=blocked ? localText('不在允许的应用中','Outside app limits') : kind;
     return `<label class="approval-option share-option">
       <span><strong>${escapeHtml(title)}</strong>
         <span class="access-sub">${escapeHtml(app)} · ${detail}</span></span>
-      <input type="checkbox" value="${id}" aria-label="${escapeHtml(title + ' · ' + kind)}"
-        ${checked ? 'checked' : ''} ${blocked || !pkg ? (checked ? 'data-revoke-only' : 'disabled') : ''}
+      <input type="checkbox" value="${id}" aria-label="${escapeHtml(title+' · '+kind)}"
+        ${checked?'checked':''} ${blocked?(checked?'data-revoke-only':'disabled'):''}
         onchange="toggleShared(this)">
     </label>`;
   }
 
   function renderShareOptions() {
-    const {selected, entries, loading, failed} = sharePicker;
-    const filter = document.getElementById('shareSearch').value.trim().toLowerCase();
-    const list = document.getElementById('shareOptions');
-    updateShareCount();
-    // Wait for both classifications so a row cannot change under a tap.
-    if (loading) {
-      list.textContent = localText('正在读取会话…','Loading conversations…');
-      return;
-    }
-    const matching = shareCards(entries, selected).filter(({title,app,pkg}) => !filter ||
-      [title,app,pkg].some(s => s?.toLowerCase().includes(filter)));
-    const def=sharePicker.resume?.def;
-    const suggested=row=>row.pkg && def?.threads.includes(row.id);
-    const html = matching.filter(row=>!suggested(row)).map(shareCard);
-    if (def && !failed) {
-      const cards=matching.filter(suggested).map(shareCard);
-      if (cards.length) html.unshift(`<div class="suggested">
-        <button class="btn btn-tonal btn-sm" onclick="selectListChats()">${localText('勾选以下会话','Select listed chats')}</button>
-        <div class="access-section mode-heading">${escapeHtml(def.title)}</div>${cards.join('')}</div>`);
-    }
-    if (failed || !html.length) {
-      const note = failed ? localText('会话列表未能完整载入，请重新打开。','Could not load all conversations. Reopen to retry.')
-        : filter ? localText('未找到匹配的会话','No matching conversations')
+    const state=sharePicker;
+    const {choices,loading,failed,binding}=state;
+    const list=document.getElementById('shareOptions');
+    // Never infer missing grants or allow edits from a partial response.
+    if (loading || failed) {
+      list.textContent=failed ? localText('会话列表未能完整载入，请重新打开。','Could not load all conversations. Reopen to retry.')
+        : localText('正在读取会话…','Loading conversations…');
+    } else {
+      const filter=document.getElementById('shareSearch').value.trim().toLowerCase();
+      const matching=choices.filter(({title,app,pkg})=>!filter ||
+        [title,app,pkg].some(s=>s?.toLowerCase().includes(filter)));
+      const note=filter ? localText('未找到匹配的会话','No matching conversations')
+        : binding ? localText('此订阅没有可新增授权的会话。','No more chats to share in this subscription.')
         : localText('还没有捕获的会话','No conversations captured yet');
-      html.push(`<div class="access-sub">${note}</div>`);
+      const notice=filter?'':missingChatNotice(state);
+      const cards=matching.length ? matching.map(shareCard).join('') : `<div class="access-sub">${note}</div>`;
+      list.innerHTML=binding ? cards+notice : notice+cards;
     }
-    list.innerHTML = html.join('');
+    updateShareCount();
   }
 
   function selectListChats() {
     const picker=sharePicker;
-    if (!picker?.resume || picker.failed || picker.loading) return;
-    // Use only selectable, currently visible sources. Never upgrade a
-    // marked-only grant or replace another selection to fit the limit.
-    const choices=Array.from(document.querySelectorAll('#shareOptions .suggested input:not(:checked):enabled'));
-    if (picker.selected.size + choices.length>64)
-      return showToast(localText('最多 64 个会话','Up to 64 chats'));
-    for (const box of choices) picker.selected.add(box.value);
-    renderShareOptions();
+    if (!picker?.binding || picker.failed || picker.loading) return;
+    const inputs=Array.from(document.querySelectorAll('#shareOptions input:enabled'));
+    const unchecked=inputs.filter(input=>!input.checked);
+    if (picker.selected.size+unchecked.length>picker.capacity)
+      return showToast(localText('此身份最多共享 64 个会话','Up to 64 chats per identity'));
+    for (const input of inputs) {
+      input.checked=!!unchecked.length;
+      if (input.checked) picker.selected.add(input.value);
+      else picker.selected.delete(input.value);
+    }
+    updateShareCount();
   }
 
-  async function openSharePicker(button,resume=null) {
+  async function openSharePicker(button,binding=null) {
     if (!editingAgent || agentSaving || sharePicker || !lastMeta.local_uds || !hasConversationSharing) return;
-    const card = button.closest('.agent-policy');
-    const body = button.closest('.access-body');
-    const panel = document.getElementById('sharePicker');
-    const state = sharePicker = {button,resume, scroll:body.scrollTop, groupPrefix:resolvesGroups ? 'r_' : 'g_',
-      packages:policyDraft(card).packages,
-      selected:new Set(chosenThreads(button)), entries:new Map(), loading:true, failed:false};
+    const card=button.closest('.agent-policy');
+    const body=binding?.panel || button.closest('.access-body');
+    const panel=document.getElementById('sharePicker');
+    const grants=chosenThreads(button);
+    const state=sharePicker={button,binding,scroll:body.scrollTop,groupPrefix:resolvesGroups?'r_':'g_',
+      packages:policyDraft(card).packages,capacity:64-(binding?grants.length:0),
+      original:new Set(grants),selected:new Set(binding ? binding.form.additions.map(row=>row.id) : grants),
+      entries:new Map(),missing:[],loading:true,failed:false};
     body.classList.add('hidden');
-    document.getElementById('accessTitle').textContent = localText('选择会话','Choose conversations');
+    document.getElementById('accessTitle').textContent=binding
+      ? localText('新增共享会话','Share chats') : localText('选择会话','Choose chats');
     document.getElementById('accessSubtitle').classList.remove('access-save-note');
-    panel.innerHTML = `<div class="share-note">${localText(
-      '共用此身份的客户端可随时读取所选会话的历史和新消息。发送人用化名，群名和正文可见。',
-      'All clients using this identity can read past and new messages without prompts. Senders use aliases. Group names and message text are visible.')}</div>
-      <div class="share-search">
-        <input id="shareSearch" class="search-input" type="search" autocomplete="off" oninput="renderShareOptions()"
-          placeholder="${localText('搜索会话或应用','Search chats')}" aria-label="${localText('搜索会话或应用','Search chats or apps')}">
-        <button class="btn" id="clearShared" onclick="sharePicker.selected.clear(); renderShareOptions()">${localText('清空选择','Clear all')}</button>
+    panel.innerHTML=`<div class="share-note">${localText(
+      '授权后，共用此身份的客户端可随时读取历史和新消息。发送人用化名，群名和正文可见。',
+      'All clients using this identity can read past and new messages without prompts. Senders use aliases. Group names and text are visible.')}</div>
+      <div class="share-tools">
+        <div class="share-search">
+          <input id="shareSearch" class="search-input" type="search" autocomplete="off" oninput="renderShareOptions()"
+            placeholder="${localText('搜索会话或应用','Search chats')}" aria-label="${localText('搜索会话或应用','Search chats or apps')}">
+          ${binding?'':`<button class="btn btn-ghost" id="clearShared" onclick="sharePicker.selected=new Set(sharePicker.missing);renderShareOptions()">${localText('清空选择','Clear all')}</button>`}
+        </div>
+        ${binding?`<div class="chat-choices-head"><strong>${escapeHtml(binding.form.def.title)}</strong>
+          <button class="btn btn-tonal btn-sm" id="selectListed" onclick="selectListChats()"></button></div>`:''}
       </div>
-      <div class="access-body" id="shareOptions"></div>`;
+      <div id="shareOptions"></div>`;
     panel.classList.remove('hidden');
-    const done = document.getElementById('saveAccessBtn');
-    done.disabled = false;
-    done.textContent = localText('完成选择','Use selection');
+    panel.scrollTop=0;
+    document.getElementById('saveAccessBtn').textContent=localText('完成选择','Use selection');
     renderShareOptions();
-    const current = () => sharePicker === state;
+    const current=()=>sharePicker===state;
     try {
-      // Filter before grouping so a contact and a group with the same title
-      // cannot authorize each other. Never put a message preview in the picker.
       await loadSourceEntries(state,current);
-    } catch { state.failed = true; }
+      if (current()) prepareChatChoices(state);
+    } catch { state.failed=true; }
     if (current()) {
-      state.loading = false;
+      state.loading=false;
       renderShareOptions();
     }
   }
@@ -6228,6 +6393,15 @@
       : localText('每行一个应用包名。留空将禁止全部应用。','One package per line. An empty list blocks all apps.');
   }
 
+  function mountAgentPolicy(agent) {
+    const editor=document.getElementById('agentEditor');
+    editor.innerHTML=agentDetails(agent,hasPhoneApproval);
+    const card=editor.querySelector('.agent-policy');
+    initialAccess=JSON.stringify(policyDraft(card));
+    updateAccessEditor(card);
+    return card;
+  }
+
   function openAccessSheet(index) {
     if (!lastMeta.local_uds || agentSaving || pendingConfirmFn) return;
     const pairing = index === 'pair';
@@ -6249,10 +6423,7 @@
       save.textContent = tr('pair_review');
       save.disabled = false;
     } else {
-      editor.innerHTML = agentDetails(editingAgent, hasPhoneApproval);
-      const card = editor.querySelector('.agent-policy');
-      initialAccess = JSON.stringify(policyDraft(card));
-      updateAccessEditor(card);
+      mountAgentPolicy(editingAgent);
     }
     scrim.classList.add('open');
     scrim.querySelector('.access-body').scrollTop = 0;
@@ -6260,8 +6431,8 @@
   }
 
   function closeAccessSheet() {
-    if (subscriptionPage) return leaveSubscriptions();
     if (sharePicker) return finishSharePicker(false);
+    if (subscriptionPage) return leaveSubscriptions();
     editingAgent = null;
     const scrim = document.getElementById('accessScrim');
     scrim.classList.remove('open');
@@ -6278,8 +6449,8 @@
   }
 
   function commitAccessSheet() {
-    if (subscriptionPage) return saveSubscription();
     if (sharePicker) return finishSharePicker(true);
+    if (subscriptionPage) return saveSubscription();
     if (editingAgent) saveAgentPolicy();
     else window.__bridgeInvite(document.getElementById('inviteCode').value);
   }
@@ -6733,8 +6904,6 @@
     const {name,sha384} = agent;
     const card = document.querySelector('#agentEditor .agent-policy');
     const policy = policyDraft(card);
-    const resume = card.resumeBinding;
-    if (resume) continueToSubscriptions=true;
     const {packages,auto_renew,approval,shared_threads} = policy;
     if (approval === 'allowed_apps' && !packages?.length) {
       showToast(localText('请先指定允许的应用','List at least one allowed app'));
@@ -6767,18 +6936,7 @@
         const next = document.querySelector('#agentEditor .share-entry:not([data-ids])');
         if (next) {
           next.closest('.access-body').scrollTop = scroll;
-          const loading=openSubscriptions(next);
-          const page=subscriptionPage;
-          await loading;
-          if (resume && page && page===subscriptionPage && page.pin===sha384 && page.data) {
-            const fresh=page.data.definitions?.find(d=>d.id===resume.def.id && d.revision===resume.def.revision);
-            if (!fresh) return showToast(localText('订阅已更改，请重新选择','Subscription changed. Select it again.'));
-            page.fromCatalog=resume.fromCatalog;
-            page.direct=resume.direct;
-            bindingForm(fresh);
-            document.getElementById('subscriptionName').value=resume.name;
-            if (resume.start==='history') subscriptionStart(page.panel.querySelector('.sub-start button:last-child'),'history');
-          }
+          await openSubscriptions(next);
         }
       } finally { card.inert = false; }
     }, groupedFingerprint(sha384), true);
