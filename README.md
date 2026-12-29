@@ -547,13 +547,13 @@ profile="$HOME/.config/phone-mcp/agents/workstation-a"
 
 #### MCP 调用
 
-工具的 `subscription` 参数填写**绑定名**，例如 `daily`。本地订阅标题和其他身份的绑定不会通过 MCP 下发。
+工具的 `subscription` 参数接受 **`binding_id`** 或当前绑定名，例如 `daily`。长期任务优先使用 ID。绑定改名后，原 ID 仍然有效。若绑定已被删除，停止任务并让机主重新选择，避免误用后来建立的同名绑定。本地订阅标题和其他身份的绑定不会通过 MCP 下发。
 
 | 工具 | 用途 |
 | --- | --- |
-| Readonly · `list_message_subscriptions` | 查看绑定名、暂停状态、可读会话 ID、待处理数和缺口 |
+| Readonly · `list_message_subscriptions` | 查看 `binding_id`、绑定名、暂停状态、可读会话 ID、待处理数和缺口 |
 | Readonly · `pull_shared_messages` | 按绑定拉取最早未确认的记录。单会话用 `conversation_id`，跨会话用 `conversation_ids` |
-| Act · `ack_shared_messages` | 成功处理后，用原绑定名、会话 ID 和回执确认进度。需要手机授予进度权限 |
+| Act · `ack_shared_messages` | 成功处理后，用拉取返回的 `binding_id`、会话 ID 和回执确认进度。需要手机授予进度权限 |
 
 先传 `{"subscription":"daily"}`。一个可读会话会直接返回一批消息。多个可读会话会返回 `choose_conversation`，从中选取需要的 ID。一次可以用 `conversation_ids` 传 1 至 8 个不同的 ID，`limit` 是所有会话合计的预算，默认 50 条，最多 100 条，至少给每个会话留一条。每个会话的结果在 `batches` 中分别给出，检查各自的 `has_more` 和 `coverage.gap`。
 
