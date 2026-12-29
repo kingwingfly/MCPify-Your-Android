@@ -169,6 +169,11 @@ node phone-bridge/tests/check-inbox.cjs phone-bridge/dist/phone-bridge-root.apk
 
 # Disposable x86_64 Android 16 guest. Requires Linux KVM. No physical device needed.
 ./scripts/test-emulator.sh
+# Isolated root handback and synthetic chat. No real clients by default.
+./scripts/test-emulator.sh --chat
+# Only with permission to use the selected local login and model quota.
+./scripts/test-emulator.sh --chat --skip-build --client codex
+./scripts/test-emulator.sh --chat --skip-build --client agy
 
 # Isolated tests on an authorized Android device with ADB
 python3 scripts/test-adb-linux.py
@@ -218,6 +223,8 @@ The [emulator test](README.md#模拟器测试) owns its AVD and selects it by se
 - During teardown or handoff, preserve `sDestroyingVds` to suppress spurious `vd_app_exited` events. Keep monotonic per-VD `app_epoch` checks so the 350 ms follow-up after `KEYCODE_BACK` cannot close a relaunched app.
 - Keep `handoff.request_help` scoped to one display and a paired identity on a root phone. Suspend all remote input, MCP observations and streaming as soon as help is requested. Ordinary takeover stays private. The only video exception requires an explicit unlocked Manager notification decision after comparing the six digits on both screens. Bind it to the already streaming, separate authenticated desktop TLS connection for this display, Act leaf and app. No reconnect, new session, input or MCP read may inherit it. Keep the normal window and policy checks and never populate the input gate cache from a view-only stream. Use independent Manager and requester tokens. Only the original connection may cancel a pending request. Owner control survives timeout and disconnect. Require an unlocked Manager decision and a safe original app for handback. Require a fresh screen read before new Agent input. Keep manual operation available in the phone Bubble.
 - Keep `main_screen_input` private. Never offer casting or send text, recipients or input events to display 0. Let the owner open the app. When an accepted help task moves to the phone, retire the display and rotate the Manager card under the lifecycle lock. Preserve the exact wait, deny remote access to the held app and withhold reopening until explicit handback. Reject handback while the app is still visible on the main display. Require a separate signed reopen with the original ID and closing time, then a fresh nonempty tree or gated image on the new display before MCP input. Ordinary phone takeovers must not suggest automatic recovery.
+- Launch observation is opt-in. Use the same gated display, layout and foreground for the ready check, tree and optional image. Release the launch and input locks before observing. Preserve the launch result if observation fails. A fresh post-handback observation never authorizes a send by itself.
+- Only use the chat test's shell pipes with the ignored x86_64 musl test binary on the verified disposable guest. Drive simulated owner actions only against its offline fixture and Manager notifications. Keep real clients opt-in and route them solely to the temporary Gateway. Report fixed tool categories, timings, counts and sizes without identifiers, receipt values or content.
 - Bound each `handoff.wait` and shared message wait to 30 seconds. Never hold an input or storage lock while waiting. A wait timeout leaves owner control and pending deadlines unchanged. Do not follow a replacement display or request, replay input or resume a declined, expired or cancelled request.
 - When the main screen takes an app, stop streaming, remove the Bubble and wait for explicit reopen. Reject reopen while the phone still uses that app. Rebuild eligible displays on lockscreen policy changes, preserving the owner and respecting any concurrent pause.
 - During lockscreen tests, check Keyguard and the wakefulness of the physical and virtual power groups separately. An active virtual display can keep global `mWakefulness` at `Awake` while display 0 is dozing.

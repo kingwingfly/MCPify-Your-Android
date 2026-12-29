@@ -2,11 +2,24 @@
 # One disposable x86 Android guest. Never select a USB device or a user's AVD.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-case "$*" in
-  ""|--skip-build) ;;
-  -h|--help) echo "Usage: $0 [--skip-build]  # reuse local Linux, emulator and APK builds"; exit 0 ;;
-  *) echo "Usage: $0 [--skip-build]" >&2; exit 2 ;;
-esac
+usage="Usage: $0 [--skip-build] [--chat [--client codex|agy]]"
+build=1
+chat=0
+client=()
+while (($#)); do
+  case "$1" in
+    --skip-build) build=0 ;;
+    --chat) chat=1 ;;
+    --client)
+      [[ ${2:-} == codex || ${2:-} == agy ]] || { echo "$usage" >&2; exit 2; }
+      client=(--client "$2")
+      shift ;;
+    -h|--help) echo "$usage"; echo 'Only --client uses the local login and model quota.'; exit 0 ;;
+    *) echo "$usage" >&2; exit 2 ;;
+  esac
+  shift
+done
+((chat || !${#client[@]})) || { echo "$usage" >&2; exit 2; }
 [[ $(uname -sm) == 'Linux x86_64' && -r /dev/kvm && -w /dev/kvm ]] || {
   echo 'Linux x86_64 and access to /dev/kvm are required.' >&2; exit 1;
 }
@@ -18,7 +31,7 @@ mkdir -p "$cache"
 chmod 700 "$cache"
 exec 9>"$cache/test.lock"
 flock -n 9 || { echo 'An emulator test is already running.' >&2; exit 1; }
-if [[ $# == 0 ]]; then
+if ((build)); then
   ./scripts/build-linux.sh
   triple=x86_64-unknown-linux-musl
   if [[ ! -d "$(rustc --print target-libdir --target "$triple")" ]]; then
@@ -36,10 +49,22 @@ if [[ $# == 0 ]]; then
     export RUSTFLAGS="-C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes"
     cargo zigbuild --locked --target "$triple" -p phone-mcp-daemon --target-dir "$cache/build"
     strip -o "$cache/phone-mcpd" "$cache/build/$triple/debug/phone-mcpd"
+    if ((chat)); then
+      # Only this test binary accepts the userdebug emulator's pre-opened worker pipes.
+      cargo zigbuild --locked --target "$triple" -p phone-mcp-daemon --target-dir "$cache/build" \
+        --tests --bin phone-mcpd --message-format=json-render-diagnostics |
+        python3 -c 'import json, subprocess, sys
+binary, = [r["executable"] for r in map(json.loads, sys.stdin)
+           if r.get("executable") and r["profile"]["test"] and r["target"]["name"] == "phone-mcpd"]
+subprocess.run(["strip", "-o", sys.argv[1], binary], check=True)' "$cache/chat-guest"
+    fi
   )
   python3 phone-vd-host/build.py
   python3 phone-bridge/build.py
   python3 scripts/emulator_input.py
 fi
 python3 scripts/check-apks.py
+if ((chat)); then
+  exec python3 -u scripts/test-chat.py "${client[@]}"
+fi
 exec python3 -u scripts/test-emulator.py

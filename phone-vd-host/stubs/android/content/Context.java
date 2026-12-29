@@ -14,6 +14,7 @@ public class Context {
     public String getOpPackageName() { return null; }
     public Context createPackageContext(String pkg, int flags) { return null; }
     public int getDeviceId() { return 0; }
+    public android.view.Display getDisplay() { return null; }
     public AttributionSource getAttributionSource() { return null; }
     public PackageManager getPackageManager() { return null; }
     public Resources getResources() { return null; }

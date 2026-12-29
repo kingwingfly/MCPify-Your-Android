@@ -945,6 +945,13 @@ impl AndroidBridge {
             c
         };
 
+        #[cfg(all(test, target_arch = "x86_64", target_env = "musl"))]
+        if tests::GUEST_WORKER.get().is_some() {
+            // The disposable userdebug guest has no Magisk-style su. Its test
+            // runner starts the worker as Android shell on two inherited pipes.
+            cmd = Command::new("/system/bin/sh");
+            cmd.args(["-c", "cat <&3 & exec cat >&4"]);
+        }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -1940,6 +1947,38 @@ pub fn parse_wm_density(text: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+    pub(super) static GUEST_WORKER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+    #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+    #[tokio::test]
+    #[ignore = "only the disposable Android chat guest provides the shell worker pipes"]
+    async fn chat_guest() {
+        use phone_mcp_core::{config::ModePaths, types::RuntimeMode};
+        assert_eq!(
+            Command::new("/system/bin/getprop")
+                .arg("ro.boot.qemu")
+                .output()
+                .await
+                .unwrap()
+                .stdout,
+            b"1\n"
+        );
+        let dir = std::env::current_dir().unwrap();
+        assert!(
+            dir.parent() == Some(Path::new("/data/local/tmp"))
+                && dir
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("prism_")
+        );
+        let paths = ModePaths::for_mode(RuntimeMode::Root, Some(&dir));
+        GUEST_WORKER.set(()).unwrap();
+        crate::init_tracing();
+        crate::cmd_serve(RuntimeMode::Root, paths).await.unwrap();
+    }
 
     #[test]
     fn parses_wm_outputs() {

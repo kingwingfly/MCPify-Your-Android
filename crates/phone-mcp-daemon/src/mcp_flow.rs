@@ -613,6 +613,8 @@ pub(super) struct HandoffParams {
     /// Your own live display for help, or the old display for reopen.
     #[schemars(range(min = 1))]
     display_id: u32,
+    /// Only for reopen. Add tree_or_image to inspect what the owner completed in the same reply.
+    observe: Option<super::Observe>,
     /// Required only for reopen. Copy the exact value from a recent status.
     closed_at_ms: Option<i64>,
     /// Required only for request_help. Never include credentials or message contents.
@@ -666,6 +668,7 @@ fn handoff_status(state: &DaemonState, id: u32) -> Result<CallToolResult, McpErr
         status["last_help"] = "returned".into();
         status["next"] = if available { "handoff_reopen" } else { "stop" }.into();
         if available {
+            status["verification"] = "Add observe=tree_or_image to reopen. Check the new screen for completed work before continuing.".into();
             status["handoff"] =
                 json!({"op":"reopen", "display_id":id,"closed_at_ms":key.closed_at_ms});
         }
@@ -673,12 +676,28 @@ fn handoff_status(state: &DaemonState, id: u32) -> Result<CallToolResult, McpErr
     Ok(CallToolResult::structured(status))
 }
 
-fn reopened_result(previous: u32, current: u32, launch: serde_json::Value) -> CallToolResult {
-    let ready = launch["ready"] == true;
-    CallToolResult::structured(json!({
-        "status":"reopened", "display_id":current, "previous_display_id":previous,
-        "launch":launch, "next":if ready {"refresh_screen_before_continuing"} else {"wait_for"}
-    }))
+fn reopened_result(previous: u32, current: u32, launch: super::Launch) -> CallToolResult {
+    let next = if launch.status["ready"] != true {
+        "wait_for"
+    } else if launch.image.is_some()
+        || launch.screen.as_ref().is_some_and(|v| {
+            v["elements"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        })
+    {
+        "verify_owner_result"
+    } else {
+        "refresh_screen_before_continuing"
+    };
+    let mut result = json!({
+        "status":"reopened", "display_id":current,
+        "previous_display_id":previous, "next":next
+    });
+    if next == "verify_owner_result" {
+        result["verification"] = "Inspect this screen. Do not repeat owner help. If already done or uncertain, stop. A draft alone is unsent. Only if the user requested sending and destination, draft and button all match, tap once with feedback={image:true} and verify the result.".into();
+    }
+    launch.finish(result, CallToolResult::structured)
 }
 
 pub(super) async fn handoff(
@@ -694,6 +713,9 @@ pub(super) async fn handoff(
         .extensions
         .get::<ConnectionPermit>()
         .ok_or_else(|| invalid("MISSING_CONNECTION"))?;
+    if p.observe.is_some() && !matches!(p.op, HandoffOp::Reopen) {
+        return Err(invalid("observe is only valid for reopen"));
+    }
     if p.timeout_ms.is_some() && !matches!(p.op, HandoffOp::Wait) {
         return Err(invalid("timeout_ms is only valid for wait"));
     }
@@ -771,7 +793,7 @@ pub(super) async fn handoff(
         Ok((new_id, package)) => {
             // Android can acknowledge the launch before there is a visible
             // app window. A late frame never justifies another reopen.
-            let launch = super::launch_status(state, new_id, &package).await;
+            let launch = super::launch_status(state, ctx, new_id, &package, p.observe).await?;
             access.check(state).map_err(super::input_error)?;
             Ok(reopened_result(p.display_id, new_id, launch))
         }
@@ -799,15 +821,64 @@ mod tests {
             } else {
                 json!({"ready":false,"package":"example.clock","condition":"foreground","next":"wait_for","do_not_relaunch":true})
             };
-            let result = reopened_result(7, 11, launch.clone())
-                .structured_content
-                .unwrap();
+            let result = reopened_result(
+                7,
+                11,
+                super::super::Launch {
+                    status: launch.clone(),
+                    screen: None,
+                    image: None,
+                },
+            )
+            .structured_content
+            .unwrap();
             assert_eq!(result["previous_display_id"], 7);
             assert_eq!(result["display_id"], 11);
             assert_eq!(result["next"], next);
             assert_eq!(result["launch"], launch);
             assert!(result.get("handoff").is_none());
         }
+    }
+
+    #[test]
+    fn reopened_screen_requires_evidence_and_never_suggests_a_second_request() {
+        for (elements, image, expected) in [
+            (json!([]), false, "refresh_screen_before_continuing"),
+            (json!([]), true, "verify_owner_result"),
+            (json!([{"eid": 1}]), false, "verify_owner_result"),
+        ] {
+            let reply = reopened_result(
+                7,
+                11,
+                super::super::Launch {
+                    status: json!({"ready":true}),
+                    screen: Some(json!({"display_id":11, "elements":elements})),
+                    image: image.then(|| super::super::ContentBlock::image("AA==", "image/jpeg")),
+                },
+            );
+            let data = reply.structured_content.unwrap();
+            assert_eq!(data["next"], expected);
+            assert_eq!(data["screen"]["display_id"], 11);
+            assert!(data["screen"].get("if_text_input_needed").is_none());
+            assert_eq!(
+                data.get("verification").is_some(),
+                expected == "verify_owner_result"
+            );
+            assert_eq!(reply.content.len(), 1 + usize::from(image));
+        }
+    }
+
+    #[test]
+    fn observation_is_opt_in_and_has_no_arbitrary_capture_mode() {
+        let mut args = json!({"display_id":11,"op":"reopen","closed_at_ms":90});
+        let parse = |value| serde_json::from_value::<HandoffParams>(value);
+        assert!(parse(args.clone()).unwrap().observe.is_none());
+        for mode in ["tree", "tree_or_image"] {
+            args["observe"] = mode.into();
+            assert!(parse(args.clone()).unwrap().observe.is_some());
+        }
+        args["observe"] = "main_screen".into();
+        assert!(parse(args).is_err());
     }
 
     #[test]

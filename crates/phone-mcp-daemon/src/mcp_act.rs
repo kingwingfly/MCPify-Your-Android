@@ -41,6 +41,16 @@ struct ActConfirmForm {
 }
 elicit_safe!(ActConfirmForm);
 
+/// Optional observation after the requested app reaches a stable foreground.
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Observe {
+    /// Only a pruned UI tree, with no image.
+    Tree,
+    /// A pruned UI tree and, only if sparse, a JPEG up to 720px on the long edge.
+    TreeOrImage,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ManageVirtualDisplayParams {
     /// Operation: "create", "status", "list", "destroy", or "destroy_all".
@@ -66,6 +76,8 @@ pub struct ManageVirtualDisplayParams {
     /// Optional Android activity component paired with `package` on op="create".
     #[serde(default)]
     pub activity: Option<String>,
+    /// Only for create with package. Use tree_or_image for the first screen in this reply. Omit to skip reading.
+    pub(crate) observe: Option<Observe>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -219,12 +231,18 @@ pub struct LaunchAppParams {
     /// Optional activity component name.
     #[serde(default)]
     pub activity: Option<String>,
+    /// Use tree_or_image for the first screen in this reply. Omit to skip reading.
+    pub(crate) observe: Option<Observe>,
 }
 
 /// A launch acknowledgement is not a rendered window. Require the same
 /// gated foreground twice, even when Android already had the package open.
 /// Never turn a late observation into a request to launch the app again.
-async fn launch_status(state: &DaemonState, display_id: u32, package: &str) -> serde_json::Value {
+async fn ready_window(
+    state: &DaemonState,
+    display_id: u32,
+    package: &str,
+) -> Option<crate::ui_query::CaptureContext> {
     let check = async {
         loop {
             if display_id > 0 && state.check_vd_human_control(display_id).is_err() {
@@ -237,16 +255,111 @@ async fn launch_status(state: &DaemonState, display_id: u32, package: &str) -> s
                 if context.recheck(state).await.is_ok()
                     && (display_id == 0 || state.check_vd_human_control(display_id).is_ok())
                 {
-                    return Some(
-                        serde_json::json!({"ready":true,"source":"foreground","package":package,"layout_id":context.layout_id()}),
-                    );
+                    return Some(context);
                 }
             }
             tokio::time::sleep(Duration::from_millis(130)).await;
         }
     };
-    tokio::time::timeout(VD_APP_READY_TIMEOUT,check).await.ok().flatten()
-        .unwrap_or_else(||serde_json::json!({"ready":false,"next":"wait_for","condition":"foreground","package":package,"do_not_relaunch":true}))
+    tokio::time::timeout(VD_APP_READY_TIMEOUT, check)
+        .await
+        .ok()
+        .flatten()
+}
+
+struct Launch {
+    status: serde_json::Value,
+    screen: Option<serde_json::Value>,
+    image: Option<ContentBlock>,
+}
+
+impl Launch {
+    // Suggest help only on an initial, unfiltered observation. A sparse
+    // post-handback frame can already show the completed task or a draft.
+    fn initial(mut self, state: &DaemonState, result: serde_json::Value) -> CallToolResult {
+        if self.image.is_some()
+            && let Some(screen) = self.screen.as_mut()
+            && matches!(
+                screen["tree_status"].as_str(),
+                Some("empty" | "unavailable")
+            )
+            && state.supports_help()
+            && state.identity_policy().is_ok_and(|p| p.can_control())
+        {
+            screen["if_text_input_needed"] = serde_json::json!({
+                "tool":"handoff", "arguments":{"op":"request_help","reason":"main_screen_input","display_id":screen["display_id"]}
+            });
+        }
+        self.finish(result, |v| {
+            CallToolResult::success(vec![ContentBlock::text(v.to_string())])
+        })
+    }
+
+    fn finish(
+        self,
+        mut result: serde_json::Value,
+        reply: impl FnOnce(serde_json::Value) -> CallToolResult,
+    ) -> CallToolResult {
+        result["launch"] = self.status;
+        if let Some(screen) = self.screen {
+            result["screen"] = screen;
+        }
+        let mut reply = reply(result);
+        reply.content.extend(self.image);
+        reply
+    }
+}
+
+// Observing is optional and occurs after the launch locks are released.
+// A late or blocked read must not turn an executed launch into a retry.
+async fn launch_status(
+    state: &DaemonState,
+    ctx: &RequestContext<RoleServer>,
+    display_id: u32,
+    package: &str,
+    observe: Option<Observe>,
+) -> Result<Launch, McpError> {
+    use serde_json::json;
+    let window = ready_window(state, display_id, package).await;
+    let mut reply = Launch {
+        status: match &window {
+            Some(c) => {
+                json!({"ready":true,"source":"foreground","package":package,"layout_id":c.layout_id()})
+            }
+            None => {
+                json!({"ready":false,"next":"wait_for","condition":"foreground","package":package,"do_not_relaunch":true})
+            }
+        },
+        screen: None,
+        image: None,
+    };
+    if let (Some(mode), Some(capture)) = (observe, window) {
+        let permit = ctx
+            .extensions
+            .get::<ConnectionPermit>()
+            .ok_or_else(|| McpError::invalid_request("MISSING_CONNECTION", None))?;
+        permit.check(state).map_err(input_error)?;
+        let read = crate::mcp_readonly::observe_tree(
+            state,
+            &capture,
+            crate::screen_tree::PruneOptions::default(),
+            matches!(mode, Observe::TreeOrImage),
+            720,
+        )
+        .await;
+        permit.check(state).map_err(input_error)?;
+        if let Ok(screen) = read
+            && state.check_vd_human_control(display_id).is_ok()
+            && let Ok((value, image)) = screen.publish(state, &capture)
+        {
+            reply.screen = Some(value);
+            reply.image = image;
+        } else {
+            reply.status["observation_unavailable"] = true.into();
+            reply.status["do_not_relaunch"] = true.into();
+        }
+    }
+    Ok(reply)
 }
 
 fn input_error(error: anyhow::Error) -> McpError {
@@ -479,7 +592,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "manage_virtual_display",
-        description = "Create (optionally launching `package` + waiting for app-ready in 1 call with fail-closed pre-create conflict checks), list/query, or destroy off-screen managed VirtualDisplays (up to 3 concurrent named VDs; per-VD 600s idle auto-reaper; pause closes all VDs; a lockscreen policy change retires old IDs and can reopen live apps, so list displays again; lockscreen disabled by default until enabled in 棱镜 -> 总览). Blocked when act_paused=true.",
+        description = "For screen tasks start with op=create, package and observe=tree_or_image to launch and inspect in ONE call. Use the returned screen and attached image before requesting another read. Omit observe to launch only. Check launch.ready, never repeat an uncertain launch. List or destroy only your displays. Limit 3, idle timeout 600s. Pause or lock policy changes may retire IDs.",
         annotations(
             title = "Manage Off-Screen VirtualDisplays (Pool up to 3)",
             read_only_hint = false,
@@ -491,7 +604,17 @@ impl ActMcpServer {
     async fn manage_virtual_display(
         &self,
         Parameters(p): Parameters<ManageVirtualDisplayParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
+        if p.observe.is_some()
+            && (p.op != VirtualDisplayOp::Create
+                || p.package.as_deref().is_none_or(|p| p.trim().is_empty()))
+        {
+            return Err(McpError::invalid_params(
+                "observe requires create with package",
+                None,
+            ));
+        }
         let ks = self.state.kill_switch();
         if ks.act_paused {
             return Err(McpError::invalid_request(
@@ -710,10 +833,11 @@ impl ActMcpServer {
             virtual_displays,
             changed,
         };
-        let mut value = serde_json::to_value(resp)
+        let value = serde_json::to_value(resp)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         if let Some((display_id, pkg)) = launched {
-            value["launch"] = launch_status(&self.state, display_id, pkg).await;
+            let launch = launch_status(&self.state, &ctx, display_id, pkg, p.observe).await?;
+            return Ok(launch.initial(&self.state, value));
         }
         Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "{value:#}"
@@ -774,7 +898,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "tap",
-        description = "Use count=2 for one double tap. Do not repeat an interrupted gesture. Tap a unique live selector, an element by (eid, snapshot_id) or raw (x, y) coordinates on your own virtual display. Protected by kill-switch, per-display Layer 2 gate, TOCTOU foreground check, and mandatory MCP Elicitation on money/destructive/privilege keywords (any app), outbound send/post/comment buttons (messaging/social/commerce apps), or blind raw (x, y) taps without eid in sensitive messaging/commerce apps.",
+        description = "Tap a unique selector, (eid,snapshot_id) or a clear visual target using original display pixels and layout_id. Divide image coordinates by scale. Use feedback={image:true} to see the result in this call. Use count=2 for a double tap. Sensitive actions require approval. Never repeat an uncertain tap.",
         annotations(
             title = "Tap Screen Element",
             read_only_hint = false,
@@ -1293,7 +1417,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "launch_app",
-        description = "Launch a non-sensitive Android application by package name (and optional activity) on your own virtual display. Hard-blocks Layer 1 financial/bank/password/Magisk packages and enforces foreground anti-steal guard when targeting VirtualDisplay.",
+        description = "Launch by package on your existing virtual display. Set observe=tree_or_image to inspect the result in this call. Cannot take an app in use on the phone.",
         annotations(
             title = "Launch Non-Sensitive App",
             read_only_hint = false,
@@ -1305,6 +1429,7 @@ impl ActMcpServer {
     async fn launch_app(
         &self,
         Parameters(p): Parameters<LaunchAppParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let _launch = self.state.launch_lock.lock().await;
         let display_id = p.display_id.unwrap_or(0);
@@ -1371,12 +1496,13 @@ impl ActMcpServer {
         }
 
         drop(_launch);
-        let status = launch_status(&self.state, display_id, p.package.trim()).await;
+        let launch =
+            launch_status(&self.state, &ctx, display_id, p.package.trim(), p.observe).await?;
         let resp = McpActExecResponse {
             executed: true,
             display_id,
             action: "launch_app".into(),
-            foreground_pkg: if status["ready"] == true {
+            foreground_pkg: if launch.status["ready"] == true {
                 p.package.trim().to_owned()
             } else {
                 String::new()
@@ -1384,12 +1510,9 @@ impl ActMcpServer {
             resolved_xy: None,
             detail: Some(format!("launched={launched}")),
         };
-        let mut value = serde_json::to_value(resp)
+        let value = serde_json::to_value(resp)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        value["launch"] = status;
-        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-            "{value:#}"
-        ))]))
+        Ok(launch.initial(&self.state, value))
     }
 
     #[tool(
@@ -1413,7 +1536,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "handoff",
-        description = "Request owner help once on a paired root phone. Use main_screen_input when the editor tree is unavailable. The owner opens the app on the phone, finishes input, goes Home and hands back. Use manual_input, login or verification for Bubble help. Never supply text or recipients. Call handoff with the returned wait arguments while help_requested or owner_assisting, including after wait_timed_out. No chat reply is needed. Use status for an immediate check. Only cancel pending requests with cancel_help and the original request_id. Stop on decline, expiry or cancellation. After last_help=returned follow the exact reopen arguments once if provided. If launch.ready is false, use wait_for foreground on the new display without relaunching. Read the current display again. Verify what the owner completed before continuing. Never repeat an uncertain write.",
+        description = "Request owner help once on a paired root phone. Use main_screen_input when the editor tree is unavailable. The owner opens the app on the phone, finishes input, goes Home and hands back. Use manual_input, login or verification for Bubble help. Never supply text or recipients. Call handoff with the returned wait arguments while help_requested or owner_assisting, including after wait_timed_out. No chat reply is needed. Use status for an immediate check. Only cancel pending requests with cancel_help and the original request_id. Stop on decline, expiry or cancellation. After last_help=returned follow the exact reopen arguments once if provided. Add observe=tree_or_image to reopen to check the new screen in that reply. If launch.ready is false, use wait_for foreground on the new display without relaunching. Inspect the returned screen or read the new display. Verify what the owner completed before continuing. Never repeat an uncertain write.",
         annotations(
             title = "Ask the Phone Owner for Help or Reopen a Display",
             read_only_hint = false,
@@ -1541,7 +1664,7 @@ impl ServerHandler for ActMcpServer {
     #[allow(deprecated)]
     fn get_info(&self) -> McpServerConfig {
         McpServerConfig::new(ServerCapabilities::builder().enable_tools().enable_logging().build())
-                .with_instructions("For chat summaries use the Readonly shared conversation tools. If unavailable, explain that the owner must share conversations in Prism Manager. Do not create displays, open apps or search local files as a fallback. For explicit screen tasks create your own display. Check launch.ready before acting and use wait_for if false. Pass display_id and the latest layout_id for coordinates when present. Use feedback for compact changes. For owner help request_help once. For EDITOR_TREE_UNAVAILABLE use the returned main_screen_input handoff. While help_requested or owner_assisting, stop input and follow the returned handoff wait arguments. After last_help=returned use the returned reopen arguments once if provided, then read the current display and check what the owner already completed. Follow error.data.next. Never repeat uncertain writes or automatically resend a denied or expired request. Phone-wide actions are reserved for the owner.")
+                .with_instructions("For chat summaries use the Readonly shared conversation tools. If unavailable, explain that the owner must share conversations in Prism Manager. Do not create displays, open apps or search local files as a fallback. For explicit screen tasks create your own display with package and observe=tree_or_image. Check launch.ready before acting. If false use wait_for. Otherwise inspect the returned screen when present. Pass display_id and the latest layout_id for coordinates when present. Use feedback for compact changes or feedback={image:true} for visual verification. Request owner help once. For EDITOR_TREE_UNAVAILABLE use the returned main_screen_input handoff. While help_requested or owner_assisting, stop input and follow the returned handoff wait arguments. After last_help=returned use the returned reopen arguments once if provided, adding observe=tree_or_image. Verify completed work on the new screen. Follow error.data.next. Never repeat confirmed or uncertain writes. Stop on denied, unavailable or expired approval. Do not ask for help to bypass a denial. Phone-wide actions are reserved for the owner.")
     }
 
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {

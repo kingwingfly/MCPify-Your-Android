@@ -32,6 +32,7 @@ public class View {
     public int getWidth() { return 0; }
     public int getHeight() { return 0; }
     public void setFocusable(boolean focusable) {}
+    public void setImportantForAccessibility(int mode) {}
     public void setFocusableInTouchMode(boolean focusableInTouchMode) {}
     public void setClickable(boolean clickable) {}
     public void setContentDescription(CharSequence contentDescription) {}

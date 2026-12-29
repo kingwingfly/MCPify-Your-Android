@@ -4,6 +4,7 @@ use super::{
     ActCommit, DaemonState, ManagedVdEntry, StreamStopReason, approval::ConnectionPermit,
     now_epoch_ms,
 };
+use crate::ui_query::DisplayInstance;
 use anyhow::{Context, Result, ensure};
 use phone_mcp_core::{
     pqc::{hex_encode, random_bytes, sha384},
@@ -197,17 +198,25 @@ impl DaemonState {
     pub(crate) fn supports_help(&self) -> bool {
         self.mode == RuntimeMode::Root && self.is_identity_scoped()
     }
-    // Only an actual read of the current layout completes the handback.
-    // A status query or foreground check cannot authorize a blind action.
-    pub(crate) fn observed_screen(&self, id: u32, layout: Option<&str>) {
-        if let Some(v) = self.vds.write().get_mut(&id)
-            && self.can_see(&v.owner)
-            && v.worker_gen == self.android.worker_generation()
-            && v.input.help.is_none()
-            && v.input.layout_id.as_deref() == layout
+
+    // Linearize the final check and the input gate change. Even a frame with
+    // no snapshot must still belong to this app, worker and display instance.
+    pub(crate) fn observed_screen(
+        &self,
+        id: u32,
+        expected: &DisplayInstance,
+    ) -> Result<(), rmcp::ErrorData> {
+        let mut all = self.vds.write();
+        if let Some(vd) = all.get_mut(&id)
+            && self.can_see(&vd.owner)
+            && vd.worker_gen == self.android.worker_generation()
+            && vd.input.help.is_none()
+            && DisplayInstance::from(&*vd) == *expected
         {
-            v.input.needs_observation = false;
+            vd.input.needs_observation = false;
+            return Ok(());
         }
+        Err(rmcp::ErrorData::invalid_request("DISPLAY_CHANGED", None))
     }
 
     pub(crate) fn help_in_progress(&self, id: u32) -> bool {
@@ -595,8 +604,7 @@ impl DaemonState {
                 self.check_owner_left_app(&h.package).await?;
             }
         }
-        #[cfg(not(test))]
-        ensure!(!crate::gate::probe_keyguard_locked().await, "PHONE_LOCKED");
+        self.check_help_unlocked().await?;
         let dir = std::fs::File::open(&self.paths.pki_dir)?;
         dir.try_lock().context("PKI_BUSY")?;
         super::approval::current(&self.paths, client)?;
@@ -649,21 +657,34 @@ impl DaemonState {
         }
     }
 
+    async fn check_help_unlocked(&self) -> Result<()> {
+        // Only unit tests with a synthetic window map lack a real Keyguard.
+        #[cfg(test)]
+        if self.test_window_states.lock().is_some() {
+            return Ok(());
+        }
+        ensure!(!crate::gate::probe_keyguard_locked().await, "PHONE_LOCKED");
+        Ok(())
+    }
+
     // Some apps open a second task on the phone. Check the main screen
     // even if the original display has not been retired by Android.
     async fn check_owner_left_app(&self, pkg: &str) -> Result<()> {
         #[cfg(test)]
-        let main = self
+        let simulated = self
             .test_window_states
             .lock()
             .as_ref()
-            .and_then(|m| m.get(&0))
-            .cloned()
-            .context("HELP_TARGET_UNAVAILABLE")?;
+            .map(|m| m.get(&0).cloned().context("HELP_TARGET_UNAVAILABLE"))
+            .transpose()?;
         #[cfg(not(test))]
-        let main = crate::gate::probe_display_window_state(0)
-            .await
-            .map_err(|_| anyhow::anyhow!("HELP_TARGET_UNAVAILABLE"))?;
+        let simulated = None;
+        let main = match simulated {
+            Some(w) => w,
+            None => crate::gate::probe_display_window_state(0)
+                .await
+                .map_err(|_| anyhow::anyhow!("HELP_TARGET_UNAVAILABLE"))?,
+        };
         ensure!(
             main.display_id == 0 && !main.locked && main.screen_on && main.ce_unlocked,
             "PHONE_LOCKED"
@@ -694,8 +715,7 @@ impl DaemonState {
             "APPROVAL_MISMATCH"
         );
         self.check_owner_left_app(&h.package).await?;
-        #[cfg(not(test))]
-        ensure!(!crate::gate::probe_keyguard_locked().await, "PHONE_LOCKED");
+        self.check_help_unlocked().await?;
         {
             let dir = std::fs::File::open(&self.paths.pki_dir)?;
             dir.try_lock().context("PKI_BUSY")?;
@@ -1224,12 +1244,26 @@ pub(crate) mod tests {
                 .is_err()
         );
         let current = agent.active_vd(7).unwrap();
-        agent.observed_screen(7, old_viewer.input.layout_id.as_deref());
-        owner
-            .for_identity(Some("other".into()))
-            .observed_screen(7, current.input.layout_id.as_deref());
+        let observed = DisplayInstance::from(&current);
+        let mut different = current.clone();
+        different.app_epoch += 1;
+        let mut recycled = current.clone();
+        recycled.created_seq += 1;
+        for stale in [&old_viewer, &different, &recycled] {
+            assert!(
+                agent
+                    .observed_screen(7, &DisplayInstance::from(stale))
+                    .is_err()
+            );
+        }
+        assert!(
+            owner
+                .for_identity(Some("other".into()))
+                .observed_screen(7, &observed)
+                .is_err()
+        );
         assert!(InputIntent::observe(&agent, 7).is_err());
-        agent.observed_screen(7, current.input.layout_id.as_deref());
+        agent.observed_screen(7, &observed).unwrap();
         let fresh = InputIntent::observe(&agent, 7).unwrap();
         assert!(fresh.coordinates(None).is_err());
         fresh

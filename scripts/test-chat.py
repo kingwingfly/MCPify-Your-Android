@@ -1,0 +1,374 @@
+"""Isolated owner handback through a real Manager, daemon, Gateway and offline AVD app."""
+
+import argparse
+import hashlib
+import itertools
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import tempfile
+import time
+import tomllib
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
+from xml.etree import ElementTree
+
+from chat_client import metric, run_model, verify_flow
+from emulator_input import CHAT, CHAT_APK
+from emulator_sdk import CACHE, emulator, prepare
+from mcp_test import BIN, INIT, ROOT, call, panel, process, require
+
+MANAGER = ROOT / "phone-bridge/dist/phone-bridge-root.apk"
+PROXY = BIN / "phone-mcp-proxy"
+
+
+def digest(data):
+    return hashlib.sha384(data).hexdigest()
+
+
+class ChatGuest:
+    def __init__(self, guest, home):
+        self.guest = guest
+        self.home = home
+        self.route = "chat" + secrets.token_hex(6)
+        self.base = "/data/local/tmp/prism_" + self.route
+
+    def root(self, command, data=b""):
+        self.guest.verify()
+        result = subprocess.run(
+            ["adb", "-s", self.guest.serial, "shell", "-T", "su 0 sh -c " + shlex.quote(command)],
+            timeout=20,
+            input=data,
+            check=False,
+            capture_output=True,
+        )
+        require(result.returncode == 0, "Failed to configure disposable guest")
+        return result.stdout
+
+    def install(self):
+        g = self.guest
+        g.verify()
+        require(g.shell("getprop ro.build.type; su 0 id -u").splitlines() == ["userdebug", "0"], "Unexpected AVD")
+        g.shell(
+            "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; input keyevent KEYCODE_HOME; "
+            "settings put system screen_off_timeout 1800000; settings put global animator_duration_scale 0; "
+            "settings put global transition_animation_scale 0; settings put global window_animation_scale 0"
+        )
+        require(b"Success" in g.adb("install", "-g", MANAGER), "Manager install failed")
+        require(b"Success" in g.adb("install", CHAT_APK), "Chat fixture install failed")
+        base = self.base
+        self.root(f"""umask 077; mkdir -p {base}/bin; echo 'vdhost_package = ""' >{base}/config.toml""")
+        for name, src in (
+            ("phone-mcpd", CACHE / "phone-mcpd"),
+            ("chat", CACHE / "chat-guest"),
+            ("shell_helper.dex", ROOT / "phone-vd-host/dist/shell_helper.dex"),
+        ):
+            g.verify()
+            g.adb("push", src, f"{base}-{name}")
+            dest = f"{base}/bin/{name}"
+            mode = "444" if name.endswith(".dex") else "700"
+            self.root(f"mv {base}-{name} {dest} && chown 0:0 {dest} && chmod {mode} {dest}")
+        daemon = f"{base}/bin/phone-mcpd --mode root --data-dir {base} "
+        self.root(daemon + "authority init")
+        self.root(daemon + "peer-cert --peer bridge --apk-sha384 " + digest(MANAGER.read_bytes()))
+        profile = self.home / "chat"
+        ctl = [BIN / "phone-mcp-ctl", "--pki-dir", profile / "pki", "agent"]
+        subprocess.run([*ctl, "request", "--name", "prism-test"], check=True, timeout=20, capture_output=True)
+        req = (profile / "pki/request.json").read_bytes()
+        grant = self.root(daemon + "authority approve --name prism-test --sha384 " + digest(req), req)
+        bundle = profile / "grant.json"
+        bundle.write_bytes(grant)
+        subprocess.run(
+            [*ctl, "install", "--grant", bundle, "--sha384", digest(grant)],
+            check=True,
+            timeout=20,
+            capture_output=True,
+        )
+        clients = tomllib.loads(self.root(f"cat {base}/pki/allowed_clients.toml").decode())["clients"]
+        (pin,) = [c["sha384"] for c in clients if c["role"] == "act"]
+        policy = {
+            "packages": [CHAT],
+            "approval": "allowed_apps",
+            "display_access": "control",
+            "acknowledge": False,
+        }
+        self.root(
+            daemon + "authority policy --set-approval --name prism-test --sha384 " + pin,
+            json.dumps(policy).encode(),
+        )
+
+    def health(self):
+        return json.loads(self.root(f"cat {self.base}/run/health.json"))
+
+    def start(self, stack, client):
+        self.install()
+        g = self.guest
+        g.verify()
+        # AOSP userdebug lacks Magisk's shell context switch. Keep the worker under
+        # real adbd shell UID 2000. Only the ignored x86 test accepts these pipes.
+        cmd = (
+            f"cd {self.base} && exec ./bin/chat --exact android::tests::chat_guest --ignored "
+            "--nocapture 3<&0 4>&1 </dev/null >test.log 2>&1"
+        )
+        cli = ["adb", "-s", g.serial, "shell", "-T"]
+        daemon = stack.enter_context(process(*cli, "su 0 sh -c " + shlex.quote(cmd)))
+        dex = "/data/local/tmp/phone_mcpd_ro/shell_helper.dex"
+        worker_cmd = (
+            f"while ! test -r {dex}; do sleep .1; done; "
+            f"CLASSPATH={dex} exec app_process64 /system/bin io.local.vdhost.ShellHelper worker"
+        )
+        worker = stack.enter_context(
+            subprocess.Popen(
+                [*cli, worker_cmd], stdin=daemon.stdout, stdout=daemon.stdin, stderr=subprocess.DEVNULL
+            )
+        )
+        stack.callback(worker.terminate)
+        daemon.stdin.close()
+        daemon.stdout.close()
+        for _ in range(50):
+            require(daemon.poll() is None and worker.poll() is None, "Guest service exited")
+            if self.root(f"grep -c 'phone-mcpd listening' {self.base}/test.log || true").strip() == b"1":
+                break
+            time.sleep(0.2)
+        else:
+            raise RuntimeError("Guest daemon startup timed out")
+        g.shell(
+            "am start -W -n io.local.phonebridge/.MainActivity >/dev/null; sleep .6; input keyevent KEYCODE_HOME"
+        )
+        for _ in range(30):
+            if self.health()["bridge_connected"]:
+                break
+            time.sleep(0.4)
+        else:
+            raise RuntimeError("Manager not connected")
+        port = g.adb("forward", "tcp:0", "tcp:8765").decode().strip()
+        require(port.isdigit(), "Missing AVD forward")
+        stack.callback(self.remove_forward, port)
+        profile = self.home / "chat/proxy.toml"
+        raw = profile.read_text()
+        require("127.0.0.1:8765" in raw, "Unexpected local target")
+        profile.write_text(raw.replace("127.0.0.1:8765", "127.0.0.1:" + port))
+        config = self.home / "gateway.toml"
+        config.write_text(
+            f'[[route]]\nname="{self.route}"\nprofile="chat/proxy.toml"\naccess="act"\ntransport="direct"\n'
+        )
+        config.chmod(0o600)
+        gateway = stack.enter_context(process(PROXY, "gateway", "--config", config, "--headless"))
+        for _ in range(30):
+            require(gateway.poll() is None, "Temporary Gateway exited")
+            try:
+                routes = panel(config)["routes"]
+            except ConnectionRefusedError:
+                time.sleep(0.2)
+                continue
+            require([row["name"] for row in routes] == [self.route], "Unexpected test route")
+            break
+        else:
+            raise RuntimeError("Temporary Gateway not ready")
+        if not client:
+            self.act = self.connect(stack, "act", 9)
+            self.read = self.connect(stack, "readonly", 3)
+
+    def connect(self, stack, role, count):
+        client = stack.enter_context(
+            process(PROXY, "connect", "--owner-uid", str(os.getuid()), "--route", self.route, "--endpoint", role)
+        )
+        require("result" in call(client, "initialize", INIT, 1), "MCP initialization failed")
+        call(client, "notifications/initialized", {})
+        tools = call(client, "tools/list", {}, 2)["result"]["tools"]
+        require(len(tools) == count, "Unexpected tool inventory")
+        return client
+
+    def remove_forward(self, port):
+        g = self.guest
+        g.verify()
+        maps = g.adb("forward", "--list").decode().splitlines()
+        if any(row.split() == [g.serial, "tcp:" + port, "tcp:8765"] for row in maps):
+            g.adb("forward", "--remove", "tcp:" + port)
+
+    def items(self):
+        self.guest.verify()
+        raw = self.guest.shell("uiautomator dump /data/local/tmp/s.xml >/dev/null && cat /data/local/tmp/s.xml")
+        return [
+            (
+                node.get("text").lower(),
+                node.get("package"),
+                list(map(int, re.findall(r"-?\d+", node.get("bounds")))),
+            )
+            for node in ElementTree.fromstring(raw[raw.index("<hierarchy") :]).iter("node")
+            if node.get("text")
+        ]
+
+    def action(self, label, hint):
+        shell = self.guest.shell
+        shell("cmd statusbar expand-notifications; sleep .65")
+        for _ in range(3):
+            rows = [(k, b) for k, pkg, b in self.items() if pkg == "com.android.systemui"]
+            cards = [b for k, b in rows if "prism-test" in k]
+            buttons = [b for k, b in rows if k == label]
+            if len(cards) == len(buttons) == 1 and any(hint in k for k, _ in rows):
+                x, y, r, b = buttons[0]
+                require(0 <= x < r <= 900 and 0 <= y < b <= 1860, "Unexpected button bounds")
+                shell(f"input tap {(x + r) // 2} {(y + b) // 2}; sleep .7; cmd statusbar collapse")
+                return
+            if len(cards) == 1:
+                shell(f"input tap 801 {(cards[0][1] + cards[0][3]) // 2 - 21}; sleep .5")
+            else:
+                shell("cmd statusbar collapse; sleep .5; cmd statusbar expand-notifications; sleep .6")
+        raise RuntimeError("Expected synthetic Manager notification missing")
+
+    def flags(self):
+        return set(self.root(f"ls /data/user/0/{CHAT}/files 2>/dev/null || true").decode().split())
+
+    def assist(self, send):
+        self.action("take over", "main screen")
+        shell = self.guest.shell
+        shell(
+            f"am start -W --display 0 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
+            f"-n {CHAT}/.ChatProbe >/dev/null; sleep 1"
+        )
+        require(
+            CHAT in shell("dumpsys window | grep -m1 mCurrentFocus || true"), "Expected fixture in foreground"
+        )
+        fields = {k for k, pkg, _ in self.items() if pkg == CHAT}
+        require({"message", "send"} <= fields, "Unexpected chat fixture")
+        shell("input tap 255 403; sleep .4; input text OK; sleep .4")
+        if send:
+            shell("input tap 335 520; sleep .4")
+        shell("input keyevent KEYCODE_HOME; sleep .75")
+        flags = self.flags()
+        require(("sent" if send else "draft") in flags and ("sent" in flags) == send, "Owner step failed")
+        self.action("hand back", "go home")
+
+    def receipt(self):
+        flags = self.flags()
+        receipts = [f[8:] for f in flags if re.fullmatch("receipt-[0-9]{6}", f)]
+        require(not {"empty", "duplicate"} & flags, "Empty or repeated send detected")
+        require("sent" in flags, "No send was recorded")
+        require(len(receipts) == 1, "Expected one synthetic receipt")
+        return receipts[0]
+
+    def scenario(self, client, send):
+        require(not self.health()["virtual_display"]["active"], "Display not idle")
+        require(self.guest.shell("pm clear " + CHAT) == "Success", "Cannot reset fixture")
+        self.guest.shell("cmd statusbar collapse; input keyevent KEYCODE_HOME")
+        require(
+            self.guest.shell("cmd notification list|grep -c io.local.phonebridge || true") == "0",
+            "Pending request",
+        )
+        print("Owner", "sent" if send else "left a draft")
+        if client:
+            calls = run_model(client, self.route, self.home, lambda: self.assist(send), self.receipt)
+        else:
+            calls = self.scripted(send)
+        verify_flow(calls, send)
+        require(not self.health()["virtual_display"]["active"], "Leaked display")
+
+    def scripted(self, send):
+        seq = itertools.count(3)
+        calls = []
+        start = time.monotonic()
+
+        def tool(name, *, denied=None, **args):
+            role = self.read if name == "get_screen_tree" else self.act
+            t = time.monotonic()
+            reply = call(role, "tools/call", {"name": name, "arguments": args}, next(seq), timeout=40)
+            row = metric(args.get("op", name), time.monotonic() - t, reply)
+            if denied:
+                require(row["outcome"] == "error" and denied in json.dumps(reply), f"Expected {denied}")
+                return None
+            require(row["outcome"] != "error", f"{name} failed")
+            calls.append(row)
+            data = reply["result"]
+            return data.get("structuredContent") or json.loads(data["content"][0]["text"])
+
+        def screen_of(result, did):
+            require(result["launch"]["ready"], "Not ready")
+            screen = result["screen"]
+            require(screen["display_id"] == did and screen["foreground_pkg"] == CHAT, "Wrong window")
+            require(calls[-1]["bytes"] and max(screen["image"]["out_size"]) == 720, "Expected compact JPEG")
+            return screen
+
+        observe = "tree_or_image"
+        tool("manage_virtual_display", op="list", observe=observe, denied="observe requires")
+        result = tool(
+            "manage_virtual_display", op="create", package=CHAT, width=720, height=1280, dpi=300, observe=observe
+        )
+        old = result["virtual_display"]["display_id"]
+        first = screen_of(result, old)
+        help_args = first["if_text_input_needed"]["arguments"]
+        require(
+            help_args == {"op": "request_help", "display_id": old, "reason": "main_screen_input"},
+            "Wrong suggestion",
+        )
+        tool("handoff", **help_args, observe=observe, denied="observe is only valid")
+        pending = tool("handoff", **help_args)
+        tool("get_screen_tree", display_id=old, image_if_sparse=True, denied="OWNER_ASSISTANCE")
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            owner = executor.submit(self.assist, send)
+            for _ in range(3):
+                pending = tool("handoff", **pending["handoff"])
+                if pending.get("last_help") == "returned":
+                    break
+                if owner.done():
+                    owner.result()
+            owner.result()
+        require(
+            pending.get("next") == "handoff_reopen" and pending["handoff"]["display_id"] == old, "Missing return"
+        )
+        reopened = tool("handoff", **pending["handoff"], observe=observe)
+        did = reopened["display_id"]
+        require(did != old and reopened["next"] == "verify_owner_result", "Stale display after handback")
+        fresh = screen_of(reopened, did)
+        require("if_text_input_needed" not in fresh, "Prompted for help again")
+        if not send:
+            # Fixed, synthetic fixture button only. The model gets no coordinates.
+            result = tool(
+                "tap",
+                x=375,
+                y=516,
+                layout_id=fresh.get("layout_id"),
+                display_id=did,
+                expected_package=CHAT,
+                feedback={"image": True},
+            )
+            require(calls[-1]["bytes"] and result["feedback"]["available"], "Missing post-action image")
+        self.receipt()
+        tool("manage_virtual_display", op="destroy", display_id=did)
+        print(
+            "scripted calls",
+            len(calls),
+            "seconds",
+            round(time.monotonic() - start, 2),
+            "image bytes",
+            sum(r["bytes"] for r in calls),
+        )
+        return calls
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--client", choices=("codex", "agy"), help="Use a logged-in model in a temporary project")
+    options = parser.parse_args()
+    if options.client:
+        require(shutil.which(options.client), "Selected client is not installed")
+    require((CACHE / "chat-guest").is_file() and CHAT_APK.is_file(), "Build with test-emulator.sh --chat first")
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(dir=CACHE, prefix="guest-") as temp:
+        home = Path(temp)
+        home.chmod(0o700)
+        with emulator(prepare(), home, "chat" + secrets.token_hex(7)) as guest, ExitStack() as stack:
+            chat = ChatGuest(guest, home)
+            chat.start(stack, options.client)
+            for send in (True, False):
+                chat.scenario(options.client, send)
+            print("PASS  Two independently verified receipts, no empty or repeated sends, no live display")
+
+
+if __name__ == "__main__":
+    main()

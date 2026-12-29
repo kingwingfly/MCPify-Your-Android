@@ -1,4 +1,4 @@
-"""Build and exercise two permission-free input fixtures exclusively on a fresh test AVD."""
+"""Build permission-free Android fixtures exclusively for a fresh test AVD."""
 import contextlib
 import io
 import json
@@ -19,6 +19,8 @@ PACKAGE = "io.local.prisminputprobe"
 APK = CACHE / "input-probe.apk"
 PRIMARY = "io.local.prismprimaryprobe"
 PRIMARY_APK = CACHE / "primary-input-probe.apk"
+CHAT = "io.local.prismchatprobe"
+CHAT_APK = CACHE / "chat-probe.apk"
 
 
 def build_probe():
@@ -32,7 +34,7 @@ def build_probe():
         inputs.add(ROOT / "android-common/stubs", arcname="common")
         inputs.add(apk.STUBS_DIR, arcname="stubs")
         inputs.add(apk.HOST_DIR / "tests/stubs", arcname="stubs")
-        for name in ("InputProbe", "KeyboardProbe", "DisplayImeProbe", "PasswordProbe"):
+        for name in ("InputProbe", "KeyboardProbe", "DisplayImeProbe", "PasswordProbe", "ChatProbe"):
             inputs.add(apk.HOST_DIR / f"tests/{name}.java", arcname=f"{name}.java")
         for name in ("EditorTarget", "MiniJson"):
             inputs.add(apk.SRC_DIR / f"io/local/vdhost/{name}.java", arcname=f"{name}.java")
@@ -52,7 +54,7 @@ def build_probe():
     # Distinct packages keep the two editors in separate tasks and processes.
     with tempfile.TemporaryDirectory() as temp:
         apk.SHARED_CACHE = Path(temp)
-        for package, output in ((PACKAGE, APK), (PRIMARY, PRIMARY_APK)):
+        for package, output in ((PACKAGE, APK), (PRIMARY, PRIMARY_APK), (CHAT, CHAT_APK)):
             sections = probe_sections(apk, dex, package)
             output.write_bytes(apk.sign_apk_v2_v3(*sections))
 
@@ -70,7 +72,8 @@ def probe_sections(apk, dex, package):
     manifest.start_tag("uses-sdk", [(ns, "minSdkVersion", number, 31), (ns, "targetSdkVersion", number, 37)])
     manifest.end_tag("uses-sdk")
     manifest.start_tag("application", [(ns, "allowBackup", flag, False)])
-    manifest.start_tag("activity", [(ns, "name", string, PACKAGE + ".InputProbe"),
+    activity = CHAT + ".ChatProbe" if package == CHAT else PACKAGE + ".InputProbe"
+    manifest.start_tag("activity", [(ns, "name", string, activity),
                                     (ns, "theme", apk.TYPE_REFERENCE, apk.THEME_MATERIAL_NO_ACTION_BAR),
                                     (ns, "exported", flag, True), (ns, "allowEmbedded", flag, True),
                                     (ns, "resizeableActivity", flag, True), (ns, "excludeFromRecents", flag, True)])
@@ -80,7 +83,7 @@ def probe_sections(apk, dex, package):
         manifest.end_tag(tag)
     manifest.end_tag("intent-filter")
     manifest.end_tag("activity")
-    if package == PRIMARY:
+    if package != PACKAGE:
         manifest.end_tag("application")
         manifest.end_tag("manifest")
         manifest.end_ns("android", ns)
@@ -321,12 +324,24 @@ def check_input(guest, home):
                                  "INVALID_DISPLAY_ID", "BLOCKED_SENSITIVE_CONTEXT")
                         code = next((v for v in known if v in json.dumps(reply)), "unknown")
                         raise RuntimeError(f"Input probe {name} failed ({code})")
+                    if name in ("manage_virtual_display", "launch_app") and args.get("observe") != "tree_or_image":
+                        require(len(result["content"]) == 1, "Unrequested launch image")
                     return json.loads(result["content"][0]["text"])
 
                 created = invoke("manage_virtual_display", op="create", name="input-test",
                                  package=PACKAGE, width=720, height=1280, dpi=300)
                 did = created["virtual_display"]["display_id"]
-                require(did > 0 and created["launch"]["ready"], "Test display unavailable")
+                require(did > 0 and created["launch"]["ready"] and "screen" not in created,
+                        "Expected a ready display without automatic observation")
+                launched = invoke("launch_app", display_id=did, package=PACKAGE, observe="tree")
+                require(launched["executed"] and launched["launch"]["ready"], "Expected foreground app")
+                if "screen" in launched:
+                    screen = launched["screen"]
+                    require(screen["display_id"] == did and screen["foreground_pkg"] == PACKAGE
+                            and "image" not in screen, "Unexpected tree-only launch observation")
+                else:
+                    require(launched["launch"].get("observation_unavailable")
+                            and launched["launch"].get("do_not_relaunch"), "Uncertain observation lost launch result")
                 args = {"display_id": did, "expected_package": PACKAGE}
                 time.sleep(.7)
                 invoke("tap", x=210, y=200, **args)

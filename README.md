@@ -475,6 +475,7 @@ profile="$HOME/.config/phone-mcp/agents/workstation-a"
 | 电脑显示 **Privacy Shield Active** | 检查锁屏策略和当前应用。安全窗口或无法确认窗口状态时，视频会暂停 |
 | Codex 显示 `not started`，工具数大于零 | [按需启动](https://github.com/openai/codex/blob/main/codex-rs/features/src/lib.rs)时会先展示缓存的工具，首次调用时才建立连接 |
 | Codex 列出端点却显示 0 个工具 | 若启动错误含 `-32020` 和 `MCP-Protocol-Version`，更新客户端配置引用的 `phone-mcp-proxy`，重新加载 MCP 或重启客户端。还需检查桌面上的用户服务、UID、路由暂停状态和手机连接 |
+| Codex 提示无法交互审批，手机没有收到请求 | 先检查客户端是否取消了调用。可在交互式会话核对当前画面，再决定是否批准。手机上的授权只处理已到达手机的请求 |
 | 多个客户端同时使用时，新连接立刻关闭 | 每条路由最多同时连接 8 个端点。读取和操作各占一个名额。先关闭不再使用的客户端，再重试 |
 | 想结束一个副屏 | 点击工具栏的显示器与垃圾桶图标，确认 **End display**。这会结束该任务和气泡，其他副屏及 MCP 共享继续运行 |
 | 只想试一下投屏 | 在桌面运行 `python3 scripts/test-adb-linux.py --live-preview`。它使用临时服务，不接入正式气泡和锁屏策略 |
@@ -562,6 +563,14 @@ profile="$HOME/.config/phone-mcp/agents/workstation-a"
 ## 通过 MCP 操作副屏
 
 创建副屏后，给每个工具传返回的 `display_id`。如果创建时指定了应用，或调用了 `launch_app`，先看 `launch.ready`。为真表示两次检查都确认目标应用在前台，具体按钮可能还没出现。为假时按提示调用 `wait_for`，不要重复启动应用。
+
+需要立即看画面时，可以把启动和第一次观察合成一次调用。比如在操作端调用 `manage_virtual_display`，传入以下参数。
+
+```json
+{"op":"create","package":"com.android.deskclock","observe":"tree_or_image"}
+```
+
+`launch_app` 和 `handoff` 的 `reopen` 也支持 `observe`。省略时只启动应用。选 `tree` 只取控件树，选 `tree_or_image` 会先取控件树，在控件不足时附一张长边最多 720 像素的 JPEG。先查看返回的 `screen` 和附图。若 `launch.observation_unavailable=true`，保留这次返回的副屏编号，稍后单独读屏，避免重复启动。
 
 下面用 Android 时钟举例，假定副屏编号为 2。控件文字和描述随应用及系统语言变化。
 
@@ -660,7 +669,8 @@ profile="$HOME/.config/phone-mcp/agents/workstation-a"
 - 原样使用结果里的 `handoff` 参数继续调用，包括 `request_id`。`wait` 默认等 20 秒，最多 30 秒。只要状态是 `help_requested` 或 `owner_assisting`，继续等。`wait_timed_out` 只结束本轮等待。机主接手后没有倒计时。划掉通知、断开连接都不会交还副屏。
 - 收到 `last_help=returned` 后，若 `next=handoff_reopen`，按返回的副屏编号和 `closed_at_ms` 调用一次 `reopen`，改用新的 `display_id`。若原副屏仍在，沿用原编号。遇到 `next=stop`、拒绝、过期或取消时停止。
 - 重开后先看 `launch.ready`。若为 `false`，在只读端调用 `wait_for`，把 `condition` 设为 `foreground`，`display_id` 设为新编号，`package` 取自 `launch.package`。不要再次调用 `reopen` 或重复启动应用。
-- 继续之前用 `get_screen_tree(image_if_sparse=true)` 或 `get_screen_image` 核对机主已经做完的步骤。只查询前台应用或只拿到空控件树时，输入仍会收到 `SCREEN_REFRESH_REQUIRED`。**交还不代表消息已发送，也不代表需要再发送一次。** 无法确认结果时请询问机主。
+- 重开时可加 `"observe":"tree_or_image"`。若 `next=verify_owner_result`，直接核对新副屏返回的控件或附图。若只确认了前台或只拿到空树，先用 `get_screen_tree(image_if_sparse=true)` 或 `get_screen_image` 读屏，否则输入会收到 `SCREEN_REFRESH_REQUIRED`。
+- **交还后先核对结果。** 看到已发送的消息就停止。若机主仅写好了草稿，必须有明确的发送指令，并确认收件人、草稿和发送按钮都正确，才能按原审批策略点一次发送。用 `feedback.image=true` 核对结果。无法确定是否发出时，请先询问机主。
 - 可用 `{"op":"status","display_id":2}` 立即查看状态。只有发起连接可用 `cancel_help` 和原 `request_id` 取消尚未接受的请求。daemon 不会替已经退出的 Agent 执行操作。Gateway 报 `UPSTREAM_INTERRUPTED` 且 `uncertain=true` 时，先核实结果，不要自动重发。
 
 **机主直接打开应用**也会使气泡消失。没有接手请求时，`on_phone` 仅表示应用被移到手机。等机主允许恢复并离开该应用，确认 `can_reopen=true` 后，才可用旧编号和 `closed_at_ms` 重新打开。只有该身份最近关闭的副屏可以恢复，且该身份不能有其他活动副屏。
@@ -784,6 +794,12 @@ pin=$(openssl x509 -in "$profile/pki/client-act-cert.pem" -outform DER | sha384s
 随后脚本在同一设备上安装三个非 root 组件，测试配对、Shizuku 授权、通知筛选、锁屏、副屏截图与气泡、批量中断、主屏接手和两个配对身份的隔离与撤销。随后冷启动同一台模拟器，重新启动 Shizuku 和服务，检查原有配对和收件箱计数。测试只使用模拟通知。手机的应用范围和锁屏检查照常生效。
 
 每次测试在 `target/emulator-reports/` 下单独生成 JSON 报告和截图。退出后清理临时设备、证书和转发。下载文件、SDK 和构建缓存位于 `target/emulator-cache-<UID>/`，约占 8 GB。代码没有改动时，加 `--skip-build` 可复用上次构建，仍会从空白设备开始。
+
+**单独测主屏交还**可运行 `./scripts/test-emulator.sh --chat`。它在新模拟器里用离线聊天应用分别模拟机主已发送和只留草稿，检查回执、重复发送及副屏清理。默认用脚本调用 MCP。此项只在终端显示统计，不输出画面、消息内容或回执。
+
+要观察真实客户端自己选择工具的过程，可在上面这条命令后加 `--client codex` 或 `--client agy`。这会使用本机登录和模型额度，把模拟任务和模拟画面交给所选模型。运行目录、配对和 Gateway 路由均为临时创建，应用范围只含离线测试应用。客户端的隐私和记录设置仍然适用。
+
+测试脚本只在这次 `codex exec` 进程里为随机路由的 `tap` 设置[单工具审批](https://developers.openai.com/codex/config-reference/)。agy 测试只响应本次模拟路由中已列出的工具，每次只允许当前调用。两种测试均不写入现有客户端配置。
 
 <details>
 <summary>其他运行方式</summary>

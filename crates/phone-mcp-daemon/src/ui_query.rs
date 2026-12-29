@@ -18,7 +18,7 @@ use crate::{
     actuation::resolve_display_dimensions,
     gate::{self, DeviceWindowState},
     screen_tree::{CachedSnapshot, PruneOptions, make_snapshot},
-    state::{DaemonState, now_epoch_ms},
+    state::{DaemonState, ManagedVdEntry, now_epoch_ms},
 };
 
 const MAX_NODES: usize = 1000;
@@ -94,7 +94,7 @@ pub(crate) fn changed(before: &CachedSnapshot, after: &CachedSnapshot) -> bool {
 }
 
 #[derive(PartialEq, Eq)]
-struct DisplayInstance {
+pub(crate) struct DisplayInstance {
     owner: Option<String>,
     created_seq: u64,
     worker_gen: u64,
@@ -122,14 +122,20 @@ fn instance(state: &DaemonState, display_id: u32) -> Result<Option<DisplayInstan
     if vd.input.help.is_some() {
         return Err(McpError::invalid_request("OWNER_ASSISTANCE", None));
     }
-    Ok(Some(DisplayInstance {
-        owner: vd.owner,
-        created_seq: vd.created_seq,
-        worker_gen: vd.worker_gen,
-        app_epoch: vd.app_epoch,
-        dimensions: (vd.width, vd.height),
-        layout_id: vd.input.layout_id,
-    }))
+    Ok(Some(DisplayInstance::from(&vd)))
+}
+
+impl From<&ManagedVdEntry> for DisplayInstance {
+    fn from(vd: &ManagedVdEntry) -> Self {
+        Self {
+            owner: vd.owner.clone(),
+            created_seq: vd.created_seq,
+            worker_gen: vd.worker_gen,
+            app_epoch: vd.app_epoch,
+            dimensions: (vd.width, vd.height),
+            layout_id: vd.input.layout_id.clone(),
+        }
+    }
 }
 
 /// Hold the identity of a display and its foreground across an Android read.
@@ -145,6 +151,13 @@ impl CaptureContext {
 
     pub(crate) fn layout_id(&self) -> Option<&str> {
         self.generation.as_ref()?.layout_id.as_deref()
+    }
+
+    pub(crate) fn observed(&self, state: &DaemonState) -> Result<(), McpError> {
+        if let Some(expected) = &self.generation {
+            state.observed_screen(self.window.display_id, expected)?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn recheck(&self, state: &DaemonState) -> Result<(), McpError> {
