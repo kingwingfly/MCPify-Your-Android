@@ -69,10 +69,17 @@ impl UiLocale {
         }
     }
 
-    fn end_display(self) -> &'static str {
+    fn destroy_display(self) -> &'static str {
         match self {
             Self::Zh => "销毁副屏",
-            Self::En => "End display",
+            Self::En => "Destroy virtual display",
+        }
+    }
+
+    fn close_viewer(self) -> &'static str {
+        match self {
+            Self::Zh => "关闭投屏窗口，保留手机副屏",
+            Self::En => "Close viewer · Keep virtual display",
         }
     }
 
@@ -84,7 +91,7 @@ impl UiLocale {
                 "取消",
             ),
             Self::En => (
-                "End this virtual display?",
+                "Destroy this virtual display?",
                 "This closes the app on this display and removes its Bubble. Unsaved changes may be lost. MCP stays connected.",
                 "Cancel",
             ),
@@ -158,7 +165,7 @@ impl UiLocale {
 
     fn control_error(self, action: ControlAction) -> &'static str {
         match (self, action) {
-            (Self::En, ControlAction::Close) => "Could not end the display",
+            (Self::En, ControlAction::Close) => "Could not destroy the virtual display",
             (Self::Zh, ControlAction::Close) => "销毁副屏失败",
             (Self::En, ControlAction::Relaunch) => "Could not relaunch the app",
             (Self::Zh, ControlAction::Relaunch) => "重新打开失败",
@@ -530,11 +537,36 @@ impl DestroyTarget {
                 && vd.foreground_pkg == self.package
         })
     }
+}
+
+// The menu and confirmation share one immutable target. Opening the menu
+// cannot issue a phone command, and a refreshed tab cannot inherit consent.
+enum DisplayOverlay {
+    Menu(DestroyTarget),
+    Confirm(DestroyTarget),
+}
+
+impl DisplayOverlay {
+    fn target(&self) -> &DestroyTarget {
+        match self {
+            Self::Menu(target) | Self::Confirm(target) => target,
+        }
+    }
+
+    fn review(self, current: Option<&VirtualDisplayInfo>) -> Option<Self> {
+        match self {
+            Self::Menu(target) if target.matches(current) => Some(Self::Confirm(target)),
+            _ => None,
+        }
+    }
 
     fn confirm(self, current: Option<&VirtualDisplayInfo>) -> Option<ViewerCommand> {
-        self.matches(current).then_some(ViewerCommand::DestroyVd {
-            display_id: self.display_id,
-        })
+        match self {
+            Self::Confirm(target) if target.matches(current) => Some(ViewerCommand::DestroyVd {
+                display_id: target.display_id,
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -549,7 +581,7 @@ pub struct PhoneViewerApp {
     error_banner: Option<(ControlAction, Instant)>,
     displays: Vec<VirtualDisplayInfo>,
     selected_id: Option<u32>,
-    pending_destroy: Option<DestroyTarget>,
+    display_overlay: Option<DisplayOverlay>,
     seen_first_vd_state: bool,
     last_preview_open_seq: u64,
     act_paused: bool,
@@ -592,6 +624,16 @@ impl PhoneViewerApp {
         cx.observe_window_appearance(window, |_this, _window, cx| cx.notify())
             .detach();
 
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active()
+                && matches!(this.display_overlay, Some(DisplayOverlay::Menu(_)))
+            {
+                this.display_overlay = None;
+                cx.notify();
+            }
+        })
+        .detach();
+
         // Background 8ms (~120 Hz) wake loop: only calls `cx.notify()` when a new frame or event arrived.
         let weak_self = cx.entity().downgrade();
         window
@@ -628,7 +670,7 @@ impl PhoneViewerApp {
             error_banner: None,
             displays: Vec::new(),
             selected_id: None,
-            pending_destroy: None,
+            display_overlay: None,
             seen_first_vd_state: false,
             last_preview_open_seq: 0,
             act_paused: false,
@@ -747,7 +789,7 @@ impl PhoneViewerApp {
                 ViewerEvent::ConnectionStatus(state) => {
                     self.conn_state = state;
                     if state != ConnState::Connected {
-                        self.pending_destroy = None;
+                        self.display_overlay = None;
                     }
                     changed = true;
                 }
@@ -782,7 +824,7 @@ impl PhoneViewerApp {
                         self.stream_block = blocked;
                         self.view_only = view_only;
                         if view_only || blocked.is_some() {
-                            self.pending_destroy = None;
+                            self.display_overlay = None;
                             self.marked_text.clear();
                             self.marked_selected_utf16 = 0..0;
                             self.dragging = false;
@@ -897,11 +939,11 @@ impl PhoneViewerApp {
                         }
                     }
                     if self
-                        .pending_destroy
+                        .display_overlay
                         .as_ref()
-                        .is_some_and(|target| !target.matches(self.destroyable_vd()))
+                        .is_some_and(|overlay| !overlay.target().matches(self.destroyable_vd()))
                     {
-                        self.pending_destroy = None;
+                        self.display_overlay = None;
                     }
                 }
             }
@@ -981,22 +1023,33 @@ impl PhoneViewerApp {
 
     fn destroyable_vd(&self) -> Option<&VirtualDisplayInfo> {
         self.selected_vd().filter(|vd| {
-            self.conn_state == ConnState::Connected && !self.act_paused && !vd.human_locked
+            self.conn_state == ConnState::Connected
+                && !self.act_paused
+                && !vd.human_locked
+                && !self.view_only
+                && !matches!(
+                    self.stream_block,
+                    Some(StreamBlock::Assistance | StreamBlock::VerifyDesktop(_))
+                )
         })
     }
 
-    fn request_destroy(&mut self, display_id: u32, cx: &mut Context<Self>) {
+    fn toggle_display_menu(&mut self, display_id: u32, cx: &mut Context<Self>) {
+        if self.display_overlay.take().is_some() {
+            cx.notify();
+            return;
+        }
         let Some(vd) = self
             .destroyable_vd()
             .filter(|v| v.display_id == Some(display_id))
         else {
             return;
         };
-        self.pending_destroy = Some(DestroyTarget {
+        self.display_overlay = Some(DisplayOverlay::Menu(DestroyTarget {
             display_id,
             name: vd.name.clone(),
             package: vd.foreground_pkg.clone(),
-        });
+        }));
         self.dragging = false;
         self.last_click_pos = None;
         self.marked_text.clear();
@@ -1014,7 +1067,7 @@ impl PhoneViewerApp {
 
     fn map_pointer(&self, pos: Point<Pixels>, clamp: bool) -> Option<(u32, f32, f32)> {
         let display_id = self.selected_id?;
-        if self.pending_destroy.is_some()
+        if self.display_overlay.is_some()
             || self.act_paused
             || self.view_only
             || self.stream_block.is_some()
@@ -1044,7 +1097,7 @@ impl PhoneViewerApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_destroy.is_some() {
+        if self.display_overlay.is_some() {
             return;
         }
         window.focus(&self.focus_handle, cx);
@@ -1142,9 +1195,9 @@ impl PhoneViewerApp {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending_destroy.is_some() {
+        if self.display_overlay.is_some() {
             if event.keystroke.key == "escape" {
-                self.pending_destroy = None;
+                self.display_overlay = None;
                 cx.notify();
             }
             cx.stop_propagation();
@@ -1204,8 +1257,10 @@ impl PhoneViewerApp {
     }
 
     fn select_tab(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.display_overlay.take().is_some() {
+            cx.notify();
+        }
         if self.selected_id != Some(id) {
-            self.pending_destroy = None;
             self.selected_id = Some(id);
             self.stream_block = None;
             self.view_only = false;
@@ -1272,7 +1327,7 @@ impl EntityInputHandler for PhoneViewerApp {
     ) {
         self.marked_text.clear();
         self.marked_selected_utf16 = 0..0;
-        if self.pending_destroy.is_none()
+        if self.display_overlay.is_none()
             && !text.is_empty()
             && let Some(display_id) = self.selected_id
             && !self.act_paused
@@ -1295,7 +1350,7 @@ impl EntityInputHandler for PhoneViewerApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_destroy.is_some() {
+        if self.display_overlay.is_some() {
             return;
         }
         self.marked_text = new_text.to_string();
@@ -1331,47 +1386,168 @@ impl EntityInputHandler for PhoneViewerApp {
 }
 
 impl PhoneViewerApp {
-    fn destroy_button(
+    fn toolbar_button(
         &self,
-        display_id: u32,
-        recovery: bool,
+        id: &'static str,
+        icon: &'static str,
+        tip: &'static str,
         theme: ThemePalette,
-        cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
+    ) -> gpui::Stateful<gpui::Div> {
         div()
-            .id(if recovery {
-                "end-recovery-display"
-            } else {
-                "end-display"
-            })
-            .size(px(if recovery { 44.0 } else { 28.0 }))
+            .id(id)
+            .size(px(28.0))
             .flex_shrink_0()
             .rounded_full()
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .when(recovery, |button| {
-                button
-                    .bg(rgb(theme.bg_tab_active))
-                    .border_1()
-                    .border_color(rgb(theme.border_control))
-            })
-            .hover(move |s| s.bg(rgb(theme.rose_bg_hover)))
-            .tooltip(make_tooltip(
-                self.locale.end_display(),
-                self.font_family.clone(),
-                theme.is_dark,
-            ))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.request_destroy(display_id, cx);
-            }))
+            .hover(move |s| s.bg(rgb(theme.bg_btn_hover)))
+            .tooltip(make_tooltip(tip, self.font_family.clone(), theme.is_dark))
             .child(
                 svg()
-                    .path("icons/end-display.svg")
-                    .size(px(if recovery { 22.0 } else { 18.0 }))
-                    .text_color(rgb(theme.rose_fg)),
+                    .path(icon)
+                    .size(px(17.0))
+                    .text_color(rgb(theme.icon_primary)),
+            )
+    }
+
+    fn toolbar_actions(&self, theme: ThemePalette, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let mut buttons = div().flex().flex_shrink_0().items_center().gap(px(4.0));
+        if let Some(id) = self.destroyable_vd().and_then(|v| v.display_id) {
+            let more = match self.locale {
+                UiLocale::Zh => "副屏选项",
+                UiLocale::En => "Display options",
+            };
+            buttons = buttons
+                .child(
+                    self.toolbar_button(
+                        "btn-back",
+                        "icons/back.svg",
+                        self.locale.tip_back(),
+                        theme,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.display_overlay.take().is_some() {
+                            cx.notify();
+                        } else if this.destroyable_vd().and_then(|v| v.display_id) == Some(id) {
+                            this.backend.send(ViewerCommand::Key {
+                                display_id: id,
+                                keycode: KEYCODE_BACK,
+                            });
+                        }
+                    })),
+                )
+                .child(
+                    self.toolbar_button("display-options", "icons/more.svg", more, theme)
+                        .when(
+                            matches!(self.display_overlay, Some(DisplayOverlay::Menu(_))),
+                            |b| b.bg(rgb(theme.bg_tab_active)),
+                        )
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.toggle_display_menu(id, cx)),
+                        ),
+                )
+                .child(
+                    div()
+                        .mx(px(4.0))
+                        .w(px(1.0))
+                        .h(px(16.0))
+                        .bg(rgb(theme.border_control)),
+                );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let tip = match self.locale {
+                UiLocale::Zh => "置顶 · 打开窗口菜单",
+                UiLocale::En => "Always on Top · Window menu",
+            };
+            buttons = buttons.child(
+                self.toolbar_button("pin-window", "icons/pin.svg", tip, theme)
+                    // Wayland needs the serial of the press while the grab is live.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.display_overlay = None;
+                            cx.notify();
+                            window.show_window_menu(event.position);
+                        }),
+                    ),
+            );
+        }
+        buttons.child(
+            self.toolbar_button(
+                "close-viewer",
+                "panel/close.svg",
+                self.locale.close_viewer(),
+                theme,
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                // A programmatic close bypasses the native should-close callback.
+                this.shutdown_with_window(window);
+                window.remove_window();
+            })),
+        )
+    }
+
+    fn display_menu(&self, theme: ThemePalette, cx: &Context<Self>) -> impl IntoElement + use<> {
+        // Catch the dismissing click above the entire video, leaving the local
+        // window controls accessible. Do not turn a menu dismissal into input.
+        div()
+            .id("display-menu-backdrop")
+            .absolute()
+            .top(px(TOOLBAR_HEIGHT_PX))
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .occlude()
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.display_overlay = None;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(4.0))
+                    .right(px(16.0))
+                    .p(px(4.0))
+                    .rounded(px(12.0))
+                    .bg(rgb(theme.bg_surface))
+                    .border_1()
+                    .border_color(rgb(theme.border_control))
+                    .shadow_md()
+                    .child(
+                        div()
+                            .id("destroy-display")
+                            .flex()
+                            .items_center()
+                            .gap(px(9.0))
+                            .px(px(12.0))
+                            .h(px(38.0))
+                            .rounded(px(8.0))
+                            .cursor_pointer()
+                            .text_size(px(14.0))
+                            .text_color(rgb(theme.rose_fg))
+                            .hover(move |s| s.bg(rgb(theme.rose_bg_hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.display_overlay = this
+                                    .display_overlay
+                                    .take()
+                                    .and_then(|menu| menu.review(this.destroyable_vd()));
+                                cx.notify();
+                            }))
+                            .child(
+                                svg()
+                                    .path("icons/end-display.svg")
+                                    .size(px(18.0))
+                                    .text_color(rgb(theme.rose_fg)),
+                            )
+                            .child(self.locale.destroy_display()),
+                    ),
             )
     }
 
@@ -1404,7 +1580,7 @@ impl PhoneViewerApp {
                     .hover(move |s| s.bg(rgb(theme.bg_btn_hover)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
-                        this.pending_destroy = None;
+                        this.display_overlay = None;
                         cx.notify();
                     }))
                     .child(cancel),
@@ -1416,14 +1592,17 @@ impl PhoneViewerApp {
                     .text_color(rgb(0xFFFFFF))
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
-                        if let Some(target) = this.pending_destroy.take()
+                        if let Some(target) = this.display_overlay.take()
                             && let Some(command) = target.confirm(this.destroyable_vd())
                         {
                             this.backend.send(command);
                         }
                         cx.notify();
                     }))
-                    .child(self.locale.end_display()),
+                    .child(match self.locale {
+                        UiLocale::En => "Destroy",
+                        UiLocale::Zh => "确认销毁",
+                    }),
             );
 
         div()
@@ -1483,7 +1662,6 @@ impl Render for PhoneViewerApp {
         let locale = self.locale;
         let ff = self.font_family.clone();
         let selected_id = self.selected_id;
-        let destroyable_id = self.destroyable_vd().and_then(|v| v.display_id);
         let act_paused = self.act_paused;
 
         // Top toolbar: adaptive Day/Night Google Material 3 + Apple pure-icon toolbar
@@ -1654,7 +1832,7 @@ impl Render for PhoneViewerApp {
             }
         }
 
-        // Right controls: 4 crisp 28×28 pure-icon circular buttons with native tooltips
+        // Phone controls can disappear during handoff. Keep window controls available.
         let toolbar = div()
             .w_full()
             .h(px(TOOLBAR_HEIGHT_PX))
@@ -1678,58 +1856,7 @@ impl Render for PhoneViewerApp {
                         }),
                 )
             })
-            .when(
-                !self.view_only
-                    && !matches!(
-                        self.stream_block,
-                        Some(StreamBlock::VerifyDesktop(_) | StreamBlock::Assistance)
-                    ),
-                |row| {
-                    row.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .id("btn-back")
-                                    .w(px(28.0))
-                                    .h(px(28.0))
-                                    .rounded_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .flex_shrink_0()
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(rgb(theme.bg_btn_hover)))
-                                    .tooltip(make_tooltip(
-                                        locale.tip_back(),
-                                        ff.clone(),
-                                        theme.is_dark,
-                                    ))
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        if let Some(id) = this.selected_id {
-                                            this.backend.send(ViewerCommand::Key {
-                                                display_id: id,
-                                                keycode: KEYCODE_BACK,
-                                            });
-                                        }
-                                    }))
-                                    .child(
-                                        svg()
-                                            .path("icons/back.svg")
-                                            .w(px(15.0))
-                                            .h(px(15.0))
-                                            .text_color(rgb(theme.icon_primary)),
-                                    ),
-                            )
-                            .when_some(destroyable_id, |row, id| {
-                                row.child(self.destroy_button(id, false, theme, cx))
-                            }),
-                    )
-                },
-            );
+            .child(self.toolbar_actions(theme, cx));
 
         // Video viewport + Bounds capture + Native OS IME ElementInputHandler
         let vp_bounds_cell = self.viewport_bounds.clone();
@@ -1772,7 +1899,7 @@ impl Render for PhoneViewerApp {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_viewport_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_viewport_mouse_up))
             .on_scroll(cx.listener(Self::on_viewport_scroll))
-            .when(self.pending_destroy.is_none(), |vp| {
+            .when(self.display_overlay.is_none(), |vp| {
                 vp.child(ime_and_bounds_layer)
             });
 
@@ -1972,46 +2099,38 @@ impl Render for PhoneViewerApp {
                         .child(locale.exited_subtitle()),
                 )
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(16.0))
-                        .pt(px(8.0))
-                        .child(
-                            div()
-                                .id("btn-recovery-relaunch")
-                                .w(px(44.0))
-                                .h(px(44.0))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .bg(rgb(theme.accent_primary))
-                                .hover(move |s| s.bg(rgb(theme.accent_primary_hover)))
-                                .tooltip(make_tooltip(
-                                    locale.tip_relaunch(),
-                                    ff.clone(),
-                                    theme.is_dark,
-                                ))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(id) = this.selected_id {
-                                        this.backend
-                                            .send(ViewerCommand::RelaunchVd { display_id: id });
-                                    }
-                                }))
-                                .child(
-                                    svg()
-                                        .path("icons/refresh.svg")
-                                        .w(px(20.0))
-                                        .h(px(20.0))
-                                        .text_color(rgb(0xFFFFFF)),
-                                ),
-                        )
-                        .when_some(destroyable_id, |row, id| {
-                            row.child(self.destroy_button(id, true, theme, cx))
-                        }),
+                    div().pt(px(8.0)).child(
+                        div()
+                            .id("btn-recovery-relaunch")
+                            .w(px(44.0))
+                            .h(px(44.0))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .bg(rgb(theme.accent_primary))
+                            .hover(move |s| s.bg(rgb(theme.accent_primary_hover)))
+                            .tooltip(make_tooltip(
+                                locale.tip_relaunch(),
+                                ff.clone(),
+                                theme.is_dark,
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(id) = this.selected_id {
+                                    this.backend
+                                        .send(ViewerCommand::RelaunchVd { display_id: id });
+                                }
+                            }))
+                            .child(
+                                svg()
+                                    .path("icons/refresh.svg")
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .text_color(rgb(0xFFFFFF)),
+                            ),
+                    ),
                 );
 
             viewport = viewport.child(card);
@@ -2077,13 +2196,19 @@ impl Render for PhoneViewerApp {
             .text_color(rgb(theme.text_primary))
             .child(toolbar)
             .child(viewport)
-            .when_some(self.pending_destroy.as_ref(), |root, target| {
-                let label = tab_titles
-                    .get(&target.display_id)
-                    .cloned()
-                    .unwrap_or_default();
-                root.child(self.destroy_dialog(label, theme, cx))
-            })
+            .when_some(
+                self.display_overlay.as_ref(),
+                |root, overlay| match overlay {
+                    DisplayOverlay::Menu(_) => root.child(self.display_menu(theme, cx)),
+                    DisplayOverlay::Confirm(target) => {
+                        let label = tab_titles
+                            .get(&target.display_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        root.child(self.destroy_dialog(label, theme, cx))
+                    }
+                },
+            )
     }
 }
 
@@ -2093,27 +2218,36 @@ mod tests {
     use image::{ImageBuffer, Rgba};
 
     #[test]
-    fn destroy_confirmation_cannot_follow_a_new_display_or_app() {
+    fn only_a_reviewed_and_still_current_target_can_be_destroyed() {
         let mut vd: VirtualDisplayInfo = serde_json::from_value(serde_json::json!({
             "active": true, "display_id": 84, "name": "work",
             "foreground_pkg": "example.calc", "idle_timeout_secs": 600
         }))
         .unwrap();
-        let pending = || DestroyTarget {
-            display_id: 84,
-            name: "work".into(),
-            package: Some("example.calc".into()),
+        let menu = || {
+            DisplayOverlay::Menu(DestroyTarget {
+                display_id: 84,
+                name: "work".into(),
+                package: Some("example.calc".into()),
+            })
         };
+        assert!(menu().confirm(Some(&vd)).is_none());
+        assert!(menu().review(None).is_none());
+        let pending = || menu().review(Some(&vd)).unwrap();
         assert!(matches!(
             pending().confirm(Some(&vd)),
             Some(ViewerCommand::DestroyVd { display_id: 84 })
         ));
         assert!(pending().confirm(None).is_none());
+        let before_switch = pending();
+        let before_relaunch = pending();
         vd.display_id = Some(85);
-        assert!(pending().confirm(Some(&vd)).is_none());
+        assert!(menu().review(Some(&vd)).is_none());
+        assert!(before_switch.confirm(Some(&vd)).is_none());
         vd.display_id = Some(84);
         vd.foreground_pkg = Some("example.other".into());
-        assert!(pending().confirm(Some(&vd)).is_none());
+        assert!(menu().review(Some(&vd)).is_none());
+        assert!(before_relaunch.confirm(Some(&vd)).is_none());
     }
 
     #[test]

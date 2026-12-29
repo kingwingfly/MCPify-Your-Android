@@ -152,7 +152,7 @@ python3 scripts/test-gateway.py --soak-seconds 170 --rapid-reconnect
 python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-linux-$(uname -m).tar.gz
 # On Arch x86_64
 ./scripts/package-linux.sh --arch --with-view
-python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-26-x86_64.pkg.tar.zst
+python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-28-x86_64.pkg.tar.zst
 desktop-file-validate packaging/linux/io.local.phonemcp.{Gateway,Viewer}.desktop
 # Local temporary shell daemon with test certificates and the release CLI
 cargo test -p phone-mcp-daemon --locked --test renewal -- --ignored
