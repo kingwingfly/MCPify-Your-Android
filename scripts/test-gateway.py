@@ -108,11 +108,11 @@ transport = "direct"
     exports = json.loads(run(*gateway, "--print-for", str(uid)))["mcpServers"]
     require(len(exports) == 4 and not any("other" in key for key in exports), "wrong config scope")
     selection = [*gateway, "--print-for", str(uid), "--route"]
-    chosen = json.loads(run(*selection, name + "-alpha", "--default-subscription", "today",
+    chosen = json.loads(run(*selection, name + "-alpha", "--default-subscription", "b:" + "1"*32,
                             "--ack-after-summary"))["mcpServers"]
     require(set(chosen) == {f"phone-{name}-alpha-{role}" for role in ("act", "readonly")},
             "preferences crossed routes")
-    run(*selection, name + "-other", "--default-subscription", "today", expect=False)
+    run(*selection, name + "-other", "--default-subscription", "b:" + "1"*32, expect=False)
     require("proxy.toml" not in json.dumps(exports) and "serial" not in json.dumps(exports),
             "owner-only details leaked")
     require(not list(root.glob("*/desktop-client.uid")), "check published a binding")
@@ -355,7 +355,8 @@ def check_headless(root, binaries, wait_for_expiry=False):
             if subscription and fmt == "codex":
                 probe = call(p, "server/discover", {}, 0)
                 require(probe["error"]["code"] == -32601, "discovery failed with preferences")
-            reply = call(p, "initialize", INIT, 1)
+            init = {**INIT, "clientInfo": {"name": "codex-mcp-client" if fmt == "codex" else "agy", "version": "1"}}
+            reply = call(p, "initialize", init, 1)
             require(("result" in reply) == allowed, "unexpected Act access")
             if allowed:
                 call(p, "notifications/initialized", {})
@@ -380,25 +381,26 @@ def check_headless(root, binaries, wait_for_expiry=False):
                         require(example in pull["description"] and "choose_conversation" in pull["description"],
                                 "named pull instructions missing")
                 else:
-                    require("recap_" not in json.dumps([reply, tools]), "preference leaked to another client")
+                    require(all(value not in json.dumps([reply, tools]) for value in (binding_a, binding_b)), "preference leaked to another client")
             return p
 
         params = {"name": "manage_virtual_display", "arguments": {"op": "list"}}
+        binding_a, binding_b = "b:" + "1"*32, "b:" + "2"*32
         client("off", allowed=False)
         check_message_wait(phone, cfg, client("off", "readonly"))
-        first = client("limited", "readonly", subscription="recap_项目日报", ack=True)
-        second = client("limited", "readonly", subscription="recap_每日提醒", fmt="agy")
+        first = client("limited", "readonly", subscription=binding_a, ack=True)
+        second = client("limited", "readonly", subscription=binding_b, fmt="agy")
         direct = call(second, "tools/call", {"name": "pull_shared_messages",
-                      "arguments": {"subscription": "recap_每日提醒"}}, "named")
+                      "arguments": {"subscription": binding_b}}, "named")
         require("SUBSCRIPTION_UNAVAILABLE" in direct.get("error", {}).get("message", ""),
-                "name-only pull must reach the phone and respect missing owner opt-in")
-        for reader, expected, other in ((first, "recap_项目日报", "recap_每日提醒"), (second, "recap_每日提醒", "recap_项目日报")):
+                "binding ID pull must reach the phone and respect missing owner opt-in")
+        for reader, expected, other in ((first, binding_a, binding_b), (second, binding_b, binding_a)):
             discovery = json.dumps(call(reader, "tools/list", {}, 3), ensure_ascii=False)
             require(expected in discovery and other not in discovery, "preferences crossed clients")
             observed = call(reader, "tools/call", {"name":"list_message_subscriptions","arguments":{}}, 4)
             require(json.loads(observed["result"]["content"][0]["text"]) == {"subscriptions":[]},
                     "client preferences must not create subscriptions or change results")
-        print("Codex and agy exports launched with independent defaults, named pull respected owner opt-in")
+        print("Codex and agy exports launched with independent defaults, ID pull respected owner opt-in")
         for seq, fields in enumerate(({}, {"arguments": {}}), 21):
             result = call(second, "tools/call", {"name": "list_message_subscriptions", **fields}, seq)
             require("result" in result and not result["result"].get("isError")
@@ -415,13 +417,27 @@ def check_headless(root, binaries, wait_for_expiry=False):
                 return None
         require(browse() == {"subscriptions": []}, "panel could not load a scoped empty list")
         require(browse(os.geteuid()+1) is None, "panel queried a different client account")
-        require("subscriptions" not in json.dumps(panel(cfg)), "regular snapshots leaked the catalog")
+        def connections(route, uid=os.geteuid()):
+            try:
+                return panel(cfg, "clients", route, client_uid=uid)
+            except (ConnectionError, json.JSONDecodeError):
+                return None
+        rows = connections(route)
+        require(len(rows) == 2 and {(r["client"], r["role"], r["binding"]) for r in rows} == {
+            ("codex", "readonly", binding_a), ("agy", "readonly", binding_b)},
+            "client names, roles or binding IDs crossed sockets")
+        require(connections(route, os.geteuid()+1) is None, "client lookup crossed accounts")
+        require(all(x not in json.dumps(panel(cfg)) for x in ("subscriptions", binding_a, binding_b, "codex", "agy")),
+                "regular snapshots leaked client details")
+        run(proxy, "gateway", "--config", cfg, "--print-for", str(os.geteuid()),
+            "--route", route, "--default-subscription", "missing", expect=False)
         require(panel(cfg, "pause", route)["outcome"] == "Ok", "pause failed")
+        require(connections(route) is None, "paused route exposed clients")
         require(browse() is None, "paused route allowed a subscription probe")
         require(panel(cfg, "resume", route)["outcome"] == "Ok", "resume failed")
         require(browse() == {"subscriptions":[]}, "resume did not restore the catalog")
         print("Scoped on-demand subscriptions, UID and local pause passed")
-        limited = client("limited", subscription="recap_项目日报", ack=True)
+        limited = client("limited", subscription=binding_a, ack=True)
         require("result" in call(limited, "tools/call", params, 3), "limited app access blocked")
         report = client("report")
         def names(p):
@@ -438,7 +454,7 @@ def check_headless(root, binaries, wait_for_expiry=False):
         waiting.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "tools/call", "id": 3,
                                             "params": params}).encode() + b"\n")
         time.sleep(.4)
-        other = client("old")
+        other = client("old", fmt="agy")
         reply = call(other, "tools/call", params, 4, timeout=5)
         require("PHONE_APPROVAL_PENDING" in json.dumps(reply), "unanswered request did not wait on the phone")
         require("result" in call(limited, "tools/call", params, 4), "phone prompt blocked unrelated route")
@@ -454,6 +470,12 @@ def check_headless(root, binaries, wait_for_expiry=False):
             time.sleep(.1)
         else:
             raise RuntimeError("panel did not reflect pending phone approval")
+        rows = connections(prefix + "-old")
+        require(len(rows) == 2 and [c["client"] for c in rows if c["waiting"]] == ["codex"]
+                and [c["client"] for c in rows if c["current"]] == ["codex"]
+                and all(c["role"] == "act" and not c["binding"] for c in rows),
+                "approval must match exactly the waiting Act connection")
+        print("Scoped client defaults and per-connection phone approval passed")
         require(panel(cfg, "pause", prefix + "-old")["outcome"] == "Ok", "pause failed")
         require(all(not r["current"] for r in panel(cfg)["routes"]), "cancelled task survived")
         require(waiting.wait(timeout=4) == 0, "pending access not cancelled")

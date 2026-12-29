@@ -49,11 +49,6 @@ impl Field {
         self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
     }
 
-    pub fn replace(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.edit(Some(0..self.value.encode_utf16().count()), text);
-        cx.notify();
-    }
-
     fn utf16(&self, r: Range<usize>) -> Range<usize> {
         self.value[..r.start].encode_utf16().count()..self.value[..r.end].encode_utf16().count()
     }

@@ -4,7 +4,8 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt::Write, str::FromStr};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ClientFormat {
     #[default]
     Json,
@@ -88,7 +89,7 @@ impl ClientConfig {
     pub fn render_gateway(
         &self,
         client: ClientFormat,
-        subscription: Option<&crate::types::SubscriptionName>,
+        subscription: Option<&crate::types::BindingId>,
         ack_after_summary: bool,
     ) -> Result<String> {
         let Some(subscription) = subscription else {

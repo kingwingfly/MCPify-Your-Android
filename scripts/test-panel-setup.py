@@ -5,6 +5,8 @@ import inspect
 import json
 import os
 import runpy
+import socket
+from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import sys
 import tempfile
@@ -127,10 +129,11 @@ def test_configure(root):
         expected = {key: dict(value, tool_timeout_sec=150) if key.endswith("-act") else value
                     for key, value in servers.items()}
         require(codex == {"mcp_servers": expected}, "wrong Codex export or Act timeout")
-        selected = [*cmd, "--route", name, "--default-subscription", "daily_News-2"]
+        binding_id = "b:" + "a"*32
+        selected = [*cmd, "--route", name, "--default-subscription", binding_id]
         agy = json.loads(run(*selected, "--client", "agy"))["mcpServers"]
         for key, server in servers.items():
-            require(agy[key] == dict(server, args=[*server["args"], "--default-subscription", "daily_News-2"]),
+            require(agy[key] == dict(server, args=[*server["args"], "--default-subscription", binding_id]),
                     "subscription export modified the route or opted in to confirmation")
         if route["act"]:
             opt_in = tomllib.loads(run(*selected, "--client", "codex", "--ack-after-summary").decode())
@@ -141,7 +144,33 @@ def test_configure(root):
             run(*selected, "--ack-after-summary", expect=False)
         run(*cmd, "--default-subscription", "daily", expect=False)
         run(*cmd, "--route", name, "--ack-after-summary", expect=False)
-        run(*cmd, "--route", name, "--default-subscription", "wrong name", expect=False)
+        for invalid in ("wrong name", "b:bad", "offline"):
+            run(*cmd, "--route", name, "--default-subscription", invalid, expect=False)
+
+        # A name is resolved once during export. Afterwards only the stable
+        # selector is given to the connector, including for non-ASCII names.
+        def lookup(server, entries):
+            peer, _ = server.accept()
+            with peer, peer.makefile("rb") as stream:
+                peer.settimeout(5)
+                request = json.loads(stream.readline(1024))
+                require(request == {"op":"subscriptions", "route":name, "client_uid":route["client_uid"]},
+                        "binding lookup was not scoped to the selected route")
+                peer.sendall(json.dumps({"subscriptions":entries}).encode() + b"\n")
+
+        digest = hashlib.sha384(os.fsencode(cfg.resolve())).hexdigest()[:32]
+        entry = dict(binding_id=binding_id, name="项目日报", paused=False, pending=0, last_ack_ms=None, gap=False)
+        with socket.socket(socket.AF_UNIX) as server, ThreadPoolExecutor(1) as workers:
+            server.settimeout(5)
+            server.bind(f"\0io.local.phonemcp.panel.v1.{uid}.{digest}")
+            server.listen()
+            for entries, valid in [([entry], True), ([dict(entry, paused=True)], False),
+                                   ([entry, dict(entry, name="其他")], False)]:
+                check = workers.submit(lookup, server, entries)
+                result = run(*cmd, "--route", name, "--default-subscription", entry["name"], expect=valid)
+                check.result()
+                if valid:
+                    require(json.loads(result)["mcpServers"] == agy, "export retained a reusable label")
         require(json.loads(run(*cmd)) == export, "client preferences changed the base export")
         patch = run(*cmd, "--client", "dsh").decode()
         require(patch.startswith("- insert:\n") and patch.count("toolCallTimeoutMs: 150000") == route["act"],

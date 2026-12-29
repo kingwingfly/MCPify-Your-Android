@@ -138,6 +138,11 @@ pub fn address(owner: u32, file: &Path) -> io::Result<SocketAddr> {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Snapshot,
+    /// Live client details for one expanded route. No defaults in Snapshot.
+    Clients {
+        route: String,
+        client_uid: u32,
+    },
     /// One-shot lookup for the selected route in the client's export form.
     /// Returns a SubscriptionList, independently of regular status snapshots.
     Subscriptions {
@@ -178,6 +183,7 @@ pub struct SubscriptionList {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SubscriptionInfo {
+    pub binding_id: crate::types::BindingId,
     pub name: String,
     pub paused: bool,
     pub pending: u64,
@@ -192,7 +198,7 @@ impl SubscriptionList {
                 item.name.parse::<crate::types::SubscriptionName>().is_ok()
                     && !self.subscriptions[..i]
                         .iter()
-                        .any(|prev| prev.name == item.name)
+                        .any(|prev| prev.name == item.name || prev.binding_id == item.binding_id)
             })
     }
 }
@@ -244,6 +250,18 @@ pub struct RouteInfo {
     pub current: Option<CurrentTask>,
 }
 
+/// Only on the owner socket's route-specific Clients request. Client family
+/// and preference are untrusted presentation metadata, never authorization.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectedClient {
+    pub client: Option<crate::client_config::ClientFormat>,
+    pub role: crate::types::ClientRole,
+    pub binding: Option<crate::types::BindingId>,
+    pub current: Option<CurrentTask>,
+    pub waiting: bool,
+}
+
 /// Only fixed categories and relative time cross the local panel socket.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CurrentTask {
@@ -262,6 +280,7 @@ pub enum ToolAction {
     Batch,
     ReadScreen,
     ReadMessages,
+    ConfirmProgress,
     WaitFor,
     Display,
     Handoff,
@@ -328,6 +347,7 @@ pub enum Event {
     ViewerClosed,
     Online,
     Offline,
+    ProgressRequested,
     InputRequested,
     DisplayRequested,
     LaunchRequested,

@@ -1425,7 +1425,7 @@ async fn run_session<R, W>(
     output: W,
     client: Arc<PqcMtlsClient>,
     preview: Option<Arc<NativePreviewManager>>,
-    #[cfg(target_os = "linux")] activity: Option<&gateway::control::Control>,
+    #[cfg(target_os = "linux")] activity: Option<&gateway::control::Session<'_>>,
 ) -> Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -1451,6 +1451,12 @@ where
         }
         anyhow::ensure!(len <= MAX_LINE, "MCP input line too large");
         let trimmed = line.trim();
+        #[cfg(target_os = "linux")]
+        if let Some(session) = activity
+            && session.preference(trimmed)?
+        {
+            continue;
+        }
         if trimmed.is_empty() {
             continue;
         }

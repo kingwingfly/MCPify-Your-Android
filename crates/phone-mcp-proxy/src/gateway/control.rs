@@ -3,8 +3,9 @@
 use super::{
     ClientRole, PqcMtlsClient, Route, UnixListener, UnixStream, config, observe, owner_uid,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use parking_lot::Mutex;
+use phone_mcp_core::{client_config::ClientFormat, desktop::ConnectedClient, types::BindingId};
 use phone_mcp_core::{
     desktop::{
         Activity, Connection, CurrentTask, Event, MAX_COMMAND, MAX_REPLY, Outcome, Request,
@@ -13,6 +14,7 @@ use phone_mcp_core::{
     enrollment::certificate_expiry,
     pqc::write_secret_file,
 };
+use std::sync::OnceLock;
 use std::{
     collections::VecDeque,
     fs,
@@ -26,7 +28,109 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+// Only the owner exporting a new configuration may translate a label to
+// a stable ID. Never resolve a reused name when a client reconnects.
+pub(super) async fn resolve_binding(
+    config: &std::path::Path,
+    route: String,
+    client_uid: u32,
+    name: &super::SubscriptionName,
+) -> Result<super::BindingId> {
+    let request = Request::Subscriptions { route, client_uid };
+    let lookup = async {
+        let addr = phone_mcp_core::desktop::address(owner_uid(), config)?;
+        let stream = std::os::unix::net::UnixStream::connect_addr(&addr)?;
+        stream.set_nonblocking(true)?;
+        let mut stream = UnixStream::from_std(stream)?;
+        ensure!(
+            stream.peer_cred()?.uid() == owner_uid(),
+            "unexpected Gateway account"
+        );
+        let mut query = serde_json::to_vec(&request)?;
+        query.push(b'\n');
+        stream.write_all(&query).await?;
+        let mut reply = Vec::new();
+        BufReader::new(stream.take((MAX_REPLY + 1) as u64))
+            .read_until(b'\n', &mut reply)
+            .await?;
+        ensure!(
+            reply.last() == Some(&b'\n') && reply.len() <= MAX_REPLY,
+            "invalid panel reply"
+        );
+        let list: phone_mcp_core::desktop::SubscriptionList = serde_json::from_slice(&reply)?;
+        ensure!(list.valid(), "invalid binding list");
+        Ok::<_, anyhow::Error>(list)
+    };
+    let list = timeout(Duration::from_secs(10), lookup)
+        .await
+        .context("Gateway timed out")?
+        .context(
+            "start the updated Gateway and connect the paired phone to resolve a binding name",
+        )?;
+    list.subscriptions
+        .into_iter()
+        .find(|s| s.name == name.as_str() && !s.paused)
+        .map(|s| s.binding_id)
+        .context("binding unavailable or paused for this identity")
+}
+
+pub(super) const PREFERENCE_PREFIX: &str = "prism-binding-v1 ";
+
+struct SessionInfo {
+    upstream: Weak<PqcMtlsClient>,
+    client: OnceLock<Option<ClientFormat>>,
+    binding: OnceLock<Option<BindingId>>,
+}
+
+fn client_family(name: &str) -> Option<ClientFormat> {
+    if name.len() > 64 {
+        return None;
+    }
+    match name.to_ascii_lowercase().as_str() {
+        "codex" | "codex-cli" | "codex_cli_rs" | "codex-mcp-client" | "codex_client"
+        | "codex-tui" => Some(ClientFormat::Codex),
+        "antigravity" | "antigravity-cli" | "agy" | "google-antigravity" => Some(ClientFormat::Agy),
+        "claude" | "claude-code" | "claude-desktop" | "claude-ai" => Some(ClientFormat::Claude),
+        "deepseek" | "dsh" => Some(ClientFormat::Dsh),
+        "gemini" | "gemini-cli" | "gemini-cli-mcp-client" => Some(ClientFormat::Gemini),
+        "cursor" | "cursor-vscode" => Some(ClientFormat::Cursor),
+        "vs code" | "vscode" | "visual studio code" => Some(ClientFormat::VsCode),
+        "opencode" | "opencode-mcp-client" => Some(ClientFormat::OpenCode),
+        _ => None,
+    }
+}
+
+// A cloned H2 sender can only address the already authenticated Act
+// connection. No re-dial, shared grant, connector write or HTTP/1 blocking.
+async fn waiting_on_phone(client: &PqcMtlsClient) -> Option<bool> {
+    if !client.role.allows_act() {
+        return None;
+    }
+    let mut sender = {
+        let conn = client.conn.try_lock().ok()?;
+        let crate::UpstreamSender::Http2(sender) = &conn.as_ref()?.sender else {
+            return None;
+        };
+        sender.clone()
+    };
+    let host = &client.config.server_name;
+    let request = http::Request::head(format!("https://{host}/internal/agent/approval"))
+        .header(http::header::HOST, host)
+        .body(http_body_util::Full::new(hyper::body::Bytes::new()))
+        .ok()?;
+    sender.ready().await.ok()?;
+    let reply = sender.send_request(request).await.ok()?;
+    Some(
+        reply.status() == http::StatusCode::NO_CONTENT
+            && reply
+                .headers()
+                .get("x-prism-approval-pending")
+                .is_some_and(|v| v == "1"),
+    )
+}
+
 pub(crate) struct InFlight {
+    session: Arc<SessionInfo>,
     started: Instant,
     action: ToolAction,
 }
@@ -36,7 +140,7 @@ struct Local {
     tasks: Vec<Weak<InFlight>>,
     paused: bool,
     stop: CancellationToken,
-    sessions: Vec<(ClientRole, Arc<()>)>,
+    sessions: Vec<(ClientRole, Arc<SessionInfo>)>,
     activity: VecDeque<Activity>,
     checked: Option<Instant>,
     checking: bool,
@@ -45,7 +149,16 @@ struct Local {
 
 impl Local {
     fn current(&self) -> Option<CurrentTask> {
-        let mut outstanding = self.tasks.iter().rev().filter_map(Weak::upgrade);
+        self.current_for(None)
+    }
+
+    fn current_for(&self, token: Option<&Arc<SessionInfo>>) -> Option<CurrentTask> {
+        let mut outstanding = self
+            .tasks
+            .iter()
+            .rev()
+            .filter_map(Weak::upgrade)
+            .filter(|task| token.is_none_or(|token| Arc::ptr_eq(token, &task.session)));
         let latest = outstanding.next()?;
         Some(CurrentTask {
             action: latest.action,
@@ -79,10 +192,10 @@ impl Local {
 
 pub(crate) struct Control(Mutex<Local>);
 
-pub(super) struct Session<'a> {
+pub(crate) struct Session<'a> {
     control: &'a Control,
     role: ClientRole,
-    token: Arc<()>,
+    token: Arc<SessionInfo>,
 }
 
 impl Drop for Session<'_> {
@@ -116,9 +229,13 @@ impl Control {
         self.0.lock().record(event)
     }
 
-    pub(super) fn register(&self, role: ClientRole) -> Session<'_> {
+    pub(super) fn register(&self, role: ClientRole, upstream: Weak<PqcMtlsClient>) -> Session<'_> {
         let mut local = self.0.lock();
-        let token = Arc::new(());
+        let token = Arc::new(SessionInfo {
+            upstream,
+            client: OnceLock::new(),
+            binding: OnceLock::new(),
+        });
         local.sessions.push((role, token.clone()));
         local.record(if role.allows_act() {
             Event::ActOpened
@@ -132,13 +249,82 @@ impl Control {
         }
     }
 
+    // Only the expanded client list triggers connection-specific probes.
+    // Recheck membership after waiting so disconnects and replacement sockets
+    // cannot inherit stale approval flags.
+    async fn clients(&self) -> Vec<ConnectedClient> {
+        let mut probes = JoinSet::new();
+        {
+            let local = self.0.lock();
+            for (role, token) in &local.sessions {
+                if role.allows_act()
+                    && local.current_for(Some(token)).is_some()
+                    && let Some(client) = token.upstream.upgrade()
+                {
+                    let token = token.clone();
+                    probes.spawn(async move {
+                        let waiting = matches!(
+                            timeout(Duration::from_millis(800), waiting_on_phone(&client)).await,
+                            Ok(Some(true))
+                        );
+                        (token, waiting)
+                    });
+                }
+            }
+        }
+        let mut waiting = Vec::new();
+        while let Some(result) = probes.join_next().await {
+            if let Ok((token, true)) = result {
+                waiting.push(token);
+            }
+        }
+        let local = self.0.lock();
+        local
+            .sessions
+            .iter()
+            .map(|(role, token)| {
+                let current = local.current_for(Some(token));
+                ConnectedClient {
+                    role: *role,
+                    client: token.client.get().copied().flatten(),
+                    binding: token.binding.get().cloned().flatten(),
+                    current,
+                    waiting: current.is_some() && waiting.iter().any(|v| Arc::ptr_eq(v, token)),
+                }
+            })
+            .collect()
+    }
+}
+
+impl Session<'_> {
+    pub(crate) fn preference(&self, line: &str) -> Result<bool> {
+        if let Some(value) = line.strip_prefix(PREFERENCE_PREFIX) {
+            ensure!(value.len() == 34, "invalid connector metadata");
+            let binding = value.parse::<BindingId>().map_err(anyhow::Error::msg)?;
+            ensure!(
+                self.token.binding.set(Some(binding)).is_ok(),
+                "unexpected connector metadata"
+            );
+            return Ok(true);
+        }
+        let _ = self.token.binding.set(None);
+        Ok(false)
+    }
+
     // Only fixed categories enter the bounded activity list. Never retain a
     // JSON body, free-form method, typed text, session ID or display content.
     pub(crate) fn request(&self, value: &serde_json::Value) -> Option<Arc<InFlight>> {
+        if value["method"] == "initialize" {
+            let family = value["params"]["clientInfo"]["name"]
+                .as_str()
+                .and_then(client_family);
+            let _ = self.token.client.set(family);
+        }
         if value["method"] != "tools/call" {
             return None;
         }
         let (action, event) = match value["params"]["name"].as_str()? {
+            "ack_shared_messages" => (ToolAction::ConfirmProgress, Event::ProgressRequested),
             "tap" => (ToolAction::Tap, Event::InputRequested),
             "swipe" => (ToolAction::Swipe, Event::InputRequested),
             "input_text" => (ToolAction::Type, Event::InputRequested),
@@ -159,10 +345,18 @@ impl Control {
             _ => return None,
         };
         let task = Arc::new(InFlight {
+            session: self.token.clone(),
             started: Instant::now(),
             action,
         });
-        let mut local = self.0.lock();
+        let mut local = self.control.0.lock();
+        if !local
+            .sessions
+            .iter()
+            .any(|(_, token)| Arc::ptr_eq(token, &self.token))
+        {
+            return None;
+        }
         local.record(event);
         local.tasks.retain(|w| w.strong_count() > 0);
         local.tasks.push(Arc::downgrade(&task));
@@ -343,7 +537,7 @@ async fn apply(routes: &[Arc<Route>], req: Request, work: &mut JoinSet<()>) -> O
             }
             return Outcome::Ok;
         }
-        Request::Subscriptions { .. } => return Outcome::Unavailable,
+        Request::Subscriptions { .. } | Request::Clients { .. } => return Outcome::Unavailable,
         Request::PauseAll => {
             let mut outcome = Outcome::Ok;
             for route in routes {
@@ -435,7 +629,8 @@ pub(super) async fn serve(listener: UnixListener, routes: Vec<Arc<Route>>) -> Re
                 let (mut socket,_)=accepted?;
                 if !socket.peer_cred().is_ok_and(|p|p.uid()==owner_uid()) {continue;}
                 let Ok(Ok(request))=timeout(Duration::from_secs(1),receive(&mut socket)).await else {continue};
-                if let Request::Subscriptions { route, client_uid } = &request {
+                if let Request::Subscriptions { route, client_uid } | Request::Clients {route,client_uid} = &request {
+                    let clients=matches!(request,Request::Clients{..});
                     let Some(target) = routes.iter().find(|r| r.profile.name == *route && r.profile.uid == *client_uid).cloned() else {continue};
                     let Some(stop) = target.control.token() else {continue};
                     let Ok(slot) = lookups.clone().try_acquire_owned() else {continue};
@@ -443,8 +638,13 @@ pub(super) async fn serve(listener: UnixListener, routes: Vec<Arc<Route>>) -> Re
                     probes.spawn(async move {
                         let _slot = slot;
                         let work = async {
-                            let Ok(list) = observe::subscriptions(&target).await else { return };
-                            let Ok(mut bytes) = serde_json::to_vec(&list) else { return };
+                            let encoded=if clients {
+                                serde_json::to_vec(&target.control.clients().await)
+                            } else {
+                                let Ok(list) = observe::subscriptions(&target).await else { return };
+                                serde_json::to_vec(&list)
+                            };
+                            let Ok(mut bytes) = encoded else { return };
                             if bytes.len() < MAX_REPLY && !stop.is_cancelled() {
                                 bytes.push(b'\n');
                                 let _ = socket.write_all(&bytes).await;
@@ -473,11 +673,47 @@ pub(super) async fn serve(listener: UnixListener, routes: Vec<Arc<Route>>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn client_details_are_connection_local_and_drop_arbitrary_labels() {
+        let control = Control::new(false);
+        let act = control.register(ClientRole::Act, Weak::new());
+        let reader = control.register(ClientRole::Readonly, Weak::new());
+        let init =
+            |name| serde_json::json!({"method":"initialize","params":{"clientInfo":{"name":name}}});
+        let metadata = "prism-binding-v1 b:11111111111111111111111111111111";
+        assert!(act.preference("prism-binding-v1 private").is_err());
+        assert!(act.preference(metadata).unwrap());
+        assert!(act.preference(metadata).is_err());
+        assert!(!reader.preference("{}").unwrap());
+        assert!(reader.preference(metadata).is_err());
+        act.request(&init("codex-mcp-client"));
+        reader.request(&init("private-label"));
+        reader.request(&init("agy"));
+        let call=act.request(&serde_json::json!({"method":"tools/call","params":{"name":"ack_shared_messages","arguments":{"receipt":"private-data"}}})).unwrap();
+        let rows = control.clients().await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].client, Some(ClientFormat::Codex));
+        assert_eq!(
+            rows[0].binding.as_ref().unwrap().as_str(),
+            &metadata[PREFERENCE_PREFIX.len()..]
+        );
+        assert_eq!(rows[0].current.unwrap().action, ToolAction::ConfirmProgress);
+        assert!(rows[1].client.is_none() && rows[1].current.is_none() && rows[1].binding.is_none());
+        assert!(!rows.iter().any(|row| row.waiting));
+        assert!(!serde_json::to_string(&rows).unwrap().contains("private"));
+        drop(call);
+        drop(act);
+        assert_eq!(control.clients().await, rows[1..]);
+        control.0.lock().disconnect();
+        assert!(control.clients().await.is_empty());
+    }
+
     #[test]
     fn inflight_follows_the_lifetime_of_each_call_and_excludes_parameters() {
         let control = Control::new(false);
+        let session = control.register(ClientRole::Act, Weak::new());
         let call = |name| {
-            control.request(&serde_json::json!({"method":"tools/call", "params":{"name":name,"arguments":{"text":"private"}}}))
+            session.request(&serde_json::json!({"method":"tools/call", "params":{"name":name,"arguments":{"text":"private"}}}))
         };
         let first = call("wait_for").unwrap();
         let next = call("input_text").unwrap();

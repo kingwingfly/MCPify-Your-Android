@@ -17,7 +17,7 @@ use anyhow::{Context, Result, ensure};
 use config::Profile;
 use phone_mcp_core::client_config::{ClientConfig, ClientFormat, StdioServer};
 use phone_mcp_core::desktop;
-use phone_mcp_core::types::SubscriptionName;
+use phone_mcp_core::types::{BindingId, SubscriptionName};
 use std::{
     io::{self, BufRead, Read, Write},
     net::Shutdown,
@@ -32,6 +32,23 @@ use tokio::{
     task::JoinSet,
 };
 use tracing::{info, warn};
+
+#[derive(Clone, Debug)]
+enum Preference {
+    Id(BindingId),
+    Name(SubscriptionName),
+}
+
+impl std::str::FromStr for Preference {
+    type Err = &'static str;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.starts_with("b:") {
+            value.parse().map(Self::Id)
+        } else {
+            value.parse().map(Self::Name)
+        }
+    }
+}
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Serve {
@@ -58,9 +75,9 @@ pub(crate) struct Serve {
     /// Limit the exported endpoints to this route for the selected UID.
     #[arg(long, requires = "print_for")]
     route: Option<String>,
-    /// Use this existing phone subscription for incremental summaries.
-    #[arg(long, requires = "route", value_name = "NAME")]
-    default_subscription: Option<SubscriptionName>,
+    /// Resolve a current binding name on the live Gateway, or pass its stable b:… ID offline.
+    #[arg(long, requires = "route", value_name = "NAME_OR_ID")]
+    default_subscription: Option<Preference>,
     /// Ask the Agent to confirm each successfully summarized batch through Act.
     #[arg(long, requires = "default_subscription")]
     ack_after_summary: bool,
@@ -76,9 +93,9 @@ pub(crate) struct Connect {
     route: String,
     #[arg(long, default_value = "readonly")]
     endpoint: ClientRole,
-    /// Prefer this subscription for incremental summaries in this client only.
-    #[arg(long, value_name = "NAME")]
-    default_subscription: Option<SubscriptionName>,
+    /// Stable binding ID from Gateway export. Old name-only defaults require a fresh export.
+    #[arg(long, value_name = "BINDING_ID")]
+    default_subscription: Option<Preference>,
     /// Ask the Agent to confirm completed batches. Does not grant Act access.
     #[arg(long, requires = "default_subscription")]
     ack_after_summary: bool,
@@ -197,13 +214,19 @@ pub(crate) fn connect(args: Connect) -> Result<()> {
     );
     let socket = socket.into_std()?;
     socket.set_nonblocking(false)?;
-    let writer = socket.try_clone()?;
+    let mut writer = socket.try_clone()?;
+    // Local first line, consumed before MCP. A preference never changes ACLs,
+    // the role, the caller UID or the bytes of any forwarded tool request.
+    if let Some(Preference::Id(id)) = &args.default_subscription {
+        writeln!(writer, "{}{}", control::PREFERENCE_PREFIX, id.as_str())?;
+    }
     let hints = args.default_subscription.map(|name| {
-        Arc::new(subscription::Hints::new(
-            &args.route,
-            &name,
-            args.ack_after_summary,
-        ))
+        Arc::new(match name {
+            Preference::Id(id) => {
+                subscription::Hints::new(&args.route, &id, args.ack_after_summary)
+            }
+            Preference::Name(_) => subscription::Hints::outdated(),
+        })
     });
     let requests = hints.clone();
     std::thread::spawn(move || {
@@ -260,7 +283,6 @@ impl Route {
         // Keep a read lease until this session ends. A renewal replaces both
         // leaves and would otherwise retire a live connection on the phone.
         let _lease = self.renewal.open(self).await;
-        let _session = self.control.register(role);
         let mut client = PqcMtlsClient::new(profile.config.clone(), role, false)?;
         client.forward = profile.forward.clone();
         client.discovery = profile.discovery.clone();
@@ -272,8 +294,9 @@ impl Route {
         } else {
             None
         };
+        let session = self.control.register(role, Arc::downgrade(&client));
         let (reader, writer) = socket.into_split();
-        run_session(reader, writer, client, preview, Some(&self.control)).await
+        run_session(reader, writer, client, preview, Some(&session)).await
     }
 
     async fn listen(self: Arc<Self>, listener: UnixListener, role: ClientRole) -> Result<()> {
@@ -324,16 +347,24 @@ pub(crate) async fn serve(args: Serve) -> Result<()> {
     }
     let mut profiles = config::load(&args.config)?;
     if let Some(uid) = args.print_for {
-        if let Some(route) = args.route {
-            profiles.retain(|profile| profile.name == route);
+        if let Some(route) = &args.route {
+            profiles.retain(|profile| &profile.name == route);
         }
         let config = client_config(&profiles, uid)?;
+        let binding = match args.default_subscription {
+            None => None,
+            Some(Preference::Id(id)) => Some(id),
+            Some(Preference::Name(name)) => {
+                let route = args.route.context("select a route")?;
+                Some(control::resolve_binding(&args.config, route, uid, &name).await?)
+            }
+        };
         println!(
             "{}",
             config
                 .render_gateway(
                     args.client.unwrap_or_default(),
-                    args.default_subscription.as_ref(),
+                    binding.as_ref(),
                     args.ack_after_summary
                 )?
                 .trim_end()

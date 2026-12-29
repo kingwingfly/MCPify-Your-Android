@@ -4,7 +4,7 @@ use gpui::{App, ClipboardItem, Context, Entity, RenderImage, Window};
 use phone_mcp_core::client_config::{ClientConfig, ClientFormat};
 use phone_mcp_core::desktop::SubscriptionList;
 use phone_mcp_core::desktop::{LanFallback, RouteDraft, SetupOutcome, SetupReply, SetupRequest};
-use phone_mcp_core::types::SubscriptionName;
+use phone_mcp_core::types::BindingId;
 use std::{collections::BTreeMap, net::Ipv4Addr, sync::Arc};
 use tokio::sync::oneshot;
 
@@ -91,16 +91,10 @@ pub(super) struct ClientExport {
     client_uid: u32,
 }
 
+#[derive(Default)]
 pub(super) struct Preferences {
-    pub subscription: Entity<Field>,
+    pub binding: Option<BindingId>,
     pub ack: bool,
-}
-
-impl Preferences {
-    pub fn name(&self, cx: &App) -> Result<Option<SubscriptionName>, &'static str> {
-        let name = &self.subscription.read(cx).value;
-        (!name.is_empty()).then(|| name.parse()).transpose()
-    }
 }
 
 impl ClientExport {
@@ -117,19 +111,30 @@ impl ClientExport {
         });
     }
 
-    pub fn paused(&self, client: ClientFormat, cx: &App) -> bool {
-        let name = &self.drafts[&client].subscription.read(cx).value;
-        self.list.as_ref().is_some_and(|list| {
-            list.subscriptions
-                .iter()
-                .any(|s| s.paused && s.name == *name)
-        })
+    pub fn selected(
+        &self,
+        client: ClientFormat,
+    ) -> Option<&phone_mcp_core::desktop::SubscriptionInfo> {
+        let id = self.drafts[&client].binding.as_ref()?;
+        self.list
+            .as_ref()?
+            .subscriptions
+            .iter()
+            .find(|s| &s.binding_id == id)
     }
 
-    pub fn render(&self, client: ClientFormat, cx: &App) -> Option<String> {
+    pub fn unavailable(&self, client: ClientFormat) -> bool {
+        self.drafts[&client].binding.is_some()
+            && (self.loading.is_some() || self.selected(client).is_none_or(|entry| entry.paused))
+    }
+
+    pub fn render(&self, client: ClientFormat) -> Option<String> {
+        if self.unavailable(client) {
+            return None;
+        }
         let draft = &self.drafts[&client];
         self.config
-            .render_gateway(client, draft.name(cx).ok()?.as_ref(), draft.ack)
+            .render_gateway(client, draft.binding.as_ref(), draft.ack)
             .ok()
     }
 }
@@ -289,7 +294,7 @@ impl Panel {
         }
     }
 
-    fn on_config(&mut self, reply: Option<SetupReply>, cx: &mut Context<Self>) {
+    fn on_config(&mut self, reply: Option<SetupReply>) {
         self.manager.busy = false;
         let request = self.manager.pending.take();
         let outcome = reply
@@ -320,34 +325,9 @@ impl Panel {
                         .and_then(|raw| validated_config(&route, saved.act, raw))
                 {
                     // Keep edits per client while this route's export page is open.
-                    let hint = self.tr("可选，选择或输入绑定名", "Choose or enter a binding");
                     let drafts = ClientFormat::ALL
                         .into_iter()
-                        .map(|client| {
-                            let subscription = Field::create("", hint, cx);
-                            let mut prior = String::new();
-                            cx.observe(&subscription, move |this, field, cx| {
-                                let value = &field.read(cx).value;
-                                if *value != prior
-                                    && let Page::Export(export) = &mut this.manager.page
-                                    && let Some(draft) = export.drafts.get_mut(&client)
-                                {
-                                    prior.clone_from(value);
-                                    // Never carry an opt-in over to a different name.
-                                    draft.ack = false;
-                                    this.manager.copied = false;
-                                    cx.notify();
-                                }
-                            })
-                            .detach();
-                            (
-                                client,
-                                Preferences {
-                                    subscription,
-                                    ack: false,
-                                },
-                            )
-                        })
+                        .map(|client| (client, Preferences::default()))
                         .collect();
                     let mut export = ClientExport {
                         config,
@@ -396,7 +376,7 @@ impl Panel {
                     export.loading = None;
                     export.list = result.ok();
                     for client in ClientFormat::ALL {
-                        if export.paused(client, cx) {
+                        if export.unavailable(client) {
                             export.drafts.get_mut(&client).unwrap().ack = false;
                             self.manager.copied = false;
                         }
@@ -407,7 +387,7 @@ impl Panel {
         }
         while let Ok(reply) = self.manager.setup.updates.try_recv() {
             match reply {
-                Update::Config(reply) => self.on_config(reply, cx),
+                Update::Config(reply) => self.on_config(reply),
                 Update::Restarted(ok) => {
                     self.manager.busy = false;
                     self.manager.restart = !ok;
@@ -686,8 +666,8 @@ impl Panel {
                 if let Page::Export(export) = &mut self.manager.page
                     && export.picker
                 {
-                    let name = match selection {
-                        None => "",
+                    let binding = match selection {
+                        None => None,
                         Some(i) => {
                             let Some(entry) = export
                                 .list
@@ -699,13 +679,14 @@ impl Panel {
                             if entry.paused || export.loading.is_some() {
                                 return;
                             }
-                            &entry.name
+                            Some(entry.binding_id.clone())
                         }
                     };
-                    let draft = &export.drafts[&self.manager.client];
-                    draft
-                        .subscription
-                        .update(cx, |field, cx| field.replace(name, cx));
+                    let draft = export.drafts.get_mut(&self.manager.client).unwrap();
+                    if draft.binding != binding {
+                        draft.binding = binding;
+                        draft.ack = false;
+                    }
                     export.picker = false;
                     self.manager.copied = false;
                 }
@@ -713,9 +694,9 @@ impl Panel {
             ToggleProgress => {
                 if let Page::Export(data) = &mut self.manager.page
                     && data.act
-                    && !data.paused(self.manager.client, cx)
+                    && !data.unavailable(self.manager.client)
                     && let Some(draft) = data.drafts.get_mut(&self.manager.client)
-                    && matches!(draft.name(cx), Ok(Some(_)))
+                    && draft.binding.is_some()
                 {
                     draft.ack = !draft.ack;
                     self.manager.copied = false;
@@ -723,7 +704,7 @@ impl Panel {
             }
             Copy => {
                 if let Page::Export(data) = &self.manager.page
-                    && let Some(config) = data.render(self.manager.client, cx)
+                    && let Some(config) = data.render(self.manager.client)
                 {
                     cx.write_to_clipboard(ClipboardItem::new_string(config));
                     self.manager.copied = true;
@@ -749,6 +730,34 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rename_keeps_the_export_but_a_replacement_never_inherits_the_default() {
+        let client = ClientFormat::Codex;
+        let id: BindingId = "b:11111111111111111111111111111111".parse().unwrap();
+        let mut export=ClientExport{
+            config:validated_config("demo",false,&serde_json::json!({
+                "mcpServers":{"phone-demo-readonly":{
+                    "command":"/tmp/phone-mcp-proxy",
+                    "args":["connect","--owner-uid",unsafe { libc::geteuid() }.to_string(),"--route","demo","--endpoint","readonly"]
+                }}
+            }).to_string()).unwrap(),
+            act:false,route:"demo".into(), client_uid:unsafe {libc::geteuid()},
+            picker:false,loading:None,
+            drafts:BTreeMap::from([(client,Preferences{binding:Some(id.clone()),ack:false})]),
+            list:Some(SubscriptionList{subscriptions:vec![phone_mcp_core::desktop::SubscriptionInfo{
+                name:"daily".into(),binding_id:id.clone(),paused:false,pending:0,last_ack_ms:None,gap:false
+            }]}),
+        };
+        let initial = export.render(client).unwrap();
+        assert!(initial.contains(id.as_str()) && !initial.contains("daily"));
+        export.list.as_mut().unwrap().subscriptions[0].name = "项目日报".into();
+        assert_eq!(export.selected(client).unwrap().name, "项目日报");
+        assert_eq!(export.render(client).unwrap(), initial);
+        export.list.as_mut().unwrap().subscriptions[0].binding_id =
+            "b:22222222222222222222222222222222".parse().unwrap();
+        assert!(export.render(client).is_none());
+    }
 
     #[test]
     fn export_is_limited_to_the_selected_route_and_explicit_endpoints() {
@@ -780,7 +789,11 @@ mod tests {
         assert!(validated_config("demo", false, &both.to_string()).is_none());
         let paired = validated_config("demo", true, &both.to_string()).unwrap();
         let recap = paired
-            .render_gateway(ClientFormat::Codex, Some(&"daily".parse().unwrap()), true)
+            .render_gateway(
+                ClientFormat::Codex,
+                Some(&"b:12345678901234567890123456789012".parse().unwrap()),
+                true,
+            )
             .unwrap();
         assert_eq!(recap.matches("--ack-after-summary").count(), 2);
         let valid = formats(paired);

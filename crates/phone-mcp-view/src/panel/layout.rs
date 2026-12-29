@@ -7,6 +7,9 @@ use gpui::{
 use phone_mcp_core::config::AgentApproval;
 use phone_mcp_core::desktop::{Connection, Event, Outcome, Request, RouteInfo, ToolAction};
 use std::time::{SystemTime, UNIX_EPOCH};
+#[path = "clients.rs"]
+mod clients;
+pub(super) use clients::Clients;
 #[path = "input.rs"]
 mod input;
 #[path = "manage.rs"]
@@ -389,6 +392,7 @@ impl Panel {
             ViewerClosed => self.tr("已关闭投屏", "Viewer closed"),
             Online => self.tr("手机已连接", "Phone connected"),
             Offline => self.tr("无法连接手机", "Phone unreachable"),
+            ProgressRequested => self.tr("请求确认进度", "Progress confirmation requested"),
             InputRequested => self.tr("请求输入操作", "Input requested"),
             ReadRequested => self.tr("请求读取副屏", "Display read requested"),
             DisplayRequested => self.tr("请求管理副屏", "Display management requested"),
@@ -429,6 +433,7 @@ impl Panel {
             ToolAction::Scroll => self.tr("滚动阅读", "Scrolling"),
             ToolAction::Batch => self.tr("连续操作", "Running steps"),
             ToolAction::ReadScreen => self.tr("读取画面", "Reading screen"),
+            ToolAction::ConfirmProgress => self.tr("确认消息进度", "Confirming progress"),
             ToolAction::ReadMessages => self.tr("读取已分享的消息", "Reading shared messages"),
             ToolAction::WaitFor => self.tr("等待界面", "Waiting for UI"),
             ToolAction::Display => self.tr("管理副屏", "Managing displays"),
@@ -778,13 +783,12 @@ impl Panel {
         } else {
             self.tr("暂无进行中的调用", "No active calls")
         };
+        // A route-wide approval flag may belong to a different connection.
         let detail = r
             .current
+            .filter(|_| !waiting)
             .map(|task| {
                 let mut segments = Vec::new();
-                if waiting {
-                    segments.push(self.action_label(task.action).to_owned());
-                }
                 if task.concurrent > 1 {
                     segments.push(format!(
                         "{} {}",
@@ -808,7 +812,8 @@ impl Panel {
                 t.muted
             }))
             .child(bold(action, 16., if active { t.text } else { t.muted }).flex_shrink_0())
-            .child(label(detail, 14., t.muted).min_w_0().truncate());
+            .child(label(detail, 14., t.muted).flex_1().min_w_0().truncate())
+            .when(!r.paused, |s| s.child(self.clients_toggle(r, t, cx)));
         let access = col()
             .flex_1()
             .gap(px(13.))
@@ -945,7 +950,10 @@ impl Panel {
                     .gap(px(6.))
                     .child(pairing_row)
                     .child(summary)
-                    .child(current),
+                    .child(current)
+                    .when_some(self.clients_for(r), |s, clients| {
+                        s.child(self.clients_view(clients, t, cx))
+                    }),
             )
             .child(col().gap(px(10.)).child(screen_header).child(screen_body))
             .child(footer);

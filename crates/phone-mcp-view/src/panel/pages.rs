@@ -31,7 +31,7 @@ impl Panel {
             && (action != Action::Back || !self.manager.can_cancel()))
             || (action == Action::Add && !self.manager.home())
             || (action == Action::Copy
-                && matches!(&self.manager.page, Page::Export(data) if data.drafts[&self.manager.client].name(cx).is_err()));
+                && matches!(&self.manager.page, Page::Export(data) if data.unavailable(self.manager.client)));
         row()
             // Refresh and Restart can be visible together and use the same icon.
             .id(SharedString::from(format!("setup-{action:?}")))
@@ -503,16 +503,13 @@ impl Panel {
         t: Palette,
         cx: &Context<Self>,
     ) -> Div {
-        let current = &data.drafts[&self.manager.client]
-            .subscription
-            .read(cx)
-            .value;
+        let current = data.drafts[&self.manager.client].binding.as_ref();
         let mut choices = col().gap(px(4.));
         let hint = if data.loading.is_some() {
-            Some(self.tr("正在读取订阅…", "Loading subscriptions…"))
+            Some(self.tr("正在读取绑定…", "Loading bindings…"))
         } else if let Some(list) = &data.list {
             for (i, entry) in list.subscriptions.iter().enumerate() {
-                let selected = *current == entry.name;
+                let selected = current == Some(&entry.binding_id);
                 let last = entry
                     .last_ack_ms
                     .map(|ms| {
@@ -583,8 +580,10 @@ impl Panel {
                 )
             })
         } else {
-            Some(self.tr("订阅不可用。请检查连接和会话授权，也可手动填写。",
-                "Subscriptions unavailable. Check the connection and shared chats, or enter a name manually."))
+            Some(self.tr(
+                "请检查手机连接、服务版本和会话授权后重试。",
+                "Check the phone connection, daemon version and chat access.",
+            ))
         };
         col()
             .min_h_0()
@@ -606,7 +605,11 @@ impl Panel {
                             .on_click(cx.listener(|this, _, w, cx| {
                                 this.manage(Action::ChooseSubscription(None), w, cx)
                             }))
-                            .child(bold(self.tr("不设置默认订阅", "No default"), 14., t.accent)),
+                            .child(bold(
+                                self.tr("不设置默认绑定", "No default binding"),
+                                14.,
+                                t.accent,
+                            )),
                     )
                     .child(
                         row()
@@ -647,9 +650,18 @@ impl Panel {
         };
         let active = self.manager.client;
         let draft = &data.drafts[&active];
-        let paused = data.paused(active, cx);
-        let enabled = data.act && !paused && matches!(draft.name(cx), Ok(Some(_)));
-        let text = data.render(active, cx);
+        let choice = data.selected(active);
+        let paused = choice.is_some_and(|s| s.paused);
+        let enabled = data.act && !data.unavailable(active) && choice.is_some();
+        let text = data.render(active);
+        let binding_label = choice.map(|s| s.name.clone()).unwrap_or_else(|| {
+            if draft.binding.is_none() {
+                self.tr("未选择", "None")
+            } else {
+                self.tr("绑定不可用", "Unavailable")
+            }
+            .to_string()
+        });
         let progress = row()
             .id("confirm-recap")
             .h(px(30.))
@@ -734,22 +746,50 @@ impl Panel {
                         })
                 }),
             );
-        let preview = col()
-            .min_w_0()
-            .flex_1()
-            .gap(px(8.))
-            .child(bold(preset(active).1, 16., t.text).font_family("monospace"))
-            .child(label(instructions, 14., t.muted).h(px(40.)))
-            .child(row().gap(px(8.))
-                .child(bold(self.tr("默认绑定", "Default binding"), 14., t.text))
-                .child(div().min_w_0().flex_1().child(draft.subscription.clone()))
-                .child(row().id("choose-subscription").justify_center().size(px(42.)).rounded(px(10.))
-                    .cursor_pointer().bg(rgb(t.soft)).hover(move |s|s.bg(rgb(t.hover)))
-                    .on_click(cx.listener(|this,_,w,cx|this.manage(Action::ToggleSubscriptions,w,cx)))
-                    .child(icon(if data.picker {"panel/up.svg"} else {"panel/down.svg"},20.,t.accent))))
-            .child(progress)
-            .when(data.picker, |s| s.child(self.subscription_picker(data,t,cx)))
-            .when(!data.picker, |s| s.child(
+        let preview =
+            col()
+                .min_w_0()
+                .flex_1()
+                .gap(px(8.))
+                .child(bold(preset(active).1, 16., t.text).font_family("monospace"))
+                .child(label(instructions, 14., t.muted).h(px(40.)))
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .child(bold(self.tr("默认绑定", "Default binding"), 14., t.text))
+                        .child(
+                            row()
+                                .id("choose-subscription")
+                                .min_w_0()
+                                .flex_1()
+                                .h(px(42.))
+                                .px(px(12.))
+                                .justify_between()
+                                .rounded(px(10.))
+                                .child(bold(binding_label, 14., t.text).min_w_0().truncate())
+                                .cursor_pointer()
+                                .bg(rgb(t.soft))
+                                .hover(move |s| s.bg(rgb(t.hover)))
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.manage(Action::ToggleSubscriptions, w, cx)
+                                }))
+                                .child(icon(
+                                    if data.picker {
+                                        "panel/up.svg"
+                                    } else {
+                                        "panel/down.svg"
+                                    },
+                                    20.,
+                                    t.accent,
+                                )),
+                        ),
+                )
+                .child(progress)
+                .when(data.picker, |s| {
+                    s.child(self.subscription_picker(data, t, cx))
+                })
+                .when(!data.picker, |s| {
+                    s.child(
                 div()
                     .id(("client-code", active as usize))
                     .overflow_scroll()
@@ -761,11 +801,12 @@ impl Panel {
                     .child(match text {
                         Some(text) => label(text, 14., t.text).font_family("monospace"),
                         None => label(self.tr(
-                            "绑定名限 1–32 个字符，可用汉字、英文字母、数字、_ 和 -，不能以 _ 或 - 开头。",
-                            "Use 1–32 Han characters, English letters, digits, _ or -. Do not start with _ or -.",
+                            "绑定已暂停或不可用，请刷新并重新选择。",
+                            "Binding paused or unavailable. Refresh and choose a binding.",
                         ), 14., t.red),
                     }),
-            ));
+            )
+                });
         div()
             .flex()
             .h_full()

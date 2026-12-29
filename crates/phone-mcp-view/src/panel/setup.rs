@@ -2,7 +2,9 @@
 //! set up a first device. The panel only talks to its installed siblings.
 use anyhow::{Context, Result, ensure};
 use crossbeam_channel::{Receiver, Sender, bounded};
-use phone_mcp_core::desktop::{MAX_REPLY, Request, SetupReply, SetupRequest, SubscriptionList};
+use phone_mcp_core::desktop::{
+    ConnectedClient, MAX_REPLY, Request, SetupReply, SetupRequest, SubscriptionList,
+};
 use std::{
     fs,
     io::Read,
@@ -22,6 +24,11 @@ use zeroize::Zeroizing;
 
 pub enum Job {
     Configure(SetupRequest),
+    Clients {
+        route: String,
+        client_uid: u32,
+        reply: oneshot::Sender<Vec<ConnectedClient>>,
+    },
     Subscriptions {
         route: String,
         client_uid: u32,
@@ -93,6 +100,23 @@ impl Setup {
                     let work = async {
                         while let Some(job) = queue.recv().await {
                             let update = match job {
+                                Job::Clients { route, client_uid, mut reply } => {
+                                    let path = cfg.clone();
+                                    tokio::spawn(async move {
+                                        let lookup = super::backend::exchange::<Vec<ConnectedClient>>(
+                                            &path, Request::Clients { route, client_uid }
+                                        );
+                                        tokio::select! {
+                                            _ = reply.closed() => {}
+                                            result = timeout(Duration::from_secs(3), lookup) => {
+                                                if let Ok(Ok(list)) = result && list.len() <= 8 {
+                                                    let _ = reply.send(list);
+                                                }
+                                            }
+                                        }
+                                    });
+                                    continue;
+                                }
                                 Job::Subscriptions { route, client_uid, mut reply } => {
                                     let path = cfg.clone();
                                     tokio::spawn(async move {

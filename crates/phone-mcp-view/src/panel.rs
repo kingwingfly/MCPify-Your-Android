@@ -24,6 +24,7 @@ struct Panel {
     locale: UiLocale,
     font: SharedString,
     selected: Option<String>,
+    clients: Option<layout::Clients>,
     data: Option<Snapshot>,
     loading: bool,
     waiting: bool,
@@ -99,6 +100,7 @@ impl Panel {
             locale,
             font,
             selected: None,
+            clients: None,
             data: None,
             loading: true,
             waiting: false,
@@ -141,6 +143,7 @@ impl Panel {
             self.data = reply;
             cx.notify();
         }
+        self.poll_clients(cx);
     }
 
     fn send(&mut self, command: Request, cx: &mut Context<Self>) {

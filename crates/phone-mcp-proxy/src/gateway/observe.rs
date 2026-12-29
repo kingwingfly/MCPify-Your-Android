@@ -174,6 +174,7 @@ fn subscription_summary(result: &Value) -> Result<SubscriptionList> {
             "invalid conversation count"
         );
         subscriptions.push(SubscriptionInfo {
+            binding_id: serde_json::from_value(item["binding_id"].clone())?,
             name: item["subscription"]
                 .as_str()
                 .context("missing name")?
@@ -314,19 +315,20 @@ mod tests {
             json!({"content":[{"type":"text","text":
             json!({"subscriptions":items,"title":"private"}).to_string()}]})
         };
-        let item = json!({"subscription":"reports_A","pending":3,"paused":true,"last_ack_ms":1000,
+        let item = json!({"binding_id":"b:0123456789abcdef0123456789abcdef","subscription":"reports_A","pending":3,"paused":true,"last_ack_ms":1000,
             "revision":"private","conversations":[{"conversation_id":"private","pending":3,"gap":true}]});
         let list = subscription_summary(&reply(json!([item]))).unwrap();
         assert_eq!(
             serde_json::to_value(list).unwrap(),
             json!({"subscriptions":[{
-                "name":"reports_A","pending":3,"paused":true,"last_ack_ms":1000,"gap":true
+                "binding_id":"b:0123456789abcdef0123456789abcdef","name":"reports_A","pending":3,"paused":true,"last_ack_ms":1000,"gap":true
             }]})
         );
         assert!(subscription_summary(&reply(json!([item, item]))).is_err());
         assert!(subscription_summary(&reply(json!(vec![item.clone(); 9]))).is_err());
         for (key, value) in [
             ("subscription", json!("bad\nname")),
+            ("binding_id", json!("bad")),
             ("pending", json!(-2)),
             ("conversations", json!([])),
         ] {
