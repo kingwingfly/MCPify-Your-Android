@@ -457,12 +457,18 @@ impl Panel {
         let approval = phone.and_then(|p| p.approval);
         let caps = access::Capabilities::for_route(r.act, phone);
         let control = caps.controls();
+        let viewer = r.act
+            && phone
+                .and_then(|p| p.viewer_access)
+                .map_or(control, |v| v != phone_mcp_core::config::DisplayAccess::Off);
+        let scoped = phone.is_some_and(|p| p.actions.is_some());
         let label_access = if !r.act {
             self.tr("只读端点", "Readonly endpoint")
         } else if !control && caps.display.is_some() && caps.confirm == Some(false) {
             self.tr("手机仅允许读取", "Read only on phone")
         } else {
             match approval {
+                _ if scoped => self.tr("只读和操作 · 按权限确认", "Readonly + Act · Scoped access"),
                 Some(AgentApproval::Phone) => {
                     self.tr("只读和操作 · 手机确认", "Readonly + Act · Phone approval")
                 }
@@ -473,7 +479,9 @@ impl Panel {
                     "只读和操作 · 客户端确认",
                     "Readonly + Act · Client approval",
                 ),
-                Some(AgentApproval::ReadOnly) => self.tr("手机仅允许读取", "Read only on phone"),
+                Some(AgentApproval::ReadOnly | AgentApproval::Disabled) => {
+                    self.tr("手机仅允许读取", "Read only on phone")
+                }
                 None => self.tr("只读和操作端点", "Readonly + Act"),
             }
         };
@@ -485,6 +493,7 @@ impl Panel {
             _ if !control && caps.display.is_some() && caps.confirm == Some(false) => {
                 self.tr("只读", "Read only")
             }
+            _ if scoped => self.tr("分项授权", "Scoped"),
             Some(AgentApproval::Phone) => self.tr("手机确认", "Phone"),
             Some(AgentApproval::AllowedApps) => self.tr("指定应用", "App list"),
             Some(AgentApproval::Client) => self.tr("客户端", "Client"),
@@ -649,7 +658,48 @@ impl Panel {
                         },
                     )),
             )
-            .child(self.access_row(caps, t));
+            .child(self.access_row(caps, t))
+            .when_some(phone.filter(|p| p.actions.is_some() && r.act), |s, p| {
+                use phone_mcp_core::config::DisplayAccess;
+                use phone_mcp_core::permissions::Action::*;
+                let tags = p
+                    .actions
+                    .iter()
+                    .flatten()
+                    .map(|a| match a {
+                        Launch => self.tr("启动", "Launch"),
+                        Tap => self.tr("点按", "Tap"),
+                        Swipe => self.tr("滑动", "Swipe"),
+                        Text => self.tr("输入", "Type"),
+                        Key => self.tr("按键", "Keys"),
+                        Submit => self.tr("提交", "Submit"),
+                        Destroy => self.tr("销毁", "Destroy"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let viewer = match p.viewer_access {
+                    Some(DisplayAccess::Control) if p.viewer_destroy == Some(true) => {
+                        self.tr("控制与销毁", "Control + destroy")
+                    }
+                    Some(DisplayAccess::Control) => self.tr("可控制", "Control"),
+                    Some(DisplayAccess::View) => self.tr("仅观看", "View only"),
+                    Some(DisplayAccess::Off) => self.tr("关闭", "Off"),
+                    None => "—",
+                };
+                let text = format!(
+                    "{}  {}    /    {}  {}",
+                    self.tr("按应用可用", "Across apps"),
+                    if tags.is_empty() { "—" } else { &tags },
+                    self.tr("投屏", "Viewer"),
+                    viewer
+                );
+                s.child(
+                    row()
+                        .px(px(16.))
+                        .pb(px(12.))
+                        .child(label(text, 14., t.muted).min_w_0().truncate()),
+                )
+            });
         let screens = phone.map(|p| p.displays.as_slice()).unwrap_or_default();
         let screen_header = row()
             .gap(px(10.))
@@ -663,7 +713,7 @@ impl Panel {
                     .when(
                         r.act
                             && r.can_set_auto_preview
-                            && (!matches!(r.connection, Connection::Online(_)) || control),
+                            && (!matches!(r.connection, Connection::Online(_)) || viewer),
                         |s| s.child(self.preview_switch(r, t, cx)),
                     ),
             )
@@ -679,7 +729,7 @@ impl Panel {
                     cx,
                 ))
             })
-            .when(!screens.is_empty() && control && !r.viewer, |s| {
+            .when(!screens.is_empty() && viewer && !r.viewer, |s| {
                 s.child(self.button(
                     self.tr("打开投屏", "Open viewer"),
                     "panel/screen.svg",

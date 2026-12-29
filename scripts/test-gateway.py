@@ -257,7 +257,7 @@ transport = "direct"
 def prepare_headless(root, binaries):
     """Create a temporary phone, one identity per approval policy and the matching routes."""
     home = root / "headless"
-    roles = {"limited": "allowed_apps", "report": "phone", "screen": "allowed_apps", "interruption": "phone",
+    roles = {"limited": "allowed_apps", "report": "phone", "screen": "phone", "interruption": "phone",
              "old": "desktop", "off": "read_only"}
     phone = prepare(root, home.name, roles, binaries)
     phone[0][2] = "root"  # Disposable local data directory. No privileged OS operations.
@@ -273,6 +273,16 @@ def prepare_headless(root, binaries):
         if name != "old":
             fields.update(display_access={"off":"view","report":"off"}.get(name, "control"),
                           acknowledge=name in ("limited", "report"))
+        if name in ("report", "screen"):
+            report = name == "report"
+            rules = dict(launch="deny", tap="session", swipe="auto", key="deny",
+                         text="deny", submit="deny", destroy="deny")
+            fields["permissions"] = dict(
+                apps={} if report else {"org.example.calculator": rules},
+                bindings={}, progress="session" if report else "deny", message_packages=None,
+                viewer="off" if report else "view", viewer_destroy=False)
+            if report:
+                fields["packages"] = []
         policy = json.dumps(fields).encode()
         run(*phone[0], "authority", "policy", "--name", name, "--sha384", identity["sha384"],
             "--set-approval", "--set-shared-threads", data=policy)
@@ -450,8 +460,16 @@ def check_headless(root, binaries, wait_for_expiry=False):
         require(names(client("report", "readonly")) == {"list_message_subscriptions", "pull_shared_messages",
                 "list_shared_conversations", "read_shared_messages"}, "message-only reader leaked screen access")
         require("error" in call(report, "tools/call", params, 9), "direct screen call bypassed permission")
-        screen = names(client("screen"))
-        require("tap" in screen and "ack_shared_messages" not in screen, "control implied progress")
+        gestures = client("screen")
+        screen = names(gestures)
+        require({"tap", "swipe", "batch", "read_scroll_feed"} <= screen and
+                not screen.intersection({"input_text", "press_key", "launch_app", "ack_shared_messages"}),
+                "capability-specific tools were not filtered")
+        require("error" in call(gestures, "tools/call", {"name":"input_text","arguments":{"text":"test"}}, 9),
+                "direct call to a hidden tool was accepted")
+        blocked = call(gestures, "tools/call", {"name":"manage_virtual_display",
+                       "arguments":{"op":"create","package":"org.example.calculator"}}, 10)
+        require("ACTION_NOT_ALLOWED" in json.dumps(blocked), "create bypassed the app launch policy")
         print("Independent conversation, progress and display permissions passed")
         # Legacy computer policies must now trigger phone confirmation on root.
         waiting = client("old")
@@ -477,9 +495,14 @@ def check_headless(root, binaries, wait_for_expiry=False):
         rows = connections(prefix + "-old")
         report_status = next(r for r in state["routes"] if r["name"] == prefix + "-report")
         policy = report_status["connection"]["Online"]
-        require(policy["app_scope"] == {"listed": 1} and policy["chat_grants"] == 1
+        require(policy["app_scope"] == {"listed": 0} and policy["chat_grants"] == 1
                 and policy["shared_conversations"] and policy["acknowledge"]
-                and policy["display_access"] == "off", "independent access flags missing from panel")
+                and policy["display_access"] == "off" and policy["actions"] == [],
+                "independent access flags missing from panel")
+        gestures_status = next(r for r in state["routes"] if r["name"] == prefix + "-screen")
+        caps = gestures_status["connection"]["Online"]
+        require(caps["actions"] == ["tap","swipe"] and caps["viewer_access"] == "view"
+                and not caps["viewer_destroy"], "scoped action and viewer summary was incorrect")
         require(all(secret not in json.dumps(state) for secret in (
             TEST_THREAD, "org.example.calculator", "mcp-session-id", "until_disconnect", '"grant"')),
             "route snapshot included private policy or session data")

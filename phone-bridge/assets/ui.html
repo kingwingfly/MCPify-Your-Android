@@ -1194,6 +1194,38 @@
   .access-setting input:disabled { opacity: .6; }
   .app-limits { margin-bottom: 14px; }
   .app-limits .hint { margin: 6px 2px; }
+  .scope-editor, .agent-policy.scope-open > :not(.scope-editor) { display:none; }
+  .agent-policy.scope-open > .scope-editor { display:block; overflow-wrap:anywhere; }
+  .scope-choice, .scope-link {
+    display:flex; align-items:center; justify-content:space-between; gap:10px; width:100%;
+    min-height:54px; font-weight:550; font-size:1rem; padding:6px 0; margin:0; text-align:start;
+    color:var(--text); border-top:1px solid var(--border);
+  }
+  .scope-choice > span:first-child, .scope-link strong {
+    min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:550;
+  }
+  .scope-value { position:relative; flex:none; width:min(47%,154px); }
+  .scope-value select {
+    appearance:none; -webkit-appearance:none; background:var(--surface); color:var(--primary);
+    font-size:.9375rem; font-weight:580; padding:6px 23px 6px 10px; min-height:40px; border-radius:13px;
+    border:1px solid var(--border); text-overflow:ellipsis;
+  }
+  .scope-value .glyph { position:absolute; right:7px; top:12px; width:16px; height:16px; transform:rotate(90deg); pointer-events:none; color:var(--primary); }
+  .scope-value select:disabled, .scope-link:disabled, .seg-btn:has(input:disabled) { opacity:.48; }
+  .scope-link > span:last-of-type { margin-inline-start:auto; font-size:.9375rem; color:var(--muted); flex:none; }
+  .scope-link .glyph { width:18px; height:18px; flex:none; color:var(--muted); }
+  .scope-list { height:132px; padding:0 12px; border-radius:15px; background:var(--surface); overflow:auto; overscroll-behavior:contain; }
+  .scope-list button:first-child,.scope-link.add-scope { border:0; }
+  .scope-link.add-scope, .scope-link.add-scope .glyph { color:var(--primary); justify-content:flex-start; }
+  .scope-empty { display:grid; place-content:center; height:100%; color:var(--muted); text-align:center; }
+  .scope-presets { display:flex; gap:6px; margin:12px 0; }
+  .scope-presets .chip { padding:6px 14px; color:var(--primary); background:var(--surface); }
+  .scope-presets .seg-btn.active { color:var(--primary); background:var(--surface-tonal); }
+  .viewer-note { display:block; margin-top:10px; }
+  @media(max-width:370px) {
+    .scope-value { width:52%; }
+    .scope-value select { padding-inline-start:7px; font-size:.875rem; }
+  }
   .agent-policy .packages { resize: vertical; min-height: 76px; }
   .agent-policy .danger { margin-top: 8px; }
   .agent-policy .renewal + .access-sub { margin-top: 12px; }
@@ -5264,6 +5296,7 @@
   function localText(zh, en) { return resolvedLang === 'zh' ? zh : en; }
   function approvalLabel(mode, compact = false) {
     return ({
+      disabled:localText('仅配对','Pair only'),
       phone: localText('手机确认',compact ? 'Phone approval' : 'Confirm on phone'),
       allowed_apps: localText('始终允许指定应用',compact ? 'Listed apps only' : 'Always allow listed apps'),
       read_only: localText('仅限读取','Read only'),
@@ -5300,9 +5333,10 @@
 
   let approvalGroup = 0;
   function approvalSelect(selected, existing = false) {
-    const modes = existing ? ['phone','allowed_apps','read_only'] : ['phone','read_only'];
+    const modes = existing ? ['phone','allowed_apps','read_only'] : scopedAccess?['disabled','read_only','phone']:['phone','read_only'];
     const group = 'approval-' + (++approvalGroup);
     const labels = {
+      disabled:[localText('仅配对','Pair only'),localText('所有权限关闭，配对后再选择。','Start with all access off. Configure after pairing.')],
       phone: [localText('手机确认','Confirm on phone'),localText('批准时选时长，重连后再确认。','Choose a duration for each connection.')],
       allowed_apps: [localText('始终允许指定应用','Always allow listed apps'),localText('重连后仍有效，敏感操作逐次确认。','Persists across connections. Sensitive actions still ask.')],
       read_only: [localText('仅限读取','Read only'), localText('可查看自己的副屏，不能操作。','View its own displays without controlling them.')],
@@ -5310,7 +5344,7 @@
     return `<div class="access-section mode-heading" id="${group}">${localText('副屏权限','Virtual display access')}</div>
       <div class="approval-choice" role="radiogroup" aria-labelledby="${group}">
         ${modes.map(mode => `<label class="approval-option">
-          ${accessIcon(mode)}
+          ${accessIcon(mode==='disabled'?'shield':mode)}
           <span><strong>${labels[mode][0]}</strong><span class="access-sub">${labels[mode][1]}</span></span>
           <input class="approval-mode" type="radio" name="${group}" value="${mode}" ${mode === selected ? 'checked' : ''}
             onchange="onApprovalMode(this)">
@@ -5333,6 +5367,227 @@
     const count = policy?.shared_threads?.length || 0;
     if (!count) return display;
     return display + ' · ' + localText(count+' 个会话', count === 1 ? '1 chat' : count+' chats');
+  }
+
+  // A draft lives only on its own identity card. Opening an app or a binding
+  // takes a copy. Closing that subpage discards its own uncommitted edits.
+  let scopedAccess=false;
+  const actionKeys=['launch','tap','swipe','text','key','submit','destroy'];
+  const uniformRules=rule=>Object.fromEntries(actionKeys.map(k=>[k,rule]));
+  const ruleNames=()=>({deny:localText('禁止','Deny'),once:localText('每次确认','Ask each time'),
+    session:localText('会话确认','Per session'),auto:localText('自动允许','Automatic')});
+  const actionNames=()=>({launch:localText('启动与重开','Launch & reopen'),tap:localText('点按','Tap'),
+    swipe:localText('滑动与拖动','Swipe & drag'),text:localText('输入文字','Type text'),
+    key:localText('按键','Press keys'),submit:localText('发送与提交','Send & submit'),destroy:localText('销毁副屏','Destroy display')});
+  function scopedModel(policy) {
+    if (policy.permissions) return JSON.parse(JSON.stringify(policy.permissions));
+    const old=policy.approval==='allowed_apps'?'auto':'session';
+    return {apps:Object.fromEntries((policy.packages||[]).map(pkg=>[pkg,uniformRules(displayLevel(policy)==='control'?old:'deny')])),
+      progress:canAcknowledge(policy)?old:'deny', bindings:{},
+      viewer:displayLevel(policy)==='control'?'control':'off',viewer_destroy:displayLevel(policy)==='control',
+      // Chat-only grants are sent as a delta, including the first grant. The
+      // picker must use the daemon's existing source limit until it is removed.
+      message_packages:policy.packages??null};
+  }
+
+  function scopeChoice(key,title,selected,labels=ruleNames()) {
+    return `<label class="scope-choice"><span>${escapeHtml(title)}</span><span class="scope-value">
+      <select data-permission="${key}" aria-label="${escapeHtml(title)}">${Object.entries(labels).map(([id,text])=>
+        `<option value="${id}" ${selected===id?'selected':''}>${text}</option>`).join('')}</select>
+      ${accessIcon('next')}</span></label>`;
+  }
+
+  function scopeSegments(type,title,choices,current) {
+    return `<div class="segmented" role="radiogroup" aria-label="${title}">${Object.entries(choices).map(([key,label])=>
+      `<label class="seg-btn"><input class="${type}" type="radio" name="${type}" value="${key}" ${current===key?'checked':''}>${label}</label>`).join('')}</div>`;
+  }
+
+  function scopedPermissions(item,metrics) {
+    const policy=item.policy, model=scopedModel(policy);
+    const levels={off:localText('关闭','Off'),view:localText('仅观看','View'),control:localText('可操作','Control')};
+    const display=localText('应用与副屏','Apps & displays'), viewer=localText('桌面投屏','Desktop viewer');
+    return `<section class="permission-block">
+      <h3>${accessIcon('messages')}${localText('捕获的消息','Captured messages')}</h3>
+      ${shareButton(policy)}
+      ${scopeChoice('progress',localText('确认进度','Progress'),model.progress)}
+      <button class="scope-link by-binding" onclick="openScopeEditor(this,'bindings')"><span>${localText('按绑定设置','By binding')}</span><span class="scope-count"></span>${accessIcon('next')}</button>
+      ${Array.isArray(model.message_packages)?`<label class="access-setting"><span><strong>${localText('保留原消息来源限制','Keep previous source limits')}</strong>
+        <span class="access-sub">${escapeHtml(model.message_packages.join(', ')||localText('禁止所有来源','No sources'))}</span></span>
+        <input class="keep-sources" type="checkbox" role="switch" checked></label>`:''}
+      ${metrics?'':subscriptionButton()}
+    </section>
+    <section class="permission-block">
+      <h3>${accessIcon('allowed_apps')}${display}</h3>
+      ${scopeSegments('display-access',display,levels,displayLevel(policy))}
+      <div class="scope-apps">
+        <button class="scope-link add-scope" onclick="openScopeEditor(this,'app')">${accessIcon('plus')}${localText('添加应用','Add app')}</button>
+        <div class="scope-list"></div>
+        <label class="access-setting"><span><strong>${localText('其他应用','Other apps')}</strong><span class="access-sub scope-other"></span></span>
+          <input class="other-apps" type="checkbox" role="switch" ${policy.packages==null?'checked':''}></label>
+      </div>
+    </section>
+    <section class="permission-block">
+      <h3>${accessIcon('desktop')}${viewer}</h3>
+      ${scopeSegments('viewer-mode',viewer,levels,model.viewer)}
+      <span class="access-sub viewer-note"></span>
+      <label class="access-setting viewer-destroy"><span><strong>${localText('允许请求销毁副屏','Request display destruction')}</strong>
+        <span class="access-sub">${localText('每次在手机上单独确认。','Requires a separate phone decision each time.')}</span></span>
+        <input type="checkbox" role="switch" ${model.viewer_destroy?'checked':''}></label>
+    </section>
+    <section class="scope-editor permission-block"></section>`;
+  }
+
+  function scopedDraft(card) {
+    const display_access=card.querySelector('.display-access:checked').value;
+    const shared_threads=chosenThreads(card.querySelector('.share-entry[data-ids]'));
+    const permissions=JSON.parse(JSON.stringify(card.scope));
+    permissions.progress=shared_threads.length?card.querySelector('[data-permission=progress]').value:'deny';
+    if (!shared_threads.length) permissions.bindings={};
+    if (!card.querySelector('.keep-sources:checked')) permissions.message_packages=null;
+    permissions.viewer=card.querySelector('.viewer-mode:checked').value;
+    permissions.viewer_destroy=permissions.viewer==='control' && card.querySelector('.viewer-destroy input').checked;
+    const acknowledge=permissions.progress!=='deny'||Object.values(permissions.bindings).some(r=>r!=='deny');
+    const packages=card.querySelector('.other-apps').checked?null:Object.keys(permissions.apps);
+    return {packages,auto_renew:card.querySelector('.renew').checked,approval:display_access==='control'||acknowledge?'phone':'read_only',
+      shared_threads,display_access,acknowledge,permissions};
+  }
+
+  function updateScopedCard(card) {
+    if (card.editingScope) return;
+    const level=card.querySelector('.display-access:checked').value, control=level==='control';
+    const disabled=level==='off';
+    card.querySelector('.scope-apps').classList.toggle('hidden',disabled);
+    const other=card.querySelector('.other-apps').checked;
+    card.querySelector('.scope-other').textContent=!other?localText('禁止','Blocked'):control?
+      localText('手机会话确认，敏感操作另行确认。','Phone session. Sensitive actions still ask.'):displayLabel('view');
+    const apps=card.scope.apps;
+    const list=card.querySelector('.scope-list');
+    const oldScroll=list.scrollTop;
+    list.innerHTML=Object.entries(apps).map(([pkg,rules])=>{
+      const preset=new Set(Object.values(rules)).size===1?rules.tap:null;
+      const label=!control||preset==='deny'?displayLabel('view'):ruleNames()[preset]||localText('自定义','Custom');
+      return `<button class="scope-link" data-package="${escapeHtml(pkg)}" onclick="openScopeEditor(this,'app')">
+        <strong>${escapeHtml(appLabelFor(pkg))}</strong><span>${label}</span>${accessIcon('next')}</button>`;
+    }).join('')||`<div class="scope-empty">${other?localText('所有应用遵循下方设置','All apps use the setting below'):localText('尚未允许应用','No apps allowed')}</div>`;
+    list.scrollTop=oldScroll;
+    for (const input of card.querySelectorAll('.viewer-mode')) {
+      input.disabled=input.value!=='off' && (disabled || input.value==='control' && !control);
+      if(input.checked&&input.disabled)card.querySelector('.viewer-mode[value='+(disabled?'off':'view')+']').checked=true;
+    }
+    const viewer=card.querySelector('.viewer-mode:checked').value;
+    card.querySelector('.viewer-destroy').classList.toggle('hidden',viewer!=='control');
+    card.querySelector('.viewer-note').textContent=viewer==='control'
+      ?localText('默认观看。切换控制后首次输入需手机确认，仍受应用权限限制。','Starts in view mode. Control requires phone approval and follows app limits.')
+      :viewer==='view'?localText('电脑可观看，不能发送输入。','The desktop can watch without sending input.'):localText('不向电脑投屏。','Desktop viewing is off.');
+    const hasChats=chosenThreads(card.querySelector('.share-entry[data-ids]')).length>0;
+    const progress=card.querySelector('[data-permission=progress]');
+    progress.disabled=!hasChats;
+    if(!hasChats){progress.value='deny';card.scope.bindings={};}
+    const binding=card.querySelector('.by-binding');
+    binding.disabled=!hasChats;
+    const count=Object.keys(card.scope.bindings).length;
+    binding.querySelector('.scope-count').textContent=count?localText(count+' 项例外',count+' overrides'):localText('使用默认值','Default');
+    const dirty=JSON.stringify(scopedDraft(card))!==initialAccess;
+    const save=document.getElementById('saveAccessBtn');
+    save.disabled=!dirty;
+    save.textContent=dirty?localText('保存更改','Save changes'):localText('当前设置已生效','Access is up to date');
+    const sub=document.getElementById('accessSubtitle');
+    sub.textContent=dirty?localText('有未保存的更改','Unsaved changes'):localText('权限管理','Permissions');
+    sub.classList.toggle('access-save-note',dirty);
+  }
+
+  function scopePreset(button,rule) {
+    const panel=button.closest('.scope-editor');
+    for(const input of panel.querySelectorAll('select'))input.value=rule;
+    showScopePreset(panel);
+  }
+
+  function showScopePreset(panel) {
+    const values=[...panel.querySelectorAll('select')].map(s=>s.value);
+    for(const btn of panel.querySelectorAll('[data-preset]')) {
+      const active=values.every(v=>v===btn.dataset.preset);
+      btn.classList.toggle('active',active);
+      btn.setAttribute('aria-pressed',String(active));
+    }
+  }
+
+  async function openScopeEditor(button,kind) {
+    const card=button.closest('.agent-policy'), agent=editingAgent;
+    if(!card?.scope || card.editingScope || !agent || agentSaving)return;
+    const body=card.closest('.access-body'), panel=card.querySelector('.scope-editor');
+    const pkg=button.dataset.package;
+    const page=card.editingScope={kind,pkg,scroll:body.scrollTop};
+    const save=document.getElementById('saveAccessBtn');
+    save.textContent=localText('完成','Done');
+    save.disabled=kind==='bindings';
+    card.classList.add('scope-open');
+    document.getElementById('accessTitle').textContent=kind==='bindings'?localText('确认进度','Confirm progress'):
+      (pkg?appLabelFor(pkg):localText('添加应用','Add app'));
+    const sub=document.getElementById('accessSubtitle');
+    sub.classList.remove('access-save-note');
+    sub.textContent=agent.name;
+    body.scrollTop=0;
+    if(kind==='bindings') {
+      panel.textContent=tr('msg_loading');
+      const res=await callRpc('manage_subscriptions',{sha384:agent.sha384,op:'list'});
+      if(!card.isConnected || editingAgent!==agent || card.editingScope!==page)return;
+      if(!res.ok||!Array.isArray(res.data?.subscriptions)){
+        panel.textContent=localText('获取绑定失败，请返回重试。','Could not load bindings. Go back to retry.');
+        return;
+      }
+      const names={inherit:localText('默认','Default'),...ruleNames()};
+      panel.innerHTML=`<h3>${localText('按绑定设置','By binding')}</h3><p class="access-sub">${localText('默认设置适用于新绑定。改名保留例外。','New bindings use the default. Overrides follow a rename.')}</p>`+
+        (res.data.subscriptions.map(row=>{
+          if(!/^b:[0-9a-f]{32}$/.test(row.binding_id))return '';
+          return scopeChoice(row.binding_id,row.subscription,card.scope.bindings[row.binding_id]||'inherit',names);
+        }).join('')||`<p>${localText('暂无绑定','No bindings yet')}</p>`);
+      save.disabled=false;
+      return;
+    }
+    const rules=card.scope.apps[pkg]||uniformRules('deny');
+    const control=card.querySelector('.display-access:checked').value==='control';
+    const removeLabel=card.querySelector('.other-apps').checked
+      ?localText('改用其他应用的设置','Use other apps setting')
+      :localText('移除应用','Remove app');
+    panel.innerHTML=(pkg?`<div class="access-sub mono">${escapeHtml(pkg)}</div>`:
+      `<input class="scope-package" type="text" autocomplete="off" spellcheck="false" autocapitalize="off" aria-label="${localText('应用包名','Package name')}" placeholder="${localText('应用包名','Android package name')}">
+      <div class="scope-presets">${['com.tencent.mobileqq','com.tencent.mm'].filter(p=>!Object.hasOwn(card.scope.apps,p)).map(p=>
+        `<button class="chip" onclick="this.closest('.scope-editor').querySelector('input').value='${p}'">${appLabelFor(p)}</button>`).join('')}</div>`)+
+      (control?`<div class="segmented scope-presets">${Object.entries({deny:localText('仅观看','View'),session:localText('手机确认','Ask'),auto:localText('自动','Auto')}).map(([r,t])=>
+        `<button class="seg-btn" data-preset="${r}" onclick="scopePreset(this,'${r}')">${t}</button>`).join('')}</div>
+        ${actionKeys.map(k=>scopeChoice(k,actionNames()[k],rules[k])).join('')}
+        <p class="access-sub">${localText('敏感操作仍需确认。点按也可能发送表情或图片，仅观看可禁止所有输入。','Sensitive actions still ask. A tap can send a sticker or photo. Choose View to block all input.')}</p>`
+        :`<p>${localText('仅允许查看副屏。','View only.')}</p>`)+
+      (pkg?`<button class="btn danger btn-full" onclick="finishScopeEditor(true,true)">${removeLabel}</button>`:'');
+    panel.oninput=()=>showScopePreset(panel);
+    showScopePreset(panel);
+  }
+
+  function finishScopeEditor(apply,remove=false) {
+    const card=document.querySelector('#agentEditor .agent-policy'),page=card?.editingScope;
+    if (!page)return;
+    const panel=card.querySelector('.scope-editor');
+    if(apply) {
+      const entries=[...panel.querySelectorAll('select')].map(s=>[s.dataset.permission,s.value]);
+      if(page.kind==='bindings'){
+        card.scope.bindings=Object.fromEntries(entries.filter(([,r])=>r!=='inherit'));
+      }else{
+        const pkg=page.pkg||panel.querySelector('.scope-package').value.trim();
+        if(!/^[A-Za-z][\w]*(?:\.[A-Za-z][\w]*)+$/.test(pkg)||pkg.length>255)
+          return showToast(localText('请输入有效的应用包名','Enter a valid package name'));
+        if(!page.pkg && (Object.hasOwn(card.scope.apps,pkg)||Object.keys(card.scope.apps).length>=64))
+          return showToast(localText('已添加或已达到上限','Already listed or limit reached'));
+        if(remove)delete card.scope.apps[pkg];
+        else card.scope.apps[pkg]=entries.length?Object.fromEntries(entries):card.scope.apps[pkg]||uniformRules('deny');
+      }
+    }
+    card.editingScope=null;
+    panel.replaceChildren();
+    panel.oninput=null;
+    card.classList.remove('scope-open');
+    document.getElementById('accessTitle').textContent=editingAgent.name;
+    updateScopedCard(card);
+    card.closest('.access-body').scrollTop=page.scroll;
   }
 
   function displayPermissions(policy) {
@@ -6421,8 +6676,9 @@
     const body=binding?.panel || button.closest('.access-body');
     const panel=document.getElementById('sharePicker');
     const grants=chosenThreads(button);
+    const draft=policyDraft(card);
     const state=sharePicker={button,binding,scroll:body.scrollTop,groupPrefix:resolvesGroups?'r_':'g_',
-      packages:policyDraft(card).packages,capacity:64-(binding?grants.length:0),
+      packages:draft.permissions?draft.permissions.message_packages:draft.packages,capacity:64-(binding?grants.length:0),
       original:new Set(grants),selected:new Set(binding ? binding.form.additions.map(row=>row.id) : grants),
       entries:new Map(),missing:[],loading:true,failed:false};
     body.classList.add('hidden');
@@ -6458,6 +6714,7 @@
   }
 
   function policyDraft(card) {
+    if(card.scope)return scopedDraft(card);
     const packages = card.querySelector('.limited').checked
       ? [...new Set(card.querySelector('textarea').value.split(/[\s,，]+/).filter(Boolean))] : null;
     const auto_renew = card.querySelector('.renew').checked;
@@ -6517,6 +6774,7 @@
   let hasPhoneApproval = false;
 
   function updateAccessEditor(card) {
+    if(card.scope)return updateScopedCard(card);
     const limited = card.querySelector('.limited');
     const display = card.querySelector('.display-access:checked');
     const control = !display || display.value === 'control';
@@ -6568,6 +6826,7 @@
     const editor=document.getElementById('agentEditor');
     editor.innerHTML=agentDetails(agent,hasPhoneApproval);
     const card=editor.querySelector('.agent-policy');
+    if(card.querySelector('.scope-editor'))card.scope=scopedModel(agent.policy);
     initialAccess=JSON.stringify(policyDraft(card));
     updateAccessEditor(card);
     return card;
@@ -6599,7 +6858,7 @@
       const sub = document.getElementById('accessSubtitle');
       sub.classList.remove('access-save-note');
       sub.textContent = localText('在电脑的 Prism Gateway 选择添加设备，用手机扫码或在这里粘贴 3 分钟内有效的链接。','Choose Add device in Prism Gateway on the computer. Scan its QR code or paste its link here within 3 minutes.');
-      document.getElementById('pairApproval').innerHTML = hasPhoneApproval ? approvalSelect('phone') : '';
+      document.getElementById('pairApproval').innerHTML = hasPhoneApproval ? approvalSelect(scopedAccess?'disabled':'phone') : '';
       document.getElementById('inviteCode').value = '';
       save.textContent = tr('pair_review');
       save.disabled = false;
@@ -6612,6 +6871,7 @@
   }
 
   function closeAccessSheet() {
+    if(document.querySelector('#agentEditor .scope-open'))return finishScopeEditor(false);
     if (sharePicker) return finishSharePicker(false);
     if (subscriptionPage) return leaveSubscriptions();
     editingAgent = null;
@@ -6632,6 +6892,7 @@
   }
 
   function commitAccessSheet() {
+    if(document.querySelector('#agentEditor .scope-open'))return finishScopeEditor(true);
     if (sharePicker) return finishSharePicker(true);
     if (subscriptionPage) return saveSubscription();
     if (editingAgent) saveAgentPolicy();
@@ -6642,6 +6903,7 @@
   function operationLabel(tool) {
     return ({
       ack_shared_messages: localText('确认订阅进度','Confirm subscription progress'),
+      create:localText('新建副屏','Create display'),destroy:localText('销毁副屏','Destroy display'),reopen:localText('重开应用','Reopen app'),
       manage_virtual_display: localText('管理副屏','Manage displays'),
       launch_app: localText('启动应用','Launch app'),
       read_scroll_feed: localText('滚动并读取','Scroll and read'),
@@ -6698,7 +6960,7 @@
     rows.innerHTML = res.data.entries.map(item => {
       const {action, outcome} = item;
       if (!Object.hasOwn(results, outcome) || !Number.isSafeInteger(item.at_ms)) return '';
-      const label = action.kind === 'session' ? 'MCP · ' + (operationLabel(action.tool) || localText('访问请求','Access request')) : actions[action.kind];
+      const label = action.kind==='once'?(action.viewer?localText('投屏','Viewer'):'MCP')+' · '+(operationLabel(action.tool)||localText('单次确认','Once')):action.kind === 'session' ? 'MCP · ' + (operationLabel(action.tool) || localText('访问请求','Access request')) : actions[action.kind];
       return `<div class="history-entry">
         <div><strong>${escapeHtml(item.name)}</strong><span class="result ${outcome}">${results[outcome]}</span></div>
         <div>${escapeHtml(label)}${item.duration ? ' · ' + grantDurationLabel(item.duration) : ''}</div>
@@ -6798,11 +7060,19 @@
     }
     let detail;
     const picker = session ? grantDurationControl(item.duration_options) : '';
-    if (op.kind === 'session' && typeof tool === 'string') {
-      detail = tool + ' · ' + localText('仅允许本次连接在已有权限内操作。敏感操作仍需逐次确认。',
+    const app=op.package?escapeHtml(appLabelFor(op.package))+' · ':'';
+    if(op.kind==='once' && typeof tool==='string'){
+      detail=app+tool+' · '+localText('仅本次','This action only');
+    } else if (op.kind === 'session' && op.package && typeof tool === 'string') {
+      detail=app+tool+' · '+localText('本次连接可执行该应用中设为「会话确认」的操作。敏感操作仍需单独批准。',
+        'Covers this app’s per-session actions on this connection. Sensitive actions still ask.');
+    } else if (op.kind === 'session' && op.tool==='ack_shared_messages' && scopedAccess) {
+      detail=tool+' · '+localText('只允许此连接确认当前绑定的进度。','Only this binding on this connection.');
+    } else if (op.kind === 'session' && typeof tool === 'string') {
+      detail = app + tool + ' · ' + localText('仅允许本次连接在已有权限内操作。敏感操作仍需逐次确认。',
         'This session can only use existing permissions. Sensitive actions still need approval.');
     } else if (op.kind === 'viewer') {
-      detail = localText('允许电脑直接操作投屏，包括点击、输入和结束副屏。','Allow direct viewer control, including taps, text entry and closing displays.');
+      detail=app+localText('允许此投屏连接在权限范围内直接操作应用。','Allow direct input on this viewer connection within the current permissions.');
     } else if (op.kind === 'tap' || op.kind === 'double_tap') {
       const gesture = op.kind === 'double_tap' ? localText('双击','Double tap')
         : op.long_press_ms ? localText('长按','Long press') + ' ' + Number(op.long_press_ms) + ' ms'
@@ -6821,7 +7091,7 @@
     return `<div class="rule-card approval-request" data-request="${item.request}" data-pin="${item.sha384}">
       <div class="rule-top"><strong class="agent-name">${escapeHtml(item.name)}</strong>
         <span class="time-left" data-until="${Date.now()+Number(item.seconds)*1000}">${Math.max(0,Number(item.seconds))} s</span></div>
-      <div class="rule-summary">${detail}</div>
+      <div class="rule-summary">${op.kind==='viewer'||op.viewer?localText('桌面投屏','Desktop viewer'):'MCP'} · ${detail}</div>
       ${picker}
       <div class="btn-row">
         <button class="btn btn-tonal" onclick="decideOperation(this,false)">${localText('拒绝','Deny')}</button>
@@ -6988,6 +7258,7 @@
     return `<div class="agent-policy" oninput="updateAccessEditor(this)">
       ${metrics}
       ${capable ? temporaryAccess(item) : ''}
+      ${scopedAccess && split ? scopedPermissions(item,metrics) : `
       ${messagePermissions(policy, split, !metrics)}
       <section class="permission-block">
       ${split ? displayPermissions(policy) : capable ? approvalSelect(policy.approval === 'desktop' ? 'phone' : policy.approval || 'phone', true) : ''}
@@ -7001,7 +7272,7 @@
           aria-label="${localText('允许的应用','Allowed apps')}" placeholder="com.android.calculator2">${escapeHtml(packages.join('\n'))}</textarea>
         <div class="hint"></div>
       </div>
-      </section>
+      </section>`}
       <details class="identity-certificate">
       <summary>${accessIcon('shield')}<span><strong>${localText('配对证书','Pairing certificate')}</strong>
         <span class="access-sub">${agentExpiry(item.expires_at)}</span></span>${accessIcon('next')}</summary>
@@ -7097,16 +7368,37 @@
       showToast(localText('请先指定允许的应用','List at least one allowed app'));
       return;
     }
-    const apps = packages == null ? localText('遵循全局限制','Global limits') :
+    const apps = policy.permissions ? (packages==null?localText("含其他应用","Includes unlisted apps"):localText(packages.length+" 个应用",packages.length+" listed apps")) : packages == null ? localText('遵循全局限制','Global limits') :
       (packages.join(', ') || localText('禁止所有应用','Block all apps'));
     const summary = [policy.display_access && displayLabel(policy.display_access),
-      approval && (!policy.display_access || policy.display_access === 'control') && approvalLabel(approval), apps,
+      !policy.permissions && approval && (!policy.display_access || policy.display_access === 'control') && approvalLabel(approval), apps,
       auto_renew ? localText('允许自动续期','Renewal allowed') : localText('关闭自动续期','Renewal off')];
     if (shared_threads?.length) summary.push(localText(
       '共享 ' + shared_threads.length + ' 个会话，允许随时读取历史和新消息',
       'Read past and future messages without prompts (' + shared_threads.length + ' selected)'));
     else if (editingAgent.policy?.shared_threads?.length) summary.push(localText('撤销全部消息共享','Stop sharing all conversations'));
-    if (shared_threads?.length && policy.display_access) summary.push(policy.acknowledge
+    if(policy.permissions) {
+      const scopes=policy.permissions;
+      if(shared_threads.length)summary.push(localText('确认进度 · ','Progress · ')+ruleNames()[scopes.progress]+
+        (Object.keys(scopes.bindings).length?localText('，含绑定例外',' with overrides'):''));
+      const before=scopedModel(agent.policy);
+      if(before.message_packages && !scopes.message_packages)
+        summary.push(localText('移除原有消息来源限制','Remove previous message source limits'));
+      if(policy.display_access!=='off' && packages==null) {
+        for(const pkg of Object.keys(before.apps)) {
+          if(!Object.hasOwn(scopes.apps,pkg))summary.push(appLabelFor(pkg)+localText(' 改用其他应用的设置',' will use the other apps setting'));
+        }
+      }
+      if(policy.display_access==='control'){
+        for(const [pkg,rules] of Object.entries(scopes.apps)){
+          if(JSON.stringify(before.apps[pkg])===JSON.stringify(rules) && displayLevel(agent.policy)==='control')continue;
+          const changes=actionKeys.filter(k=>!before.apps[pkg]||before.apps[pkg][k]!==rules[k]||displayLevel(agent.policy)!=='control');
+          const labels=changes.map(k=>actionNames()[k]+' · '+ruleNames()[rules[k]]);
+          summary.push(appLabelFor(pkg)+' — '+(new Set(Object.values(rules)).size===1?(rules.tap==='deny'?displayLabel('view'):ruleNames()[rules.tap]):labels.join(', ')));
+        }
+      }
+      summary.push(localText('投屏 · ','Viewer · ')+displayLabel(scopes.viewer)+(scopes.viewer_destroy?localText('，可申请销毁',' with destruction requests'):''));
+    }else if (shared_threads?.length && policy.display_access) summary.push(policy.acknowledge
       ? localText('可确认订阅进度','Progress confirmation allowed') : localText('消息只读','Read-only messages'));
     if (continueToSubscriptions) summary.unshift(localText('保存授权并进入消息订阅','Save changes and open Subscriptions'));
     openConfirm(name, summary.filter(Boolean).join(' · '), async () => {
@@ -7183,7 +7475,7 @@
     if (currentView !== 'agents') selectView('agents');
     const [,addr,name,pin] = match;
     const approval = document.querySelector('#accessScrim.open #pairApproval .approval-mode:checked')?.value
-      || (hasPhoneApproval ? 'phone' : undefined);
+      || (hasPhoneApproval ? (scopedAccess?'disabled':'phone') : undefined);
     openConfirm(localText('配对并授权','Pair and approve') + ' · ' + name,
       localText('请核对申请指纹。配对后将开启当前局域网访问。','Compare the request fingerprint. Pairing enables LAN access.') + ' ' + addr + ' · ' + approvalLabel(approval || 'phone'),
       () => saveAccess('pair_agent',{invite,approval}), groupedFingerprint(pin), true);
@@ -7217,6 +7509,7 @@
     const capable = data.phone_approval === true;
     hasPhoneApproval = capable;
     supportsSplitAccess = data.split_permissions === true;
+    scopedAccess=data.scoped_permissions===true;
     hasConversationSharing = data.conversation_sharing === true;
     resolvesGroups = data.resolved_groups === true;
     if (capable) renderOperations(data.operations);
@@ -7248,7 +7541,7 @@
       return `<div class="rule-card agent-pending">
         <strong class="agent-name">${escapeHtml(item.name)}</strong>
         <code class="agent-pin">${escapeHtml(groupedFingerprint(item.sha384))}</code>
-        ${capable ? approvalSelect('phone') : ''}
+        ${capable ? approvalSelect(scopedAccess?'disabled':'phone') : ''}
         <div class="btn-row">${button('reject','btn-tonal')}${button('approve','btn-primary')}</div>
       </div>`;
     }).join('');

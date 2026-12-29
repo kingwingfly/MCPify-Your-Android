@@ -221,7 +221,10 @@ pub(crate) async fn check_internal_vd_gate(
         .and_then(|m| m.get(&display_id).cloned())
     {
         state.check_window_apps(&mock_win)?;
-        if vd.input.help.is_some() && vd.foreground_pkg.as_ref() != Some(&mock_win.foreground_pkg) {
+        if (vd.input.help.is_some()
+            || (stream.is_none() && viewer.is_none() && state.has_app_limits()))
+            && vd.foreground_pkg.as_ref() != Some(&mock_win.foreground_pkg)
+        {
             bail!("OWNER_ASSISTANCE");
         }
         return match gate::evaluate_display_gate(
@@ -239,7 +242,9 @@ pub(crate) async fn check_internal_vd_gate(
     let window =
         gate::check_display_context(display_id, Some(display_id), effective_lockscreen).await?;
     state.check_window_apps(&window)?;
-    if vd.input.help.is_some() && vd.foreground_pkg.as_ref() != Some(&window.foreground_pkg) {
+    if (vd.input.help.is_some() || (stream.is_none() && viewer.is_none() && state.has_app_limits()))
+        && vd.foreground_pkg.as_ref() != Some(&window.foreground_pkg)
+    {
         bail!("OWNER_ASSISTANCE");
     }
     state.publish_gate_check(&vd, stream, &permit)
@@ -961,26 +966,59 @@ async fn handle_vd_input(
     if vd.human_locked {
         return json_error(StatusCode::FORBIDDEN, "VD_HUMAN_LOCKED");
     }
-    if connection.approval(&state).uses_phone() {
-        if connection.authorize_viewer(&state).await.is_err() {
-            return json_error(StatusCode::FORBIDDEN, "PHONE_APPROVAL_REQUIRED");
-        }
-        // An approval may take long enough for Android to recycle a display ID.
-        if !state.active_vd(display_id).is_some_and(|current| {
-            !current.human_locked && current.check_viewer_target(&vd).is_ok()
-        }) {
-            return json_error(StatusCode::CONFLICT, "DISPLAY_CHANGED");
-        }
+    use phone_mcp_core::permissions::Action as Cap;
+    let actions: &[Cap] = match &cmd {
+        InternalVdInputReq::Destroy => &[Cap::Destroy],
+        InternalVdInputReq::Relaunch => &[Cap::Launch],
+        InternalVdInputReq::Touch { .. } => &[Cap::Tap, Cap::Swipe],
+        InternalVdInputReq::Scroll { .. } => &[Cap::Swipe],
+        InternalVdInputReq::Key { keycode: 66 } => &[Cap::Key, Cap::Submit],
+        InternalVdInputReq::Key { .. } => &[Cap::Key],
+        InternalVdInputReq::CommitText { .. } => &[Cap::Text],
+    };
+    let change = if matches!(
+        cmd,
+        InternalVdInputReq::Destroy | InternalVdInputReq::Relaunch
+    ) {
+        let Ok(change) = vd.prepare_change() else {
+            return json_error(StatusCode::CONFLICT, "INPUT_BUSY");
+        };
+        Some(change)
+    } else {
+        None
+    };
+    let Ok(commit) = connection.commit(&state) else {
+        return json_error(StatusCode::FORBIDDEN, "ACT_PAUSED_BY_USER");
+    };
+    if connection
+        .viewer(
+            &state,
+            vd.foreground_pkg.as_deref(),
+            actions,
+            matches!(
+                cmd,
+                InternalVdInputReq::Touch {
+                    phase: VdTouchAction::Move | VdTouchAction::Up | VdTouchAction::Cancel,
+                    ..
+                }
+            ),
+            &commit,
+        )
+        .await
+        .is_err()
+    {
+        return json_error(StatusCode::FORBIDDEN, "VIEWER_ACTION_DENIED");
     }
-    match cmd {
-        InternalVdInputReq::Destroy => {
+    if !state
+        .active_vd(display_id)
+        .is_some_and(|current| !current.human_locked && current.check_viewer_target(&vd).is_ok())
+    {
+        return json_error(StatusCode::CONFLICT, "DISPLAY_CHANGED");
+    }
+    match (cmd, change) {
+        (InternalVdInputReq::Destroy, Some(change)) => {
             match state
-                .destroy_checked(
-                    Some(display_id),
-                    true,
-                    VdCloseReason::DismissedByUser,
-                    Some(&vd),
-                )
+                .destroy_authorized(change, VdCloseReason::DismissedByUser, &commit)
                 .await
             {
                 Ok((destroyed, _)) => json_ok(serde_json::json!({
@@ -991,7 +1029,7 @@ async fn handle_vd_input(
                 Err(e)
                     if matches!(
                         e.to_string().as_str(),
-                        "OWNER_ASSISTANCE" | "DISPLAY_CHANGED"
+                        "OWNER_ASSISTANCE" | "DISPLAY_CHANGED" | "INPUT_BUSY"
                     ) =>
                 {
                     json_error(StatusCode::CONFLICT, e.to_string())
@@ -999,7 +1037,10 @@ async fn handle_vd_input(
                 Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
             }
         }
-        InternalVdInputReq::Relaunch => match state.relaunch_checked(display_id, Some(&vd)).await {
+        (InternalVdInputReq::Relaunch, Some(change)) => match state
+            .relaunch_authorized(display_id, Some(change), Some(&commit))
+            .await
+        {
             Ok(pkg) => {
                 let _ = state.record_desktop_input(display_id);
                 json_ok(serde_json::json!({
@@ -1018,7 +1059,10 @@ async fn handle_vd_input(
                     || msg.contains("VD_APP_CONFLICT")
                 {
                     StatusCode::FORBIDDEN
-                } else if msg.contains("DISPLAY_CHANGED") || msg.contains("OWNER_ASSISTANCE") {
+                } else if msg.contains("DISPLAY_CHANGED")
+                    || msg.contains("OWNER_ASSISTANCE")
+                    || msg == "INPUT_BUSY"
+                {
                     StatusCode::CONFLICT
                 } else if msg.contains("NO_PREVIOUS_APP")
                     || msg.contains("INVALID_DISPLAY_ID")
@@ -1031,7 +1075,7 @@ async fn handle_vd_input(
                 json_error(status, msg)
             }
         },
-        interactive => {
+        (interactive, _) => {
             if state.kill_switch().act_paused {
                 return json_error(
                     StatusCode::FORBIDDEN,
@@ -1120,7 +1164,7 @@ async fn handle_vd_input(
             let Ok(turn) = state.human_turn(&vd).await else {
                 return json_error(StatusCode::CONFLICT, "DISPLAY_CHANGED");
             };
-            if state.kill_switch().act_paused || connection.check(&state).is_err() {
+            if commit.run(|| connection.check(&state)).is_err() {
                 return json_error(StatusCode::FORBIDDEN, "ACTUATION_UNAVAILABLE");
             }
             // Trigger 5s HUMAN_ACTIVE_YIELD & invalidate stale SnapshotCache for this display_id!

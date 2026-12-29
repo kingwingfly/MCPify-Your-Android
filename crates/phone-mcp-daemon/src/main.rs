@@ -459,6 +459,40 @@ async fn dispatch_authed_http(
                 .as_ref()
                 .map_or_else(|| "global".to_owned(), |apps| apps.len().to_string());
             reply = reply.header("x-prism-app-scope", scope);
+            if let Some(perms) = &leaf.policy.permissions {
+                use phone_mcp_core::permissions::Action::*;
+                let actions = [
+                    (Launch, "launch"),
+                    (Tap, "tap"),
+                    (Swipe, "swipe"),
+                    (Text, "text"),
+                    (Key, "key"),
+                    (Submit, "submit"),
+                    (Destroy, "destroy"),
+                ];
+                let enabled = actions
+                    .into_iter()
+                    .filter_map(|(a, name)| leaf.policy.may_use(state.mode, a).then_some(name))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                reply = reply
+                    .header(
+                        "x-prism-actions",
+                        if enabled.is_empty() { "none" } else { &enabled },
+                    )
+                    .header(
+                        "x-prism-viewer",
+                        match perms.viewer {
+                            phone_mcp_core::config::DisplayAccess::Off => "off",
+                            phone_mcp_core::config::DisplayAccess::View => "view",
+                            phone_mcp_core::config::DisplayAccess::Control => "control",
+                        },
+                    )
+                    .header(
+                        "x-prism-viewer-destroy",
+                        if perms.viewer_destroy { "1" } else { "0" },
+                    );
+            }
             if state.mode == RuntimeMode::Root {
                 reply = reply.header("x-prism-chat-grants", leaf.policy.shared_threads.len());
             }
@@ -565,8 +599,11 @@ async fn dispatch_authed_http(
         && (path == "/mcp/act"
             || path.starts_with("/mcp/act/")
             || path.starts_with("/internal/vd/"))
-        && (connection.check(&state).is_err()
-            || path.starts_with("/internal/vd/") && !connection.controls_display())
+        && if path.starts_with("/internal/vd/") {
+            !connection.can_watch(&state)
+        } else {
+            connection.check(&state).is_err()
+        }
     {
         return Ok(axum::response::Response::builder()
             .status(StatusCode::FORBIDDEN)
@@ -609,10 +646,23 @@ async fn dispatch_authed_http(
         if !state.has_handoff(key) {
             return Ok(reply(StatusCode::NOT_FOUND, "HANDOFF_EXPIRED"));
         }
-        if connection.authorize_viewer(&state).await.is_err() {
+        let (Ok(pkg), Ok(commit)) = (state.handoff_package(key), connection.commit(&state)) else {
+            return Ok(reply(StatusCode::FORBIDDEN, "HANDOFF_UNAVAILABLE"));
+        };
+        if connection
+            .viewer(
+                &state,
+                Some(&pkg),
+                &[phone_mcp_core::permissions::Action::Launch],
+                false,
+                &commit,
+            )
+            .await
+            .is_err()
+        {
             return Ok(reply(StatusCode::FORBIDDEN, "PHONE_APPROVAL_REQUIRED"));
         }
-        return Ok(match state.reopen_handoff(key).await {
+        return Ok(match state.reopen_authorized(key, Some(&commit)).await {
             Ok(_) => reply(StatusCode::NO_CONTENT, ""),
             Err(e) if e.to_string().starts_with("HANDOFF_EXPIRED") => {
                 reply(StatusCode::NOT_FOUND, "HANDOFF_EXPIRED")

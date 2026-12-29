@@ -176,6 +176,7 @@ enum Action {
     Policy(Box<policy::Edit>),
     Status,
     Pull(Pull),
+    ResolveAck(String),
     Ack(ActCommit, Ack),
 }
 
@@ -216,6 +217,22 @@ impl Request {
             expected: Some(policy),
             action: pull.map_or(Action::Status, Action::Pull),
         }
+    }
+    pub(crate) fn resolve_ack(
+        paths: &ModePaths,
+        client: &AllowedClientEntry,
+        selector: String,
+    ) -> Result<Self> {
+        ensure!(
+            client.role == ClientRole::Act && client.policy.can_ack(),
+            "ACK_NOT_ALLOWED"
+        );
+        Ok(Self {
+            paths: paths.clone(),
+            pin: Some(parse_sha384_hex(&client.sha384)?),
+            expected: Some(client.policy.clone()),
+            action: Action::ResolveAck(selector),
+        })
     }
     pub(crate) fn ack(
         paths: &ModePaths,
@@ -286,7 +303,7 @@ struct Identity<'a> {
 impl Progress {
     fn readable(&self, grant: &str, policy: &IdentityPolicy) -> bool {
         policy.shared_threads.iter().any(|id| id == grant)
-            && policy.allows(&self.package)
+            && policy.message_allows(&self.package)
             && !safety::is_capture_denied_package(&self.package)
     }
 }
@@ -472,9 +489,25 @@ impl StorageActor {
                 result["definitions"] = json!(ledger.summaries());
                 Ok(result)
             }
+            Action::ResolveAck(mut selector) => {
+                resolve(entries, &mut selector)?;
+                let sub = active(entries, &selector)?;
+                ensure!(
+                    leaf.policy.progress_rule(&sub.binding_id)
+                        != phone_mcp_core::permissions::Rule::Deny,
+                    "ACK_NOT_ALLOWED"
+                );
+                Ok(json!(sub.binding_id))
+            }
             Action::Ack(permit, mut ack) => {
                 ensure!(leaf.policy.can_ack(), "AGENT_READ_ONLY");
                 resolve(entries, &mut ack.subscription)?;
+                ensure!(
+                    leaf.policy
+                        .progress_rule(&active(entries, &ack.subscription)?.binding_id)
+                        != phone_mcp_core::permissions::Rule::Deny,
+                    "ACK_NOT_ALLOWED"
+                );
                 let advanced = self.acknowledge(entries, &identity, ack)?;
                 if advanced {
                     let sealed = self.seal_ledger(&ledger)?;
@@ -503,7 +536,8 @@ impl StorageActor {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
             .optional()?;
-        Ok(row.filter(|(p, _, _)| policy.allows(p) && !safety::is_capture_denied_package(p)))
+        Ok(row
+            .filter(|(p, _, _)| policy.message_allows(p) && !safety::is_capture_denied_package(p)))
     }
 
     fn save_subscriptions(&self, ledger: &mut Ledger, clients: &AllowedClients) -> Result<()> {

@@ -165,7 +165,30 @@ pub struct ManagedVdEntry {
     pub created_seq: u64,
 }
 
+/// Capture the display and its completed write count before prompting. The
+/// snapshot borrows the original entry without holding a lock during approval.
+#[derive(Clone, Copy)]
+pub(crate) struct DisplayChange<'a> {
+    display: &'a ManagedVdEntry,
+    writes: u64,
+}
+
+impl DisplayChange<'_> {
+    fn check(&self, current: &ManagedVdEntry, writes: u64) -> Result<()> {
+        current.check_viewer_target(self.display)?;
+        anyhow::ensure!(writes == self.writes, "DISPLAY_CHANGED");
+        Ok(())
+    }
+}
+
 impl ManagedVdEntry {
+    pub(crate) fn prepare_change(&self) -> Result<DisplayChange<'_>> {
+        Ok(DisplayChange {
+            display: self,
+            writes: *self.input.turn.try_lock().context("INPUT_BUSY")?,
+        })
+    }
+
     /// Refresh dimensions in place. Polling a route must never replace the
     /// input mutex or reset the takeover timer of an existing display.
     fn update_layout(&mut self, width: u32, height: u32, dpi: u32) -> bool {
@@ -203,12 +226,36 @@ pub struct MatchedRule {
 /// The short read guard serializes synchronous commit with a concurrent pause.
 #[derive(Clone)]
 pub struct ActCommit {
+    leaf: Option<Arc<phone_mcp_core::config::AllowedClientEntry>>,
+    deadline: Arc<SyncMutex<Option<tokio::time::Instant>>>,
     policy: Arc<RwLock<(KillSwitch, CancellationToken)>>,
     permit: CancellationToken,
     connection: CancellationToken,
 }
 
 impl ActCommit {
+    // Lifecycle operations may have waited on probes and the Android worker
+    // since the prompt. Recheck the original pin while holding the display lock.
+    fn check_lifecycle(&self, state: &DaemonState) -> Result<()> {
+        self.run(|| {
+            if let Some(leaf) = &self.leaf {
+                anyhow::ensure!(
+                    state.identity_scope.as_deref() == Some(leaf.scope()),
+                    "AGENT_AUTHORIZATION_CHANGED"
+                );
+                approval::current(&state.paths, leaf)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn limit(&self, until: Option<tokio::time::Instant>) {
+        if let Some(t) = until {
+            let mut end = self.deadline.lock();
+            *end = Some(end.map_or(t, |previous| t.min(previous)));
+        }
+    }
+
     #[cfg(test)]
     pub fn for_storage_test() -> Self {
         Self {
@@ -218,6 +265,8 @@ impl ActCommit {
             ))),
             permit: CancellationToken::new(),
             connection: CancellationToken::new(),
+            leaf: None,
+            deadline: Default::default(),
         }
     }
 
@@ -227,6 +276,13 @@ impl ActCommit {
 
     pub fn run<T>(&self, write: impl FnOnce() -> Result<T>) -> Result<T> {
         let current = self.policy.read();
+        if self
+            .deadline
+            .lock()
+            .is_some_and(|t| tokio::time::Instant::now() >= t)
+        {
+            bail!("APPROVAL_EXPIRED")
+        }
         // The SQLite actor can outlive the request future that enqueued this write.
         if self.connection.is_cancelled() {
             bail!("CLIENT_DISCONNECTED: authorization lost before commit");
@@ -470,6 +526,8 @@ impl DaemonState {
         Ok(ActCommit {
             policy: self.policy.clone(),
             permit: self.act_permit()?,
+            leaf: None,
+            deadline: Default::default(),
             connection,
         })
     }
@@ -570,7 +628,18 @@ impl DaemonState {
         } else {
             None
         };
+        let policy = self.identity_policy().ok();
+        let viewer = policy
+            .as_ref()
+            .map(|p| p.viewer_access())
+            .unwrap_or(phone_mcp_core::config::DisplayAccess::Off);
+        let can_destroy = viewer == phone_mcp_core::config::DisplayAccess::Control
+            && policy
+                .as_ref()
+                .is_some_and(|p| p.permissions.as_ref().is_none_or(|r| r.viewer_destroy));
         serde_json::json!({
+            "viewer_access":viewer,
+            "viewer_destroy":can_destroy,
             "active_displays": active_displays,
             "phone_handoff": handoff,
             "act_paused": ks.act_paused,
@@ -1011,6 +1080,13 @@ impl DaemonState {
         ))
     }
 
+    pub fn handoff_package(&self, key: VdHandoff) -> Result<String> {
+        self.last_phone_handoff()
+            .filter(|(k, _)| *k == key && self.active_vds().is_empty())
+            .and_then(|(_, entry)| entry.foreground_pkg)
+            .context("HANDOFF_EXPIRED")
+    }
+
     pub fn has_handoff(&self, key: VdHandoff) -> bool {
         self.last_phone_handoff()
             .is_some_and(|(current, _)| current == key)
@@ -1019,7 +1095,16 @@ impl DaemonState {
 
     /// An explicit, signed request from the original owner. The retired ID
     /// is only a reference. Never send input to it or to the phone display.
+    #[cfg(test)]
     pub async fn reopen_handoff(&self, key: VdHandoff) -> Result<(u32, String)> {
+        self.reopen_authorized(key, None).await
+    }
+
+    pub async fn reopen_authorized(
+        &self,
+        key: VdHandoff,
+        commit: Option<&ActCommit>,
+    ) -> Result<(u32, String)> {
         let permit = self.act_permit()?;
         let _launch = self.launch_lock.lock().await;
         let _lifecycle = self.vd_lifecycle.lock().await;
@@ -1033,7 +1118,7 @@ impl DaemonState {
         let main = gate::check_display_context(0, None, false).await?;
         let package = entry.foreground_pkg.as_deref().context("HANDOFF_EXPIRED")?;
         gate::check_main_display_foreground_conflict(&main, package)?;
-        let id = self.restore_display(&entry, &permit).await?;
+        let id = self.restore_display(&entry, &permit, commit).await?;
         self.prepare_vd_host(true).await;
         let _ = self.write_health_file().await;
         self.notify_vd_state_changed().await;
@@ -1116,12 +1201,12 @@ impl DaemonState {
     async fn interrupt_input(
         &self,
         expected: &ManagedVdEntry,
-    ) -> Result<tokio::sync::OwnedMutexGuard<u64>> {
+    ) -> Result<(tokio::sync::OwnedMutexGuard<u64>, u64)> {
         let turn = expected.input.turn.clone();
         if let Ok(guard) = turn.clone().try_lock_owned() {
-            return Ok(guard);
+            return Ok((guard, expected.input.revision));
         }
-        {
+        let revision = {
             let mut displays = self.vds.write();
             let current = displays
                 .get_mut(&expected.display_id)
@@ -1133,9 +1218,13 @@ impl DaemonState {
             {
                 bail!("DISPLAY_CHANGED");
             }
+            if self.is_identity_scoped() {
+                current.check_viewer_target(expected)?;
+            }
             current.input.revision = current.input.revision.wrapping_add(1);
-        }
-        Ok(turn.lock_owned().await)
+            current.input.revision
+        };
+        Ok((turn.lock_owned().await, revision))
     }
 
     /// Serialize with the Android dispatch itself, never with a remote approval.
@@ -1144,14 +1233,21 @@ impl DaemonState {
         &self,
         expected: &ManagedVdEntry,
     ) -> Result<tokio::sync::OwnedMutexGuard<u64>> {
-        let guard = self.interrupt_input(expected).await?;
+        // Interrupting a gesture advances the revision once. Any further
+        // change while waiting for the turn retires a remote approval.
+        let (guard, revision) = self.interrupt_input(expected).await?;
         let current = self
             .active_vd(expected.display_id)
             .context("INVALID_DISPLAY_ID")?;
         if !Arc::ptr_eq(&expected.input.turn, &current.input.turn)
             || expected.app_epoch != current.app_epoch
             || expected.input.layout_id != current.input.layout_id
-            || self.is_identity_scoped() && current.human_locked
+            || self.is_identity_scoped()
+                && (current.human_locked
+                    || current.input.revision != revision
+                    || current.app_exited != expected.app_exited
+                    || current.foreground_pkg != expected.foreground_pkg
+                    || current.input.help.is_some())
         {
             bail!("DISPLAY_CHANGED");
         }
@@ -1455,13 +1551,14 @@ impl DaemonState {
         }
         for (peer_id, peer, identity_scope) in peers {
             let scoped = self.for_identity(identity_scope);
+            let owned = scoped.active_vds();
             let visible = active_displays
                 .iter()
-                .filter(|vd| {
-                    vd.display_id
-                        .is_some_and(|id| scoped.can_access_display(id))
+                .filter_map(|vd| {
+                    let id = vd.display_id?;
+                    let entry = owned.iter().find(|e| e.display_id == id)?;
+                    Some(scoped.entry_to_vd_info(entry, vd.foreground_pkg.clone()))
                 })
-                .cloned()
                 .collect();
             scoped.push_vd_state_to_single_act_peer(peer_id, peer, visible, act_paused);
         }
@@ -1533,6 +1630,20 @@ impl DaemonState {
         display_id: u32,
         viewer: Option<&ManagedVdEntry>,
     ) -> Result<String> {
+        self.relaunch_authorized(
+            display_id,
+            viewer.map(ManagedVdEntry::prepare_change).transpose()?,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn relaunch_authorized(
+        &self,
+        display_id: u32,
+        viewer: Option<DisplayChange<'_>>,
+        commit: Option<&ActCommit>,
+    ) -> Result<String> {
         let _launch = self.launch_lock.lock().await;
         if self.kill_switch().act_paused {
             bail!("ACT_PAUSED_BY_USER: actuation is paused via kill-switch");
@@ -1544,7 +1655,7 @@ impl DaemonState {
             bail!("{}", self.format_inactive_vd_error(display_id));
         };
         if let Some(expected) = viewer {
-            vd.check_viewer_target(expected)?;
+            vd.check_viewer_target(expected.display)?;
         }
         let pkg = vd
             .foreground_pkg
@@ -1600,16 +1711,34 @@ impl DaemonState {
             gate::probe_and_check_launch_conflicts(&pkg, display_id, &other_vd_ids).await?;
         }
 
-        let turn = self.human_turn(&vd).await?;
+        let turn = if viewer.is_some() {
+            vd.input
+                .turn
+                .clone()
+                .try_lock_owned()
+                .context("INPUT_BUSY")?
+        } else {
+            self.human_turn(&vd).await?
+        };
         if self.kill_switch().act_paused {
             bail!("ACT_PAUSED_BY_USER");
+        }
+        if let Some(commit) = commit {
+            commit.check_lifecycle(self)?;
         }
         // Bump per-VD app_epoch BEFORE launching so any in-flight 350ms post-Back probe is invalidated immediately!
         {
             let mut guard = self.vds.write();
-            if let Some(entry) = guard.get_mut(&display_id) {
-                entry.app_epoch = entry.app_epoch.wrapping_add(1);
+            let entry = guard.get_mut(&display_id).context("DISPLAY_CHANGED")?;
+            if let Some(change) = viewer {
+                change.check(entry, *turn)?;
+                anyhow::ensure!(!entry.human_locked, "VD_HUMAN_LOCKED");
+                anyhow::ensure!(
+                    entry.worker_gen == self.android.worker_generation(),
+                    "DISPLAY_CHANGED"
+                );
             }
+            entry.app_epoch = entry.app_epoch.wrapping_add(1);
         }
 
         let handled_by_test = {
@@ -1770,7 +1899,12 @@ impl DaemonState {
         foreground_pkg: Option<String>,
     ) -> VirtualDisplayInfo {
         let mut info = self.local_vd_info(entry, foreground_pkg);
-        if entry.input.help.is_some() {
+        if entry.input.help.is_some()
+            || self.is_identity_scoped()
+                && info.foreground_pkg.as_ref().is_some_and(|pkg| {
+                    self.check_app(pkg).is_err() || safety::is_capture_denied_package(pkg)
+                })
+        {
             // Do not disclose app changes to the viewer, MCP list or events.
             info.foreground_pkg = None;
             info.app_label = None;
@@ -1985,15 +2119,27 @@ impl DaemonState {
         }
     }
 
-    /// Create or reuse a named VirtualDisplay in the 3-VD pool via warm `ShellHelper`.
-    /// Omitted `width`/`height`/`dpi` preserve an existing same-name VD's live (e.g. Bubble-resized)
-    /// dimensions rather than tearing it down and recreating it.
-    pub async fn create_or_get_vd(
+    #[cfg(test)]
+    async fn create_or_get_vd(
         &self,
         name: Option<&str>,
         width: Option<u32>,
         height: Option<u32>,
         dpi: Option<u32>,
+    ) -> Result<(VirtualDisplayInfo, Vec<VirtualDisplayInfo>, bool)> {
+        self.create_authorized(name, width, height, dpi, None).await
+    }
+
+    /// Create or reuse a named VirtualDisplay in the 3-VD pool via warm `ShellHelper`.
+    /// Omitted `width`/`height`/`dpi` preserve an existing same-name VD's live (e.g. Bubble-resized)
+    /// dimensions rather than tearing it down and recreating it.
+    pub(crate) async fn create_authorized(
+        &self,
+        name: Option<&str>,
+        width: Option<u32>,
+        height: Option<u32>,
+        dpi: Option<u32>,
+        authorized: Option<(&ActCommit, Option<DisplayChange<'_>>)>,
     ) -> Result<(VirtualDisplayInfo, Vec<VirtualDisplayInfo>, bool)> {
         let _lifecycle = self.vd_lifecycle.lock().await;
         if self.kill_switch().act_paused {
@@ -2013,6 +2159,17 @@ impl DaemonState {
         let turn = same_name
             .map(|e| e.input.turn.clone().try_lock_owned().context("INPUT_BUSY"))
             .transpose()?;
+        if let Some((commit, expected)) = authorized {
+            commit.check_lifecycle(self)?;
+            match (same_name, expected) {
+                (None, None) => (),
+                (Some(now), Some(old)) => {
+                    let current = self.active_vd(now.display_id).context("DISPLAY_CHANGED")?;
+                    old.check(&current, *turn.as_deref().context("DISPLAY_CHANGED")?)?;
+                }
+                _ => bail!("DISPLAY_CHANGED"),
+            }
+        }
         let (w, h, d) = resolve_vd_create_dims(same_name, width, height, dpi);
         if let Some(existing_vd) = same_name {
             if existing_vd.input.help.is_some() {
@@ -2238,6 +2395,40 @@ impl DaemonState {
         reason: VdCloseReason,
         viewer: Option<&ManagedVdEntry>,
     ) -> Result<(bool, Vec<VirtualDisplayInfo>)> {
+        self.destroy_inner(
+            display_id,
+            remove_task,
+            reason,
+            viewer.map(ManagedVdEntry::prepare_change).transpose()?,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn destroy_authorized(
+        &self,
+        expected: DisplayChange<'_>,
+        reason: VdCloseReason,
+        commit: &ActCommit,
+    ) -> Result<(bool, Vec<VirtualDisplayInfo>)> {
+        self.destroy_inner(
+            Some(expected.display.display_id),
+            true,
+            reason,
+            Some(expected),
+            Some(commit),
+        )
+        .await
+    }
+
+    async fn destroy_inner(
+        &self,
+        display_id: Option<u32>,
+        remove_task: bool,
+        reason: VdCloseReason,
+        viewer: Option<DisplayChange<'_>>,
+        commit: Option<&ActCommit>,
+    ) -> Result<(bool, Vec<VirtualDisplayInfo>)> {
         let _lifecycle = self.vd_lifecycle.lock().await;
         let target_id = match display_id {
             Some(0) => bail!("INVALID_DISPLAY_ID: cannot destroy primary physical display 0"),
@@ -2264,20 +2455,52 @@ impl DaemonState {
         // operation before removal and reject queued clients after removal.
         let turn = if let Some(vd) = self.active_vd(target_id) {
             if let Some(expected) = viewer {
-                vd.check_viewer_target(expected)?;
+                vd.check_viewer_target(expected.display)?;
             }
             if vd.input.help.is_some()
                 && (self.is_identity_scoped() || reason == VdCloseReason::IdleExpired)
             {
                 bail!("OWNER_ASSISTANCE");
             }
-            let guard = self.interrupt_input(&vd).await?;
+            // A delayed remote destroy must never interrupt a newer gesture.
+            // Local teardown still drains an in-flight Android dispatch.
+            let guard = if viewer.is_some() {
+                vd.input
+                    .turn
+                    .clone()
+                    .try_lock_owned()
+                    .context("INPUT_BUSY")?
+            } else {
+                self.interrupt_input(&vd).await?.0
+            };
             if self.is_identity_scoped() && reason == VdCloseReason::ExplicitDestroy {
                 self.check_vd_human_control(target_id)?;
             }
             Some(guard)
         } else {
             None
+        };
+        if let Some(commit) = commit {
+            commit.check_lifecycle(self)?;
+        }
+        let removed_entry = {
+            let mut guard = self.vds.write();
+            if let Some(change) = viewer {
+                let current = guard.get(&target_id).context("DISPLAY_CHANGED")?;
+                change.check(current, *turn.as_deref().context("DISPLAY_CHANGED")?)?;
+                anyhow::ensure!(!current.human_locked, "VD_HUMAN_LOCKED");
+                anyhow::ensure!(
+                    current.worker_gen == self.android.worker_generation(),
+                    "DISPLAY_CHANGED"
+                );
+            }
+            let removed = guard.remove(&target_id);
+            // Publish the handoff before releasing the display lock. A concurrent
+            // waiter or launcher must not see a gap between the two states.
+            if let Some(entry) = &removed {
+                self.record_vd_tombstone(entry, reason);
+            }
+            removed
         };
         let stream_reason = if matches!(reason, VdCloseReason::ClosedByPause) {
             StreamStopReason::SensitiveOrPaused
@@ -2292,17 +2515,6 @@ impl DaemonState {
                 *focus = None;
             }
         }
-
-        let removed_entry = {
-            let mut guard = self.vds.write();
-            let removed = guard.remove(&target_id);
-            // Publish the handoff before releasing the display lock. A concurrent
-            // waiter or launcher must not see a gap between the two states.
-            if let Some(entry) = &removed {
-                self.record_vd_tombstone(entry, reason);
-            }
-            removed
-        };
         if removed_entry
             .as_ref()
             .is_some_and(|entry| entry.input.help.is_some())
@@ -2426,7 +2638,7 @@ impl DaemonState {
         let mut any_restored = false;
         if worker_count == local_count {
             for (entry, permit) in restore {
-                match self.restore_display(entry, &permit).await {
+                match self.restore_display(entry, &permit, None).await {
                     Ok(_) => any_restored = true,
                     Err(error) => tracing::warn!(
                         display_id = entry.display_id,
@@ -2943,8 +3155,7 @@ mod tests {
         phone.request_desktop_preview(Some(4)).unwrap();
         assert_eq!(alpha.preview_open_state(), (0, None));
         let event = alpha.format_vd_events_json(&alpha.active_vds(), &HashMap::new(), true, false);
-        assert!(event.contains("app.3"));
-        assert!(!event.contains("app.4"));
+        assert!(!event.contains("app.3"));
         let mut clients = phone_mcp_core::config::AllowedClients::default();
         clients.add_pair(
             "alpha",
@@ -2955,6 +3166,9 @@ mod tests {
             None,
         );
         clients.save(&phone.paths.allowed_clients_path).unwrap();
+        let event = alpha.format_vd_events_json(&alpha.active_vds(), &HashMap::new(), true, false);
+        assert!(event.contains("app.3"));
+        assert!(!event.contains("app.4"));
         let ro = crate::mcp_readonly::ReadonlyMcpServer::new(alpha.clone(), None);
         assert!(ro.get_tool("get_screen_tree").is_some());
         assert!(ro.get_tool("wait_for").is_some());

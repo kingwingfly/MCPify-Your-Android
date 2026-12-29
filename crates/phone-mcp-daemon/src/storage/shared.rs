@@ -152,7 +152,7 @@ impl StorageActor {
             let Some((pkg, title, sender, last_ms, latest)) = row else {
                 continue;
             };
-            if safety::is_capture_denied_package(&pkg) || !policy.allows(&pkg) {
+            if safety::is_capture_denied_package(&pkg) || !policy.message_allows(&pkg) {
                 continue;
             }
             let label = if group
@@ -195,7 +195,7 @@ impl StorageActor {
         let limit = req.limit.unwrap_or(50).clamp(1, 100) as usize;
         let check_package = |pkg: &str| {
             ensure!(
-                !safety::is_capture_denied_package(pkg) && policy.allows(pkg),
+                !safety::is_capture_denied_package(pkg) && policy.message_allows(pkg),
                 "conversation unavailable"
             );
             Ok::<_, anyhow::Error>(())

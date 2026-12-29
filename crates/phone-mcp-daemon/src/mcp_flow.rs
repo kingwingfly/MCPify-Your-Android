@@ -6,6 +6,7 @@ use super::{
     TapParams, VdCloseReason, input_text_requires_elicitation, validate_input_text_args,
     validate_raw_tap_bounds,
 };
+use super::{Cap, Target};
 use crate::act_auth::ActBudget;
 use crate::actuation::{
     VdTarget, resolve_eid_from_snapshot, resolve_snapshot_for_action, vd_target,
@@ -178,12 +179,13 @@ fn target(state: &DaemonState, id: u32) -> Result<VdTarget, &'static str> {
 }
 
 impl Action {
-    fn name(&self) -> &'static str {
+    fn permission<'a>(&self, package: &'a str, dpi: u32) -> Target<'a> {
         match self {
-            Self::Tap(_) => "tap",
-            Self::Swipe(_) => "swipe",
-            Self::InputText(_) => "input_text",
-            Self::PressKey(_) => "press_key",
+            Self::Tap(_) => Target::App(package, Cap::Tap, false),
+            Self::Swipe(p) if p.may_tap(dpi) => Target::Drag(package),
+            Self::Swipe(_) => Target::App(package, Cap::Swipe, false),
+            Self::InputText(p) => Target::App(package, Cap::Text, p.submit),
+            Self::PressKey(p) => Target::App(package, Cap::Key, p.key == AndroidKey::Enter),
         }
     }
 
@@ -204,6 +206,15 @@ impl Action {
                 .map_err(|e| invalid(reason(&e.to_string())))?;
             if (snap.display_w, snap.display_h) != (target.width, target.height) {
                 return Err(invalid("TOCTOU_SNAPSHOT_STALE"));
+            }
+            if matches!(self, Self::Tap(_))
+                && super::tap_requires_elicitation(Some(&element), package)
+                    .is_some_and(|r| r.outbound)
+                && state.identity_policy().is_ok_and(|p| {
+                    p.rules(state.mode, package).submit == phone_mcp_core::permissions::Rule::Deny
+                })
+            {
+                return Err(invalid("ACTION_NOT_ALLOWED"));
             }
             if !element.enabled {
                 return Err(invalid("ELEMENT_DISABLED"));
@@ -260,7 +271,7 @@ impl Action {
             Self::Tap(p) => server.tap(Parameters(p), ctx.clone()).await,
             Self::InputText(p) => server.input_text(Parameters(p), ctx.clone()).await,
             Self::Swipe(p) => server.swipe(Parameters(p), ctx.clone()).await,
-            Self::PressKey(p) => server.press_key(Parameters(p)).await,
+            Self::PressKey(p) => server.press_key(Parameters(p), ctx.clone()).await,
         };
         match result {
             Ok(reply) if reply.is_error != Some(true) => Ok(()),
@@ -280,6 +291,9 @@ fn reason(message: &str) -> &'static str {
         "ACT_PAUSED_BY_USER",
         "APP_NOT_ALLOWED",
         "AGENT_AUTHORIZATION_CHANGED",
+        "ACTION_NOT_ALLOWED",
+        "APPROVAL_EXPIRED",
+        "APP_SWITCH_REQUIRES_NEW_DISPLAY",
         "AGENT_INACTIVE",
         "AGENT_POLICY_UNAVAILABLE",
         "AGENT_READ_ONLY",
@@ -559,7 +573,14 @@ pub(super) async fn batch(
     if !budget.reserve_batch(p.steps.len()) {
         return Ok(Stop::before("RATE_LIMIT_EXCEEDED").report(id, 0));
     }
-    let session = parts.headers.get("mcp-session-id").map(|v| v.as_bytes());
+    for step in &p.steps {
+        if let Err(e) = access.rule(
+            state,
+            step.action.permission(&p.expected_package, initial.dpi),
+        ) {
+            return Ok(Stop::before(reason(&e.to_string())).report(id, 0));
+        }
+    }
     let progress = ctx
         .extensions
         .get::<Progress>()
@@ -567,11 +588,7 @@ pub(super) async fn batch(
     let n = p.steps.len();
     progress.record(id, 0, false);
     for (i, step) in p.steps.into_iter().enumerate() {
-        if let Err(error) = access
-            .authorize_tool(state, session, step.action.name())
-            .await
-            .and_then(|_| permit.run(|| Ok(())))
-        {
+        if let Err(error) = permit.run(|| access.check(state)) {
             return Ok(Stop::before(reason(&error.to_string())).report(id, i));
         }
         match target(state, id) {
@@ -753,6 +770,19 @@ pub(super) async fn handoff(
             return handoff_status(state, p.display_id);
         }
         (HandoffOp::RequestHelp, None, Some(reason), None) => {
+            let before = state
+                .active_vd(p.display_id)
+                .ok_or_else(|| invalid("INVALID_DISPLAY_ID"))?;
+            let package = before
+                .foreground_pkg
+                .as_deref()
+                .ok_or_else(|| invalid("VD_APP_EXITED"))?;
+            let intent = crate::actuation::InputIntent::observe(state, p.display_id)
+                .map_err(super::input_error)?;
+            server
+                .authorize(ctx, "handoff", Target::Help(package), false)
+                .await?;
+            intent.verify(state).map_err(super::input_error)?;
             let result = state
                 .request_help(
                     p.display_id,
@@ -784,12 +814,19 @@ pub(super) async fn handoff(
     if !state.has_handoff(key) {
         return Err(McpError::invalid_request("HANDOFF_EXPIRED", None));
     }
+    let pkg = state.handoff_package(key).map_err(super::input_error)?;
+    server
+        .authorize(ctx, "reopen", Target::App(&pkg, Cap::Launch, false), false)
+        .await?;
     ActMcpServer::commit_permit(ctx)?
         .run(|| Ok(()))
         .map_err(|_| McpError::invalid_request("ACT_PAUSED_BY_USER", None))?;
     // Reuse the signed viewer path's launch lock, ownership, anti-steal and
     // stale-key checks. The MCP grant remains separate from the viewer grant.
-    match state.reopen_handoff(key).await {
+    match state
+        .reopen_authorized(key, Some(&ActMcpServer::commit_permit(ctx)?))
+        .await
+    {
         Ok((new_id, package)) => {
             // Android can acknowledge the launch before there is a visible
             // app window. A late frame never justifies another reopen.

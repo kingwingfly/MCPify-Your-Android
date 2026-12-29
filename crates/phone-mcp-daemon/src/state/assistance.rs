@@ -180,13 +180,16 @@ fn nonce() -> Result<String> {
 }
 
 impl ManagedVdEntry {
-    // A viewer can spend a long time waiting for approval. Compare again
-    // under the launch or lifecycle lock, even for an owner-routed viewer.
+    // A touch followed by release leaves the app and layout unchanged.
+    // Keep the revision from before the prompt even after the yield expires.
     pub(crate) fn check_viewer_target(&self, expected: &Self) -> Result<()> {
         ensure!(self.input.help.is_none(), "OWNER_ASSISTANCE");
         ensure!(
             Arc::ptr_eq(&self.input.turn, &expected.input.turn)
+                && self.input.revision == expected.input.revision
                 && self.input.layout_id == expected.input.layout_id
+                && self.foreground_pkg == expected.foreground_pkg
+                && self.app_exited == expected.app_exited
                 && self.app_epoch == expected.app_epoch,
             "DISPLAY_CHANGED"
         );
@@ -843,6 +846,45 @@ pub(crate) mod tests {
             flag_secure: false,
         }];
         windows.insert(0, main);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_changes_never_cancel_or_follow_a_competing_write() {
+        let (_tmp, owner, agent, client) = phone();
+        main_screen(&owner, "org.example.home", false);
+        let before = agent.active_vd(7).unwrap();
+        let change = before.prepare_change().unwrap();
+        let commit = client.commit(&agent).unwrap();
+        let mut other = InputIntent::observe(&agent, 7).unwrap();
+        let turn = other.commit(&agent).unwrap();
+        let destroy = || {
+            agent.destroy_authorized(
+                change,
+                crate::state::VdCloseReason::ExplicitDestroy,
+                &commit,
+            )
+        };
+        assert_eq!(destroy().await.unwrap_err().to_string(), "INPUT_BUSY");
+        other.check_held(&agent).unwrap();
+        drop(turn);
+
+        assert_eq!(destroy().await.unwrap_err().to_string(), "DISPLAY_CHANGED");
+        let create = agent
+            .create_authorized(
+                Some(&before.name),
+                None,
+                None,
+                None,
+                Some((&commit, Some(change))),
+            )
+            .await;
+        assert_eq!(create.unwrap_err().to_string(), "DISPLAY_CHANGED");
+        let relaunch = agent
+            .relaunch_authorized(7, Some(change), Some(&commit))
+            .await;
+        assert_eq!(relaunch.unwrap_err().to_string(), "DISPLAY_CHANGED");
+        assert_eq!(agent.active_vd(7).unwrap().app_epoch, before.app_epoch);
+        other.verify(&agent).unwrap();
     }
 
     #[tokio::test]

@@ -503,11 +503,16 @@ impl Route {
             let Connection::Online(phone) = &local.connection else {
                 return Ok(false);
             };
-            if phone.approval == Some(phone_mcp_core::config::AgentApproval::ReadOnly)
-                || phone
-                    .display_access
-                    .is_some_and(|a| a != phone_mcp_core::config::DisplayAccess::Control)
-            {
+            use phone_mcp_core::config::{AgentApproval, DisplayAccess};
+            if phone.viewer_access.map_or_else(
+                || {
+                    phone.approval == Some(AgentApproval::ReadOnly)
+                        || phone
+                            .display_access
+                            .is_some_and(|a| a != DisplayAccess::Control)
+                },
+                |v| v == DisplayAccess::Off,
+            ) {
                 return Ok(false);
             }
             let Some(display) = phone.displays.first() else {

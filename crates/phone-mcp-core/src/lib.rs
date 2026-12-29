@@ -6,6 +6,7 @@ pub mod enrollment;
 pub mod invitation;
 pub mod ipc;
 pub mod lan;
+pub mod permissions;
 pub mod pqc;
 pub mod safety;
 pub mod types;

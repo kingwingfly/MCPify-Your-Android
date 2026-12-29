@@ -25,6 +25,7 @@ pub(crate) enum Outcome {
 pub(crate) enum Action {
     Session { tool: String },
     Viewer,
+    Once { tool: String, viewer: bool },
     Tap,
     DoubleTap,
     Swipe,

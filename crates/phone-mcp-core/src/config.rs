@@ -164,6 +164,8 @@ pub enum AgentApproval {
     Phone,
     AllowedApps,
     ReadOnly,
+    /// Pairing choice, normalized to an explicit closed policy before persistence.
+    Disabled,
 }
 
 impl AgentApproval {
@@ -193,6 +195,8 @@ pub enum DisplayAccess {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<crate::permissions::Permissions>,
     /// Changed by the phone on each policy write, even when a later edit restores
     /// the old permissions. Included in live session and receipt comparisons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -242,6 +246,13 @@ impl IdentityPolicy {
 
     pub fn validate(&self) -> Result<()> {
         anyhow::ensure!(
+            self.approval != AgentApproval::Disabled,
+            "invalid stored approval"
+        );
+        if let Some(permissions) = &self.permissions {
+            permissions.validate(self)?;
+        }
+        anyhow::ensure!(
             self.approval != AgentApproval::ReadOnly
                 || (self.display() != DisplayAccess::Control && self.acknowledge != Some(true)),
             "read-only policy cannot write"
@@ -276,14 +287,7 @@ impl IdentityPolicy {
             anyhow::ensure!(list.len() <= 64, "too many packages");
             for pkg in list {
                 anyhow::ensure!(
-                    pkg.len() <= 255
-                        && pkg.contains('.')
-                        && pkg.split('.').all(|part| part
-                            .as_bytes()
-                            .first()
-                            .is_some_and(u8::is_ascii_alphabetic)
-                            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-                        && !crate::safety::is_hard_denied_package(pkg),
+                    crate::permissions::valid_package(pkg),
                     "invalid or protected package"
                 );
             }

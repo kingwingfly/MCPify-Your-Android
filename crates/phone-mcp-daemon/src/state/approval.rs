@@ -1,9 +1,13 @@
 //! Root Manager decisions. Every request lives only as long as its waiting
 //! operation. A decision cannot be carried to another connection or operation.
-use super::{DaemonState, now_epoch_ms};
+use super::{ActCommit, DaemonState, now_epoch_ms};
 use crate::storage::approval_history::{Action, Entry, GrantDuration, Outcome};
 use anyhow::{Context, Result, ensure};
 use parking_lot::Mutex;
+use phone_mcp_core::{
+    config::DisplayAccess,
+    permissions::{Action as Capability, Rule},
+};
 use phone_mcp_core::{
     config::{AgentApproval, AllowedClientEntry, AllowedClients, ModePaths},
     ipc::IpcMessage,
@@ -36,7 +40,26 @@ enum Session {
     Viewer,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum Scope {
+    Pool,
+    App(String),
+    Progress(String),
+}
+
+/// Resource names are derived from live phone state, never the requested tool name.
+#[derive(Clone, Copy)]
+pub(crate) enum Target<'a> {
+    Pool,
+    App(&'a str, Capability, bool),
+    Progress(&'a str),
+    Help(&'a str),
+    Drag(&'a str),
+}
+
 struct Grant {
+    scope: Scope,
+    transport: std::sync::Weak<Mutex<ConnectionUse>>,
     pin: String,
     stop: CancellationToken,
     session: Session,
@@ -77,8 +100,8 @@ pub(crate) struct ConnectionPermit {
     pub stop: CancellationToken,
     pub(super) client: Option<Arc<AllowedClientEntry>>,
     usage: Arc<Mutex<ConnectionUse>>,
-    mcp_grant: Arc<AsyncMutex<Option<Arc<Grant>>>>,
-    viewer_grant: Arc<AsyncMutex<Option<Arc<Grant>>>>,
+    mcp_grant: Arc<AsyncMutex<Vec<Arc<Grant>>>>,
+    viewer_grant: Arc<AsyncMutex<Vec<Arc<Grant>>>>,
 }
 
 #[derive(Serialize)]
@@ -86,8 +109,16 @@ pub(crate) struct ConnectionPermit {
 pub(crate) enum Operation {
     Session {
         tool: String,
+        package: Option<String>,
     },
-    Viewer,
+    Viewer {
+        package: Option<String>,
+    },
+    Once {
+        tool: String,
+        package: Option<String>,
+        viewer: bool,
+    },
     Tap {
         package: String,
         display_id: u32,
@@ -121,12 +152,12 @@ pub(crate) enum Operation {
 
 impl Operation {
     fn is_session(&self) -> bool {
-        matches!(self, Self::Session { .. } | Self::Viewer)
+        matches!(self, Self::Session { .. } | Self::Viewer { .. })
     }
 
     fn display(&self) -> Option<u32> {
         match self {
-            Self::Session { .. } | Self::Viewer => None,
+            Self::Session { .. } | Self::Viewer { .. } | Self::Once { .. } => None,
             Self::Tap { display_id, .. }
             | Self::DoubleTap { display_id, .. }
             | Self::Swipe { display_id, .. }
@@ -275,6 +306,7 @@ impl DaemonState {
     pub(super) fn temporary_grants(&self, pin: &str) -> serde_json::Value {
         let now = Instant::now();
         let mut mcp = 0;
+        let mut seen = Vec::new();
         let mut viewer = 0;
         let mut longest = Some(0);
         for grant in self
@@ -287,9 +319,13 @@ impl DaemonState {
             if grant.pin != pin || !grant.live(now) {
                 continue;
             }
-            match grant.session {
-                Session::Mcp(_) => mcp += 1,
-                Session::Viewer => viewer += 1,
+            let key = (grant.transport.as_ptr(), grant.session);
+            if !seen.contains(&key) {
+                seen.push(key);
+                match grant.session {
+                    Session::Mcp(_) => mcp += 1,
+                    Session::Viewer => viewer += 1,
+                }
             }
             longest = longest
                 .zip(grant.until)
@@ -474,8 +510,12 @@ impl DaemonState {
         // The router has already matched the tool against the registered tools.
         // Do not serialize Operation here: it may contain private UI details.
         let action = match &operation {
-            Operation::Session { tool } => Action::Session { tool: tool.clone() },
-            Operation::Viewer => Action::Viewer,
+            Operation::Session { tool, .. } => Action::Session { tool: tool.clone() },
+            Operation::Viewer { .. } => Action::Viewer,
+            Operation::Once { tool, viewer, .. } => Action::Once {
+                tool: tool.clone(),
+                viewer: *viewer,
+            },
             Operation::Tap { .. } => Action::Tap,
             Operation::DoubleTap { .. } => Action::DoubleTap,
             Operation::Swipe { .. } => Action::Swipe,
@@ -540,9 +580,11 @@ impl ConnectionPermit {
         }
         let slot = self.mcp_grant.try_lock().ok()?;
         let now = Instant::now();
+        let target = Session::Mcp(sha384(session));
         let Some(grant) = slot
-            .as_ref()
-            .filter(|g| g.session == Session::Mcp(sha384(session)) && g.live(now))
+            .iter()
+            .filter(|g| g.session == target && g.live(now))
+            .max_by_key(|g| (g.until.is_none(), g.until))
         else {
             return Some("inactive".into());
         };
@@ -653,60 +695,238 @@ impl ConnectionPermit {
         Ok(())
     }
 
+    #[cfg(test)]
     pub async fn authorize_tool(
         &self,
         state: &DaemonState,
         session: Option<&[u8]>,
         tool: &str,
     ) -> Result<()> {
-        self.check(state)?;
-        if let Some(c) = &self.client {
-            if tool == "ack_shared_messages" {
-                ensure!(
-                    state.mode == RuntimeMode::Root && c.policy.can_ack(),
-                    "ACK_NOT_ALLOWED"
-                );
-            } else {
-                ensure!(c.policy.can_control(), "DISPLAY_CONTROL_DISABLED");
-            }
-        }
-        if self.approval(state) != AgentApproval::Phone {
-            return Ok(());
-        }
-        let id = session
-            .filter(|s| !s.is_empty())
-            .context("MISSING_MCP_SESSION")?;
-        self.session(
+        let target = if tool == "ack_shared_messages" {
+            Target::Progress("test")
+        } else {
+            Target::Pool
+        };
+        self.authorize(
             state,
-            Session::Mcp(sha384(id)),
-            Operation::Session {
-                tool: tool.to_owned(),
-            },
+            session,
+            &state.act_commit(self.stop.clone())?,
+            tool,
+            target,
         )
         .await
+        .map(|_| ())
     }
 
+    pub fn commit(&self, state: &DaemonState) -> Result<ActCommit> {
+        let mut commit = state.act_commit(self.stop.clone())?;
+        commit.leaf = Some(self.client.clone().context("AGENT_REQUIRED")?);
+        Ok(commit)
+    }
+
+    pub fn rule(&self, state: &DaemonState, target: Target<'_>) -> Result<Rule> {
+        let p = &self.client.as_ref().context("AGENT_REQUIRED")?.policy;
+        let rule = match target {
+            Target::Progress(id) => {
+                ensure!(
+                    state.mode == RuntimeMode::Root && p.can_ack(),
+                    "ACK_NOT_ALLOWED"
+                );
+                p.progress_rule(id)
+            }
+            Target::App(pkg, action, submit) => {
+                ensure!(p.can_control(), "DISPLAY_CONTROL_DISABLED");
+                ensure!(p.allows(pkg), "APP_NOT_ALLOWED");
+                let rules = p.rules(state.mode, pkg);
+                let rule = rules.rule(action);
+                if submit {
+                    rule.intersect(rules.submit)
+                } else {
+                    rule
+                }
+            }
+            Target::Drag(pkg) => {
+                let rules = p.rules(state.mode, pkg);
+                rules.swipe.intersect(rules.tap)
+            }
+            Target::Help(pkg) => {
+                ensure!(p.can_control() && p.allows(pkg), "APP_NOT_ALLOWED");
+                let rules = p.rules(state.mode, pkg);
+                ensure!(
+                    [rules.launch, rules.tap, rules.swipe, rules.key, rules.text]
+                        .iter()
+                        .any(|r| *r != Rule::Deny),
+                    "ACTION_NOT_ALLOWED"
+                );
+                // The takeover card is itself the decision. It must not
+                // create a temporary grant for unrelated app input.
+                Rule::Auto
+            }
+            Target::Pool => {
+                ensure!(p.can_control(), "DISPLAY_CONTROL_DISABLED");
+                if p.permissions.is_none() && self.approval(state) == AgentApproval::Phone {
+                    Rule::Session
+                } else {
+                    Rule::Auto
+                }
+            }
+        };
+        ensure!(rule != Rule::Deny, "ACTION_NOT_ALLOWED");
+        Ok(rule)
+    }
+
+    pub async fn authorize(
+        &self,
+        state: &DaemonState,
+        session: Option<&[u8]>,
+        commit: &ActCommit,
+        tool: &str,
+        target: Target<'_>,
+    ) -> Result<bool> {
+        self.check(state)?;
+        let rule = self.rule(state, target)?;
+        let (scope, package) = match target {
+            Target::Pool => (Scope::Pool, None),
+            Target::App(pkg, ..) | Target::Help(pkg) | Target::Drag(pkg) => {
+                (Scope::App(pkg.to_owned()), Some(pkg.to_owned()))
+            }
+            Target::Progress(id) => (Scope::Progress(id.to_owned()), None),
+        };
+        let waited = match rule {
+            Rule::Auto => false,
+            Rule::Deny => anyhow::bail!("ACTION_NOT_ALLOWED"),
+            Rule::Once => {
+                self.single(
+                    state,
+                    Operation::Once {
+                        tool: tool.to_owned(),
+                        package,
+                        viewer: false,
+                    },
+                )
+                .await?;
+                true
+            }
+            Rule::Session => {
+                let id = session
+                    .filter(|s| !s.is_empty())
+                    .context("MISSING_MCP_SESSION")?;
+                self.session(
+                    state,
+                    Session::Mcp(sha384(id)),
+                    scope,
+                    Operation::Session {
+                        tool: tool.to_owned(),
+                        package,
+                    },
+                    commit,
+                    true,
+                )
+                .await?
+            }
+        };
+        commit.run(|| self.check(state))?;
+        Ok(waited)
+    }
+
+    #[cfg(test)]
     pub fn controls_display(&self) -> bool {
         self.client.as_ref().is_some_and(|c| c.policy.can_control())
     }
 
-    /// Raw viewer input cannot claim to be a tool that passed the MCP risk checks.
+    pub fn can_watch(&self, state: &DaemonState) -> bool {
+        self.client.as_ref().is_some_and(|c| {
+            c.policy.viewer_access() != DisplayAccess::Off
+                && c.role == ClientRole::Act
+                && state.identity_scope.as_deref() == Some(c.scope())
+                && !self.stop.is_cancelled()
+                && current(&state.paths, c).is_ok()
+        })
+    }
+
+    #[cfg(test)]
     pub async fn authorize_viewer(&self, state: &DaemonState) -> Result<()> {
+        self.viewer(
+            state,
+            None,
+            &[],
+            false,
+            &state.act_commit(self.stop.clone())?,
+        )
+        .await
+    }
+
+    pub async fn viewer(
+        &self,
+        state: &DaemonState,
+        pkg: Option<&str>,
+        actions: &[Capability],
+        continuation: bool,
+        commit: &ActCommit,
+    ) -> Result<()> {
         self.check(state)?;
-        ensure!(self.controls_display(), "DISPLAY_CONTROL_DISABLED");
-        if !self.approval(state).uses_phone() {
-            return Ok(());
+        let policy = &self.client.as_ref().context("AGENT_REQUIRED")?.policy;
+        ensure!(
+            policy.can_control() && policy.viewer_access() == DisplayAccess::Control,
+            "VIEWER_CONTROL_DISABLED"
+        );
+        if let Some(pkg) = pkg {
+            ensure!(policy.allows(pkg), "APP_NOT_ALLOWED");
         }
-        self.session(state, Session::Viewer, Operation::Viewer)
-            .await
+        if actions == [Capability::Destroy] && state.mode == RuntimeMode::Root {
+            ensure!(
+                policy.permissions.as_ref().is_none_or(|p| p.viewer_destroy),
+                "VIEWER_DESTROY_DISABLED"
+            );
+            self.single(
+                state,
+                Operation::Once {
+                    tool: "destroy".into(),
+                    package: pkg.map(str::to_owned),
+                    viewer: true,
+                },
+            )
+            .await?;
+            return commit.run(|| self.check(state));
+        }
+        if policy.permissions.is_some() {
+            let pkg = pkg.context("DISPLAY_CHANGED")?;
+            // A desktop pointer can either tap or drag. Never let raw input
+            // bypass a blocked or per-operation-only capability.
+            let rules = policy.rules(state.mode, pkg);
+            ensure!(
+                !actions.is_empty()
+                    && actions
+                        .iter()
+                        .all(|a| matches!(rules.rule(*a), Rule::Session | Rule::Auto)),
+                "VIEWER_ACTION_DISABLED"
+            );
+        }
+        if self.approval(state).uses_phone() {
+            self.session(
+                state,
+                Session::Viewer,
+                pkg.map_or(Scope::Pool, |p| Scope::App(p.into())),
+                Operation::Viewer {
+                    package: pkg.map(str::to_owned),
+                },
+                commit,
+                !continuation,
+            )
+            .await?;
+        }
+        commit.run(|| self.check(state))
     }
 
     async fn session(
         &self,
         state: &DaemonState,
         session: Session,
+        scope: Scope,
         operation: Operation,
-    ) -> Result<()> {
+        commit: &ActCommit,
+        allow_prompt: bool,
+    ) -> Result<bool> {
         let policy = state.act_permit()?;
         // Even on one multiplexed transport, a viewer prompt must neither
         // consume nor suspend an existing grant for an MCP session.
@@ -715,17 +935,26 @@ impl ConnectionPermit {
             Session::Viewer => &self.viewer_grant,
         };
         let mut grant = slot.try_lock().context("PHONE_APPROVAL_PENDING")?;
-        if grant
-            .as_ref()
-            .is_some_and(|g| g.session == session && g.live(Instant::now()))
+        let now = Instant::now();
+        grant.retain(|g| g.live(now));
+        if let Some(g) = grant
+            .iter()
+            .find(|g| g.session == session && g.scope == scope)
         {
-            return Ok(());
+            commit.limit(g.until);
+            return Ok(false);
         }
+        // A failed or expired DOWN must not trigger new prompts on MOVE/UP.
+        ensure!(allow_prompt, "APPROVAL_EXPIRED");
+        ensure!(grant.len() < 96, "GRANT_LIMIT");
         let Verdict::Session { until, .. } = self.wait_for_owner(state, operation, &policy).await?
         else {
             anyhow::bail!("APPROVAL_MISMATCH");
         };
+        commit.limit(until);
         let granted = Arc::new(Grant {
+            scope,
+            transport: Arc::downgrade(&self.usage),
             pin: self
                 .client
                 .as_ref()
@@ -741,8 +970,8 @@ impl ConnectionPermit {
         ensure!(granted.live(Instant::now()), "APPROVAL_EXPIRED");
         live.retain(|g| g.strong_count() != 0);
         live.push(Arc::downgrade(&granted));
-        *grant = Some(granted);
-        Ok(())
+        grant.push(granted);
+        Ok(true)
     }
 
     pub async fn single(&self, state: &DaemonState, operation: Operation) -> Result<()> {
@@ -827,6 +1056,285 @@ pub(super) mod tests {
             ConnectionPermit::new(CancellationToken::new(), Some(client)),
         )
     }
+
+    fn scoped(viewer_destroy: bool) -> (TempDir, DaemonState, DaemonState, ConnectionPermit) {
+        use phone_mcp_core::permissions::{AppRules, Permissions};
+        let (dir, owner, state, _) = setup(AgentApproval::Phone);
+        let mut clients = AllowedClients::load(&state.paths.allowed_clients_path).unwrap();
+        let mut perms = Permissions::closed();
+        perms.progress = Rule::Session;
+        perms.viewer = DisplayAccess::Control;
+        perms.viewer_destroy = viewer_destroy;
+        perms.apps.insert(
+            "org.example.calculator".into(),
+            AppRules {
+                swipe: Rule::Auto,
+                submit: Rule::Deny,
+                destroy: Rule::Once,
+                ..AppRules::uniform(Rule::Session)
+            },
+        );
+        perms
+            .apps
+            .insert("org.example.clock".into(), AppRules::uniform(Rule::Session));
+        for leaf in &mut clients.clients {
+            let p = &mut leaf.policy;
+            p.display_access = Some(DisplayAccess::Control);
+            p.shared_threads = vec![format!("r_{}", "a".repeat(32))];
+            p.acknowledge = Some(true);
+            p.packages = Some(perms.apps.keys().cloned().collect());
+            p.permissions = Some(perms.clone());
+            p.validate().unwrap();
+        }
+        clients.save(&state.paths.allowed_clients_path).unwrap();
+        let permit =
+            ConnectionPermit::new(CancellationToken::new(), Some(clients.clients[0].clone()));
+        (dir, owner, state, permit)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn same_connection_requires_separate_app_binding_and_viewer_decisions() {
+        let (_dir, owner, state, link) = scoped(false);
+        let calc = "org.example.calculator";
+        let clock = "org.example.clock";
+        let first = format!("b:{}", "1".repeat(32));
+        let second = format!("b:{}", "2".repeat(32));
+        let original = link.commit(&state).unwrap();
+        assert_eq!(
+            link.rule(&state, Target::Drag(calc)).unwrap(),
+            Rule::Session
+        );
+        original.check_lifecycle(&state).unwrap();
+        let decide = async |kind: &str| {
+            let answer = pending(&owner, true).await;
+            let row = &owner.approval_list()[0];
+            assert_eq!(row["operation"]["kind"], kind);
+            assert!(!row.to_string().contains(&first));
+            owner.resolve_approval(answer).await.unwrap();
+        };
+        let tap = Target::App(calc, Capability::Tap, false);
+        let ask = |target| link.authorize(&state, Some(b"s"), &original, "tap", target);
+        assert!(tokio::join!(ask(tap), decide("session")).0.unwrap());
+        assert!(!ask(tap).await.unwrap());
+        assert!(
+            !ask(Target::App(calc, Capability::Swipe, false))
+                .await
+                .unwrap()
+        );
+        assert!(
+            ask(Target::App(calc, Capability::Text, true))
+                .await
+                .is_err()
+        );
+        assert!(
+            ask(Target::App("org.example.other", Capability::Tap, false))
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::join!(
+                ask(Target::App(clock, Capability::Tap, false)),
+                decide("session")
+            )
+            .0
+            .unwrap()
+        );
+        for id in [&first, &second] {
+            let target = Target::Progress(id);
+            assert!(
+                tokio::join!(
+                    link.authorize(&state, Some(b"s"), &original, "ack_shared_messages", target),
+                    decide("session")
+                )
+                .0
+                .unwrap()
+            );
+            assert!(!ask(target).await.unwrap());
+        }
+        assert!(!ask(tap).await.unwrap());
+        for _ in 0..2 {
+            assert!(
+                tokio::join!(
+                    ask(Target::App(calc, Capability::Destroy, false)),
+                    decide("once")
+                )
+                .0
+                .unwrap()
+            );
+        }
+        assert!(
+            link.viewer(
+                &state,
+                Some(calc),
+                &[Capability::Tap, Capability::Swipe],
+                true,
+                &original
+            )
+            .await
+            .is_err()
+        );
+        tokio::join!(
+            link.viewer(
+                &state,
+                Some(calc),
+                &[Capability::Tap, Capability::Swipe],
+                false,
+                &original
+            ),
+            decide("viewer")
+        )
+        .0
+        .unwrap();
+        assert!(
+            link.viewer(&state, Some(calc), &[Capability::Destroy], false, &original)
+                .await
+                .is_err()
+        );
+        assert!(
+            link.viewer(
+                &state,
+                Some(calc),
+                &[Capability::Key, Capability::Submit],
+                false,
+                &original
+            )
+            .await
+            .is_err()
+        );
+        let counts = owner.temporary_grants(&"23".repeat(48));
+        assert_eq!(counts["mcp"], 1);
+        assert_eq!(counts["viewer"], 1);
+        tokio::time::advance(Duration::from_secs(600)).await;
+        assert!(
+            original
+                .run(|| Ok(()))
+                .unwrap_err()
+                .to_string()
+                .contains("APPROVAL_EXPIRED")
+        );
+        assert_eq!(owner.temporary_grants(&"23".repeat(48))["mcp"], 0);
+        let current = link.commit(&state).unwrap();
+        current.check_lifecycle(&state).unwrap();
+        let mut clients = AllowedClients::load(&state.paths.allowed_clients_path).unwrap();
+        for leaf in &mut clients.clients {
+            leaf.policy.revision = Some(10);
+        }
+        clients.save(&state.paths.allowed_clients_path).unwrap();
+        assert!(current.check_lifecycle(&state).is_err());
+        owner.store.shutdown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn viewer_destroy_is_one_off_and_cannot_outlive_intervening_input() {
+        let (_dir, owner, state, link) = scoped(true);
+        let package = "org.example.calculator";
+        let (_, _, mut vd) = crate::actuation::tests::test_display();
+        vd.owner = state.identity_scope.clone();
+        vd.foreground_pkg = Some(package.into());
+        owner.insert_vd_entry(vd).unwrap();
+        let control = link.commit(&state).unwrap();
+        let confirm = async {
+            let answer = pending(&owner, true).await;
+            assert_eq!(owner.approval_list()[0]["operation"]["kind"], "viewer");
+            owner.resolve_approval(answer).await.unwrap();
+        };
+        tokio::join!(
+            link.viewer(&state, Some(package), &[Capability::Swipe], false, &control),
+            confirm
+        )
+        .0
+        .unwrap();
+
+        let (_, stream, _) = state.register_vd_stream(7);
+        for interaction in ["touch", "lock", "other MCP write", "unchanged"] {
+            let before = state.active_vd(7).unwrap();
+            let change = before.prepare_change().unwrap();
+            let commit = link.commit(&state).unwrap();
+            let approve = async {
+                let answer = pending(&owner, true).await;
+                let operation = &owner.approval_list()[0]["operation"];
+                assert_eq!(operation["kind"], "once");
+                assert_eq!(operation["tool"], "destroy");
+                assert_eq!(operation["viewer"], true);
+                if interaction == "touch" {
+                    owner.record_human_input(7).unwrap();
+                    owner.release_human_yield(7).unwrap();
+                } else if interaction == "lock" {
+                    owner.set_vd_human_lock(7, true).unwrap();
+                    owner.set_vd_human_lock(7, false).unwrap();
+                } else if interaction == "other MCP write" {
+                    let mut other = crate::actuation::InputIntent::observe(&state, 7).unwrap();
+                    drop(other.commit(&state).unwrap());
+                }
+                owner.resolve_approval(answer).await.unwrap();
+            };
+            tokio::join!(
+                link.viewer(
+                    &state,
+                    Some(package),
+                    &[Capability::Destroy],
+                    false,
+                    &commit
+                ),
+                approve
+            )
+            .0
+            .unwrap();
+            let result = state
+                .destroy_authorized(
+                    change,
+                    crate::state::VdCloseReason::DismissedByUser,
+                    &commit,
+                )
+                .await;
+            if interaction == "unchanged" {
+                assert!(result.unwrap().0);
+                assert!(stream.is_cancelled());
+            } else {
+                assert_eq!(result.unwrap_err().to_string(), "DISPLAY_CHANGED");
+                assert!(state.is_active_vd(7));
+                assert!(!stream.is_cancelled());
+            }
+        }
+        owner.store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn watching_with_act_certificate_grants_no_input_or_mcp_control() {
+        let (_dir, owner, state, _) = scoped(false);
+        let mut list = AllowedClients::load(&state.paths.allowed_clients_path).unwrap();
+        for leaf in &mut list.clients {
+            let p = &mut leaf.policy;
+            p.permissions = Some(phone_mcp_core::permissions::Permissions {
+                viewer: DisplayAccess::View,
+                ..phone_mcp_core::permissions::Permissions::closed()
+            });
+            p.approval = AgentApproval::ReadOnly;
+            p.acknowledge = Some(false);
+            p.display_access = Some(DisplayAccess::View);
+            p.validate().unwrap();
+        }
+        list.save(&state.paths.allowed_clients_path).unwrap();
+        for c in list.clients {
+            let act = c.role == ClientRole::Act;
+            let link = ConnectionPermit::new(CancellationToken::new(), Some(c));
+            assert_eq!(link.can_watch(&state), act);
+            assert!(link.check(&state).is_err());
+            assert!(
+                link.viewer(
+                    &state,
+                    Some("org.example.clock"),
+                    &[Capability::Key],
+                    false,
+                    &state.act_commit(link.stop.clone()).unwrap()
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert!(owner.approval_list().is_empty());
+        owner.store.shutdown();
+    }
     #[test]
     fn only_a_dedicated_renewal_can_finish_after_pin_replacement() {
         let (_tmp, _owner, _scoped, mut permit) = setup(AgentApproval::Phone);
@@ -869,7 +1377,7 @@ pub(super) mod tests {
                         duration: None,
                     };
                 }
-                tokio::task::yield_now().await
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await

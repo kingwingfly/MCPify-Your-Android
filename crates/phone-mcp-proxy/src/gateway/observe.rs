@@ -48,6 +48,9 @@ fn summary(status: Value) -> Result<Phone> {
         shared_conversations: status["shared_conversations"].as_bool(),
         chat_grants: None,
         app_scope: None,
+        actions: None,
+        viewer_access: None,
+        viewer_destroy: None,
         battery_pct: status["battery_pct"]
             .as_u64()
             .filter(|p| *p <= 100)
@@ -82,6 +85,22 @@ fn attach_identity(phone: &mut Phone, headers: &HeaderMap) {
         Some(s) => count(s).map(AppScope::Listed),
         None => None,
     };
+    phone.actions = field("x-prism-actions").and_then(|s| match s {
+        "none" => Some(Vec::new()),
+        tags if tags.len() <= 64 => tags
+            .split(',')
+            .map(|tag| serde_json::from_value(serde_json::Value::String(tag.into())).ok())
+            .collect::<Option<Vec<_>>>()
+            .filter(|v| v.len() <= 7),
+        _ => None,
+    });
+    phone.viewer_access = field("x-prism-viewer")
+        .and_then(|s| serde_json::from_value(serde_json::Value::String(s.into())).ok());
+    phone.viewer_destroy = field("x-prism-viewer-destroy").and_then(|s| match s {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    });
     phone.chat_grants = field("x-prism-chat-grants")
         .and_then(count)
         .filter(|n| phone.shared_conversations == Some(*n > 0));

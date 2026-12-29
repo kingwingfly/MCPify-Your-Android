@@ -165,6 +165,8 @@ impl UiLocale {
 
     fn control_error(self, action: ControlAction) -> &'static str {
         match (self, action) {
+            (Self::En, ControlAction::Input) => "Input stopped. Back to view only.",
+            (Self::Zh, ControlAction::Input) => "操作未完成，已切回观看",
             (Self::En, ControlAction::Close) => "Could not destroy the virtual display",
             (Self::Zh, ControlAction::Close) => "销毁副屏失败",
             (Self::En, ControlAction::Relaunch) => "Could not relaunch the app",
@@ -523,13 +525,13 @@ impl RenderedFrame {
 
 /// Bind confirmation to the display and app that were visible when the user clicked.
 #[derive(Debug, PartialEq, Eq)]
-struct DestroyTarget {
+struct DisplayTarget {
     display_id: u32,
     name: String,
     package: Option<String>,
 }
 
-impl DestroyTarget {
+impl DisplayTarget {
     fn matches(&self, current: Option<&VirtualDisplayInfo>) -> bool {
         current.is_some_and(|vd| {
             vd.display_id == Some(self.display_id)
@@ -542,12 +544,12 @@ impl DestroyTarget {
 // The menu and confirmation share one immutable target. Opening the menu
 // cannot issue a phone command, and a refreshed tab cannot inherit consent.
 enum DisplayOverlay {
-    Menu(DestroyTarget),
-    Confirm(DestroyTarget),
+    Menu(DisplayTarget),
+    Confirm(DisplayTarget),
 }
 
 impl DisplayOverlay {
-    fn target(&self) -> &DestroyTarget {
+    fn target(&self) -> &DisplayTarget {
         match self {
             Self::Menu(target) | Self::Confirm(target) => target,
         }
@@ -589,6 +591,9 @@ pub struct PhoneViewerApp {
     reopen_pending: Option<Instant>,
     stream_block: Option<StreamBlock>,
     view_only: bool,
+    control: Option<DisplayTarget>,
+    control_available: bool,
+    destroy_available: bool,
     stream_width: u32,
     stream_height: u32,
     last_fitted_ratio: Option<f32>,
@@ -678,6 +683,9 @@ impl PhoneViewerApp {
             reopen_pending: None,
             stream_block: None,
             view_only: false,
+            control: None,
+            control_available: false,
+            destroy_available: false,
             stream_width: DEFAULT_VD_WIDTH,
             stream_height: DEFAULT_VD_HEIGHT,
             last_fitted_ratio: None,
@@ -789,6 +797,8 @@ impl PhoneViewerApp {
                 ViewerEvent::ConnectionStatus(state) => {
                     self.conn_state = state;
                     if state != ConnState::Connected {
+                        self.stop_control();
+                        self.control_available = false;
                         self.display_overlay = None;
                     }
                     changed = true;
@@ -801,6 +811,7 @@ impl PhoneViewerApp {
                     }
                 }
                 ViewerEvent::ControlFailed(action) => {
+                    self.stop_control();
                     self.error_banner = Some((action, Instant::now()));
                     changed = true;
                 }
@@ -824,6 +835,7 @@ impl PhoneViewerApp {
                         self.stream_block = blocked;
                         self.view_only = view_only;
                         if view_only || blocked.is_some() {
+                            self.stop_control();
                             self.display_overlay = None;
                             self.marked_text.clear();
                             self.marked_selected_utf16 = 0..0;
@@ -849,6 +861,10 @@ impl PhoneViewerApp {
                     changed = true;
                     self.error_banner = None;
                     self.act_paused = snap.act_paused;
+                    self.control_available = snap
+                        .viewer_access
+                        .is_none_or(|a| a == phone_mcp_core::config::DisplayAccess::Control);
+                    self.destroy_available = snap.viewer_destroy.unwrap_or(true);
                     self.displays = snap
                         .active_displays
                         .into_iter()
@@ -938,6 +954,9 @@ impl PhoneViewerApp {
                             self.maybe_fit_window_to_frame(w, h, window, cx);
                         }
                     }
+                    if self.control.is_some() && !self.controlling() {
+                        self.stop_control();
+                    }
                     if self
                         .display_overlay
                         .as_ref()
@@ -1021,16 +1040,35 @@ impl PhoneViewerApp {
         self.displays.iter().find(|d| d.display_id == Some(id))
     }
 
+    fn stop_control(&mut self) {
+        self.backend.stop_control();
+        self.control = None;
+        self.display_overlay = None;
+        self.dragging = false;
+        self.last_click_pos = None;
+        self.marked_text.clear();
+        self.marked_selected_utf16 = 0..0;
+    }
+
+    fn controlling(&self) -> bool {
+        self.control
+            .as_ref()
+            .is_some_and(|t| t.matches(self.controllable_vd().filter(|v| !v.app_exited)))
+    }
+
     fn destroyable_vd(&self) -> Option<&VirtualDisplayInfo> {
+        self.controllable_vd()
+            .filter(|v| self.destroy_available && (v.app_exited || self.controlling()))
+    }
+
+    fn controllable_vd(&self) -> Option<&VirtualDisplayInfo> {
         self.selected_vd().filter(|vd| {
             self.conn_state == ConnState::Connected
+                && self.control_available
+                && self.stream_block.is_none()
                 && !self.act_paused
                 && !vd.human_locked
                 && !self.view_only
-                && !matches!(
-                    self.stream_block,
-                    Some(StreamBlock::Assistance | StreamBlock::VerifyDesktop(_))
-                )
         })
     }
 
@@ -1045,7 +1083,7 @@ impl PhoneViewerApp {
         else {
             return;
         };
-        self.display_overlay = Some(DisplayOverlay::Menu(DestroyTarget {
+        self.display_overlay = Some(DisplayOverlay::Menu(DisplayTarget {
             display_id,
             name: vd.name.clone(),
             package: vd.foreground_pkg.clone(),
@@ -1069,7 +1107,7 @@ impl PhoneViewerApp {
         let display_id = self.selected_id?;
         if self.display_overlay.is_some()
             || self.act_paused
-            || self.view_only
+            || !self.controlling()
             || self.stream_block.is_some()
             || self.selected_vd().is_some_and(|v| v.app_exited)
         {
@@ -1097,7 +1135,7 @@ impl PhoneViewerApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.display_overlay.is_some() {
+        if !self.controlling() || self.display_overlay.is_some() {
             return;
         }
         window.focus(&self.focus_handle, cx);
@@ -1117,7 +1155,7 @@ impl PhoneViewerApp {
             MouseButton::Right => {
                 if let Some(display_id) = self.selected_id
                     && !self.act_paused
-                    && !self.view_only
+                    && self.controlling()
                     && self.stream_block.is_none()
                 {
                     self.backend.send(ViewerCommand::Key {
@@ -1207,7 +1245,7 @@ impl PhoneViewerApp {
             return;
         };
         if self.act_paused
-            || self.view_only
+            || !self.controlling()
             || self.stream_block.is_some()
             || self.selected_vd().is_some_and(|v| v.app_exited)
         {
@@ -1261,6 +1299,7 @@ impl PhoneViewerApp {
             cx.notify();
         }
         if self.selected_id != Some(id) {
+            self.stop_control();
             self.selected_id = Some(id);
             self.stream_block = None;
             self.view_only = false;
@@ -1331,7 +1370,7 @@ impl EntityInputHandler for PhoneViewerApp {
             && !text.is_empty()
             && let Some(display_id) = self.selected_id
             && !self.act_paused
-            && !self.view_only
+            && self.controlling()
             && self.stream_block.is_none()
         {
             self.backend.send(ViewerCommand::CommitText {
@@ -1350,7 +1389,7 @@ impl EntityInputHandler for PhoneViewerApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.display_overlay.is_some() {
+        if !self.controlling() || self.display_overlay.is_some() {
             return;
         }
         self.marked_text = new_text.to_string();
@@ -1414,40 +1453,48 @@ impl PhoneViewerApp {
 
     fn toolbar_actions(&self, theme: ThemePalette, cx: &Context<Self>) -> impl IntoElement + use<> {
         let mut buttons = div().flex().flex_shrink_0().items_center().gap(px(4.0));
-        if let Some(id) = self.destroyable_vd().and_then(|v| v.display_id) {
+        if let Some(id) = self
+            .controllable_vd()
+            .filter(|v| self.controlling() || (v.app_exited && self.destroy_available))
+            .and_then(|v| v.display_id)
+        {
             let more = match self.locale {
                 UiLocale::Zh => "副屏选项",
                 UiLocale::En => "Display options",
             };
             buttons = buttons
-                .child(
-                    self.toolbar_button(
-                        "btn-back",
-                        "icons/back.svg",
-                        self.locale.tip_back(),
-                        theme,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.display_overlay.take().is_some() {
-                            cx.notify();
-                        } else if this.destroyable_vd().and_then(|v| v.display_id) == Some(id) {
-                            this.backend.send(ViewerCommand::Key {
-                                display_id: id,
-                                keycode: KEYCODE_BACK,
-                            });
-                        }
-                    })),
-                )
-                .child(
-                    self.toolbar_button("display-options", "icons/more.svg", more, theme)
-                        .when(
-                            matches!(self.display_overlay, Some(DisplayOverlay::Menu(_))),
-                            |b| b.bg(rgb(theme.bg_tab_active)),
+                .when(self.controlling(), |row| {
+                    row.child(
+                        self.toolbar_button(
+                            "btn-back",
+                            "icons/back.svg",
+                            self.locale.tip_back(),
+                            theme,
                         )
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.toggle_display_menu(id, cx)),
-                        ),
-                )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.display_overlay.take().is_some() {
+                                cx.notify();
+                            } else if this.controlling() && this.selected_id == Some(id) {
+                                this.backend.send(ViewerCommand::Key {
+                                    display_id: id,
+                                    keycode: KEYCODE_BACK,
+                                });
+                            }
+                        })),
+                    )
+                })
+                .when(self.destroy_available, |row| {
+                    row.child(
+                        self.toolbar_button("display-options", "icons/more.svg", more, theme)
+                            .when(
+                                matches!(self.display_overlay, Some(DisplayOverlay::Menu(_))),
+                                |b| b.bg(rgb(theme.bg_tab_active)),
+                            )
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.toggle_display_menu(id, cx)),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .mx(px(4.0))
@@ -1455,6 +1502,70 @@ impl PhoneViewerApp {
                         .h(px(16.0))
                         .bg(rgb(theme.border_control)),
                 );
+        }
+        // Keep the mode switch next to the fixed window buttons. When
+        // controls appear, they grow leftward and never replace this target.
+        if let Some(id) = self
+            .controllable_vd()
+            .filter(|v| !v.app_exited)
+            .and_then(|v| v.display_id)
+        {
+            let on = self.controlling();
+            let (label, tip) = match (self.locale, on) {
+                (UiLocale::Zh, false) => ("观看", "切换到控制模式"),
+                (UiLocale::Zh, true) => ("控制", "停止发送输入"),
+                (UiLocale::En, false) => ("View", "Switch to control"),
+                (UiLocale::En, true) => ("Control", "Stop sending input"),
+            };
+            buttons = buttons.child(
+                div()
+                    .id("viewer-input-mode")
+                    .flex()
+                    .flex_shrink_0()
+                    .w(px(82.))
+                    .h(px(28.))
+                    .justify_center()
+                    .items_center()
+                    .gap(px(4.))
+                    .rounded_full()
+                    .bg(rgb(if on {
+                        theme.accent_primary
+                    } else {
+                        theme.bg_tab_active
+                    }))
+                    .cursor_pointer()
+                    .tooltip(make_tooltip(tip, self.font_family.clone(), theme.is_dark))
+                    .text_size(px(13.))
+                    .text_color(rgb(if on { 0xffffff } else { theme.text_primary }))
+                    .child(
+                        svg()
+                            .path(if on {
+                                "icons/pointer.svg"
+                            } else {
+                                "icons/watch.svg"
+                            })
+                            .size(px(15.))
+                            .text_color(rgb(if on { 0xffffff } else { theme.icon_primary })),
+                    )
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.stop_control();
+                        if !on
+                            && let Some(v) = this
+                                .controllable_vd()
+                                .filter(|v| v.display_id == Some(id) && !v.app_exited)
+                        {
+                            this.control = Some(DisplayTarget {
+                                display_id: id,
+                                name: v.name.clone(),
+                                package: v.foreground_pkg.clone(),
+                            });
+                            this.backend.begin_control(id);
+                        }
+                        cx.notify();
+                    })),
+            );
         }
         #[cfg(target_os = "linux")]
         {
@@ -1845,17 +1956,20 @@ impl Render for PhoneViewerApp {
             .border_b_1()
             .border_color(rgb(theme.border_subtle))
             .child(tab_strip)
-            .when(self.view_only, |row| {
-                row.child(
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(rgb(theme.amber_fg))
-                        .child(match locale {
-                            UiLocale::En => "View only",
-                            UiLocale::Zh => "仅观看",
-                        }),
-                )
-            })
+            .when(
+                self.view_only || (!self.control_available && self.selected_id.is_some()),
+                |row| {
+                    row.child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(rgb(theme.amber_fg))
+                            .child(match locale {
+                                UiLocale::En => "View only",
+                                UiLocale::Zh => "仅观看",
+                            }),
+                    )
+                },
+            )
             .child(self.toolbar_actions(theme, cx));
 
         // Video viewport + Bounds capture + Native OS IME ElementInputHandler
@@ -1863,12 +1977,16 @@ impl Render for PhoneViewerApp {
         let focus_for_ime = self.focus_handle.clone();
         let entity_for_ime = cx.entity();
 
+        let accept_ime = self.controlling() && self.display_overlay.is_none();
         let ime_and_bounds_layer = canvas(
             move |bounds, _window, _cx| {
                 vp_bounds_cell.set(bounds);
                 bounds
             },
             move |bounds, _prepaint, window, cx| {
+                if !accept_ime {
+                    return;
+                }
                 window.handle_input(
                     &focus_for_ime,
                     ElementInputHandler::new(bounds, entity_for_ime),
@@ -1991,7 +2109,8 @@ impl Render for PhoneViewerApp {
         } else if let Some(key) = self.phone_handoff {
             let pending = self.reopen_pending.is_some();
             let (title, detail, button) = locale.handoff_card(pending);
-            let ready = !pending && self.conn_state == ConnState::Connected;
+            let ready =
+                self.control_available && !pending && self.conn_state == ConnState::Connected;
             viewport = viewport.child(
                 div()
                     .flex()
@@ -2040,7 +2159,8 @@ impl Render for PhoneViewerApp {
                                     .hover(move |s| s.bg(rgb(theme.accent_primary_hover)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        if this.phone_handoff == Some(key)
+                                        if this.control_available
+                                            && this.phone_handoff == Some(key)
                                             && this.reopen_pending.is_none()
                                         {
                                             this.reopen_pending = Some(Instant::now());
@@ -2099,38 +2219,43 @@ impl Render for PhoneViewerApp {
                         .child(locale.exited_subtitle()),
                 )
                 .child(
-                    div().pt(px(8.0)).child(
-                        div()
-                            .id("btn-recovery-relaunch")
-                            .w(px(44.0))
-                            .h(px(44.0))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .bg(rgb(theme.accent_primary))
-                            .hover(move |s| s.bg(rgb(theme.accent_primary_hover)))
-                            .tooltip(make_tooltip(
-                                locale.tip_relaunch(),
-                                ff.clone(),
-                                theme.is_dark,
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                if let Some(id) = this.selected_id {
-                                    this.backend
-                                        .send(ViewerCommand::RelaunchVd { display_id: id });
-                                }
-                            }))
-                            .child(
-                                svg()
-                                    .path("icons/refresh.svg")
-                                    .w(px(20.0))
-                                    .h(px(20.0))
-                                    .text_color(rgb(0xFFFFFF)),
-                            ),
-                    ),
+                    div()
+                        .pt(px(8.0))
+                        .when(!self.control_available, |s| s.invisible())
+                        .child(
+                            div()
+                                .id("btn-recovery-relaunch")
+                                .w(px(44.0))
+                                .h(px(44.0))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .bg(rgb(theme.accent_primary))
+                                .hover(move |s| s.bg(rgb(theme.accent_primary_hover)))
+                                .tooltip(make_tooltip(
+                                    locale.tip_relaunch(),
+                                    ff.clone(),
+                                    theme.is_dark,
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if this.control_available
+                                        && let Some(id) = this.selected_id
+                                    {
+                                        this.backend
+                                            .send(ViewerCommand::RelaunchVd { display_id: id });
+                                    }
+                                }))
+                                .child(
+                                    svg()
+                                        .path("icons/refresh.svg")
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .text_color(rgb(0xFFFFFF)),
+                                ),
+                        ),
                 );
 
             viewport = viewport.child(card);
@@ -2225,7 +2350,7 @@ mod tests {
         }))
         .unwrap();
         let menu = || {
-            DisplayOverlay::Menu(DestroyTarget {
+            DisplayOverlay::Menu(DisplayTarget {
                 display_id: 84,
                 name: "work".into(),
                 package: Some("example.calc".into()),

@@ -1767,6 +1767,66 @@ async function exercise(width, theme) {
     callRpc=mock
   }
 
+  // This is the current Manager path. Older inventories above exercise the
+  // pre-split daemon and must never implicitly acquire these grants.
+  {
+    const mock=callRpc;
+    const demo={...agent,policy:{approval:'phone',packages:['org.example.chat'],auto_renew:true,
+      display_access:'control',acknowledge:false,shared_threads:[grant]}};
+    const fixture={...inventory,scoped_permissions:true,split_permissions:true,conversation_sharing:true,
+      resolved_groups:true,message_subscriptions:true,agents:[demo]};
+    check(scopedModel({...demo.policy,shared_threads:[]}).message_packages[0]==='org.example.chat',
+      'first chat in a legacy limited identity respects the existing source limit');
+    renderAgents(fixture);
+    openAccessSheet('pair');
+    check($('#pairApproval .approval-mode:checked').value==='disabled','pair only by default');
+    closeAccessSheet();
+    openAccessSheet(0);
+    const draft=()=>policyDraft($('.agent-policy'));
+    const set=(el,value)=>{el.value=value;el.dispatchEvent(new Event('input',{bubbles:true}))};
+    check($('#saveAccessBtn').disabled && draft().permissions.message_packages[0]==='org.example.chat',
+      'opening a legacy profile preserves its actual message limits');
+    const list=$('.scope-list');
+    const y=$('.viewer-mode').parentElement.getBoundingClientRect().top;
+    $('.add-scope').click();
+    $('.scope-package').value='org.example.clock';
+    $('.scope-editor [data-preset=auto]').click();
+    set($('.scope-editor [data-permission=destroy]'),'deny');
+    check($('.scope-editor').scrollWidth<=$('.scope-editor').clientWidth+1,'app rule editor fits');
+    commitAccessSheet();
+    check($('.viewer-mode').parentElement.getBoundingClientRect().top===y &&
+      list.querySelectorAll('button').length===2,'changing app count keeps following settings in place');
+    check(draft().permissions.apps['org.example.clock'].swipe==='auto'&&
+          draft().permissions.apps['org.example.clock'].destroy==='deny'&&
+          draft().permissions.message_packages.length===1 && draft().packages.length===2,'independent app and message permissions');
+    list.querySelectorAll('button')[1].click();
+    $('.scope-editor [data-preset=session]').click();
+    window.__bridgeHandleBack();
+    check(draft().permissions.apps['org.example.clock'].tap==='auto' && !$('.scope-open'),'cancel application subpage');
+    const id='b:'+'1'.repeat(32);
+    callRpc=async (op,q)=>({ok:op==='manage_subscriptions'&&q.sha384===agent.sha384,data:{
+      subscriptions:[{binding_id:id,subscription:'daily <img onerror=1>'}]}});
+    await openScopeEditor($('.by-binding'),'bindings');
+    check(!$('.scope-editor img') && $('.scope-editor select').value==='inherit','binding editor escapes labels');
+    set($('.scope-editor select'),'auto');
+    commitAccessSheet();
+    $('.display-access[value=off]').click();
+    const p=draft();
+    check(p.display_access==='off'&&p.acknowledge&&p.permissions.progress==='deny'&&
+      p.permissions.bindings[id]==='auto'&&p.permissions.viewer==='off'&&!p.permissions.viewer_destroy,'message-only policy with a stable binding override');
+    check($('.access-body').scrollWidth<=$('.access-body').clientWidth+1,'permission overview fits');
+    closeAccessSheet();
+    const op={...queue[0],name:agent.name,sha384:agent.sha384,seconds:25,request:'12'.repeat(32),
+      operation:{kind:'once',tool:'destroy',viewer:true,package:'org.example.clock'}};
+    const review=operationCard(op);
+    check(review.includes('Desktop viewer') && review.includes('Destroy display')&&!review.includes('grant-slider'),'viewer destruction is a one-off decision');
+    check(operationCard({...op,operation:{kind:'session',tool:'tap',package:'com.tencent.mobileqq'}}).includes('per-session actions'),
+      'app approval explains which operations are included');
+    check(operationCard({...op,operation:{kind:'session',tool:'ack_shared_messages'}}).includes('Only this binding'),
+      'progress approval explains binding scope');
+    callRpc=mock;
+  }
+
 }
 
 function checkViewport(dir, width, height) {

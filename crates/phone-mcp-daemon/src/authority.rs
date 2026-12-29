@@ -105,8 +105,12 @@ pub struct LocalDecision {
     name: String,
     sha384: String,
     action: Decision,
-    #[serde(default)]
+    #[serde(default = "pair_only")]
     approval: AgentApproval,
+}
+
+fn pair_only() -> AgentApproval {
+    AgentApproval::Disabled
 }
 
 fn parse_approval(value: &str) -> std::result::Result<AgentApproval, String> {
@@ -119,6 +123,7 @@ pub(crate) fn approval_arg(mode: AgentApproval) -> &'static str {
         AgentApproval::AllowedApps => "allowed_apps",
         AgentApproval::ReadOnly => "read_only",
         AgentApproval::Client => "client",
+        AgentApproval::Disabled => "disabled",
     }
 }
 
@@ -213,6 +218,15 @@ pub fn run(paths: &ModePaths, operation: Operation) -> Result<()> {
             {
                 let clients = AllowedClients::load(&paths.allowed_clients_path)?;
                 let current = &active(&clients, &name, ClientRole::Act)?.policy;
+                if current.permissions.is_some() {
+                    anyhow::ensure!(
+                        policy.packages == current.packages && !set_approval && !set_shared_threads,
+                        "edit scoped permissions in Manager"
+                    );
+                    let renew = policy.auto_renew;
+                    policy = current.clone();
+                    policy.auto_renew = renew;
+                }
                 if !set_approval {
                     policy.approval = current.approval;
                 }
@@ -571,9 +585,20 @@ fn approve(
     if file.try_exists()? {
         ensure!(fs::read(&file)? == raw, "different pending request");
     }
-    let policy = IdentityPolicy {
-        approval,
-        ..Default::default()
+    let policy = if approval == AgentApproval::Disabled {
+        IdentityPolicy {
+            approval: AgentApproval::ReadOnly,
+            display_access: Some(phone_mcp_core::config::DisplayAccess::Off),
+            packages: Some(vec![]),
+            acknowledge: Some(false),
+            permissions: Some(phone_mcp_core::permissions::Permissions::closed()),
+            ..Default::default()
+        }
+    } else {
+        IdentityPolicy {
+            approval,
+            ..Default::default()
+        }
     };
     policy.validate()?;
     let grant = issue(paths, request, raw, clients, None, policy)?;
@@ -743,6 +768,39 @@ mod tests {
             act: generate_client_csr(name, ClientRole::Act).unwrap().1,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn manager_pair_only_persists_a_closed_policy_on_both_roles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = ModePaths::for_mode(RuntimeMode::Root, Some(tmp.path()));
+        paths.ensure_dirs().unwrap();
+        init(&paths).unwrap();
+        for name in ["implicit", "explicit"] {
+            let request = public_request(name);
+            let digest = sha384_hex(request.as_bytes());
+            submit(&paths, name, &digest, request.as_bytes()).unwrap();
+            let mut payload = serde_json::json!({"name":name,"sha384":digest,"action":"approve"});
+            if name == "explicit" {
+                payload["approval"] = "disabled".into();
+            }
+            let choice: LocalDecision = serde_json::from_value(payload).unwrap();
+            assert_eq!(choice.approval, AgentApproval::Disabled);
+            decide(&paths, name, &digest, choice.action, choice.approval).unwrap();
+            collect(&paths, name, &digest).unwrap();
+        }
+        let clients = AllowedClients::load(&paths.allowed_clients_path).unwrap();
+        assert_eq!(clients.clients.len(), 4);
+        for client in clients.clients {
+            let p = client.policy;
+            assert_eq!(p.display(), phone_mcp_core::config::DisplayAccess::Off);
+            assert_eq!(
+                p.viewer_access(),
+                phone_mcp_core::config::DisplayAccess::Off
+            );
+            assert!(!p.can_control() && !p.can_ack() && p.shared_threads.is_empty());
+            assert!(!p.auto_renew && !p.allows("org.example.calculator"));
+        }
     }
 
     #[test]

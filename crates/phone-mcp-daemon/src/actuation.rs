@@ -85,6 +85,7 @@ fn outbound_send_regex() -> &'static Regex {
 }
 
 pub struct TapRisk {
+    pub outbound: bool,
     pub reason: String,
     // Only a match from the fixed keyword list may reach the Manager.
     pub keyword: Option<String>,
@@ -102,6 +103,7 @@ pub fn tap_requires_elicitation(
         return SENSITIVE_RAW_TAP_PACKAGES
             .contains(&foreground_pkg)
             .then(|| TapRisk {
+                outbound: false,
                 reason: format!("raw coordinate tap inside sensitive app '{foreground_pkg}'"),
                 keyword: None,
             });
@@ -122,6 +124,12 @@ pub fn tap_requires_elicitation(
                 && let Some(m) = re.find(s)
             {
                 return Some(TapRisk {
+                    outbound: kind == "outbound"
+                        || (OUTBOUND_TAP_PACKAGES.contains(&foreground_pkg)
+                            && [el.text.as_deref(), el.desc.as_deref(), el.res_id.as_deref()]
+                                .into_iter()
+                                .flatten()
+                                .any(|v| outbound_send_regex().is_match(v))),
                     reason: format!(
                         "target element eid={} {field}='{}' matches {kind} keyword '{}'",
                         el.eid,
@@ -208,7 +216,7 @@ pub(crate) struct VdTarget {
     pub(crate) app_exited: bool,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    dpi: u32,
+    pub(crate) dpi: u32,
 }
 
 pub(crate) fn vd_target(state: &DaemonState, id: u32) -> Result<VdTarget> {
@@ -571,6 +579,8 @@ pub async fn resolve_display_dimensions(state: &DaemonState, display_id: u32) ->
 pub async fn run_read_scroll_feed<F, Fut>(
     state: &DaemonState,
     params: ScrollFeedParamsInternal,
+    permit: crate::state::ActCommit,
+    access: crate::state::approval::ConnectionPermit,
     mut on_progress: F,
 ) -> Result<McpReadScrollFeedResponse>
 where
@@ -699,6 +709,7 @@ where
         };
         let (x1, y1, x2, y2, dur) = humanize_swipe(cx, sy1, cx, sy2, 340, disp_w, disp_h);
         let turn = intent.commit(state)?;
+        permit.run(|| access.check(state))?;
         state
             .android
             .input_swipe(turn, display_id, (x1, y1), (x2, y2), dur)
@@ -754,6 +765,13 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(risk.keyword.as_deref(), Some("Delete"));
+        let mixed = tap_requires_elicitation(
+            Some(&sample_el(1, Some("Delete"), Some("Send"), None)),
+            "com.tencent.mm",
+        )
+        .unwrap();
+        assert!(mixed.outbound);
+        assert_eq!(mixed.keyword.as_deref(), Some("Delete"));
         // Trigger 1 (ANY app): money / destructive / privilege keywords
         assert!(
             tap_requires_elicitation(

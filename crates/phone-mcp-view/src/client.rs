@@ -47,6 +47,10 @@ pub struct ViewerClientConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct VdEventsSnapshot {
     #[serde(default)]
+    pub viewer_access: Option<phone_mcp_core::config::DisplayAccess>,
+    #[serde(default)]
+    pub viewer_destroy: Option<bool>,
+    #[serde(default)]
     pub active_displays: Vec<VirtualDisplayInfo>,
     #[serde(default)]
     pub act_paused: bool,
@@ -101,6 +105,7 @@ pub enum ViewerEvent {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlAction {
+    Input,
     Close,
     Relaunch,
     PhoneInUse,
@@ -145,6 +150,7 @@ impl StreamBlock {
 
 #[derive(Debug, Clone)]
 pub enum ViewerCommand {
+    BeginControl(u32, Arc<AtomicBool>),
     SelectDisplay(Option<u32>),
     Touch {
         display_id: u32,
@@ -182,6 +188,7 @@ pub enum ViewerCommand {
 /// `Key(ENTER)` never overtakes `CommitText`.
 #[derive(Debug, Clone)]
 enum InteractiveInput {
+    BeginControl(u32, Arc<AtomicBool>),
     Touch {
         display_id: u32,
         phase: &'static str,
@@ -292,6 +299,10 @@ async fn run_ordered_input_worker<F, Fut>(
 
         if let Some(ev) = to_execute {
             match &ev {
+                InteractiveInput::BeginControl(..) => {
+                    pending_move = None;
+                    move_deadline = None;
+                }
                 // Never emit a stale queued `move` immediately before `down`, `up`, or `cancel`!
                 InteractiveInput::Touch {
                     phase: "down" | "up" | "cancel",
@@ -377,12 +388,24 @@ impl FrameMailbox {
 }
 
 pub struct ViewerBackendHandle {
-    pub cmd_tx: mpsc::UnboundedSender<ViewerCommand>,
+    cmd_tx: mpsc::UnboundedSender<ViewerCommand>,
+    control: Option<Arc<AtomicBool>>,
     pub event_rx: cb::Receiver<ViewerEvent>,
     pub frames: Arc<FrameMailbox>,
 }
 
 impl ViewerBackendHandle {
+    pub fn stop_control(&mut self) {
+        if let Some(live) = self.control.take() {
+            live.store(false, Ordering::Release);
+        }
+    }
+    pub fn begin_control(&mut self, id: u32) {
+        self.stop_control();
+        let live = Arc::new(AtomicBool::new(true));
+        self.send(ViewerCommand::BeginControl(id, live.clone()));
+        self.control = Some(live);
+    }
     pub fn send(&self, cmd: ViewerCommand) {
         let _ = self.cmd_tx.send(cmd);
     }
@@ -1245,70 +1268,37 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                 let (input_tx, input_rx) = mpsc::unbounded_channel::<InteractiveInput>();
                 let input_client = client.clone();
                 let input_shutdown = shutdown_rx.clone();
+                let input_events = event_tx.clone();
                 tokio::spawn(async move {
+                    let mut mode = None;
                     run_ordered_input_worker(input_rx, input_shutdown, move |ev| {
                         let c = input_client.clone();
+                        let events = input_events.clone();
+                        if let InteractiveInput::BeginControl(id, live) = &ev {
+                            mode = Some((*id, live.clone()));
+                        }
+                        let current = mode.clone();
                         async move {
-                            match ev {
-                                InteractiveInput::Touch {
-                                    display_id,
-                                    phase,
-                                    x,
-                                    y,
-                                } => {
-                                    let path = format!("/internal/vd/{display_id}/input");
-                                    let body = serde_json::json!({
-                                        "action": "touch",
-                                        "phase": phase,
-                                        "x": x,
-                                        "y": y
-                                    });
-                                    if let Err(e) = c.post_json(&path, body, false).await {
-                                        warn!(display_id, phase, error = %e, "touch input failed");
-                                    }
-                                }
-                                InteractiveInput::Scroll {
-                                    display_id,
-                                    x,
-                                    y,
-                                    dx,
-                                    dy,
-                                } => {
-                                    let path = format!("/internal/vd/{display_id}/input");
-                                    let body = serde_json::json!({
-                                        "action": "scroll",
-                                        "x": x,
-                                        "y": y,
-                                        "dx": dx,
-                                        "dy": dy
-                                    });
-                                    if let Err(e) = c.post_json(&path, body, false).await {
-                                        warn!(display_id, error = %e, "scroll input failed");
-                                    }
-                                }
-                                InteractiveInput::Key {
-                                    display_id,
-                                    keycode,
-                                } => {
-                                    let path = format!("/internal/vd/{display_id}/input");
-                                    let body = serde_json::json!({
-                                        "action": "key",
-                                        "keycode": keycode
-                                    });
-                                    if let Err(e) = c.post_json(&path, body, false).await {
-                                        warn!(display_id, keycode, error = %e, "key input failed");
-                                    }
-                                }
-                                InteractiveInput::CommitText { display_id, text } => {
-                                    let path = format!("/internal/vd/{display_id}/input");
-                                    let body = serde_json::json!({
-                                        "action": "commit_text",
-                                        "text": text
-                                    });
-                                    if let Err(e) = c.post_json(&path, body, false).await {
-                                        warn!(display_id, error = %e, "commit_text input failed");
-                                    }
-                                }
+                            let Some((id, live)) = current else { return };
+                            if !live.load(Ordering::Acquire) { return; }
+                            let (display_id, body) = match ev {
+                                InteractiveInput::BeginControl(..) => return,
+                                InteractiveInput::Touch {display_id, phase, x, y} =>
+                                    (display_id, serde_json::json!({"action":"touch","phase":phase,"x":x,"y":y})),
+                                InteractiveInput::Scroll {display_id, x,y,dx,dy} =>
+                                    (display_id, serde_json::json!({"action":"scroll","x":x,"y":y,"dx":dx,"dy":dy})),
+                                InteractiveInput::Key {display_id,keycode} =>
+                                    (display_id, serde_json::json!({"action":"key","keycode":keycode})),
+                                InteractiveInput::CommitText {display_id,text} =>
+                                    (display_id, serde_json::json!({"action":"commit_text","text":text})),
+                            };
+                            if id != display_id { return; }
+                            let path = format!("/internal/vd/{id}/input");
+                            // A rejected DOWN or failed text commit must consume all
+                            // subsequent queued events, including UP and ENTER.
+                            if c.post_json(&path, body, false).await.is_err()
+                                && live.swap(false, Ordering::AcqRel) {
+                                let _ = events.send(ViewerEvent::ControlFailed(ControlAction::Input));
                             }
                         }
                     })
@@ -1318,6 +1308,9 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                 // 4) Main command dispatcher (control actions spawn independently so 熔断/锁定 never block)
                 while let Some(cmd) = cmd_rx.recv().await {
                     match cmd {
+                        ViewerCommand::BeginControl(id, live) => {
+                            let _ = input_tx.send(InteractiveInput::BeginControl(id, live));
+                        }
                         ViewerCommand::Shutdown => {
                             let _ = shutdown_tx.send(true);
                             break;
@@ -1417,6 +1410,7 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
 
     Ok(ViewerBackendHandle {
         cmd_tx,
+        control: None,
         event_rx,
         frames,
     })
@@ -1439,6 +1433,7 @@ mod tests {
                 let log = log_c.clone();
                 async move {
                     let label = match ev {
+                        InteractiveInput::BeginControl(..) => return,
                         InteractiveInput::Touch { phase, x, y, .. } => {
                             if phase == "down" {
                                 // Simulate slow 25ms dumpsys gate on `down`: `up`/`move` must still NEVER overtake it!
@@ -1517,6 +1512,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn each_control_mode_has_a_fresh_revocable_lease() {
+        let (cmd_tx, mut rx) = mpsc::unbounded_channel();
+        let mut backend = ViewerBackendHandle {
+            cmd_tx,
+            control: None,
+            event_rx: cb::unbounded().1,
+            frames: Arc::new(FrameMailbox::default()),
+        };
+        assert!(backend.control.is_none());
+        backend.begin_control(7);
+        let ViewerCommand::BeginControl(7, old) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        backend.begin_control(8);
+        let ViewerCommand::BeginControl(8, next) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(!old.load(Ordering::Acquire) && next.load(Ordering::Acquire));
+        backend.stop_control();
+        assert!(!next.load(Ordering::Acquire));
+    }
     #[test]
     fn only_pending_assistance_accepts_a_six_digit_comparison() {
         let code = HeaderValue::from_static("012345");

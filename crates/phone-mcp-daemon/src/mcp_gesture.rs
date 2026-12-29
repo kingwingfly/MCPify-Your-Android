@@ -57,6 +57,19 @@ fn invalid(message: &'static str) -> McpError {
 }
 
 impl SwipeParams {
+    // Stationary input, a short jitter, and an initial hold can all be
+    // interpreted as a tap or long press by the app. Check both permissions.
+    pub(super) fn may_tap(&self, dpi: u32) -> bool {
+        let radius = dpi.max(160).saturating_mul(12).div_ceil(160);
+        let near = |x: u32, y: u32| x.abs_diff(self.x1).max(y.abs_diff(self.y1)) <= radius;
+        self.hold_ms > 0
+            || (near(self.x2, self.y2) && self.via.iter().all(|p| near(p.x, p.y)))
+            || self
+                .via
+                .first()
+                .is_some_and(|p| near(p.x, p.y) && p.at_ms.is_some_and(|t| t >= 250))
+    }
+
     pub(super) fn check_bounds(&self, id: u32, width: u32, height: u32) -> Result<(), McpError> {
         let check = |x, y| validate_raw_tap_bounds(id, x, y, width, height);
         check(self.x1, self.y1)?;
@@ -401,6 +414,11 @@ mod tests {
         let legacy: SwipeParams =
             serde_json::from_value(json!({"x1":1,"y1":2,"x2":3,"y2":4})).unwrap();
         assert!(legacy.plan().unwrap().is_none());
+        assert!(legacy.may_tap(320));
+        let mut drag = swipe(json!([]));
+        assert!(!drag.may_tap(320));
+        drag.hold_ms = 300;
+        assert!(drag.may_tap(320));
         assert!(swipe(json!([])).plan().unwrap().is_none());
         let mut p = swipe(json!([{"x":400,"y":30}]));
         assert!(p.check_bounds(7, 401, 30).is_err());

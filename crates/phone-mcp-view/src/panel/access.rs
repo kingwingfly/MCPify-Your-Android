@@ -32,13 +32,19 @@ impl Capabilities {
             (other, _) => other,
         };
         let confirm = match (allowed, p.acknowledge, p.shared_conversations) {
-            _ if no_apps => Some(false),
+            _ if no_apps && p.actions.is_none() => Some(false),
             (Some(false), _, _) | (_, Some(false), _) | (_, _, Some(false)) => Some(false),
             (Some(true), Some(true), Some(true)) => Some(true),
             _ => None,
         };
         Self {
-            display,
+            display: if display == Some(DisplayAccess::Control)
+                && p.actions.as_ref().is_some_and(Vec::is_empty)
+            {
+                Some(DisplayAccess::View)
+            } else {
+                display
+            },
             confirm,
             shared: p.shared_conversations,
             chats: p.chat_grants,
@@ -136,6 +142,9 @@ mod tests {
             shared_conversations: Some(true),
             chat_grants: Some(2),
             app_scope: Some(AppScope::Global),
+            actions: None,
+            viewer_access: None,
+            viewer_destroy: None,
             battery_pct: None,
             charging: None,
             act_paused: false,
@@ -162,6 +171,14 @@ mod tests {
         let blocked = Capabilities::for_route(true, Some(&p));
         assert_eq!(blocked.display, Some(DisplayAccess::Off));
         assert_eq!(blocked.confirm, Some(false));
+        p.actions = Some(vec![]);
+        let progress_only = Capabilities::for_route(true, Some(&p));
+        assert_eq!(progress_only.display, Some(DisplayAccess::Off));
+        assert_eq!(progress_only.confirm, Some(true));
+        assert_eq!(
+            Capabilities::for_route(false, Some(&p)).confirm,
+            Some(false)
+        );
     }
     #[test]
     fn missing_fields_do_not_imply_denial_or_control() {

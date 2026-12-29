@@ -1218,3 +1218,68 @@ fn deleting_observed_chat_history_preserves_new_arrivals_sources_and_grants() {
         lab.clients
     );
 }
+
+#[test]
+fn progress_rules_follow_stable_bindings_and_remain_independent_of_apps() {
+    use phone_mcp_core::config::{AgentApproval, DisplayAccess};
+    use phone_mcp_core::permissions::{Permissions, Rule};
+    let mut lab = Lab::new();
+    let created = lab.create(0, "daily", "history");
+    let id = created["subscriptions"][0]["binding_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut scopes = Permissions::closed();
+    scopes.bindings.insert(id.clone(), Rule::Auto);
+    let mut policy = lab.clients.clients[0].policy.clone();
+    policy.permissions = Some(scopes);
+    policy.approval = AgentApproval::Phone;
+    policy.acknowledge = Some(true);
+    policy.display_access = Some(DisplayAccess::Off);
+    policy.packages = Some(vec![]);
+    lab.edit(0, "0", json!({"policy":policy})).unwrap();
+    lab.clients = AllowedClients::load(&lab.paths.allowed_clients_path).unwrap();
+    let page = lab.pull(1, "daily", 10).unwrap();
+    assert!(lab.ack(0, "daily", &page).is_ok());
+    let row = &lab.admin(0, json!({"op":"list"})).unwrap()["subscriptions"][0];
+    lab.rename(0, row, "新名称").unwrap();
+    lab.create(0, "daily", "history");
+    let reused = lab.pull(1, "daily", 10).unwrap();
+    assert!(lab.ack(0, "daily", &reused).is_err());
+    let resolve = |label: &str| {
+        lab.db.subscriptions(
+            Request::resolve_ack(&lab.paths, &lab.clients.clients[0], label.into()).unwrap(),
+        )
+    };
+    assert_eq!(resolve("新名称").unwrap(), id);
+    assert!(resolve("daily").is_err());
+    let listing = lab.admin(0, json!({"op":"list"})).unwrap();
+    let renamed = listing["subscriptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["subscription"] == "新名称")
+        .unwrap();
+    lab.admin(
+        0,
+        json!({"op":"delete","name":"新名称","revision":renamed["revision"]}),
+    )
+    .unwrap();
+    let mut edit = json!({"policy":lab.clients.clients[0].policy});
+    edit["policy"].as_object_mut().unwrap().remove("revision");
+    let mut incomplete = edit.clone();
+    incomplete["policy"]["permissions"]
+        .as_object_mut()
+        .unwrap()
+        .remove("message_packages");
+    assert!(lab.edit(0, "1", incomplete).is_err());
+    let mut bad = edit.clone();
+    bad["policy"]["permissions"]["bindings"][&id] = json!("once");
+    assert!(lab.edit(0, "1", bad).is_err());
+    lab.edit(0, "1", edit).unwrap();
+    let saved = AllowedClients::load(&lab.paths.allowed_clients_path).unwrap();
+    let updated = &saved.clients[0].policy;
+    assert!(updated.permissions.as_ref().unwrap().bindings.is_empty());
+    assert!(!updated.can_ack());
+    assert_eq!(lab.db.handle_stats().unwrap().unread_events, 1);
+}

@@ -59,10 +59,12 @@ impl DaemonState {
         &self,
         entry: &ManagedVdEntry,
         permit: &CancellationToken,
+        commit: Option<&super::ActCommit>,
     ) -> Result<u32> {
         let scoped = self.for_identity(entry.owner.clone());
         let valid = || {
-            !permit.is_cancelled()
+            commit.is_none_or(|c| c.check_lifecycle(&scoped).is_ok())
+                && !permit.is_cancelled()
                 && entry.worker_gen == scoped.android.worker_generation()
                 && scoped.owner_authorized()
         };

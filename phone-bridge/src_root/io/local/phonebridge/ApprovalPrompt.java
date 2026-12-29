@@ -22,6 +22,7 @@ final class ApprovalPrompt {
     private final String chatPackage;
     private final String detail;
     final boolean chooseDuration;
+    private final boolean viewer;
 
     private ApprovalPrompt(String request, String pin, String name, int seconds, Map<String, Object> op, boolean once, boolean choices) {
         this.request = request;
@@ -39,7 +40,8 @@ final class ApprovalPrompt {
                 && ((String) check).matches("[0-9]{6}") ? (String) check : null;
         this.viewOnly = this.kind == Kind.ASSISTING && !mainInput && !onPhone && Boolean.TRUE.equals(op.get("view_only"));
         String type = MiniJson.getString(op, "kind");
-        if ("session".equals(type)) this.detail = MiniJson.getString(op, "tool");
+        this.viewer="viewer".equals(type)||("once".equals(type) && Boolean.TRUE.equals(op.get("viewer")));
+        if ("session".equals(type)||"once".equals(type)) this.detail = MiniJson.getString(op, "tool");
         else if ("help".equals(type)) this.detail = MiniJson.getString(op, "reason");
         else if ("tap".equals(type)) this.detail = op.get("long_press_ms") != null ? "long_press" : "tap";
         else this.detail = type;
@@ -94,8 +96,13 @@ final class ApprovalPrompt {
     private String summary(boolean zh) {
         switch (detail == null ? "" : detail) {
             case "viewer": return zh ? "投屏控制" : "Viewer control";
-            case "ack_shared_messages": return zh ? "会话授权 · 确认订阅进度" : "Session · Confirm subscription progress";
+            case "ack_shared_messages":
+                if (kind != Kind.SESSION) return zh ? "确认本次订阅进度" : "Confirm progress once";
+                return zh ? "会话授权 · 确认订阅进度" : "Session · Confirm subscription progress";
             case "manage_virtual_display": return zh ? "管理副屏" : "Manage displays";
+            case "destroy": return zh ? "销毁副屏" : "Destroy display";
+            case "create": return zh ? "创建副屏" : "Create display";
+            case "reopen": return zh ? "重开应用" : "Reopen app";
             case "launch_app": return zh ? "打开应用" : "Open app";
             case "batch": return zh ? "连续操作" : "Multiple actions";
             case "input":
@@ -109,6 +116,10 @@ final class ApprovalPrompt {
             case "handoff": return zh ? "移交应用" : "Hand off app";
             default: return zh ? "操作副屏" : "Display control";
         }
+    }
+
+    String source(boolean zh) {
+        return viewer ? (zh ? "桌面投屏" : "Viewer") : "MCP";
     }
 
     String title(boolean zh) {
@@ -128,12 +139,14 @@ final class ApprovalPrompt {
                 }
                 String held = zh ? "你已接手副屏 " + displayId : "You control display " + displayId;
                 return viewOnly ? held + (zh ? " · 电脑可观看" : " · Desktop viewing on") : held;
-            case SESSION: return summary(zh);
+            case SESSION:
+                String scope = chatPackage == null ? "" : (zh ? "应用会话 · " : "App session · ");
+                return scope + summary(zh) + appSuffix(zh);
             case SEND: action = zh ? "发送消息" : "Send message"; break;
             case REPLY: action = zh ? "回复消息" : "Reply to message"; break;
             case SUBMIT: action = zh ? "输入并提交" : "Type and submit"; break;
             case REPLACE_AND_SUBMIT: action = zh ? "替换文字并提交" : "Replace text and submit"; break;
-            default: return summary(zh) + (zh ? " · 请在棱镜管理中确认" : " · Review in Prism Manager");
+            default: return summary(zh) + appSuffix(zh) + (zh ? " · 请在棱镜管理中确认" : " · Review in Prism Manager");
         }
         return chatApp(zh) + " · " + action;
     }
@@ -188,7 +201,7 @@ final class ApprovalPrompt {
             if (request == null || !request.matches("[0-9a-f]{64}") ||
                     pin == null || !pin.matches("[0-9a-f]{96}") ||
                     name == null || name.isEmpty() || (!privateDisplay && (seconds < 1 || seconds > 56)) ||
-                    !(help || privateDisplay || "session".equals(kind) || "viewer".equals(kind) ||
+                    !(help || privateDisplay || "once".equals(kind) || "session".equals(kind) || "viewer".equals(kind) ||
                       "tap".equals(kind) || "double_tap".equals(kind) || "swipe".equals(kind) || "input".equals(kind))) continue;
             List<Object> choices = MiniJson.getList(row, "duration_options");
             ApprovalPrompt prompt = new ApprovalPrompt(request, pin, name, seconds, op,

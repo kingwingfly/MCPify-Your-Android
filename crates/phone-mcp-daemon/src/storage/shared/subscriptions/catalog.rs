@@ -263,7 +263,7 @@ impl StorageActor {
                 let active = leaf.is_current();
                 let readable = active
                     && app.as_ref().is_some_and(|pkg| {
-                        leaf.policy.allows(pkg) && !safety::is_capture_denied_package(pkg)
+                        leaf.policy.message_allows(pkg) && !safety::is_capture_denied_package(pkg)
                     });
                 grants.push(json!({"name":leaf.label,"sha384":leaf.sha384,"policy_revision":leaf.policy.revision().to_string(),
                     "conversation_id":id,"active":active,"readable":readable,
@@ -427,7 +427,7 @@ impl StorageActor {
                         );
                         let sources = self.source_set(threads, None)?;
                         ensure!(
-                            sources.values().all(|pkg| who.policy.allows(pkg)),
+                            sources.values().all(|pkg| who.policy.message_allows(pkg)),
                             "SHARING_CHANGED"
                         );
                         (ledger.insert(name.clone(), sources)?, name, start)

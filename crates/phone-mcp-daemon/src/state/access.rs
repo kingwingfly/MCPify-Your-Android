@@ -105,7 +105,9 @@ impl DaemonState {
                 .is_ok_and(|p| p.display() != phone_mcp_core::config::DisplayAccess::Off)
     }
     pub fn has_app_limits(&self) -> bool {
-        !self.identity_policy().is_ok_and(|p| p.packages.is_none())
+        !self
+            .identity_policy()
+            .is_ok_and(|p| p.packages.is_none() && p.permissions.is_none())
     }
     pub fn check_app(&self, pkg: &str) -> Result<()> {
         ensure!(
@@ -136,6 +138,7 @@ impl DaemonState {
         report["operations"] = serde_json::Value::Array(self.approval_list());
         report["phone_approval"] = true.into();
         report["split_permissions"] = true.into();
+        report["scoped_permissions"] = true.into();
         report["message_subscriptions"] =
             (self.mode == phone_mcp_core::types::RuntimeMode::Root).into();
         report["subscription_catalog"] = report["message_subscriptions"].clone();

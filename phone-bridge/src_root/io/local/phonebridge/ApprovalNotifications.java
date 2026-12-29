@@ -175,7 +175,7 @@ final class ApprovalNotifications {
         Notification.Builder notification = new Notification.Builder(context, CHANNEL)
                 .setSmallIcon(ICON)
                 .setContentTitle(prompt.title(zh))
-                .setContentText(prompt.name + " · " + prompt.pin.substring(0, 12))
+                .setContentText(prompt.name + " · " + prompt.source(zh) + " · " + prompt.pin.substring(0, 12))
                 .setContentIntent(review)
                 .setOnlyAlertOnce(true)
                 .setAllowSystemGeneratedContextualActions(false)

@@ -58,6 +58,12 @@ public final class ApprovalPromptTest {
     public static void main(String[] args) {
         final String once = ApprovalReceiver.ALLOW_ONCE;
         verify(Map.of("kind", "session"), ApprovalReceiver.ALLOW);
+        ApprovalPrompt destroy=verify(Map.of("kind","once","viewer",true,"tool","destroy","package",QQ), null);
+        check(destroy.title(false).contains("Destroy display") && destroy.source(false).equals("Viewer"));
+        ApprovalPrompt app = verify(Map.of("kind","session","tool","tap","package",QQ),ApprovalReceiver.ALLOW);
+        check(app.source(false).equals("MCP") && app.title(false).equals("App session · Tap · QQ"));
+        check(verify(Map.of("kind","once","tool","ack_shared_messages"),null)
+                .title(false).startsWith("Confirm progress once"));
         ApprovalPrompt ack = verify(Map.of("kind", "session", "tool", "ack_shared_messages",
                 "subscription", "private-title", "text", "private-content"), ApprovalReceiver.ALLOW);
         check(ack.title(true).equals("会话授权 · 确认订阅进度"));
@@ -98,7 +104,7 @@ public final class ApprovalPromptTest {
         Map<String, Object> twice = tap(QQ, "Send");
         twice.put("kind", "double_tap");
         ApprovalPrompt reviewed = verify(twice, null);
-        check(reviewed.title(false).equals("Double tap · Review in Prism Manager"));
+        check(reviewed.title(false).equals("Double tap · QQ · Review in Prism Manager"));
         check(reviewed.title(true).contains("双击"));
         for (Object display : List.of(-1, 0, "3")) {
             Map<String, Object> tap = tap(QQ, "Send");

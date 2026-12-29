@@ -45,7 +45,9 @@ impl Request {
                 ]
                 .iter()
                 .all(|key| p.get(key).is_some())
-                    && p.get("revision").is_none(),
+                    && p.get("revision").is_none()
+                    && p.get("permissions")
+                        .is_none_or(|v| v.get("message_packages").is_some()),
                 "INCOMPLETE_POLICY"
             );
         }
@@ -81,13 +83,51 @@ impl StorageActor {
             "POLICY_CHANGED"
         );
         let policy = match (edit.policy, edit.chats) {
-            (Some(policy), None) => {
+            (Some(mut policy), None) => {
                 ensure!(
                     policy.display_access.is_some()
                         && policy.acknowledge.is_some()
                         && policy.approval != AgentApproval::Client,
                     "INCOMPLETE_POLICY"
                 );
+                ensure!(
+                    current.permissions.is_none() || policy.permissions.is_some(),
+                    "INCOMPLETE_POLICY"
+                );
+                if let Some(rules) = &mut policy.permissions {
+                    let ledger = self.ledger()?;
+                    let scope = clients
+                        .find_by_sha384(&parse_sha384_hex(&edit.sha384)?)
+                        .context("AGENT_INACTIVE")?
+                        .scope();
+                    let live = |id: &String| {
+                        ledger
+                            .bindings
+                            .get(scope)
+                            .is_some_and(|entries| entries.values().any(|s| &s.binding_id == id))
+                    };
+                    for (id, rule) in &rules.bindings {
+                        ensure!(
+                            live(id)
+                                || current
+                                    .permissions
+                                    .as_ref()
+                                    .is_some_and(|old| old.bindings.get(id) == Some(rule)),
+                            "SUBSCRIPTION_UNAVAILABLE"
+                        );
+                    }
+                    // A deleted binding can still be in an older policy. Drop
+                    // its unchanged override, never transfer it to a new ID.
+                    let count = rules.bindings.len();
+                    rules.bindings.retain(|id, _| live(id));
+                    if rules.bindings.len() != count {
+                        use phone_mcp_core::permissions::Rule;
+                        policy.acknowledge = Some(
+                            rules.progress != Rule::Deny
+                                || rules.bindings.values().any(|r| *r != Rule::Deny),
+                        );
+                    }
+                }
                 policy
             }
             (None, Some(chats)) => {
@@ -114,6 +154,13 @@ impl StorageActor {
                 // Legacy unsplit policies must not acquire acknowledgement on
                 // their first grant. Revoking the last chat turns it off.
                 policy.acknowledge = Some(current.can_ack() && !policy.shared_threads.is_empty());
+                if policy.shared_threads.is_empty()
+                    && let Some(perms) = &mut policy.permissions
+                {
+                    perms.progress = phone_mcp_core::permissions::Rule::Deny;
+                    perms.bindings.clear();
+                    perms.message_packages = None;
+                }
                 if let Some(source) = chats.subscription {
                     ensure!(remove.is_empty(), "BINDING_ADD_ONLY");
                     self.ledger()?.check_sources(

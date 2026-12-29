@@ -1,4 +1,5 @@
-use crate::state::approval::{ConnectionPermit, Operation};
+use crate::state::approval::{ConnectionPermit, Operation, Target};
+use phone_mcp_core::permissions::Action as Cap;
 use std::time::Duration;
 
 use phone_mcp_core::types::{
@@ -396,25 +397,42 @@ impl ActMcpServer {
             state.is_identity_scoped() && policy.as_ref().is_some_and(|p| p.can_control());
         let ack_allowed = state.is_identity_scoped()
             && state.mode == phone_mcp_core::types::RuntimeMode::Root
-            && policy.is_some_and(|p| p.can_ack());
+            && policy.as_ref().is_some_and(|p| p.can_ack());
         if !ack_allowed {
             tool_router.remove_route("ack_shared_messages");
         }
         for tool in tool_router.list_all() {
-            if tool.name != "ack_shared_messages"
-                && !(control
-                    && matches!(
-                        tool.name.as_ref(),
-                        "manage_virtual_display"
-                            | "read_scroll_feed"
-                            | "tap"
-                            | "swipe"
-                            | "press_key"
-                            | "input_text"
-                            | "launch_app"
-                            | "batch"
-                            | "handoff"
-                    ))
+            let can = |action| {
+                policy
+                    .as_ref()
+                    .is_some_and(|p| p.may_use(state.mode, action))
+            };
+            let enabled = match tool.name.as_ref() {
+                "tap" => can(Cap::Tap),
+                "swipe" | "read_scroll_feed" => can(Cap::Swipe),
+                "press_key" => can(Cap::Key),
+                "input_text" => can(Cap::Text),
+                "launch_app" => can(Cap::Launch),
+                "batch" => [Cap::Tap, Cap::Swipe, Cap::Key, Cap::Text]
+                    .into_iter()
+                    .any(can),
+                _ => true,
+            };
+            if !enabled
+                || tool.name != "ack_shared_messages"
+                    && !(control
+                        && matches!(
+                            tool.name.as_ref(),
+                            "manage_virtual_display"
+                                | "read_scroll_feed"
+                                | "tap"
+                                | "swipe"
+                                | "press_key"
+                                | "input_text"
+                                | "launch_app"
+                                | "batch"
+                                | "handoff"
+                        ))
             {
                 tool_router.remove_route(&tool.name);
             }
@@ -427,6 +445,57 @@ impl ActMcpServer {
             .get::<ActCommit>()
             .cloned()
             .ok_or_else(|| McpError::invalid_request("missing Act permit", None))
+    }
+
+    async fn authorize(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        tool: &str,
+        target: Target<'_>,
+        sensitive: bool,
+    ) -> Result<bool, McpError> {
+        let access = ctx
+            .extensions
+            .get::<ConnectionPermit>()
+            .ok_or_else(|| McpError::invalid_request("AGENT_REQUIRED", None))?;
+        let commit = Self::commit_permit(ctx)?;
+        // An operation-specific prompt replaces the ordinary session prompt.
+        // It neither grants a session nor overrides a forbidden capability.
+        if sensitive {
+            access.rule(&self.state, target).map_err(input_error)?;
+            self.check_access(ctx)?;
+            return Ok(true);
+        }
+        let session = ctx
+            .extensions
+            .get::<http::request::Parts>()
+            .and_then(|p| p.headers.get("mcp-session-id"))
+            .map(|h| h.as_bytes());
+        access
+            .authorize(&self.state, session, &commit, tool, target)
+            .await
+            .map_err(input_error)
+    }
+
+    fn dispatch_check(&self, ctx: &RequestContext<RoleServer>) -> Result<(), McpError> {
+        Self::commit_permit(ctx)?
+            .run(|| Ok(()))
+            .map_err(input_error)?;
+        self.check_access(ctx)
+    }
+
+    fn require_switch(&self, ctx: &RequestContext<RoleServer>, old: &str) -> Result<(), McpError> {
+        let p = self.state.identity_policy().map_err(input_error)?;
+        self.check_access(ctx)?;
+        if p.permissions.is_some()
+            && p.rules(self.state.mode, old).launch != phone_mcp_core::permissions::Rule::Auto
+        {
+            return Err(McpError::invalid_request(
+                "APP_SWITCH_REQUIRES_NEW_DISPLAY",
+                None,
+            ));
+        }
+        Ok(())
     }
 
     async fn run_gesture(
@@ -566,7 +635,7 @@ impl ActMcpServer {
     )]
     async fn ack_shared_messages(
         &self,
-        Parameters(p): Parameters<subscriptions::Ack>,
+        Parameters(mut p): Parameters<subscriptions::Ack>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         self.check_access(&ctx)?;
@@ -575,6 +644,27 @@ impl ActMcpServer {
             .get::<ConnectionPermit>()
             .and_then(ConnectionPermit::subscription_client)
             .ok_or_else(|| McpError::invalid_request("AGENT_REQUIRED", None))?;
+        // Resolve aliases once in the storage actor. An intervening rename
+        // or replacement must never redirect a pending decision.
+        let query = subscriptions::Request::resolve_ack(&self.state.paths, client, p.subscription)
+            .map_err(input_error)?;
+        let resolved = self
+            .state
+            .store
+            .subscriptions(query)
+            .await
+            .map_err(|_| McpError::invalid_request("ACK_UNAVAILABLE", None))?;
+        p.subscription = resolved
+            .as_str()
+            .ok_or_else(|| McpError::invalid_request("ACK_UNAVAILABLE", None))?
+            .to_owned();
+        self.authorize(
+            &ctx,
+            "ack_shared_messages",
+            Target::Progress(&p.subscription),
+            false,
+        )
+        .await?;
         let request =
             subscriptions::Request::ack(&self.state.paths, client, Self::commit_permit(&ctx)?, p)
                 .map_err(|_| McpError::invalid_request("AGENT_REQUIRED", None))?;
@@ -626,7 +716,6 @@ impl ActMcpServer {
         let mut launched = None;
         let (virtual_display, virtual_displays, changed) = match p.op {
             VirtualDisplayOp::Create => {
-                let _launch = self.state.launch_lock.lock().await;
                 let clean_pkg = p
                     .package
                     .as_deref()
@@ -642,6 +731,51 @@ impl ActMcpServer {
                         "activity requires package to be specified for manage_virtual_display(op=create)",
                         None,
                     ));
+                }
+
+                let target = match clean_pkg {
+                    Some(pkg) => {
+                        validate_launch_target(ks.act_paused, pkg, clean_activity)
+                            .map_err(input_error)?;
+                        self.state.check_app(pkg).map_err(input_error)?;
+                        Target::App(pkg, Cap::Launch, false)
+                    }
+                    None if self
+                        .state
+                        .identity_policy()
+                        .map_err(input_error)?
+                        .permissions
+                        .is_some() =>
+                    {
+                        return Err(McpError::invalid_params("PACKAGE_REQUIRED", None));
+                    }
+                    None => Target::Pool,
+                };
+                let existing = || {
+                    self.state
+                        .active_vds()
+                        .into_iter()
+                        .find(|v| v.name == sanitize_vd_name(p.name.as_deref()))
+                };
+                let before = existing();
+                let change = before
+                    .as_ref()
+                    .map(|vd| vd.prepare_change())
+                    .transpose()
+                    .map_err(input_error)?;
+                self.authorize(&ctx, "create", target, false).await?;
+                let _launch = self.state.launch_lock.lock().await;
+                match (before.as_ref(), existing()) {
+                    (None, None) => (),
+                    (Some(old), Some(now)) => {
+                        now.check_viewer_target(old).map_err(input_error)?;
+                        if now.foreground_pkg.as_deref() != clean_pkg
+                            && let Some(old) = now.foreground_pkg.as_deref()
+                        {
+                            self.require_switch(&ctx, old)?;
+                        }
+                    }
+                    _ => return Err(McpError::invalid_request("DISPLAY_CHANGED", None)),
                 }
 
                 // Fail-closed pre-create validation when `package` is requested (zero orphan VDs!)
@@ -694,15 +828,24 @@ impl ActMcpServer {
                         None,
                     ));
                 }
+                self.dispatch_check(&ctx)?;
                 let (mut target, mut all, mut changed) = self
                     .state
-                    .create_or_get_vd(p.name.as_deref(), p.width, p.height, p.dpi)
+                    .create_authorized(
+                        p.name.as_deref(),
+                        p.width,
+                        p.height,
+                        p.dpi,
+                        Some((&Self::commit_permit(&ctx)?, change)),
+                    )
                     .await
                     .map_err(|e| {
                         let msg = e.to_string();
                         if msg.contains("MAX_VIRTUAL_DISPLAYS_REACHED")
                             || msg.contains("VD_HUMAN_LOCKED")
                             || msg.contains("HUMAN_ACTIVE_YIELD")
+                            || msg == "DISPLAY_CHANGED"
+                            || msg == "INPUT_BUSY"
                         {
                             McpError::invalid_request(msg, None)
                         } else {
@@ -720,6 +863,7 @@ impl ActMcpServer {
                     let mut intent =
                         InputIntent::observe(&self.state, display_id).map_err(input_error)?;
                     let turn = intent.commit(&self.state).map_err(input_error)?;
+                    self.dispatch_check(&ctx)?;
                     let result = self
                         .state
                         .android
@@ -763,6 +907,8 @@ impl ActMcpServer {
                 (target, all, changed)
             }
             VirtualDisplayOp::Status | VirtualDisplayOp::List => {
+                self.authorize(&ctx, "manage_virtual_display", Target::Pool, false)
+                    .await?;
                 let list = self.state.sync_vd_list().await;
                 let first = list
                     .first()
@@ -770,61 +916,66 @@ impl ActMcpServer {
                     .unwrap_or_else(|| self.state.inactive_vd_info());
                 (first, list, false)
             }
-            VirtualDisplayOp::Destroy => {
-                if p.display_id == Some(0) {
-                    return Err(McpError::invalid_params(
-                        "INVALID_DISPLAY_ID: cannot destroy primary physical display 0",
-                        None,
-                    ));
-                }
-                if let Some(did) = p.display_id
-                    && !self.state.is_active_vd(did)
-                {
-                    return Err(McpError::invalid_request(
-                        self.state.format_inactive_vd_error(did),
-                        None,
-                    ));
-                }
-                let check_id = match p.display_id {
-                    Some(id) if id > 0 => Some(id),
-                    None => {
-                        let active = self.state.active_vds();
-                        if active.len() == 1 {
-                            Some(active[0].display_id)
-                        } else {
-                            None
+            VirtualDisplayOp::Destroy | VirtualDisplayOp::DestroyAll => {
+                let mut targets = self.state.active_vds();
+                if p.op == VirtualDisplayOp::Destroy {
+                    if let Some(id) = p.display_id {
+                        targets.retain(|vd| vd.display_id == id && id > 0);
+                        if targets.is_empty() {
+                            return Err(McpError::invalid_request(
+                                self.state.format_inactive_vd_error(id),
+                                None,
+                            ));
                         }
+                    } else if targets.len() > 1 {
+                        return Err(McpError::invalid_params(
+                            "MULTIPLE_VIRTUAL_DISPLAYS_ACTIVE",
+                            None,
+                        ));
                     }
-                    _ => None,
-                };
-                if let Some(did) = check_id {
-                    self.state
-                        .check_vd_human_control(did)
-                        .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
                 }
-                let (destroyed, remaining) = self
+                let scoped = self
                     .state
-                    .destroy_vd_by_id(p.display_id, true, VdCloseReason::ExplicitDestroy)
-                    .await
-                    .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+                    .identity_policy()
+                    .map_err(input_error)?
+                    .permissions
+                    .is_some();
+                // Freeze the set before prompting. Never destroy a replacement
+                // or a display that was created while the owner was deciding.
+                let changes = targets
+                    .iter()
+                    .map(|vd| vd.prepare_change())
+                    .collect::<anyhow::Result<Vec<_>>>()
+                    .map_err(input_error)?;
+                for vd in &targets {
+                    self.state
+                        .check_vd_human_control(vd.display_id)
+                        .map_err(input_error)?;
+                    let app = match vd.foreground_pkg.as_deref() {
+                        Some(pkg) => Target::App(pkg, Cap::Destroy, false),
+                        None if !scoped => Target::Pool,
+                        None => return Err(McpError::invalid_request("APP_NOT_ALLOWED", None)),
+                    };
+                    self.authorize(&ctx, "destroy", app, false).await?;
+                }
+                let mut remaining = Vec::new();
+                for change in changes {
+                    self.dispatch_check(&ctx)?;
+                    (_, remaining) = self
+                        .state
+                        .destroy_authorized(
+                            change,
+                            VdCloseReason::ExplicitDestroy,
+                            &Self::commit_permit(&ctx)?,
+                        )
+                        .await
+                        .map_err(input_error)?;
+                }
                 let first = remaining
                     .first()
                     .cloned()
                     .unwrap_or_else(|| self.state.inactive_vd_info());
-                (first, remaining, destroyed)
-            }
-            VirtualDisplayOp::DestroyAll => {
-                for vd in self.state.active_vds() {
-                    self.state
-                        .check_vd_human_control(vd.display_id)
-                        .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
-                }
-                let count = self
-                    .state
-                    .destroy_all_vds(true, VdCloseReason::ExplicitDestroy)
-                    .await
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-                (self.state.inactive_vd_info(), Vec::new(), count > 0)
+                (first, remaining, !targets.is_empty())
             }
         };
 
@@ -863,6 +1014,19 @@ impl ActMcpServer {
         let progress_token = ctx.meta.get_progress_token();
         let peer = ctx.peer.clone();
 
+        let id = p.display_id.unwrap_or(0);
+        let intent = InputIntent::observe(&self.state, id).map_err(input_error)?;
+        let w = preflight_act_on_display(&self.state, id, p.expected_package.as_deref())
+            .await
+            .map_err(input_error)?;
+        self.authorize(
+            &ctx,
+            "read_scroll_feed",
+            Target::App(&w.foreground_pkg, Cap::Swipe, false),
+            false,
+        )
+        .await?;
+        intent.verify(&self.state).map_err(input_error)?;
         let resp = run_read_scroll_feed(
             &self.state,
             ScrollFeedParamsInternal {
@@ -871,8 +1035,13 @@ impl ActMcpServer {
                 direction: p.direction,
                 settle_ms: p.settle_ms,
                 stop_on_duplicate_ratio: p.stop_on_duplicate_ratio,
-                expected_package: p.expected_package,
+                expected_package: Some(w.foreground_pkg),
             },
+            Self::commit_permit(&ctx)?,
+            ctx.extensions
+                .get::<ConnectionPermit>()
+                .cloned()
+                .ok_or_else(|| McpError::invalid_request("AGENT_REQUIRED", None))?,
             move |done, total, item_count| {
                 let tok = progress_token.clone();
                 let peer = peer.clone();
@@ -983,7 +1152,20 @@ impl ActMcpServer {
             ));
         };
 
-        if let Some(risk) = tap_requires_elicitation(resolved_el, &win_state.foreground_pkg) {
+        let risk = tap_requires_elicitation(resolved_el, &win_state.foreground_pkg);
+        let waited = self
+            .authorize(
+                &ctx,
+                "tap",
+                Target::App(
+                    &win_state.foreground_pkg,
+                    Cap::Tap,
+                    risk.as_ref().is_some_and(|r| r.outbound),
+                ),
+                risk.is_some(),
+            )
+            .await?;
+        if let Some(risk) = risk {
             let action = if p.count == 2 { "DOUBLE TAP" } else { "TAP" };
             let prompt = format!(
                 "Confirm high-risk {action} on display {display_id} in '{}' at ({rx}, {ry}): {}",
@@ -1008,6 +1190,8 @@ impl ActMcpServer {
                 }
             };
             self.confirm_risk(&ctx, operation, prompt).await?;
+        }
+        if waited {
             intent.verify(&self.state).map_err(input_error)?;
             observation
                 .recheck(&self.state, p.selector.as_ref())
@@ -1039,6 +1223,7 @@ impl ActMcpServer {
             "double_tap"
         } else {
             let turn = intent.commit(&self.state).map_err(input_error)?;
+            self.dispatch_check(&ctx)?;
             self.state
                 .android
                 .input_tap(turn, display_id, rx, ry, p.long_press_ms)
@@ -1101,27 +1286,50 @@ impl ActMcpServer {
         .await?;
         let (disp_w, disp_h) = resolve_display_dimensions(&self.state, display_id).await;
         p.check_bounds(display_id, disp_w, disp_h)?;
+        let dpi = self.state.active_vd(display_id).map_or(160, |v| v.dpi);
+        let tap_like = p.may_tap(dpi);
+        let sensitive = (plan.is_some() || tap_like)
+            && tap_requires_elicitation(None, &win_state.foreground_pkg).is_some();
+        if self
+            .authorize(
+                &ctx,
+                "swipe",
+                if tap_like {
+                    Target::Drag(&win_state.foreground_pkg)
+                } else {
+                    Target::App(&win_state.foreground_pkg, Cap::Swipe, false)
+                },
+                sensitive,
+            )
+            .await?
+            && !sensitive
+        {
+            preflight_act_on_display(&self.state, display_id, Some(&win_state.foreground_pkg))
+                .await
+                .map_err(input_error)?;
+        }
+        if sensitive {
+            let op = Operation::Swipe {
+                package: win_state.foreground_pkg.clone(),
+                display_id,
+                duration_ms: p.duration_ms,
+                points: p.via.len() + 2,
+                hold_ms: p.hold_ms,
+            };
+            let prompt = format!(
+                "Confirm a continuous gesture in '{}' on display {display_id} ({} points, {} ms, starting hold {} ms)",
+                win_state.foreground_pkg,
+                p.via.len() + 2,
+                p.duration_ms,
+                p.hold_ms
+            );
+            self.confirm_risk(&ctx, op, prompt).await?;
+            intent.verify(&self.state).map_err(input_error)?;
+            preflight_act_on_display(&self.state, display_id, Some(&win_state.foreground_pkg))
+                .await
+                .map_err(input_error)?;
+        }
         let (end, detail) = if let Some(plan) = plan {
-            // Explicit paths can begin with a long press, or end at their
-            // origin. Apply the raw-coordinate gate once to the entire path.
-            if tap_requires_elicitation(None, &win_state.foreground_pkg).is_some() {
-                let op = Operation::Swipe {
-                    package: win_state.foreground_pkg.clone(),
-                    display_id,
-                    duration_ms: p.duration_ms,
-                    points: p.via.len() + 2,
-                    hold_ms: p.hold_ms,
-                };
-                let prompt = format!(
-                    "Confirm a continuous gesture in '{}' on display {display_id} ({} points, {} ms, starting hold {} ms)",
-                    win_state.foreground_pkg,
-                    p.via.len() + 2,
-                    p.duration_ms,
-                    p.hold_ms
-                );
-                self.confirm_risk(&ctx, op, prompt).await?;
-                intent.verify(&self.state).map_err(input_error)?;
-            }
             self.run_gesture(&ctx, gesture::Gesture::Swipe(plan), intent, &win_state)
                 .await?;
             (
@@ -1136,6 +1344,7 @@ impl ActMcpServer {
             let (x1, y1, x2, y2, dur) =
                 actuation::humanize_swipe(p.x1, p.y1, p.x2, p.y2, p.duration_ms, disp_w, disp_h);
             let turn = intent.commit(&self.state).map_err(input_error)?;
+            self.dispatch_check(&ctx)?;
             self.state
                 .android
                 .input_swipe(turn, display_id, (x1, y1), (x2, y2), dur)
@@ -1220,6 +1429,14 @@ impl ActMcpServer {
         })?;
         let focus_el = observation.target.as_ref();
         let risk = editor_risk(focus_el, p.submit, &win_state.foreground_pkg)?;
+        let waited = self
+            .authorize(
+                &ctx,
+                "input_text",
+                Target::App(&win_state.foreground_pkg, Cap::Text, p.submit),
+                risk.is_some(),
+            )
+            .await?;
         if let Some(reason) = risk {
             let preview: String = p.text.chars().take(80).collect();
             let prompt = format!(
@@ -1238,6 +1455,8 @@ impl ActMcpServer {
                 prompt,
             )
             .await?;
+        }
+        if waited {
             observation
                 .recheck(&self.state, p.selector.as_ref())
                 .await?;
@@ -1276,6 +1495,7 @@ impl ActMcpServer {
             target["res_id"] = el.res_id.clone().into();
         }
         let turn = intent.commit(&self.state).map_err(input_error)?;
+        self.dispatch_check(&ctx)?;
         let focused = self
             .state
             .android
@@ -1296,6 +1516,7 @@ impl ActMcpServer {
         write["clear_first"] = p.clear_first.into();
         write["submit"] = p.submit.into();
         let turn = intent.commit(&self.state).map_err(input_error)?;
+        self.dispatch_check(&ctx)?;
         self.state
             .android
             .edit_focused_node(write)
@@ -1315,6 +1536,7 @@ impl ActMcpServer {
             };
             recheck().await.map_err(|_| submit_failed())?;
             let _turn = intent.commit(&self.state).map_err(|_| submit_failed())?;
+            self.dispatch_check(&ctx).map_err(|_| submit_failed())?;
             let mut submit = edit("submit");
             submit["editor"] = editor.into();
             self.state
@@ -1354,6 +1576,7 @@ impl ActMcpServer {
     async fn press_key(
         &self,
         Parameters(p): Parameters<PressKeyParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let display_id = p.display_id.unwrap_or(0);
         let mut intent = InputIntent::observe(&self.state, display_id).map_err(input_error)?;
@@ -1369,6 +1592,23 @@ impl ActMcpServer {
                 None,
             ));
         }
+        if self
+            .authorize(
+                &ctx,
+                "press_key",
+                Target::App(
+                    &win_state.foreground_pkg,
+                    Cap::Key,
+                    p.key == AndroidKey::Enter,
+                ),
+                false,
+            )
+            .await?
+        {
+            preflight_act_on_display(&self.state, display_id, Some(&win_state.foreground_pkg))
+                .await
+                .map_err(input_error)?;
+        }
         let observation = ActionScreen::prepare(
             &self.state,
             display_id,
@@ -1380,6 +1620,7 @@ impl ActMcpServer {
         .await?;
 
         let turn = intent.commit(&self.state).map_err(input_error)?;
+        self.dispatch_check(&ctx)?;
         #[cfg(test)]
         let recorded = self
             .state
@@ -1431,7 +1672,6 @@ impl ActMcpServer {
         Parameters(p): Parameters<LaunchAppParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let _launch = self.state.launch_lock.lock().await;
         let display_id = p.display_id.unwrap_or(0);
         self.state
             .check_app(p.package.trim())
@@ -1444,7 +1684,21 @@ impl ActMcpServer {
         .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
         let mut intent = InputIntent::observe(&self.state, display_id).map_err(input_error)?;
-        preflight_act_on_display(&self.state, display_id, None)
+        let current = preflight_act_on_display(&self.state, display_id, None)
+            .await
+            .map_err(input_error)?;
+        if current.foreground_pkg != p.package.trim() {
+            self.require_switch(&ctx, &current.foreground_pkg)?;
+        }
+        self.authorize(
+            &ctx,
+            "launch_app",
+            Target::App(p.package.trim(), Cap::Launch, false),
+            false,
+        )
+        .await?;
+        let _launch = self.state.launch_lock.lock().await;
+        preflight_act_on_display(&self.state, display_id, Some(&current.foreground_pkg))
             .await
             .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
@@ -1471,6 +1725,7 @@ impl ActMcpServer {
             None
         };
         let turn = intent.commit(&self.state).map_err(input_error)?;
+        self.dispatch_check(&ctx)?;
         let launched = self
             .state
             .android
@@ -1578,7 +1833,7 @@ impl ServerHandler for ActMcpServer {
             .cloned()
             .ok_or_else(|| McpError::invalid_request("missing connection authorization", None))?;
         let connection = access.stop.clone();
-        let session = parts.headers.get("mcp-session-id").cloned();
+
         if !self
             .tool_router
             .list_all()
@@ -1587,9 +1842,8 @@ impl ServerHandler for ActMcpServer {
         {
             return Err(McpError::invalid_request("unknown tool", None));
         }
-        let permit = self
-            .state
-            .act_commit(connection.clone())
+        let permit = access
+            .commit(&self.state)
             .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
         // Carry the original policy generation through elicitation and the SQLite queue.
         context.extensions.insert(permit.clone());
@@ -1637,17 +1891,7 @@ impl ServerHandler for ActMcpServer {
             },
             _ = cancelled.cancelled() => Err(McpError::invalid_request("OPERATION_CANCELLED", None)),
             result = async {
-                // Capture the intended instance before the initial session prompt as well.
-                let asking_help = request.name == "handoff" && request.arguments.as_ref().and_then(|a|a.get("op")).and_then(|v|v.as_str()) == Some("request_help");
-                let before = if asking_help || matches!(request.name.as_ref(), "tap" | "swipe" | "input_text" | "press_key" | "batch" | "launch_app" | "read_scroll_feed") {
-                    if let Some(id) = target {
-                        let _layout = self.state.read_layout(id).await;
-                        Some(InputIntent::observe(&self.state, id).map_err(input_error)?)
-                    } else { None }
-                } else { None };
-                access.authorize_tool(&self.state, session.as_ref().map(|h|h.as_bytes()), &request.name)
-                    .await.map_err(|e|McpError::invalid_request(e.to_string(),None))?;
-                if let Some(intent) = before { intent.verify(&self.state).map_err(input_error)?; }
+                access.check(&self.state).map_err(input_error)?;
                 let feedback = request.arguments.as_ref().is_some_and(|args| args.contains_key("feedback"));
                 let call=rmcp::handler::server::tool::ToolCallContext::new(self,request,context);
                 let result = self.tool_router.call(call).await?;

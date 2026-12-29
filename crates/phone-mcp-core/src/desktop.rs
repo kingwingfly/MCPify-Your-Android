@@ -337,6 +337,13 @@ pub struct Phone {
     pub chat_grants: Option<u8>,
     #[serde(default)]
     pub app_scope: Option<AppScope>,
+    /// A union of capability tags, never app names or client-supplied labels.
+    #[serde(default)]
+    pub actions: Option<Vec<crate::permissions::Action>>,
+    #[serde(default)]
+    pub viewer_access: Option<crate::config::DisplayAccess>,
+    #[serde(default)]
+    pub viewer_destroy: Option<bool>,
     pub battery_pct: Option<u8>,
     pub charging: Option<bool>,
     pub act_paused: bool,

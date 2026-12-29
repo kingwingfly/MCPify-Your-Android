@@ -50,7 +50,7 @@ class ChatGuest:
         require(result.returncode == 0, "Failed to configure disposable guest")
         return result.stdout
 
-    def install(self):
+    def install(self, scripted):
         g = self.guest
         g.verify()
         require(g.shell("getprop ro.build.type; su 0 id -u").splitlines() == ["userdebug", "0"], "Unexpected AVD")
@@ -91,11 +91,26 @@ class ChatGuest:
         )
         clients = tomllib.loads(self.root(f"cat {base}/pki/allowed_clients.toml").decode())["clients"]
         (pin,) = [c["sha384"] for c in clients if c["role"] == "act"]
+        # Exercise the app session on the scripted route. Only the owner types
+        # in this fixture. The opt-in model workflow keeps its nine Act tools.
+        extra = "deny" if scripted else "auto"
+        rules = dict(
+            launch="session" if scripted else "auto",
+            tap="auto",
+            swipe=extra,
+            key=extra,
+            text=extra,
+            submit="auto",
+            destroy="auto",
+        )
         policy = {
             "packages": [CHAT],
-            "approval": "allowed_apps",
+            "approval": "phone",
             "display_access": "control",
             "acknowledge": False,
+            "permissions": dict(
+                apps={CHAT: rules}, progress="deny", bindings={}, viewer="off", viewer_destroy=False
+            ),
         }
         self.root(
             daemon + "authority policy --set-approval --name prism-test --sha384 " + pin,
@@ -106,7 +121,7 @@ class ChatGuest:
         return json.loads(self.root(f"cat {self.base}/run/health.json"))
 
     def start(self, stack, client):
-        self.install()
+        self.install(scripted=not client)
         g = self.guest
         g.verify()
         # AOSP userdebug lacks Magisk's shell context switch. Keep the worker under
@@ -171,17 +186,20 @@ class ChatGuest:
         else:
             raise RuntimeError("Temporary Gateway not ready")
         if not client:
-            self.act = self.connect(stack, "act", 9)
-            self.read = self.connect(stack, "readonly", 3)
+            self.act = self.connect(
+                stack, "act", {"manage_virtual_display", "launch_app", "handoff", "tap", "batch"}
+            )
+            self.read = self.connect(stack, "readonly", {"get_screen_tree", "get_screen_image", "wait_for"})
+            self.needs_approval = True
 
-    def connect(self, stack, role, count):
+    def connect(self, stack, role, expected):
         client = stack.enter_context(
             process(PROXY, "connect", "--owner-uid", str(os.getuid()), "--route", self.route, "--endpoint", role)
         )
         require("result" in call(client, "initialize", INIT, 1), "MCP initialization failed")
         call(client, "notifications/initialized", {})
         tools = call(client, "tools/list", {}, 2)["result"]["tools"]
-        require(len(tools) == count, "Unexpected tool inventory")
+        require({tool["name"] for tool in tools} == expected, "Unexpected tool inventory")
         return client
 
     def remove_forward(self, port):
@@ -296,9 +314,16 @@ class ChatGuest:
 
         observe = "tree_or_image"
         tool("manage_virtual_display", op="list", observe=observe, denied="observe requires")
-        result = tool(
-            "manage_virtual_display", op="create", package=CHAT, width=720, height=1280, dpi=300, observe=observe
-        )
+        # Both scenarios share a connection. The second launch and both
+        # reopen calls must reuse only this app's ten-minute session.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            approval = executor.submit(self.action, "allow 10 min", "create display") if self.needs_approval else None
+            result = tool(
+                "manage_virtual_display", op="create", package=CHAT, width=720, height=1280, dpi=300, observe=observe
+            )
+            if approval:
+                approval.result()
+                self.needs_approval = False
         old = result["virtual_display"]["display_id"]
         first = screen_of(result, old)
         help_args = first["if_text_input_needed"]["arguments"]

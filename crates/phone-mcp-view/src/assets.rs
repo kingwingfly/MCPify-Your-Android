@@ -97,6 +97,14 @@ const ALL_ICONS: &[(&str, &[u8])] = &[
     ),
     ("icons/back.svg", ICON_BACK),
     (
+        "icons/pointer.svg",
+        glyph!("M4 3l16 8-7 2 4 7-3 1-4-7-5 5z"),
+    ),
+    (
+        "icons/watch.svg",
+        glyph!("M2 12q10-15 20 0Q12 27 2 12zM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0"),
+    ),
+    (
         "icons/more.svg",
         glyph!(
             "M11 5a1 1 0 1 0 2 0a1 1 0 1 0-2 0M11 12a1 1 0 1 0 2 0a1 1 0 1 0-2 0M11 19a1 1 0 1 0 2 0a1 1 0 1 0-2 0"
@@ -162,11 +170,13 @@ mod tests {
     fn embedded_svg_assets_load_list_and_rasterize_non_empty_pixels() {
         let assets = ViewerAssets;
         let listed = assets.list("icons").unwrap();
-        assert_eq!(listed.len(), 8);
+        assert_eq!(listed.len(), 10);
 
         let renderer = SvgRenderer::new(Arc::new(ViewerAssets));
         for name in [
             "icons/back.svg",
+            "icons/pointer.svg",
+            "icons/watch.svg",
             "icons/more.svg",
             "icons/pin.svg",
             "icons/lock.svg",

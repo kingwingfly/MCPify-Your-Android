@@ -512,6 +512,25 @@ def check_batch(agent, did):
             "Incorrect batch progress")
 
 
+def check_clock_launch(reader, reply, did, *, reopened=False):
+    launch = reply["launch"]
+    require(did > 0 and launch["package"] == CLOCK and isinstance(launch["ready"], bool),
+            "Launch did not identify the expected Clock target")
+    if launch["ready"]:
+        require(launch["source"] == "foreground", "Launch readiness lacks a checked foreground")
+    else:
+        require(launch["next"] == "wait_for" and launch["condition"] == "foreground"
+                and launch["do_not_relaunch"] is True, "Delayed launch lacks a safe wait instruction")
+        print("Clock launch pending, checking the same display without relaunching")
+    if reopened:
+        expected = "refresh_screen_before_continuing" if launch["ready"] else "wait_for"
+        require(reply["next"] == expected, "Reopen did not preserve the required next step")
+    # Probe immediately. Waiting for the Bubble first hides the window startup race.
+    visible = json.loads(reader.tool("wait_for", condition="foreground", package=CLOCK, display_id=did))
+    require(visible["matched"] and not visible["timed_out"] and visible["display_id"] == did
+            and visible["foreground_pkg"] == CLOCK, "Clock missing on the requested display")
+
+
 def check_handoff(guest, agent, other, reader, did, size):
     # Simulate the owner opening Clock from the launcher's icon. Only the
     # guest shell interacts with the main display, never a delegated agent.
@@ -532,17 +551,7 @@ def check_handoff(guest, agent, other, reader, did, size):
     new = json.loads(agent.tool("handoff", **key))
     fresh = new["display_id"]
     require(new["status"] == "reopened" and fresh > 0 and fresh != did, "Reopen reused the retired display")
-    launch = new["launch"]
-    require(launch["package"] == CLOCK, "Reopen verified the wrong app")
-    if launch["ready"]:
-        require(new["next"] == "refresh_screen_before_continuing" and launch["source"] == "foreground",
-                "Reopen readiness lacks a checked foreground")
-    else:
-        require(new["next"] == "wait_for" and launch["condition"] == "foreground" and launch["do_not_relaunch"],
-                "A delayed window should wait without another launch")
-    # Probe immediately. Waiting for the Bubble first hides the window startup race.
-    visible = json.loads(reader.tool("wait_for", condition="foreground", package=CLOCK, display_id=fresh))
-    require(visible["matched"], "Clock missing on reopened display")
+    check_clock_launch(reader, new, fresh, reopened=True)
     wait(lambda: has_bubble(guest, fresh), "Reopen did not restore the Bubble")
     agent.tool("tap", display_id=fresh, x=235, y=75, expected_error="SCREEN_REFRESH_REQUIRED")
     check_image(reader, "get_screen_image", display_id=fresh, max_long_edge=480, size=size)
@@ -561,15 +570,11 @@ def sessions(guest, home, report, passed):
         args = {"name": "shared", "width": 720, "height": 1280, "dpi": 300}
         created = alpha.display("create", package=CLOCK, **args)
         did = created["virtual_display"]["display_id"]
-        require(created["launch"]["ready"] and created["launch"]["package"] == CLOCK,
-                "No gated launch confirmation")
-        require(did > 0, "Invalid Clock display")
+        check_clock_launch(reader, created, did)
         for reason in ("manual_input", "main_screen_input"):
             alpha.tool("handoff", op="request_help", reason=reason, display_id=did,
                        expected_error="PHONE_HELP_UNAVAILABLE")
         passed("Shell mode declines phone assistance without changing the display")
-        visible = json.loads(reader.tool("wait_for", condition="foreground", package=CLOCK, display_id=did))
-        require(visible["matched"], "Clock not visible")
         check_image(reader, "get_screen_image", display_id=did, max_long_edge=480)
         tree = reader.send("tools/call", {"name": "get_screen_tree", "arguments": {"display_id": did}})
         if "SCREEN_TREE_UNAVAILABLE" in json.dumps(tree):
