@@ -5937,10 +5937,8 @@
       if (!page.direct) return renderSubscriptions();
     }
     subscriptionPage = null;
-    page.panel.classList.add('hidden');
-    page.panel.replaceChildren();
-    page.body.classList.remove('hidden');
-    page.body.scrollTop = page.scroll;
+    // A shortcut dismisses the whole sheet. Showing the taller permissions
+    // editor here would resize the outgoing sheet before its first frame.
     if (page.fromCatalog || page.direct) {
       closeAccessSheet();
       if (backToIdentities) {
@@ -5954,6 +5952,8 @@
       closeAccessSheet();
       return showSubscriptionOverview(page.overviewScroll);
     }
+    restoreAccessBody();
+    page.body.scrollTop = page.scroll;
     document.getElementById('accessTitle').textContent = editingAgent.name;
     updateAccessEditor(page.card);
   }
@@ -6573,12 +6573,22 @@
     return card;
   }
 
+  let accessOpening = 0;
+  function restoreAccessBody() {
+    const panel = document.getElementById('subscriptionPanel');
+    panel.classList.add('hidden');
+    panel.replaceChildren();
+    document.querySelector('#accessScrim .access-body').classList.remove('hidden');
+  }
+
   function openAccessSheet(index) {
     if (!lastMeta.local_uds || agentSaving || pendingConfirmFn) return;
     const pairing = index === 'pair';
     editingAgent = pairing ? null : registeredAgents[index];
     if (!pairing && !editingAgent) return;
     const scrim = document.getElementById('accessScrim');
+    ++accessOpening;
+    restoreAccessBody();
     const editor = document.getElementById('agentEditor');
     const save = document.getElementById('saveAccessBtn');
     scrim.inert = false;
@@ -6611,11 +6621,13 @@
     document.getElementById('inviteCode').value = '';
     syncScrollLock();
     // Keep the sheet at its original height while it slides offscreen.
+    const opening = accessOpening;
     const motion = scrim.querySelector('.sheet').getAnimations();
     Promise.allSettled(motion.map(a => a.finished)).then(() => {
-      if (scrim.classList.contains('open')) return;
+      if (opening !== accessOpening || scrim.classList.contains('open')) return;
       document.getElementById('agentEditor').textContent = '';
       document.getElementById('pairApproval').textContent = '';
+      restoreAccessBody();
     });
   }
 

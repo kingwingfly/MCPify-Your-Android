@@ -1336,8 +1336,29 @@ async function exercise(width, theme) {
     check($('#subscriptionName').value!==def.title,'a private list title is never copied to a binding')
     def.title=originalTitle
     window.__bridgeHandleBack()
-    window.__bridgeHandleBack()
-    check(currentView==='agents' && !subscriptionPage && !$('#accessScrim.open'),'return to Remote after quick bind')
+    const dismissPicker=close=>{
+      const sheet=$('#accessScrim .sheet')
+      sheet.getAnimations().forEach(a=>a.finish())
+      const before=sheet.offsetHeight
+      close()
+      check(currentView==='agents' && !subscriptionPage && !$('#accessScrim.open'),'return to Remote after quick bind')
+      check(sheet.offsetHeight===before && !$('#agentEditor').offsetHeight,
+        'keep the picker mounted throughout dismissal '+before+' -> '+sheet.offsetHeight)
+    }
+    dismissPicker(()=>window.__bridgeHandleBack())
+    for (const close of [
+        ()=>$('#accessScrim .access-heading button').click(),
+        ()=>$('#accessScrim').click(),
+        ()=>drag($('#accessTitle'),0,220)]) {
+      await catalogAgent(agent.sha384,{pick:true})
+      check(subscriptionPage?.form?.picking && $('.subscription-choice'),'reopen direct picker during dismissal')
+      dismissPicker(close)
+    }
+    openAccessSheet(0)
+    await Promise.resolve()
+    check($('#subscriptionPanel.hidden') && $('#agentEditor').offsetHeight && $('#accessScrim.open'),
+      'an old exit callback cannot clear a reopened editor')
+    closeAccessSheet()
     {
       let totals=0
       let connected={...sharedAgent,connections:{readonly:2,act:1}}
