@@ -532,6 +532,20 @@ impl DaemonState {
 }
 
 impl ConnectionPermit {
+    // new() allocates one client Arc per TLS connection. All HTTP/2 streams
+    // on it clone that Arc, while another connection with the same pin cannot.
+    pub(crate) fn waiting_for_owner(&self, state: &DaemonState) -> bool {
+        let Some(client) = self.client.as_ref() else {
+            return false;
+        };
+        let now = Instant::now();
+        !self.stop.is_cancelled()
+            && state.identity_scope.as_deref() == Some(client.scope())
+            && state.approvals.pending.lock().values().any(|p| {
+                Arc::ptr_eq(client, &p.client) && p.expires > now && !p.response.is_closed()
+            })
+    }
+
     pub(super) fn same_connection(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.mcp_grant, &other.mcp_grant)
     }
@@ -848,6 +862,13 @@ pub(super) mod tests {
         let confirm = async {
             let mut wrong = pending(&owner, true).await;
             assert!(agent.approval_pending());
+            assert!(connection.clone().waiting_for_owner(&agent));
+            let sibling = ConnectionPermit::new(
+                CancellationToken::new(),
+                connection.client.as_deref().cloned(),
+            );
+            assert!(!sibling.waiting_for_owner(&agent));
+            assert!(!connection.waiting_for_owner(&owner));
             assert!(!owner.approval_pending());
             assert!(
                 !owner
@@ -880,6 +901,7 @@ pub(super) mod tests {
         };
         let (ok, ()) = tokio::join!(connection.authorize_viewer(&agent), confirm);
         ok.unwrap();
+        assert!(!connection.waiting_for_owner(&agent));
     }
 
     #[test]

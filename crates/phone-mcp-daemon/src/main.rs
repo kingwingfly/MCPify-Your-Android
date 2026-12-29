@@ -534,7 +534,14 @@ async fn dispatch_authed_http(
         } else {
             "mcp-v1"
         };
-        reply = reply.header("x-prism-approval", mode);
+        reply = reply.header("x-prism-approval", mode).header(
+            "x-prism-approval-pending",
+            if connection.waiting_for_owner(&state) {
+                "1"
+            } else {
+                "0"
+            },
+        );
         return Ok(reply
             .status(StatusCode::NO_CONTENT)
             .body(Body::empty())
