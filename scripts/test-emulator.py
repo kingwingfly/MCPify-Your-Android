@@ -609,6 +609,8 @@ def sessions(guest, home, report, passed):
         observer.tool("get_screen_tree", expected_error="INVALID_DISPLAY_ID", display_id=did, image_if_sparse=True)
         observer.tool("wait_for", expected_error="INVALID_DISPLAY_ID", display_id=did,
                       condition="foreground", package=CLOCK)
+        observer.tool("wait_for", expected_error="INVALID_DISPLAY_ID", display_id=did,
+                      condition="editor", package=CLOCK, timeout_ms=0)
         second = beta.display("create", **args)["virtual_display"]["display_id"]
         require(second > 0 and did != second, "Shared name collided")
         for agent, own in ((alpha, did), (beta, second)):

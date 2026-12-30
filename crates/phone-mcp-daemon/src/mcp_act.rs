@@ -1095,7 +1095,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "tap",
-        description = "Tap a unique selector, (eid,snapshot_id) or a clear visual target using original display pixels and layout_id. Divide image coordinates by scale. Use feedback={image:true} to see the result in this call. Use count=2 for a double tap. Sensitive actions require approval. Never repeat an uncertain tap.",
+        description = "Tap a unique selector, (eid,snapshot_id) or a clear visual target using original display pixels and layout_id. Divide image coordinates by scale. Use feedback with condition=appeared, selector and wait_ms=1200 to verify a new control. Use condition=editor without a selector to check input focus, or feedback={image:true} for a frame. Check feedback.matched after dispatch. On editor_state=tree_unavailable stop tapping and request main_screen_input help if needed. Use count=2 for a double tap. Sensitive actions require approval. Never repeat an uncertain tap.",
         annotations(
             title = "Tap Screen Element",
             read_only_hint = false,
@@ -1154,7 +1154,7 @@ impl ActMcpServer {
                 .await
                 .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
-        let observation = ActionScreen::prepare(
+        let mut observation = ActionScreen::prepare(
             &self.state,
             display_id,
             &win_state.foreground_pkg,
@@ -1270,7 +1270,10 @@ impl ActMcpServer {
             action: action.into(),
             foreground_pkg: win_state.foreground_pkg,
             resolved_xy: Some([rx as i32, ry as i32]),
-            detail: resolved_el.map(|e| format!("eid={}", e.eid)),
+            detail: observation
+                .target
+                .as_ref()
+                .map(|e| format!("eid={}", e.eid)),
         };
         observation
             .finish(&self.state, resp, p.feedback.as_ref())
@@ -1303,7 +1306,7 @@ impl ActMcpServer {
             preflight_act_on_display(&self.state, display_id, p.expected_package.as_deref())
                 .await
                 .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
-        let observation = ActionScreen::prepare(
+        let mut observation = ActionScreen::prepare(
             &self.state,
             display_id,
             &win_state.foreground_pkg,
@@ -1318,7 +1321,7 @@ impl ActMcpServer {
         let tap_like = p.may_tap(dpi);
         let sensitive = (plan.is_some() || tap_like)
             && tap_requires_elicitation(None, &win_state.foreground_pkg).is_some();
-        if self
+        let waited = self
             .authorize(
                 &ctx,
                 "swipe",
@@ -1329,13 +1332,7 @@ impl ActMcpServer {
                 },
                 sensitive,
             )
-            .await?
-            && !sensitive
-        {
-            preflight_act_on_display(&self.state, display_id, Some(&win_state.foreground_pkg))
-                .await
-                .map_err(input_error)?;
-        }
+            .await?;
         if sensitive {
             let op = Operation::Swipe {
                 package: win_state.foreground_pkg.clone(),
@@ -1352,7 +1349,10 @@ impl ActMcpServer {
                 p.hold_ms
             );
             self.confirm_risk(&ctx, op, prompt).await?;
+        }
+        if waited {
             intent.verify(&self.state).map_err(input_error)?;
+            observation.recheck(&self.state, None).await?;
             preflight_act_on_display(&self.state, display_id, Some(&win_state.foreground_pkg))
                 .await
                 .map_err(input_error)?;
@@ -1398,7 +1398,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "input_text",
-        description = "Edit a verified, enabled, non-password field via ACTION_SET_TEXT. A unique live selector or eid uses ACTION_FOCUS. The active display, app and editor are checked again before writing and before optional submission. On NO_FOCUSED_EDITOR, only focus a verified field. If none is exposed, use handoff for manual input. On EDITOR_TREE_UNAVAILABLE stop tapping. Use the returned handoff arguments once to request private main-screen input when available. Otherwise ask the user. High-risk targets and outbound submissions require confirmation.",
+        description = "Edit a verified, enabled, non-password field via ACTION_SET_TEXT. After tapping, use Readonly wait_for condition=editor with package to check focus without typing. A unique live selector or eid uses ACTION_FOCUS. The active display, app and editor are checked again before writing and before optional submission. On NO_FOCUSED_EDITOR, only focus a verified field. If none is exposed, use handoff for manual input. On EDITOR_TREE_UNAVAILABLE stop tapping. Use the returned handoff arguments once to request private main-screen input when available. Otherwise ask the user. High-risk targets and outbound submissions require confirmation.",
         annotations(
             title = "Input Text",
             read_only_hint = false,
@@ -1443,7 +1443,7 @@ impl ActMcpServer {
                 .await
                 .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
-        let observation = ActionScreen::prepare(
+        let mut observation = ActionScreen::prepare(
             &self.state,
             display_id,
             &win_state.foreground_pkg,
@@ -1512,6 +1512,7 @@ impl ActMcpServer {
             })
         };
         let mut target = edit("focus");
+        let focus_el = observation.target.as_ref();
         let resolved_xy = focus_el.map(|el| el.center);
         if let Some(el) = focus_el {
             for (key, value) in ["left", "top", "right", "bottom"]

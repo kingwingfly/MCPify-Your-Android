@@ -1070,13 +1070,19 @@ public final class ShellHelper {
         int displayId = MiniJson.getInt(req, "display_id", -1);
         String pkg = MiniJson.getString(req, "package");
         String op = MiniJson.getString(req, "op");
+        boolean check = "check".equals(op);
         boolean focus = "focus".equals(op);
+        boolean acquire = check || focus;
+        // A read-only probe can never select a target, acquire focus, or
+        // borrow an existing edit. A later write starts its own acquisition.
+        if (check && (displayId <= 0 || req.containsKey("left") || req.containsKey("editor")
+                || req.containsKey("text"))) return errJson("INVALID_EDIT_TARGET");
         if (pkg == null || pkg.isEmpty() || displayId < 0 || (displayId > 0 && !isActiveVd(displayId))) {
             return errJson("INVALID_EDIT_TARGET");
         }
         synchronized (UIA_LOCK) {
             if (sEdit != null && SystemClock.uptimeMillis() >= sEdit.deadline) closeEditorLocked();
-            if (focus) {
+            if (acquire) {
                 if (sEdit != null) return errJson("EDITOR_BUSY");
                 sEdit = new EditSession(displayId, pkg);
             } else if (sEdit == null || sEdit.display != displayId || !sEdit.pkg.equals(pkg)
@@ -1087,7 +1093,7 @@ public final class ShellHelper {
             boolean keep = false;
             try {
                 if (!editorAllowed(displayId)) return errJson("LOCKSCREEN_VD_DISABLED");
-                if (focus) {
+                if (acquire) {
                     edit.ua.connect();
                     AccessibilityServiceInfo info = edit.ua.getServiceInfo();
                     info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS | 0x10;
@@ -1101,14 +1107,15 @@ public final class ShellHelper {
                 AccessibilityNodeInfo node = EditorTarget.resolve(root, pkg, target);
                 // Expand only during target acquisition. Never switch trees
                 // between focus, write and submit or repeat a dispatched action.
-                if (focus && node == null && root != null) {
+                if (acquire && node == null && root != null) {
                     if (!pkg.equals(cs(root.getPackageName()))) return errJson("EDITOR_CHANGED");
                     root = expandSameWindow(edit.ua, root, displayId, true);
                     if (root == null) return errJson("EDITOR_CHANGED");
                     node = EditorTarget.resolve(root, pkg, target);
                 }
-                if (node == null) return errJson(focus ? EditorTarget.acquisitionFailure(root) : "EDITOR_CHANGED");
+                if (node == null) return errJson(acquire ? EditorTarget.acquisitionFailure(root) : "EDITOR_CHANGED");
                 if (!editorAllowed(displayId)) return errJson("LOCKSCREEN_VD_DISABLED");
+                if (check) return "{\"ok\":true,\"focused\":true}";
                 if (focus) {
                     edit.target = new EditorTarget(node);
                     if (!node.isFocused() && !node.performAction(AccessibilityNodeInfo.ACTION_FOCUS, null)) {

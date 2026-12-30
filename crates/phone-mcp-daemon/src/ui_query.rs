@@ -88,6 +88,7 @@ impl Selector {
 pub(crate) fn changed(before: &CachedSnapshot, after: &CachedSnapshot) -> bool {
     before.display_id != after.display_id
         || before.foreground_pkg != after.foreground_pkg
+        || before.layout_id != after.layout_id
         || before.display_w != after.display_w
         || before.display_h != after.display_h
         || before.elements != after.elements
@@ -181,13 +182,6 @@ impl CaptureContext {
         }
         Ok(())
     }
-}
-
-pub(crate) async fn preflight(
-    state: &DaemonState,
-    display_id: u32,
-) -> Result<DeviceWindowState, McpError> {
-    Ok(begin_capture(state, display_id).await?.window)
 }
 
 pub(crate) async fn begin_capture(
@@ -331,9 +325,11 @@ pub(crate) async fn capture(
 enum Condition {
     #[default]
     Present,
+    Unique,
     Gone,
     Changed,
     Foreground,
+    Editor,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -341,18 +337,23 @@ enum Condition {
 pub(crate) struct WaitForParams {
     /// Managed display ID. Provide this unless using a baseline snapshot.
     display_id: Option<u32>,
-    /// present/gone for a selector, changed since a snapshot, or foreground for a package.
+    /// present/unique/gone for a selector, changed since a snapshot, foreground for an app,
+    /// or editor to check for a focused non-password field without tapping or typing.
     #[serde(default)]
     condition: Condition,
-    /// Required for present and gone. All fields must match a single visible element.
+    /// Required for present, unique and gone. All fields must match the same visible element.
     selector: Option<Selector>,
-    /// Exact target foreground package. Required for foreground, optional extra condition otherwise.
+    /// Exact target foreground package. Required for foreground and editor.
     package: Option<String>,
     /// Baseline for changed. The original tree filters and node limit are preserved.
     snapshot_id: Option<String>,
     /// Polling budget in milliseconds (default 3000, max 15000). Zero samples once.
     #[serde(default = "default_timeout")]
     timeout_ms: u32,
+    /// Require the same matching controls and bounds across samples for this many ms.
+    /// For tree conditions only. Zero accepts the first match. Cannot exceed timeout_ms.
+    #[serde(default)]
+    stable_ms: u32,
     /// Return 1..50 matching elements (default 10). count includes all matches.
     #[serde(default = "default_limit")]
     limit: usize,
@@ -370,17 +371,30 @@ impl WaitForParams {
         ensure!((1..=50).contains(&self.limit), "limit must be 1..50");
         ensure!(self.timeout_ms <= 15000, "timeout_ms must be 0..15000");
         ensure!(
+            self.stable_ms <= self.timeout_ms,
+            "stable_ms exceeds timeout_ms"
+        );
+        ensure!(
             self.selector.is_some()
-                == matches!(self.condition, Condition::Present | Condition::Gone),
-            "selector is required only for present and gone"
+                == matches!(
+                    self.condition,
+                    Condition::Present | Condition::Unique | Condition::Gone
+                ),
+            "selector is required only for present, unique and gone"
         );
         ensure!(
             self.snapshot_id.is_some() == (self.condition == Condition::Changed),
             "snapshot_id is required only for changed"
         );
         ensure!(
-            self.condition != Condition::Foreground || self.package.is_some(),
-            "foreground requires package"
+            !matches!(self.condition, Condition::Foreground | Condition::Editor)
+                || self.package.is_some(),
+            "foreground and editor require package"
+        );
+        ensure!(
+            self.stable_ms == 0
+                || !matches!(self.condition, Condition::Foreground | Condition::Editor),
+            "stable_ms requires a tree condition"
         );
         if let Some(selector) = &self.selector {
             selector.validate()?;
@@ -435,12 +449,14 @@ impl WaitForParams {
         let matched = package_matches
             && match self.condition {
                 Condition::Present => count > 0,
+                Condition::Unique => count == 1,
                 Condition::Gone => count == 0,
                 Condition::Changed => baseline.is_some_and(|before| changed(before, snapshot)),
-                Condition::Foreground => unreachable!("foreground only reads the window"),
+                Condition::Foreground | Condition::Editor => unreachable!("not a tree observation"),
             };
         Ok(Observation {
             matched,
+            editor_state: None,
             timed_out: !matched,
             display_id: snapshot.display_id,
             foreground_pkg: &snapshot.foreground_pkg,
@@ -456,6 +472,7 @@ impl WaitForParams {
         let matched = self.package.as_ref() == Some(&window.foreground_pkg);
         Observation {
             matched,
+            editor_state: None,
             timed_out: !matched,
             display_id: window.display_id,
             foreground_pkg: &window.foreground_pkg,
@@ -472,6 +489,8 @@ impl WaitForParams {
 struct Observation<'a> {
     matched: bool,
     timed_out: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    editor_state: Option<EditorState>,
     display_id: u32,
     foreground_pkg: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -481,6 +500,74 @@ struct Observation<'a> {
     elements: Vec<&'a UiElement>,
     count: usize,
     elapsed_ms: u128,
+}
+
+/// Compare every match, even beyond the response limit. EIDs are allocated
+/// per snapshot and can shift when an unrelated control changes.
+#[derive(PartialEq)]
+struct MatchFrame {
+    package: String,
+    layout: Option<String>,
+    size: (u32, u32),
+    elements: Vec<UiElement>,
+}
+
+impl MatchFrame {
+    fn from_tree(tree: &CachedSnapshot, selector: Option<&Selector>) -> Self {
+        let elements = tree
+            .elements
+            .iter()
+            .filter(|el| selector.is_none_or(|s| s.matches(el)))
+            .cloned()
+            .map(|mut el| {
+                el.eid = 0;
+                el
+            })
+            .collect();
+        Self {
+            package: tree.foreground_pkg.clone(),
+            layout: tree.layout_id.clone(),
+            size: (tree.display_w, tree.display_h),
+            elements,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EditorState {
+    Focused,
+    Unverified,
+    TreeUnavailable,
+    Busy,
+    WrongForeground,
+}
+
+pub(crate) async fn check_editor(
+    state: &DaemonState,
+    capture: &CaptureContext,
+) -> Result<EditorState, McpError> {
+    let window = &capture.window;
+    let result = state.android.edit_focused_node(serde_json::json!({
+        "cmd":"agent-edit", "op":"check", "display_id":window.display_id, "package":window.foreground_pkg
+    })).await;
+    capture.recheck(state).await?;
+    editor_result(result)
+}
+
+fn editor_result(result: Result<serde_json::Value>) -> Result<EditorState, McpError> {
+    // Never accept an edit token or a generic success from a mismatched helper.
+    match result {
+        Ok(v) if v == serde_json::json!({"ok":true, "focused":true}) => Ok(EditorState::Focused),
+        Err(e) => match e.to_string().as_str() {
+            "EDITOR_TREE_UNAVAILABLE" => Ok(EditorState::TreeUnavailable),
+            "NO_FOCUSED_EDITOR" => Ok(EditorState::Unverified),
+            "EDITOR_BUSY" => Ok(EditorState::Busy),
+            "EDITOR_CHANGED" => Err(McpError::invalid_request("EDITOR_CHANGED", None)),
+            _ => Err(McpError::invalid_request("EDITOR_CHECK_FAILED", None)),
+        },
+        _ => Err(McpError::invalid_request("EDITOR_CHECK_FAILED", None)),
+    }
 }
 
 pub(crate) fn lookup_snapshot(
@@ -605,11 +692,12 @@ async fn poll<F: Future<Output = Result<CachedSnapshot, McpError>>>(
     };
     let start = Instant::now();
     let deadline = start + Duration::from_millis(params.timeout_ms.into());
+    let mut stable: Option<(MatchFrame, Instant)> = None;
     loop {
         check()?;
         // Let each bounded ShellHelper read finish. Cancelling a worker
         // transaction mid-frame would invalidate unrelated virtual displays.
-        let snapshot = if params.condition == Condition::Foreground {
+        let snapshot = if matches!(params.condition, Condition::Foreground | Condition::Editor) {
             None
         } else {
             match observe(display_id, baseline.as_ref().map(|s| s.options)).await {
@@ -620,6 +708,7 @@ async fn poll<F: Future<Output = Result<CachedSnapshot, McpError>>>(
                     if e.message == "SCREEN_TREE_INCOMPLETE"
                         && Instant::now() + POLL_INTERVAL < deadline =>
                 {
+                    stable = None;
                     check()?;
                     tokio::select! {
                         _ = cancel.cancelled() => return Err(McpError::invalid_request("OPERATION_CANCELLED",None)),
@@ -629,14 +718,43 @@ async fn poll<F: Future<Output = Result<CachedSnapshot, McpError>>>(
                 Err(e) => return Err(e),
             }
         };
-        let window;
+        let capture;
         let observation = if let Some(tree) = &snapshot {
-            params.evaluate(tree, baseline.as_ref(), start.elapsed())?
+            let mut result = params.evaluate(tree, baseline.as_ref(), start.elapsed())?;
+            if !result.matched {
+                stable = None;
+            } else if params.stable_ms > 0 {
+                let current = MatchFrame::from_tree(tree, params.selector.as_ref());
+                result.matched = match &stable {
+                    Some((last, since)) if *last == current => {
+                        since.elapsed() >= Duration::from_millis(params.stable_ms.into())
+                    }
+                    _ => {
+                        stable = Some((current, Instant::now()));
+                        false
+                    }
+                };
+                result.timed_out = !result.matched;
+            }
+            result
         } else {
-            // Some private displays are visible to the window manager but
-            // not to UiAutomation. Never fabricate a tree or a snapshot ID.
-            window = preflight(state, display_id).await?;
-            params.foreground(&window, start.elapsed())
+            // Neither the foreground package nor a verified editor proves
+            // a complete tree. Never synthesize a snapshot for these checks.
+            capture = begin_capture(state, display_id).await?;
+            let mut result = params.foreground(&capture.window, start.elapsed());
+            if params.condition == Condition::Editor {
+                let editor = if result.matched {
+                    check()?;
+                    check_editor(state, &capture).await?
+                } else {
+                    EditorState::WrongForeground
+                };
+                result.editor_state = Some(editor);
+                result.matched = editor == EditorState::Focused;
+                result.timed_out = !result.matched;
+                result.elapsed_ms = start.elapsed().as_millis();
+            }
+            result
         };
         check()?;
         if observation.matched || Instant::now() >= deadline {
@@ -768,6 +886,11 @@ mod tests {
         for invalid in [
             json!({}),
             json!({"condition":"foreground"}),
+            json!({"condition":"editor"}),
+            json!({"condition":"editor","package":"test.clock","selector":{"editable":true}}),
+            json!({"condition":"editor","package":"test.clock","stable_ms":1}),
+            json!({"condition":"unique"}),
+            json!({"condition":"unique","selector":{"enabled":true},"timeout_ms":100,"stable_ms":101}),
             json!({"condition":"foreground","package":" "}),
             json!({"condition":"gone","selector":{}}),
             json!({"condition":"changed","selector":{"enabled":false}}),
@@ -867,7 +990,7 @@ mod tests {
         let (_dir, owner, _) = setup();
         owner.snapshots.insert(sample("owner", &["Start"]));
         let agent = owner.for_identity(Some("example".into()));
-        let error = preflight(&agent, 0).await.unwrap_err();
+        let error = begin_capture(&agent, 0).await.err().unwrap();
         assert!(error.message.starts_with("INVALID_DISPLAY_ID"));
         let error = lookup_snapshot(&agent, "owner", None).unwrap_err();
         assert_eq!(error.message, "SNAPSHOT_EXPIRED_OR_NOT_FOUND");
@@ -878,6 +1001,105 @@ mod tests {
             "DISPLAY_ID_MISMATCH"
         );
         owner.store.shutdown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unique_stability_ignores_eids_but_resets_on_motion_and_missing_samples() {
+        let (_dir, state, auth) = setup();
+        let query = params(
+            json!({"display_id":7,"condition":"unique","selector":{"text":"Start"},
+            "stable_ms":300,"limit":1}),
+        );
+        let mut probes = 0;
+        let reply = poll(&state, query, &auth, &CancellationToken::new(), |_, _| {
+            probes += 1;
+            let tree = match probes {
+                1 => sample("dup", &["Start", "Start"]),
+                2 => {
+                    let mut moving = sample("moving", &["Start"]);
+                    moving.elements[0].bounds[1] += 10;
+                    moving
+                }
+                3 => sample("stopped", &["Start"]),
+                4 => {
+                    return ready(Err(McpError::invalid_request(
+                        "SCREEN_TREE_INCOMPLETE",
+                        None,
+                    )));
+                }
+                5 => sample("recover", &["Start"]),
+                6 => sample("redraw", &["clock 10", "Start"]),
+                _ => sample("done", &["clock 11", "Start"]),
+            };
+            ready(Ok(tree))
+        })
+        .await
+        .unwrap();
+        let data: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(probes, 7);
+        assert_eq!(data["matched"], true);
+        assert_eq!(data["elapsed_ms"], 1200);
+        assert_eq!(data["snapshot_id"], "done");
+        assert_eq!(data["elements"][0]["eid"], 2);
+        assert!(state.snapshots.get("moving").is_none());
+        assert!(state.snapshots.get("done").is_some());
+        state.store.shutdown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn response_limit_never_proves_uniqueness_or_stability() {
+        let (_dir, state, auth) = setup();
+        for condition in ["unique", "present"] {
+            let query = params(
+                json!({"display_id":7,"condition":condition,"selector":{"text":"Search"},
+                "timeout_ms":600, "stable_ms":300, "limit":1}),
+            );
+            let mut probes = 0;
+            let reply = poll(&state, query, &auth, &CancellationToken::new(), |_, _| {
+                probes += 1;
+                let mut sample = sample("dup", &["Search", "Search"]);
+                sample.elements[1].bounds[1] += probes;
+                ready(Ok(sample))
+            })
+            .await
+            .unwrap();
+            let data: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(data["count"], 2);
+            assert_eq!(data["elements"].as_array().unwrap().len(), 1);
+            assert_eq!(data["matched"], false);
+            assert_eq!(data["timed_out"], true);
+        }
+        state.store.shutdown();
+    }
+
+    #[test]
+    fn only_the_explicit_read_only_editor_reply_reports_focus() {
+        assert!(
+            editor_result(Ok(json!({"ok":true,"focused":true}))).unwrap() == EditorState::Focused
+        );
+        for bad in [
+            json!({"ok":true}),
+            json!({"ok":true,"editor":"token","focused":true}),
+        ] {
+            assert!(editor_result(Ok(bad)).is_err());
+        }
+        for (code, expected) in [
+            ("NO_FOCUSED_EDITOR", EditorState::Unverified),
+            ("EDITOR_TREE_UNAVAILABLE", EditorState::TreeUnavailable),
+            ("EDITOR_BUSY", EditorState::Busy),
+        ] {
+            assert!(editor_result(Err(anyhow::anyhow!(code))).unwrap() == expected);
+        }
+        assert!(editor_result(Err(anyhow::anyhow!("EDITOR_CHANGED"))).is_err());
+    }
+
+    #[test]
+    fn layout_revision_alone_interrupts_stability_and_marks_change() {
+        let first = sample("old", &["Timer"]);
+        let mut second = first.clone();
+        second.layout_id = Some("later".to_string());
+        assert!(changed(&first, &second));
+        assert!(MatchFrame::from_tree(&first, None) != MatchFrame::from_tree(&second, None));
     }
 
     #[tokio::test(start_paused = true)]

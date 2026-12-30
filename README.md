@@ -632,11 +632,26 @@ profile="$HOME/.config/phone-mcp/agents/workstation-a"
 | --- | --- |
 | 确认应用已在前台 | 只读 `wait_for` 传 `{"display_id":2,"condition":"foreground","package":"com.android.deskclock"}` |
 | 找到按钮 | 只读 `wait_for` 传 `{"display_id":2,"selector":{"desc":"Start","enabled":true},"timeout_ms":0}` |
+| 等按钮唯一且位置稳定 | 只读 `wait_for` 传 `{"display_id":2,"condition":"unique","selector":{"desc":"Start","enabled":true},"stable_ms":300}` |
 | 点按并查看画面 | 操作端 `tap` 传 `{"display_id":2,"expected_package":"com.android.deskclock","selector":{"desc":"Start","enabled":true},"feedback":{"image":true}}` |
 
 `wait_for` 默认等控件出现，也能等控件消失（`gone`）或与已知 `snapshot_id` 相比界面发生变化（`changed`）。默认等 3 秒，最大 15 秒，传 0 只查一次。检查返回的 `matched`。选择器可组合 `text`、`text_contains`、`desc`、`desc_contains`、`res_id`、`class_short` 和交互状态，各条件必须同时满足。
 
-`tap` 和 `input_text` 只接受唯一、可用的选择器目标。用快照里的 `eid` 时同时传原 `snapshot_id`。控件移动或内容变化后，重新观察再操作。点击、输入、滑动和按键均可加 `"feedback": {}` 获取变化摘要，默认只读一次。遇到动画可传 `"feedback": {"wait_ms": 1200, "selector": {"desc": "Stop"}}`，等待目标控件出现。`wait_ms` 最长 2 秒。省略选择器时等待界面变化。JPEG 反馈只采样一次。若操作已执行但反馈超时或不可用，先核实状态，避免重复操作。
+两个按钮同名时，`limit: 1` 只会缩短返回列表。`unique` 会统计所有匹配项，只有完整控件树中恰好匹配一个时才成立。`stable_ms` 要求连续采样时目标的内容、状态和位置保持稳定。比如页面的时钟在跳动，只要没有匹配到它，就不影响按钮的稳定性判断。此参数只适用于控件树查询。
+
+`tap` 和 `input_text` 只接受唯一、可用的选择器目标。用快照里的 `eid` 时同时传原 `snapshot_id`。控件移动或内容变化后，重新观察再操作。
+
+**点完如何确认结果**
+
+点击、输入、滑动和按键均可加 `"feedback": {}` 获取变化摘要。`executed` 说明动作已经下发，`feedback.matched` 表示观察到了预期的界面状态。两者都不能保证应用已完成业务操作。若反馈超时或不可用，先核实状态，避免重复操作。
+
+- 若想确认点击后新出现了停止按钮，传 `"feedback":{"condition":"appeared","selector":{"desc":"Stop"},"wait_ms":1200}`。若按钮早已存在，`appeared` 不成立。`gone` 则要求之前有匹配项，之后全部消失。显式指定这些条件时，应用或副屏布局改变会中止比较。
+- 只看当前状态可以用 `present` 或 `unique`。给出选择器时默认用 `present`，省略选择器和条件时检查界面有没有变化。`wait_ms` 最长 2 秒，省略时只检查一次。JPEG 反馈也只采样一次。
+- 点输入框时可传 `"feedback":{"condition":"editor","wait_ms":700}`。已点过就直接调只读 `wait_for`，传 `{"display_id":2,"condition":"editor","package":"目标应用包名","timeout_ms":1000}`。这两种检查都不会点击、打字或切换键盘。它们只检查本屏当前应用是否公开了可核验的、已聚焦的非密码输入框。
+
+Prism 保留主屏的输入焦点。普通 Android 的[系统键盘会随顶层焦点切换](https://source.android.com/docs/core/display/multi_display/ime-support)，副屏里即使光标闪动，键盘也可能仍在服务主屏。Agent 能否写入取决于应用有没有公开可核验的编辑控件。
+
+`editor_state=focused` 表示刚才核验成功，写入时还会重新检查。`unverified` 表示找不到合格目标，`tree_unavailable` 表示 Android 没提供可用的编辑器树。`busy` 表示有编辑正在进行，`wrong_foreground` 表示目标应用尚未在前台。不要根据截图盲打或反复点按。若必须输入，可[请机主在主屏操作](#请机主接手)。
 
 **输入文字**时，指定唯一的 `selector` 或 `eid`，也可以省略两者，使用该副屏上已有焦点的输入框。只允许可见、可用的非密码输入框。键盘弹出后输入框可以移动，工具仍会核对窗口、控件和输入类型。若收到 `EDITOR_CHANGED`，先重新观察。开启 `submit` 会请求输入框自身的输入法动作，应用可能只换行、移到下一项或不支持该动作。提交失败时文字可能已写入，先检查结果，避免重复输入或发送。
 
@@ -653,7 +668,7 @@ profile="$HOME/.config/phone-mcp/agents/workstation-a"
 | `incomplete` | 返回的控件不全。检查附图，不能据此断定某个控件消失 |
 | `unavailable` | Android 没提供应用根节点。只返回画面及其信息，`snapshot_id` 为空 |
 
-图上坐标除以 `image.scale` 后取整，得到副屏原始坐标。例如缩放比例为 0.8 时，图上的 `(160, 240)` 对应 `(200, 300)`。控件与画面先后采集，若界面还在变化，请重新观察。受保护窗口和机主接手期间，Agent 也不能通过此选项获取画面。
+`tap` 使用副屏原始像素。读图后分别按宽、高换算坐标并四舍五入，`x = 图上横坐标 × 原宽 / 图宽`，`y = 图上纵坐标 × 原高 / 图高`。原始尺寸和图片尺寸分别在 `orig_size`、`out_size` 里。例如把 992 × 1748 的副屏缩到 624 × 1100，图上 `(312, 1028)` 对应副屏 `(496, 1634)`。不要再加减气泡、状态栏或投屏工具栏的高度。控件与画面先后采集，若界面还在变化，请重新观察。受保护窗口和机主接手期间，Agent 也不能通过此选项获取画面。
 
 未开启附图时，遇到 `SCREEN_TREE_UNAVAILABLE` 或 `SCREEN_TREE_INCOMPLETE` 可以按前台包名等待，或用 `get_screen_image` 单独读取该副屏。助手不会改读手机主屏。
 

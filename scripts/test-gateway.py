@@ -408,6 +408,14 @@ def check_headless(root, binaries, wait_for_expiry=False):
                 require(reply["result"]["capabilities"]["tools"]["listChanged"] is True, "catalog capability missing")
                 call(p, "notifications/initialized", {})
                 tools = call(p, "tools/list", {}, 2)["result"]["tools"]
+                if route == "screen":
+                    # Use the initial catalog so the denial tests keep their full Act budget.
+                    method = "wait_for" if role == "readonly" else "tap"
+                    schema = next(t["inputSchema"] for t in tools if t["name"] == method)
+                    values = {"unique", "editor"} if role == "readonly" else {"unique", "editor", "appeared", "gone"}
+                    require(all(json.dumps(v) in json.dumps(schema) for v in values), f"{method} conditions missing")
+                    if role == "readonly":
+                        require("stable_ms" in schema["properties"], "Missing stability budget")
                 if subscription:
                     guidance = reply["result"]["instructions"]
                     require(subscription in guidance and ("after a successful summary" in guidance) == ack,
@@ -516,6 +524,10 @@ def check_headless(root, binaries, wait_for_expiry=False):
         request = {"name": "manage_virtual_display", "arguments": {"op": "create", "package": "org.private-fixture"}}
         denied(call(gestures, "tools/call", request, 12), "apps", "screen")
         reader = client("screen", "readonly")
+        check = {"name": "wait_for", "arguments": {"display_id": 0, "condition": "editor",
+                                                   "package": "org.example.calculator", "timeout_ms": 0}}
+        require("INVALID_DISPLAY_ID" in json.dumps(call(reader, "tools/call", check, 8)),
+                "Editor readiness escaped to the main display")
         status = call(reader, "resources/read", {"uri": "phone://status"}, 9)
         summary = json.loads(status["result"]["contents"][0]["text"])
         require(summary["available_actions"] == ["tap", "swipe"] and summary["manager_path"].endswith(" > screen")

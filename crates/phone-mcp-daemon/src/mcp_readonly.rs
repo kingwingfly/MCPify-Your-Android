@@ -479,7 +479,7 @@ impl ReadonlyMcpServer {
 
     #[tool(
         name = "wait_for",
-        description = "Find matching UI elements or wait for present, gone, changed since snapshot_id, or foreground package. Use timeout_ms=0 for one lookup. Returns matched, timed_out, count and limited elements. Use eid with the returned snapshot_id for actions. Foreground checks use only the window manager and have no snapshot_id. Observation failures are errors.",
+        description = "Wait for a selector (present, unique, gone), changed since snapshot_id, foreground package, or editor with package. Use unique and stable_ms=300 for moving or duplicate controls. Only use eid and snapshot_id on matched=true. After tapping an input, editor checks a focused non-password field without typing. It does not check keyboard visibility. For editor_state=tree_unavailable stop tapping and request main_screen_input help if available. Foreground and editor have no snapshot. timeout_ms=0 samples once.",
         annotations(
             title = "Find or Wait for Screen Elements",
             read_only_hint = true,

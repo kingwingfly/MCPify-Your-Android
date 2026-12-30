@@ -16,8 +16,18 @@ use crate::{
     image_som::{OutputImageFormat, process_screenshot},
     screen_tree::CachedSnapshot,
     state::DaemonState,
-    ui_query::{self, Selector},
+    ui_query::{self, EditorState, Selector},
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Expect {
+    Present,
+    Unique,
+    Appeared,
+    Gone,
+    Editor,
+}
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +44,10 @@ pub(crate) struct Feedback {
     limit: Option<usize>,
     /// Return all visible matches up to limit instead of changed elements.
     selector: Option<Selector>,
+    /// With selector, check present (default), unique, appeared (absent before)
+    /// or gone (present before) within the same app and layout. Without selector,
+    /// editor checks for a focused non-password field without tapping or typing.
+    condition: Option<Expect>,
 }
 
 fn invalid(code: &'static str) -> McpError {
@@ -42,6 +56,19 @@ fn invalid(code: &'static str) -> McpError {
 
 impl Feedback {
     pub(crate) fn validate(&self) -> Result<(), McpError> {
+        if self.condition == Some(Expect::Editor) {
+            if self.image || self.selector.is_some() || self.limit.is_some() {
+                return Err(McpError::invalid_params(
+                    "editor feedback accepts only settle_ms and wait_ms",
+                    None,
+                ));
+            }
+        } else if self.condition.is_some() && self.selector.is_none() {
+            return Err(McpError::invalid_params(
+                "feedback condition requires selector",
+                None,
+            ));
+        }
         if self.image && (self.selector.is_some() || self.limit.is_some() || self.wait_ms.is_some())
         {
             return Err(McpError::invalid_params(
@@ -168,7 +195,10 @@ impl ActionScreen {
         if let Some(f) = feedback {
             f.validate()?;
         }
-        if cached.is_none() && selector.is_none() && feedback.is_none_or(|f| f.image) {
+        if cached.is_none()
+            && selector.is_none()
+            && feedback.is_none_or(|f| f.image || f.condition == Some(Expect::Editor))
+        {
             return Ok(Self {
                 before: None,
                 target: None,
@@ -192,15 +222,23 @@ impl ActionScreen {
     }
 
     pub(crate) async fn recheck(
-        &self,
+        &mut self,
         state: &DaemonState,
         selector: Option<&Selector>,
     ) -> Result<(), McpError> {
-        let (Some(before), Some(target)) = (&self.before, &self.target) else {
+        let Some(before) = &self.before else {
             return Ok(());
         };
         let live = ui_query::capture(state, before.display_id).await?;
-        Self::verify_approved(before, target, &live, selector)
+        if let Some(target) = &self.target {
+            Self::verify_approved(before, target, &live, selector)?;
+        } else if !same_layout(before, &live) {
+            return Err(invalid("TOCTOU_SNAPSHOT_STALE"));
+        }
+        // A control that appeared while waiting for phone approval cannot
+        // be the result of this action. Compare with the last pre-dispatch read.
+        self.before = Some(live);
+        Ok(())
     }
 
     fn verify_approved(
@@ -210,10 +248,7 @@ impl ActionScreen {
         selector: Option<&Selector>,
     ) -> Result<(), McpError> {
         let fresh = find_target(live, None, selector)?;
-        if live.display_id != before.display_id
-            || live.foreground_pkg != before.foreground_pkg
-            || live.layout_id != before.layout_id
-            || (live.display_w, live.display_h) != (before.display_w, before.display_h)
+        if !same_layout(before, live)
             || fresh.as_ref().is_some_and(|el| !same_element(target, el))
             || live
                 .elements
@@ -248,50 +283,87 @@ impl ActionScreen {
                     value["feedback"] = metadata;
                     image = Some(content);
                 }
-            } else if let Some(before) = self.before {
-                let deadline = tokio::time::Instant::now()
-                    + Duration::from_millis(options.wait_ms.unwrap_or(0).into());
-                loop {
-                    if id > 0 && state.check_vd_human_control(id).is_err() {
-                        break;
-                    }
-                    // A time budget stops further reads. Let an in-flight
-                    // ShellHelper transaction finish on its shared channel.
-                    let Ok(after) = ui_query::capture(state, id).await else {
-                        break;
-                    };
-                    if id > 0 && state.check_vd_human_control(id).is_err() {
-                        break;
-                    }
-                    if after.elements.is_empty() || before.elements.is_empty() {
-                        value["feedback"] = json!({"available":false,"reason":"SCREEN_TREE_UNAVAILABLE",
-                            "next":"inspect_result_do_not_replay"});
-                        break;
-                    }
-                    let matched = options.selector.as_ref().map_or_else(
-                        || ui_query::changed(&before, &after),
-                        |selector| after.elements.iter().any(|el| selector.matches(el)),
-                    );
-                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if !matched && remaining > Duration::from_millis(250) {
-                        tokio::time::sleep(Duration::from_millis(150)).await;
-                        continue;
-                    }
-                    let mut feedback = delta(&before, &after, options);
-                    if options.wait_ms.unwrap_or(0) > 0 {
-                        feedback["timed_out"] = (!matched).into();
-                    }
-                    if state.publish_snapshot(after).is_ok() {
-                        value["feedback"] = feedback;
-                    }
-                    break;
-                }
+            } else if let Some(result) = options
+                .observe(state, &response, self.before.as_ref())
+                .await
+            {
+                value["feedback"] = result;
             }
         }
         let mut content = vec![ContentBlock::text(value.to_string())];
         content.extend(image);
         Ok(CallToolResult::success(content))
     }
+}
+
+impl Feedback {
+    // Never issue another action here. A time budget stops further reads,
+    // but an in-flight ShellHelper transaction must finish on its shared channel.
+    async fn observe(
+        &self,
+        state: &DaemonState,
+        response: &McpActExecResponse,
+        before: Option<&CachedSnapshot>,
+    ) -> Option<Value> {
+        let id = response.display_id;
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(self.wait_ms.unwrap_or(0).into());
+        loop {
+            state.check_vd_human_control(id).ok()?;
+            let (mut feedback, matched) = if self.condition == Some(Expect::Editor) {
+                let capture = ui_query::begin_capture(state, id).await.ok()?;
+                if capture.window.foreground_pkg != response.foreground_pkg {
+                    return None;
+                }
+                let editor = ui_query::check_editor(state, &capture).await.ok()?;
+                state.check_vd_human_control(id).ok()?;
+                let matched = editor == EditorState::Focused;
+                if !matched && wait_again(deadline).await {
+                    continue;
+                }
+                (json!({"available":true,"editor_state":editor}), matched)
+            } else {
+                let before = before?;
+                let after = ui_query::capture(state, id).await.ok()?;
+                state.check_vd_human_control(id).ok()?;
+                if after.elements.is_empty() || before.elements.is_empty() {
+                    return Some(json!({"available":false,"reason":"SCREEN_TREE_UNAVAILABLE",
+                        "next":"inspect_result_do_not_replay"}));
+                }
+                if self.condition.is_some() && !same_layout(before, &after) {
+                    return Some(json!({"available":false,"reason":"DISPLAY_CONTEXT_CHANGED",
+                        "next":"inspect_result_do_not_replay"}));
+                }
+                let verification = verify_feedback(before, &after, self);
+                if !verification.matched && wait_again(deadline).await {
+                    continue;
+                }
+                let mut feedback = delta(before, &after, self);
+                if let Some(count) = verification.before_count {
+                    feedback["before_count"] = count.into();
+                }
+                state.publish_snapshot(after).ok()?;
+                (feedback, verification.matched)
+            };
+            feedback["matched"] = matched.into();
+            if !matched {
+                feedback["next"] = "inspect_result_do_not_replay".into();
+            }
+            if self.wait_ms.unwrap_or(0) > 0 {
+                feedback["timed_out"] = (!matched).into();
+            }
+            return Some(feedback);
+        }
+    }
+}
+
+async fn wait_again(deadline: tokio::time::Instant) -> bool {
+    if deadline.saturating_duration_since(tokio::time::Instant::now()) <= Duration::from_millis(150)
+    {
+        return false;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    true
 }
 
 async fn feedback_image(state: &DaemonState, display: u32) -> Option<(Value, ContentBlock)> {
@@ -315,9 +387,48 @@ async fn feedback_image(state: &DaemonState, display: u32) -> Option<(Value, Con
     ))
 }
 
+fn same_layout(before: &CachedSnapshot, after: &CachedSnapshot) -> bool {
+    before.display_id == after.display_id
+        && before.foreground_pkg == after.foreground_pkg
+        && before.layout_id == after.layout_id
+        && (before.display_w, before.display_h) == (after.display_w, after.display_h)
+}
+
+struct Verification {
+    matched: bool,
+    before_count: Option<usize>,
+}
+
+/// Count the full projection, independent of how many results fit in the reply.
+fn verify_feedback(
+    before: &CachedSnapshot,
+    after: &CachedSnapshot,
+    options: &Feedback,
+) -> Verification {
+    let Some(selector) = &options.selector else {
+        return Verification {
+            matched: ui_query::changed(before, after),
+            before_count: None,
+        };
+    };
+    let count = |s: &CachedSnapshot| s.elements.iter().filter(|el| selector.matches(el)).count();
+    let previous = count(before);
+    let current = count(after);
+    let matched = match options.condition.unwrap_or(Expect::Present) {
+        Expect::Present => current > 0,
+        Expect::Unique => current == 1,
+        Expect::Appeared => previous == 0 && current > 0,
+        Expect::Gone => previous > 0 && current == 0,
+        Expect::Editor => unreachable!("editor checks use no selector"),
+    };
+    Verification {
+        matched,
+        before_count: Some(previous),
+    }
+}
+
 fn delta(before: &CachedSnapshot, after: &CachedSnapshot, options: &Feedback) -> Value {
-    let same_page = before.foreground_pkg == after.foreground_pkg
-        && (before.display_w, before.display_h) == (after.display_w, after.display_h);
+    let same_page = same_layout(before, after);
     let mut elements = Vec::new();
     let mut total = 0;
     for el in &after.elements {
@@ -466,6 +577,38 @@ mod tests {
     }
 
     #[test]
+    fn verification_requires_the_requested_transition_and_counts_all_matches() {
+        let dashboard = tree(&["Idle"]);
+        let found = tree(&["Idle", "Search"]);
+        let duplicate = tree(&["Search", "Search"]);
+        let verify = |condition: &str, before: &CachedSnapshot, after: &CachedSnapshot| {
+            let options: Feedback = serde_json::from_value(json!({
+                "selector":{"text":"Search"}, "condition":condition, "limit":1
+            }))
+            .unwrap();
+            options.validate().unwrap();
+            verify_feedback(before, after, &options)
+        };
+        assert!(verify("appeared", &dashboard, &found).matched);
+        assert!(!verify("appeared", &found, &duplicate).matched);
+        assert!(verify("present", &found, &duplicate).matched);
+        assert!(!verify("unique", &dashboard, &duplicate).matched);
+        assert!(verify("unique", &duplicate, &found).matched);
+        assert!(!verify("gone", &dashboard, &dashboard).matched);
+        let gone = verify("gone", &duplicate, &dashboard);
+        assert!(gone.matched);
+        assert_eq!(gone.before_count, Some(2));
+        let mut different = found.clone();
+        different.foreground_pkg = "other".into();
+        assert!(!same_layout(&dashboard, &different));
+        different
+            .foreground_pkg
+            .clone_from(&dashboard.foreground_pkg);
+        different.layout_id = Some("rotated".into());
+        assert!(!same_layout(&dashboard, &different));
+    }
+
+    #[test]
     fn compact_feedback_is_bounded_and_can_match_unchanged_controls() {
         let before = tree(&["Start", "Timer"]);
         let after = tree(&["Stop", "Timer", "Reset"]);
@@ -488,6 +631,11 @@ mod tests {
         assert_eq!(v["elements"][0]["eid"], 2);
         for bad in [
             json!({"image":true,"limit":1}),
+            json!({"condition":"gone"}),
+            json!({"condition":"editor","selector":{"enabled":true}}),
+            json!({"condition":"editor","image":true}),
+            json!({"condition":"editor","limit":1}),
+            json!({"condition":"unique","selector":{"enabled":true},"image":true}),
             json!({"limit":0}),
             json!({"limit":33}),
             json!({"settle_ms":2001}),
