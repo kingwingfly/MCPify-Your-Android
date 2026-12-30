@@ -336,6 +336,9 @@ impl PqcMtlsClient {
             .header(http::header::HOST, host)
             .body(Full::new(Bytes::new()))?;
             let res = active.send_request(req).await?;
+            if res.status() == StatusCode::FORBIDDEN {
+                return Err(ActDisabled.into());
+            }
             anyhow::ensure!(
                 res.status() == StatusCode::NO_CONTENT
                     && res
@@ -392,6 +395,18 @@ impl PqcMtlsClient {
             ),
         )
         .await;
+    }
+
+    // Another stream may already have negotiated a replacement transport.
+    // Never let a late error tear down that connection or its new grant.
+    async fn forget_transport(&self, exporter: &[u8; 32]) {
+        let mut current = self.conn.lock().await;
+        if current
+            .as_ref()
+            .is_some_and(|c| &*c.exporter_key == exporter)
+        {
+            *current = None;
+        }
     }
 
     /// Low-level PQC mTLS request sender used by both `/mcp/*` forwarding and `/internal/vd/pause`.
@@ -509,13 +524,24 @@ impl PqcMtlsClient {
             };
 
             match send_res {
-                Ok(resp) => return Ok(resp),
+                Ok(resp) => {
+                    // Access can change between the capability HEAD and SSE GET.
+                    // Recheck on fresh TLS before publishing an empty catalog.
+                    if resp.status() == StatusCode::FORBIDDEN
+                        && self.role.allows_act()
+                        && method == Method::GET
+                        && path_and_query == self.endpoint_path()
+                    {
+                        self.forget_transport(&exporter_key).await;
+                    }
+                    return Ok(resp);
+                }
                 Err(e) if attempt == 0 && matches!(method, Method::GET | Method::HEAD) => {
                     warn!(error = %e, "upstream request failed; reconnecting PQC mTLS and re-signing once");
-                    *self.conn.lock().await = None;
+                    self.forget_transport(&exporter_key).await;
                 }
                 Err(e) => {
-                    *self.conn.lock().await = None;
+                    self.forget_transport(&exporter_key).await;
                     return Err(e)
                         .context("request outcome unknown; check device state before retrying");
                 }
@@ -633,7 +659,20 @@ fn extract_jsonrpc_messages(content_type: &str, body: &[u8]) -> Vec<String> {
     }
 }
 
+// Only an explicit refusal from the pinned phone disables the catalog.
+#[derive(Debug)]
+struct ActDisabled;
+impl std::fmt::Display for ActDisabled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ACT_UNAVAILABLE: check phone permissions")
+    }
+}
+impl std::error::Error for ActDisabled {}
+
+const LIST_CHANGED: &str = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
+
 struct StdioSessionState {
+    catalog_disabled: bool,
     stop: tokio_util::sync::CancellationToken,
     session_id: Option<String>,
     protocol_version: Option<String>,
@@ -654,6 +693,7 @@ struct StdioSessionState {
 impl Default for StdioSessionState {
     fn default() -> Self {
         Self {
+            catalog_disabled: false,
             stop: tokio_util::sync::CancellationToken::new(),
             session_id: None,
             protocol_version: None,
@@ -815,7 +855,10 @@ async fn handle_upstream_stdio_message<W: tokio::io::AsyncWrite + Unpin>(
         }
         return Ok(());
     }
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(msg) {
+    let annotated;
+    let mut msg = msg;
+    if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(msg) {
+        let correlated = pending.0.is_some() && v.get("id") == pending.0.as_ref();
         pending.observe(&v);
         if let Some(pv) = v
             .get("result")
@@ -823,6 +866,12 @@ async fn handle_upstream_stdio_message<W: tokio::io::AsyncWrite + Unpin>(
             .and_then(|s| s.as_str())
         {
             session_state.lock().await.protocol_version = Some(pv.to_string());
+            // This stdio adapter owns recovery. Direct HTTP is unaffected.
+            if correlated && v["result"]["capabilities"]["tools"].is_object() {
+                v["result"]["capabilities"]["tools"]["listChanged"] = true.into();
+                annotated = v.to_string();
+                msg = &annotated;
+            }
         }
         // Register the ID before the client can receive and answer the request.
         if v.get("method").and_then(|m| m.as_str()).is_some()
@@ -922,6 +971,22 @@ fn spawn_background_get_sse<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("");
                     if ct.to_ascii_lowercase().contains("text/event-stream") {
+                        // A quick disable/re-enable can leave the original
+                        // session intact. The new Act transport has passed
+                        // the capability check and the phone accepted this SID.
+                        let restored = {
+                            let mut st = session_state.lock().await;
+                            if st.get_sse_generation != generation
+                                || st.stdio_closed
+                                || st.session_id.as_deref() != Some(sid.as_str())
+                            {
+                                break;
+                            }
+                            std::mem::take(&mut st.catalog_disabled)
+                        };
+                        if restored {
+                            let _ = emit_stdout_line(&stdout, LIST_CHANGED).await;
+                        }
                         let started = std::time::Instant::now();
                         match forward_sse_response_to_stdout(
                             resp.into_body(),
@@ -959,7 +1024,8 @@ fn spawn_background_get_sse<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
                 }
                 Ok(resp)
                     if resp.status() == StatusCode::UNAUTHORIZED
-                        || resp.status() == StatusCode::FORBIDDEN =>
+                        || (resp.status() == StatusCode::FORBIDDEN
+                            && !client.role.allows_act()) =>
                 {
                     warn!(status = %resp.status(), "background GET SSE unauthorized; stopping loop");
                     break;
@@ -987,6 +1053,12 @@ fn spawn_background_get_sse<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
                                 break;
                             }
                             Err(e) => {
+                                // GET, initialize, initialized, the replacement SSE
+                                // and tools/list all charge the same Act bucket. A
+                                // short retry can consume its only refilled credit.
+                                if client.role.allows_act() {
+                                    backoff = GET_SSE_MAX_BACKOFF;
+                                }
                                 warn!(error = %e, "background GET SSE 404 session recovery failed; backing off");
                             }
                         }
@@ -998,7 +1070,25 @@ fn spawn_background_get_sse<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
                 Ok(resp) => {
                     let status = resp.status();
                     let _ = resp.into_body().collect().await;
+                    if status == StatusCode::TOO_MANY_REQUESTS {
+                        backoff = GET_SSE_MAX_BACKOFF;
+                    }
                     warn!(status = %status, backoff_ms = backoff.as_millis() as u64, "background GET SSE returned non-200; backing off");
+                }
+                Err(e) if e.is::<ActDisabled>() => {
+                    let mut st = session_state.lock().await;
+                    if st.get_sse_generation != generation
+                        || st.stdio_closed
+                        || st.session_id.as_deref() != Some(sid.as_str())
+                    {
+                        break;
+                    }
+                    if !st.catalog_disabled {
+                        st.catalog_disabled = true;
+                        st.forwarded_server_req_ids.clear();
+                        drop(st);
+                        let _ = emit_stdout_line(&stdout, LIST_CHANGED).await;
+                    }
                 }
                 Err(e) => {
                     warn!(error = %e, backoff_ms = backoff.as_millis() as u64, "background GET SSE connect error; backing off");
@@ -1153,6 +1243,7 @@ async fn recover_stdio_session<W: tokio::io::AsyncWrite + Unpin + Send + 'static
     let sse_restart_gen = {
         let mut st = session_state.lock().await;
         st.session_id = Some(new_sid.clone());
+        st.catalog_disabled = false;
         st.protocol_version = negotiated_pv.clone();
         st.forwarded_server_req_ids.clear();
         if st.get_sse_started && !st.stdio_closed {
@@ -1163,6 +1254,8 @@ async fn recover_stdio_session<W: tokio::io::AsyncWrite + Unpin + Send + 'static
         }
     };
     if let Some(generation) = sse_restart_gen {
+        // One change per generation, after publishing the fresh session ID.
+        emit_stdout_line(stdout, LIST_CHANGED).await?;
         spawn_background_get_sse(
             client.clone(),
             stdout.clone(),
@@ -1196,6 +1289,7 @@ async fn dispatch_stdio_line<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
     }
     let mut pending = PendingReply::default();
     let mut is_init_req = false;
+    let mut discovery = false;
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
         if v.get("method").is_some() {
             pending.0 = v
@@ -1204,6 +1298,17 @@ async fn dispatch_stdio_line<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
                 .cloned();
         }
         match v.get("method").and_then(|m| m.as_str()) {
+            Some("tools/list") => {
+                discovery = true;
+                if session_state.lock().await.catalog_disabled {
+                    if let Some(id) = pending.0 {
+                        let empty =
+                            serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"tools":[]}});
+                        let _ = emit_stdout_line(&stdout, &empty.to_string()).await;
+                    }
+                    return;
+                }
+            }
             Some("initialize") => {
                 is_init_req = true;
                 let mut st = session_state.lock().await;
@@ -1280,11 +1385,13 @@ async fn dispatch_stdio_line<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
         };
 
         let status = resp.status();
-        if let Some(sid) = resp
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty())
+        if is_init_req
+            && status.is_success()
+            && let Some(sid) = resp
+                .headers()
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.is_empty())
         {
             let mut st = session_state.lock().await;
             st.session_id = Some(sid.to_string());
@@ -1310,7 +1417,17 @@ async fn dispatch_stdio_line<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
                 match recover_stdio_session(&client, &stdout, &session_state, &preview, stale_sid)
                     .await
                 {
-                    Ok(_) => continue,
+                    // Never carry a stale action across a change in policy.
+                    Ok(_) if discovery || !client.role.allows_act() => continue,
+                    Ok(_) => {
+                        if let Some(id) = pending.0 {
+                            let reply = serde_json::json!({"jsonrpc":"2.0","id":id,"error":{
+                                "code":-32000,"message":"SESSION_CHANGED: refresh tools and observe current state before acting.",
+                                "data":{"reason":"SESSION_CHANGED","auto_retry":false,"uncertain":false,"next":"refresh_tools"}}});
+                            let _ = emit_stdout_line(&stdout, &reply.to_string()).await;
+                        }
+                        return;
+                    }
                     Err(e) => {
                         warn!(error = %e, "transparent 404 session recovery failed");
                     }

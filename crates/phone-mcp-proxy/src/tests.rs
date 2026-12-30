@@ -452,7 +452,7 @@ async fn act_signed_h2_bidirectional_elicitation_and_progress_roundtrip() {
 }
 
 #[tokio::test]
-async fn stdio_auto_recovers_expired_404_session_and_resigns_mldsa87_once() {
+async fn stdio_recovers_404_once_without_replaying_stale_actions() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let ca = generate_root_ca("Stdio 404 Recovery CA", 365).unwrap();
@@ -702,7 +702,7 @@ async fn stdio_auto_recovers_expired_404_session_and_resigns_mldsa87_once() {
     *valid_sid.lock().await = "expired".to_string();
 
     // 3) Fire TWO concurrent tools/call requests: both hit 404, proxy replays initialize ONLY ONCE,
-    //    re-signs both with `sid-2` + tls_exporter, and emits ONLY their two replies to stdout!
+    //    returns both stale actions to the caller, and allows fresh discovery.
     let f1 = dispatch_stdio_line(
         client.clone(),
         out_buf.clone(),
@@ -741,9 +741,20 @@ async fn stdio_auto_recovers_expired_404_session_and_resigns_mldsa87_once() {
     let ids: Vec<i64> = lines.iter().map(|v| v["id"].as_i64().unwrap()).collect();
     assert!(ids.contains(&42) && ids.contains(&43));
     for resp in &lines {
-        assert_eq!(resp["result"]["ok"], true);
-        assert_eq!(resp["result"]["session"], "sid-2");
+        assert_eq!(resp["error"]["data"]["reason"], "SESSION_CHANGED");
+        assert_eq!(resp["error"]["data"]["auto_retry"], false);
     }
+    out_buf.lock().await.clear();
+    dispatch_stdio_line(
+        client,
+        out_buf.clone(),
+        st,
+        None,
+        r#"{"jsonrpc":"2.0","id":44,"method":"tools/list"}"#.into(),
+    )
+    .await;
+    let reply: serde_json::Value = serde_json::from_slice(&out_buf.lock().await).unwrap();
+    assert_eq!(reply["result"]["session"], "sid-2");
 }
 
 #[tokio::test]
@@ -930,6 +941,7 @@ async fn vd_state_sse_push_syncs_native_viewer_silently_without_stdout_and_recon
     );
     let out_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
     let st = Arc::new(Mutex::new(StdioSessionState {
+        catalog_disabled: true,
         session_id: Some("sid-vd-sse-1".into()),
         protocol_version: Some("2025-03-26".into()),
         get_sse_started: true,
@@ -957,9 +969,15 @@ async fn vd_state_sse_push_syncs_native_viewer_silently_without_stdout_and_recon
     .await
     .expect("background GET SSE did not reconnect after clean close");
 
-    // Empty VD must NOT have spawned viewer and must NOT have leaked to stdout!
+    // Recovery of a disabled catalog on the same accepted session emits
+    // exactly one invalidation. The empty VD must stay private.
     assert!(!preview.is_viewer_running().await);
-    assert!(out_buf.lock().await.is_empty());
+    assert!(!st.lock().await.catalog_disabled);
+    {
+        let mut emitted = out_buf.lock().await;
+        assert_eq!(*emitted, format!("{LIST_CHANGED}\n").as_bytes());
+        emitted.clear();
+    }
 
     // 1) Push `phone_mcp.vd_state` with foreground_pkg ready -> spawns viewer, 0 bytes on stdout!
     let ready_ev = serde_json::json!({

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import secrets
+import select
 import socket
 import subprocess
 import tempfile
@@ -257,7 +258,7 @@ transport = "direct"
 def prepare_headless(root, binaries):
     """Create a temporary phone, one identity per approval policy and the matching routes."""
     home = root / "headless"
-    roles = {"limited": "allowed_apps", "report": "phone", "screen": "phone", "interruption": "phone",
+    roles = {"limited": "allowed_apps", "report": "phone", "screen": "phone", "interruption": "phone", "refresh": "phone",
              "old": "desktop", "off": "read_only"}
     phone = prepare(root, home.name, roles, binaries)
     phone[0][2] = "root"  # Disposable local data directory. No privileged OS operations.
@@ -333,6 +334,38 @@ def check_message_wait(phone, cfg, reader):
     print("Bounded shared-message wait and live access revocation passed")
 
 
+def set_refresh_policy(phone, cfg, *, display, share):
+    clients = tomllib.loads((cfg.parent / "pki/allowed_clients.toml").read_text())["clients"]
+    current = next(c for c in clients if c["label"] == "refresh" and c["role"] == "act")
+    policy = current["policy"]
+    policy["acknowledge"] = share
+    policy["display_access"] = display
+    policy["shared_threads"] = [TEST_THREAD] if share else []
+    run(*phone[0], "authority", "policy", "--name", "refresh", "--sha384", current["sha384"],
+        "--set-approval", "--set-shared-threads", data=json.dumps(policy).encode())
+
+
+def wait_catalog(p, timeout=26):
+    deadline = time.monotonic() + timeout
+    while True:
+        buf = getattr(p, "mcp_buffer", b"")
+        while b"\n" not in buf:
+            require(select.select([p.stdout], [], [], max(0, deadline - time.monotonic()))[0],
+                    "no idle catalog invalidation")
+            data = os.read(p.stdout.fileno(), 65536)
+            require(data, "connector closed during policy change")
+            buf += data
+            require(len(buf) < 65536, "oversized notification")
+        line, p.mcp_buffer = buf.split(b"\n", 1)
+        msg = json.loads(line)
+        if msg.get("method") == "notifications/tools/list_changed":
+            require(msg == {"jsonrpc":"2.0", "method":"notifications/tools/list_changed"},
+                    "catalog notification leaked metadata")
+            return
+        require("method" in msg and "id" not in msg and time.monotonic() < deadline,
+                "unsolicited reply during recovery")
+
+
 def check_headless(root, binaries, wait_for_expiry=False):
     """Use disposable credentials without a display server or a desktop authorization agent."""
     phone, cfg, prefix = prepare_headless(root, binaries)
@@ -372,6 +405,7 @@ def check_headless(root, binaries, wait_for_expiry=False):
             reply = call(p, "initialize", init, 1)
             require(("result" in reply) == allowed, "unexpected Act access")
             if allowed:
+                require(reply["result"]["capabilities"]["tools"]["listChanged"] is True, "catalog capability missing")
                 call(p, "notifications/initialized", {})
                 tools = call(p, "tools/list", {}, 2)["result"]["tools"]
                 if subscription:
@@ -491,6 +525,23 @@ def check_headless(root, binaries, wait_for_expiry=False):
         require("org.example.calculator > Launch & reopen" in denied(blocked, "launch", "screen")["manager_path"]
                 and "ACTION_NOT_ALLOWED" in json.dumps(blocked), "create bypassed the app launch policy")
         print("Independent conversation, progress and display permissions passed")
+        act = client("refresh")
+        viewer = client("refresh", "readonly")
+        before = names(act), names(viewer)
+        require("tap" in before[0] and "read_shared_messages" not in before[1], "wrong initial tools")
+        for display, shared in (("view", True), ("view", False), ("control", False)):
+            set_refresh_policy(phone, cfg, display=display, share=shared)
+            for p in (act, viewer):
+                wait_catalog(p)
+            current = names(act)
+            require(("tap" in current) == (display == "control") and ("ack_shared_messages" in current) == shared
+                    and bool(current) == (display == "control" or shared),
+                    "Act tools survived revocation or failed to return")
+            updated = names(viewer)
+            require(("read_shared_messages" in updated) == shared, "Readonly catalog is stale")
+        require((current, updated) == before, "catalog did not recover")
+        require(not select.select([report.stdout], [], [], .3)[0], "policy notification crossed identities")
+        print("Live Act and Readonly catalogs, full Act disable, re-enable and sibling isolation passed")
         # Legacy computer policies must now trigger phone confirmation on root.
         waiting = client("old")
         waiting.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "tools/call", "id": 3,
