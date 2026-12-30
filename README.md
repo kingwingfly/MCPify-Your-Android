@@ -616,6 +616,8 @@ profile="$HOME/.config/phone-mcp/agents/workstation-a"
 
 ## 通过 MCP 操作副屏
 
+只填 `package` 时，副屏按应用的桌面入口启动。Android 可能把已有的后台任务移到副屏，保留上次停留的页面。先确认当前页面，再操作其中的控件。手机主屏正在使用该应用时，副屏会拒绝启动。
+
 创建副屏后，给每个工具传返回的 `display_id`。如果创建时指定了应用，或调用了 `launch_app`，先看 `launch.ready`。为真表示两次检查都确认目标应用在前台，具体按钮可能还没出现。为假时按提示调用 `wait_for`，不要重复启动应用。
 
 需要立即看画面时，可以把启动和第一次观察合成一次调用。比如在操作端调用 `manage_virtual_display`，传入以下参数。

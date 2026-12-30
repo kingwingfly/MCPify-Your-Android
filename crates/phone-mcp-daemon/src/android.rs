@@ -546,6 +546,28 @@ pub fn build_input_args(display_id: u32, subargs: &[&str]) -> Vec<String> {
     args
 }
 
+fn build_activity_start_args(display_id: u32, component: &str, launcher: bool) -> Vec<String> {
+    let mut args = vec!["start".to_owned()];
+    if display_id > 0 {
+        args.extend(["--display".to_owned(), display_id.to_string()]);
+        if launcher {
+            // Match the task's launcher intent when moving it from the background.
+            // A component-only intent can push another copy of the activity.
+            args.extend(
+                [
+                    "-a",
+                    "android.intent.action.MAIN",
+                    "-c",
+                    "android.intent.category.LAUNCHER",
+                ]
+                .map(String::from),
+            );
+        }
+    }
+    args.extend(["-n".to_owned(), component.to_owned()]);
+    args
+}
+
 /// Parse `/system/bin/cmd package resolve-activity --brief <package>` stdout and verify
 /// cross-package & Layer 1 safety invariants.
 pub fn parse_resolved_launcher_component(stdout: &str, expected_package: &str) -> Result<String> {
@@ -1769,9 +1791,8 @@ impl AndroidBridge {
             bail!("BLOCKED_SENSITIVE_CONTEXT: cannot launch deny-listed package '{package}'");
         }
 
-        let explicit_component = if let Some(act) =
-            activity.map(str::trim).filter(|s| !s.is_empty())
-        {
+        let activity = activity.map(str::trim).filter(|s| !s.is_empty());
+        let component = if let Some(act) = activity {
             if !is_safe_android_identifier(act) {
                 bail!("invalid Android activity name '{act}'");
             }
@@ -1802,14 +1823,8 @@ impl AndroidBridge {
             None
         };
 
-        let (out, launched_label) = if let Some(component) = explicit_component {
-            let mut args = vec!["start".to_string()];
-            if display_id > 0 {
-                args.push("--display".to_string());
-                args.push(display_id.to_string());
-            }
-            args.push("-n".to_string());
-            args.push(component.clone());
+        let (out, launched_label) = if let Some(component) = component {
+            let args = build_activity_start_args(display_id, &component, activity.is_none());
             let out = tokio::time::timeout(
                 Duration::from_secs(8),
                 Command::new("/system/bin/am").args(&args).output(),
@@ -2085,6 +2100,33 @@ mod tests {
         assert_eq!(
             build_input_args(4, &["keyevent", "4"]),
             vec!["-d", "4", "keyevent", "4"]
+        );
+    }
+
+    #[test]
+    fn virtual_launcher_matches_home_intent_without_changing_explicit_launches() {
+        let component = "com.example/.Main";
+        assert_eq!(
+            build_activity_start_args(3, component, true),
+            [
+                "start",
+                "--display",
+                "3",
+                "-a",
+                "android.intent.action.MAIN",
+                "-c",
+                "android.intent.category.LAUNCHER",
+                "-n",
+                component
+            ]
+        );
+        assert_eq!(
+            build_activity_start_args(3, component, false),
+            ["start", "--display", "3", "-n", component]
+        );
+        assert_eq!(
+            build_activity_start_args(0, component, false),
+            ["start", "-n", component]
         );
     }
 
