@@ -10,6 +10,7 @@ public final class Bitmap {
     public int getWidth() { return 0; }
     public int getHeight() { return 0; }
     public void eraseColor(int color) {}
+    public void getPixels(int[] pixels, int offset, int stride, int x, int y, int width, int height) {}
     public void setPixel(int x, int y, int color) {}
     public void copyPixelsFromBuffer(Buffer src) {}
     public void copyPixelsToBuffer(Buffer dst) {}

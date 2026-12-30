@@ -11,6 +11,7 @@ public class BaseInputConnection implements InputConnection {
     public static int getComposingSpanStart(Spannable text) { return -1; }
     public static int getComposingSpanEnd(Spannable text) { return -1; }
     public static void removeComposingSpans(Spannable text) {}
+    public boolean performPrivateCommand(String action, android.os.Bundle data) { return false; }
     public boolean setComposingText(CharSequence text, int newCursorPosition) { return false; }
     public boolean commitText(CharSequence text, int newCursorPosition) { return false; }
     public boolean finishComposingText() { return false; }

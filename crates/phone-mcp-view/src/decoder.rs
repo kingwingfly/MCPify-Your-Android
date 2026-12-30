@@ -666,6 +666,19 @@ mod tests {
     }
 
     #[test]
+    fn header_and_editor_align_below_toolbar_with_vertical_letterboxing() {
+        // 992 × 1748, displayed at half size in a 496 × 960 viewport.
+        // The first 48 px belong to the toolbar and the next 43 px to the top margin.
+        let map = |x, y| map_window_point_to_vd(x, y, 12., 48., 496., 960., 992, 1748, false);
+        assert_eq!(map(88., 90.), None);
+        assert_eq!(map(88., 125.), Some((152., 68.)));
+        assert_eq!(map(88., 170.), Some((152., 158.)));
+        assert_eq!(map(308., 528.), Some((592., 874.)));
+        assert_eq!(map(260., 908.), Some((496., 1634.)));
+        assert_eq!(map(260., 966.), None);
+    }
+
+    #[test]
     fn parallel_rgba_to_bgra_swizzle_swaps_red_and_blue_channels() {
         let mut small = vec![10, 20, 30, 255, 1, 2, 3, 128];
         rgba_to_bgra_in_place(&mut small);

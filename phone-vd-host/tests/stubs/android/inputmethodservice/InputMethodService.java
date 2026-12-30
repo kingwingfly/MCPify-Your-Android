@@ -11,6 +11,8 @@ public abstract class InputMethodService extends android.content.Context {
         public int visibleTopInsets;
     }
     public void onComputeInsets(Insets insets) {}
+    public void onFinishInput() {}
+    public android.view.inputmethod.InputConnection getCurrentInputConnection() { return null; }
     public void onStartInput(EditorInfo editor, boolean restarting) {}
     public boolean onEvaluateInputViewShown() { return false; }
     public boolean onEvaluateFullscreenMode() { return false; }

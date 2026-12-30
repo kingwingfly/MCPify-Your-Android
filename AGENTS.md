@@ -178,6 +178,8 @@ node phone-bridge/tests/check-inbox.cjs phone-bridge/dist/phone-bridge-root.apk
 
 # Disposable x86_64 Android 16 guest. Requires Linux KVM. No physical device needed.
 ./scripts/test-emulator.sh
+# Task-local top insets, scaled MCP frames and rotated Bubbles on a disposable guest. Requires Pillow.
+./scripts/test-emulator.sh --touch
 # Isolated root handback and synthetic chat. No real clients by default.
 ./scripts/test-emulator.sh --chat
 # Only with permission to use the selected local login and model quota.
@@ -201,7 +203,7 @@ Use `--viewer` from the signed-in desktop to test viewer startup. `--live-previe
 
 Run the [full non-root setup](README.md#非-root-安装) on a separate device or emulator. Both flavors use the same package IDs. Test starting Shizuku with Manager already open, the three authenticated connections after reboot, a synthetic Capture allow/deny pair and an interactive Bubble. The isolated ADB smoke test does not install the APKs.
 
-The [emulator test](README.md#模拟器测试) owns its AVD and selects it by serial after checking its random console name, API level, shell UID and SELinux mode. Never fall back to the default ADB device. Keep the fixed test geometry and DeskClock checks in sync with the pinned image. Keep guest state and test credentials out of reports.
+The [emulator test](README.md#模拟器测试) owns its AVD and selects it by serial after checking its random console name, API level, shell UID and SELinux mode. Never fall back to the default ADB device. Keep the fixed test geometry and DeskClock checks in sync with the pinned image. Keep guest state and test credentials out of reports. Compare top focus only on displays created by the disposable guest's test process. Only enable the blank keyboard in the guest. Limit its empty IME signals to the two opt-in fixture editors. Verify delivery at the receiving views and restore the previous IME. Never relax the production display's top-focus protection for these checks.
 
 ---
 

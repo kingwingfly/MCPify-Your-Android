@@ -212,6 +212,13 @@ def check_signers(apk):
     return next(iter(certs.values()))
 
 
+def check_no_test_probes(dex):
+    for marker in (b"FocusDisplayProbe", b"KeyboardProbe", b"io.local.prismimeprobe.PING",
+                   b"Lio/local/prisminputprobe/", b"PRISM_PROBE ", b"TouchProbe", b"PRISM_TOUCH ",
+                   b"TopInsetProbe", b"PRISM_TOP "):
+        assert marker not in dex, "Emulator fixture in production DEX"
+
+
 def check(package, flavor):
     apk = ROOT / package / "dist" / f"{package}-{flavor}.apk"
     cert = check_signers(apk.read_bytes())
@@ -231,6 +238,9 @@ def check(package, flavor):
         if flavor == "root":
             assert all(tag != "queries" for tag, _ in manifest)
         dex = archive.read("classes.dex")
+        check_no_test_probes(dex)
+        assert not any(tag == "service" and attrs.get("permission") == "android.permission.BIND_INPUT_METHOD"
+                       for tag, attrs in manifest), apk.name
         assert b"LauncherCatalog" not in dex
         receivers = [a for tag, a in manifest if tag == "receiver" and a.get("name") == ".ApprovalReceiver"]
         assert len(receivers) == int(approvals)
@@ -295,6 +305,7 @@ if __name__ == "__main__":
         raise SystemExit("Run without -O to keep assertions enabled")
     signers, artwork = set(), set()
     helper = (ROOT / "phone-vd-host/dist/shell_helper.dex").read_bytes()
+    check_no_test_probes(helper)
     assert b"Lio/local/phonemcp/LauncherCatalog;" in helper
     for package in ("phone-bridge", "phone-capture", "phone-vd-host"):
         signer, icons = check(package, "root")

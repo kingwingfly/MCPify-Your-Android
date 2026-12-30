@@ -31,12 +31,14 @@ public class View {
     public int getVisibility() { return VISIBLE; }
     public int getWidth() { return 0; }
     public int getHeight() { return 0; }
+    public void setFitsSystemWindows(boolean fit) {}
     public void setFocusable(boolean focusable) {}
     public void setImportantForAccessibility(int mode) {}
     public void setFocusableInTouchMode(boolean focusableInTouchMode) {}
     public void setClickable(boolean clickable) {}
     public void setContentDescription(CharSequence contentDescription) {}
     public void setElevation(float elevation) {}
+    public boolean isFocused() { return false; }
     public boolean requestFocus() { return false; }
     public android.view.accessibility.AccessibilityNodeInfo createAccessibilityNodeInfo() { return null; }
     public boolean onCheckIsTextEditor() { return false; }

@@ -34,8 +34,17 @@ public final class InputProbe extends Activity {
         EditText field = new EditText(this) {
             @Override public InputConnection onCreateInputConnection(EditorInfo attrs) {
                 InputConnection connection = super.onCreateInputConnection(attrs);
-                if (connection != null) System.out.println(marker + "Created");
+                if (connection != null) {
+                    attrs.privateImeOptions = KeyboardProbe.PING;
+                    System.out.println(marker + "Created");
+                }
                 return connection;
+            }
+
+            @Override public boolean onPrivateIMECommand(String action, Bundle data) {
+                if (!KeyboardProbe.PING.equals(action)) return super.onPrivateIMECommand(action, data);
+                System.out.println(marker + "Received");
+                return true;
             }
         };
         field.setOnTouchListener((v, e) -> {
@@ -44,9 +53,17 @@ public final class InputProbe extends Activity {
                 // Allow the normal touch handler to focus this editor first.
                 new Handler(Looper.getMainLooper()).postDelayed(() -> {
                     if (v.getWindowToken() == null) return;
+                    // App-local focus and IME binding can diverge on a private display.
+                    if (v.isFocused()) System.out.println(marker + "Focused");
                     InputMethodManager ime = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-                    ime.showSoftInput(v, 0);
+                    boolean requested = ime.showSoftInput(v, 0);
                     System.out.println(marker + "Requested");
+                    if (requested) System.out.println(marker + "AcceptedRequest");
+                    new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                        if (v.getWindowToken() != null && v.isFocused()) {
+                            System.out.println(marker + (ime.isActive(v) ? "Active" : "Inactive"));
+                        }
+                    }, 350);
                 }, 150);
             }
             return false;

@@ -7,6 +7,7 @@ import secrets
 import signal
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
@@ -298,10 +299,11 @@ def has_bubble(guest, did):
                for line in records.splitlines())
 
 
-def bubble(guest, report, did):
+def expand_bubble(guest, report, did):
     wait(lambda: has_bubble(guest, did), "Missing Display bubble")
     time.sleep(1.5)
-    snapshot(guest, report, "bubble")
+    if report is not None:
+        snapshot(guest, report, "bubble")
     # First-use SystemUI education can consume the first tap.
     for _ in range(3):
         guest.shell("input tap 62 395; sleep 1.5")
@@ -310,6 +312,10 @@ def bubble(guest, report, did):
     else:
         raise RuntimeError("Display bubble did not expand")
     guest.shell("input tap 392 1674; sleep .8")  # dismiss the first-use panel
+
+
+def bubble(guest, report, did):
+    expand_bubble(guest, report, did)
 
     def selected(x, other):
         # The selected-tab underline in DeskClock is independent of the time.
@@ -660,9 +666,23 @@ def main():
             name = "prism_" + secrets.token_hex(8)
             with emulator(sdk, home, name) as guest:
                 passed("Fresh Android 16 AOSP, SELinux enforcing, shell UID 2000")
+                if sys.argv[1:] == ["--touch"]:
+                    from emulator_touch import check_top_insets, check_touch
+                    summary["top_insets"] = check_top_insets(guest)
+                    passed("Task-local top insets reflowed content and restored it without moving primary focus")
+                    install(guest, home)
+                    manager(guest, report, first_boot=True)
+                    with forward(guest) as port, contextlib.ExitStack() as stack:
+                        agent = Agent(stack, home, port, "alpha")
+                        reader = Agent(stack, home, port, "alpha", "readonly")
+                        summary["max_error_px"] = check_touch(guest, agent, reader, expand_bubble)
+                    passed("MCP, portrait and landscape Bubble hit all targets and focused the editor")
+                    summary["success"] = True
+                    return
                 summary["input"] = check_input(guest, home)
                 passed("Continuous path, double tap, invalid batch, client disconnect and IME comparison")
                 passed("Same local IME policy, primary binding preserved on Prism and moved on control focus")
+                passed("Private display focus flag, IME signal delivery and primary connection lifetime")
                 passed("Empty text, visible, web and numeric password fields remain protected after unmasking")
                 passed("Optional sparse image, no blind text entry and secure window rejection")
                 install(guest, home)
