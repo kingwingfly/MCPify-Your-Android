@@ -21,6 +21,11 @@ async function exercise(width, theme) {
   const $ = selector => document.querySelector(selector)
   const all = selector => document.querySelectorAll(selector)
   const scrollLocked = () => getComputedStyle(document.documentElement).overflowY === 'hidden'
+  async function finishDismissal(id) {
+    const motions = $(id+' .sheet').getAnimations()
+    motions.forEach(a=>a.finish())
+    await Promise.allSettled(motions.map(a=>a.finished))
+  }
   function trackHeader(selector) {
     const header = $(selector)
     const top = header.getBoundingClientRect().top
@@ -664,7 +669,7 @@ async function exercise(width, theme) {
   drag($('#agentList .agent-line'), 115, 8)
   check($('#navDrawer.open') && !$('#accessScrim.open'), 'navigation can start from agent row')
   closeDrawer()
-  const body = $('.access-body')
+  const body = $('#accessScrim .access-body')
   body.style.maxHeight = '170px'
   $('#agentList .agent-line').click()
   check(!$('.agent-apps img') && $('.agent-apps').textContent.includes('<img src=x>'), 'active app text is escaped')
@@ -673,7 +678,7 @@ async function exercise(width, theme) {
   drag(body, 0, 140)
   check($('#accessScrim.open') && !$('.dragging'), 'scroll before dismissing')
   drag($('#accessTitle'), 0, 140, 170, 'touchcancel')
-  check($('#accessScrim.open') && !$('.access-sheet').style.transform, 'cancelled sheet drag')
+  check($('#accessScrim.open') && !$('#accessScrim .access-sheet').style.transform, 'cancelled sheet drag')
   drag($('#accessTitle'), 0, 145)
   check(!$('#accessScrim.open'), 'fixed heading dismisses scrolled editor')
   $('#agentList .agent-line').click()
@@ -686,7 +691,7 @@ async function exercise(width, theme) {
   body.scrollTop = 0
   touch(body, 'touchmove', 160, 280, 90)
   check(!touch(body, 'touchmove', 160, 330, 130), 'pull takes over at the top')
-  check($('.access-sheet').style.transform.includes('44px') &&
+  check($('#accessScrim .access-sheet').style.transform.includes('44px') &&
     Number($('#accessScrim').style.getPropertyValue('--shade')) < 1, 'only the extra distance moves sheet and fades backdrop')
   touch(body, 'touchend', 160, 330, 135)
   check(!$('#accessScrim.open') && !$('.dragging') && !scrollLocked(),
@@ -719,7 +724,7 @@ async function exercise(width, theme) {
       limit:8,subscriptions:q.op==='list'||q.op==='delete'?[]:[{...example,paused:q.op==='pause'}]}}
   }
   await openSubscriptions($('.agent-policy .share-entry:not([data-ids])'))
-  check($('#accessScrim.open') && !$('#subscriptionPanel.hidden') && !$('.subscription-row') && scrollLocked(),
+  check($('#accessScrim.open.covered') && $('#agentEditor').offsetHeight && $('#bindingScrim.open #subscriptionPanel') && !$('.subscription-row') && scrollLocked(),
     'manual opt in, no implicit subscriptions')
   subscriptionForm()
   check($('#subscriptionName').value==='default' && $('.sub-start button.active').textContent==='From now' &&
@@ -792,7 +797,7 @@ async function exercise(width, theme) {
   await runConfirmAction()
   check(subCalls[6].op==='delete' && !$('.subscription-row') && deleted===priorDelete,'remove only progress')
   window.__bridgeHandleBack()
-  check(!subscriptionPage && $('#subscriptionPanel.hidden') && $('#accessScrim.open') && scrollLocked(),
+  check(!subscriptionPage && !$('#bindingScrim.open') && $('#accessScrim.open:not([inert])') && scrollLocked(),
     'return from subscriptions to the agent without dismissing the sheet')
   const fetchOptions = async (method, q) => {
     check(method === 'list_inbox' && q.group_by_thread && q.source === 'notification', 'only notification summaries')
@@ -828,28 +833,28 @@ async function exercise(width, theme) {
   $('#shareSearch').dispatchEvent(new Event('input',{bubbles:true}))
   check(all('.share-option input:checked').length === 1 && $('.share-option input:checked').value === grant,
     'filter preserves the single group selection')
-  $('#saveAccessBtn').click()
+  $('#shareDone').click()
   check(shareButton.dataset.ids === grant && !shareButton.dataset.ids.includes(unmarked),
     'group selection never grants the entire contact history')
   await openSharePicker(shareButton)
   check($('.share-option input').checked, 'restore group draft')
   $('#clearShared').click()
-  $('#saveAccessBtn').click()
+  $('#shareDone').click()
   shareButton.dataset.ids = previous
   await openSharePicker(shareButton)
   check(all('.share-option').length === 1 && $('.share-option input').checked, 'old marked-only grant is visible')
-  $('#saveAccessBtn').click()
+  $('#shareDone').click()
   check(shareButton.dataset.ids === previous, 'opening and closing the picker never widens existing access')
   await openSharePicker(shareButton)
   $('.share-option input').click()
-  $('#saveAccessBtn').click()
+  $('#shareDone').click()
   check(!shareButton.dataset.ids, 'old group access is revocable from the same checkbox')
   shareButton.dataset.ids = unmarked
   await openSharePicker(shareButton)
   check(!$('.share-option input:checked') && $('#shareOptions .missing-chats') &&
     !$('#shareOptions').textContent.includes('Chat unavailable') && !$('#shareOptions').textContent.includes(unmarked.slice(-8)) &&
-    !$('#accessSubtitle').textContent.includes('1 selected'), 'unlisted contact never selects a group or appears as a fake chat')
-  $('#saveAccessBtn').click()
+    !$('#shareSubtitle').textContent.includes('1 selected'), 'unlisted contact never selects a group or appears as a fake chat')
+  $('#shareDone').click()
   check(shareButton.dataset.ids===unmarked, 'an absent grant stays untouched by default')
   await openSharePicker(shareButton)
   $('#shareOptions .missing-chats button').click()
@@ -858,26 +863,26 @@ async function exercise(width, theme) {
   check(shareButton.dataset.ids===unmarked,'cancelling discards the cleanup')
   await openSharePicker(shareButton)
   $('#shareOptions .missing-chats button').click()
-  $('#saveAccessBtn').click()
+  $('#shareDone').click()
   check(!shareButton.dataset.ids, 'only explicit cleanup removes the missing grant from the draft')
   const duplicateMock=callRpc
   const removed='c_'+'9'.repeat(32)
   shareButton.dataset.ids=[grant,removed].join()
   callRpc=async(method,q)=>q.is_group ? fetchOptions(method,q) : {ok:false}
   await openSharePicker(shareButton)
-  check($('#saveAccessBtn').disabled && $('#clearShared').disabled && !$('#shareOptions .missing-chats') &&
+  check($('#shareDone').disabled && $('#clearShared').disabled && !$('#shareOptions .missing-chats') &&
     !$('#shareOptions input') && $('#shareOptions').textContent.includes('Could not load'),
     'a partial snapshot never produces deleted chats or editable grants')
   window.__bridgeHandleBack()
   callRpc=fetchOptions
   await openSharePicker(shareButton)
-  check($('#accessSubtitle').textContent.includes('1 selected') && $('#shareOptions .missing-chats') &&
+  check($('#shareSubtitle').textContent.includes('1 selected') && $('#shareOptions .missing-chats') &&
     !$('#shareOptions').textContent.includes(removed.slice(-8)), 'count only listed chats after both classifications load')
   $('#shareSearch').value='nomatch'
   renderShareOptions()
-  check(!$('#shareOptions .missing-chats') && $('#accessSubtitle').textContent.includes('1 selected'),
+  check(!$('#shareOptions .missing-chats') && $('#shareSubtitle').textContent.includes('1 selected'),
     'filtering does not change retained grants or offer hidden cleanup')
-  $('#saveAccessBtn').click()
+  $('#shareDone').click()
   check(chosenThreads(shareButton).includes(grant) && chosenThreads(shareButton).includes(removed),'a search is not a revocation')
   shareButton.dataset.ids=''
   callRpc=duplicateMock
@@ -905,7 +910,7 @@ async function exercise(width, theme) {
   check(!shareButton.dataset.ids && $('#saveAccessBtn').disabled && $('#accessScrim.open'), 'back cancels only picker')
   await openSharePicker(shareButton)
   $('.share-option input').click()
-  $('#saveAccessBtn').click()
+  $('#shareDone').click()
   check(shareButton.dataset.ids === grant && !$('#saveAccessBtn').disabled && !requests.includes('set_agent_policy'),
     'selected group stays a draft without granting the contact with the same ID')
   await openSharePicker(shareButton)
@@ -962,7 +967,7 @@ async function exercise(width, theme) {
       callRpc = fetchOptions
       await openSharePicker($('.agent-policy [data-ids]'))
       $('.share-option input').click()
-      $('#saveAccessBtn').click()
+      $('#shareDone').click()
       check(!next().disabled && next().textContent.includes('Save changes and continue'),
         'a draft selection still gives a path to subscriptions')
     }
@@ -1220,6 +1225,7 @@ async function exercise(width, theme) {
   const opening = showHistory()
   drag($('#historyTitle'), 0, 220)
   await opening
+  await finishDismissal('#historyScrim')
   check(!$('#historyScrim.open') && !$('#historyRows').textContent, 'ignore late history after dismissal')
   {
     const def={id:'def-a',revision:'r1',title:'<img src=x> Work / a rather long list',threads:[grant]}
@@ -1520,7 +1526,7 @@ async function exercise(width, theme) {
     $('#shareSearch').value='Blocked'
     renderShareOptions()
     check($('#selectListed').disabled && sharePicker.selected.has(other), 'filtered-out selection is not a select-all target')
-    $('#saveAccessBtn').click()
+    $('#shareDone').click()
     check(subscriptionPage.form.additions.length===1 && commands.length===3 && !sharePicker,'scoped additions are draft only')
     window.__bridgeHandleBack()
     check($('#definitionScrim.open') && $('#definitionRows .catalog-item') && !$('#accessScrim.open'),
@@ -1555,7 +1561,7 @@ async function exercise(width, theme) {
     await reviewBindingAccess()
     check(all('#shareOptions input').length===1 && $('#shareOptions input').value===other &&
       !$('#shareOptions input:checked') && !$('#clearShared') && !$('.chat-choices-head img') &&
-      $('.chat-choices-head strong').textContent===def.title && $('#subscriptionPanel.hidden') &&
+      $('.chat-choices-head strong').textContent===def.title && !$('#subscriptionPanel.hidden') && $('#accessScrim').inert &&
       $('#sharePicker').scrollWidth===$('#sharePicker').clientWidth, 'scope picker to missing chats in this list')
     const select=$('#selectListed').getBoundingClientRect()
     const title=$('.chat-choices-head strong').getBoundingClientRect()
@@ -1566,11 +1572,11 @@ async function exercise(width, theme) {
     check(subscriptionPage===draft && $('#subscriptionName')===field && !draft.form.additions.length &&
       !$('#subscriptionPanel.hidden') && !$('#agentEditor').offsetHeight,'system back cancels only the picker')
     await reviewBindingAccess()
-    drag($('#accessTitle'),0,220)
+    drag($('#shareTitle'),0,220)
     check(subscriptionPage===draft && !sharePicker && !$('#subscriptionPanel.hidden'),'drag down only dismisses the picker')
     await reviewBindingAccess()
     $('#selectListed').click()
-    $('#saveAccessBtn').click()
+    $('#shareDone').click()
     check(!granted.length && commands.length===3 && $('#subscriptionName')===field && field.value==='project' &&
       $('#accessTitle').textContent==='New binding' && $('.binding-pending') && !$('#agentEditor').offsetHeight &&
       draft.form.start==='history' && $('#saveAccessBtn').textContent==='Save chat access',
@@ -1578,7 +1584,7 @@ async function exercise(width, theme) {
     await reviewBindingAccess()
     check($('#shareOptions input:checked')?.value===other,'review restores draft additions')
     $('#selectListed').click()
-    $('#accessScrim .access-heading button').click()
+    $('#shareScrim .access-heading button').click()
     check(draft.form.additions.length===1 && !sharePicker,'close cancels selection without abandoning a prior draft')
     $('#saveAccessBtn').click()
     check($('#confirmSheetScrim.open') && !granted.length && $('#confirmChats').textContent.includes('Other'),
@@ -1749,6 +1755,7 @@ async function exercise(width, theme) {
     check(changes.length===4 && changes[3].op==='delete_definition' && changes[3].revision==='final',
       'explicit delete only for a sole source')
     drag($('#chatTitle'),0,220)
+    await finishDismissal('#chatScrim')
     check(!chatPage && !box.textContent && activeThreadKey===key,'dismiss details without leaving chat')
     let resolveDetail
     callRpc=()=>new Promise(resolve=>{resolveDetail=resolve})
@@ -1783,38 +1790,179 @@ async function exercise(width, theme) {
     closeAccessSheet();
     openAccessSheet(0);
     const draft=()=>policyDraft($('.agent-policy'));
-    const set=(el,value)=>{el.value=value;el.dispatchEvent(new Event('input',{bubbles:true}))};
+    const choose=(el,value)=>{
+      el.click();
+      const panel=$('#scopeOptionsScrim.open');
+      check(panel && $('#accessScrim').inert && scrollLocked() &&
+        panel.querySelector('[aria-checked=true]').value===el.value,'in-app choice matches current rule');
+      check($('#scopeOptions').scrollWidth<=$('#scopeOptions').clientWidth+1,'permission options fit');
+      panel.querySelector('[value='+value+']').click();
+      check(!$('#scopeOptionsScrim.open') && !el.closest('.sheet-scrim').inert && scrollLocked()
+        && el.value===value,'permission choice returns to the same editor');
+    };
     check($('#saveAccessBtn').disabled && draft().permissions.message_packages[0]==='org.example.chat',
       'opening a legacy profile preserves its actual message limits');
-    const list=$('.scope-list');
-    const y=$('.viewer-mode').parentElement.getBoundingClientRect().top;
-    $('.add-scope').click();
-    $('.scope-package').value='org.example.clock';
+    const picker=$('.add-scope');
+    const app=(pkg)=>$('#scopeCandidates input[value="'+pkg+'"]');
+    const parent=picker.closest('.access-body');
+    parent.scrollTop=112;
+    const saved=parent.scrollTop;
+    drag(picker,0,102);
+    check(saved>0 && !picker.parentElement.querySelector('.access-body') &&
+      getComputedStyle(picker.parentElement).overflowY==='visible' &&
+      $('#accessScrim.open') && parent.scrollTop===saved,'app summary shares the parent scroll gesture');
+    let reads=0;
+    callRpc=async op=>{
+      if(op==='list_agents')return {ok:true,data:fixture};
+      check(op==='list_launcher_apps','only request launcher activities');
+      reads++;
+      return {ok:true,data:{apps:{'org.example.clock':'Clock <img src=x>', 'org.example.other':'Other',
+        'org.example.chat':'Chat', 'io.local.phonebridge':'Prism Manager', 'invalid name':'test'}}};
+    };
+    const y=$('.viewer-mode').parentElement.offsetTop;
+    await openAppPicker(picker);
+    check(reads===1 && !$('#scopeCandidates img') && all('#scopeCandidates input').length===3 &&
+      $('#scopeAppsNext').disabled && $('#accessScrim.open.covered') && $('#agentEditor').offsetHeight,
+      'only offer launchable apps on demand, labels are text and parent stays mounted');
+    app('org.example.clock').click();
+    showRequests();
+    check($('#requestsScrim.open:not([inert])') && $('#scopeAppsScrim.open.covered'),
+      'approval interrupts only the top layer');
+    window.__bridgeHandleBack();
+    check(!$('#requestsScrim.open') && app('org.example.clock').checked && !$('#scopeAppsScrim').inert,
+      'return from approvals to the exact working set');
+    $('#scopeAppsNext').click();
+    check($('#scopeAppsScrim.open.covered') && !$('#scopeEditorScrim').inert &&
+      $('#scopeEditorBody').offsetHeight && $('#scopeEditorScrim .sheet').offsetHeight<=$('#scopeAppsScrim .sheet').offsetHeight,
+      'rule editor stacks over the live picker');
     $('.scope-editor [data-preset=auto]').click();
-    set($('.scope-editor [data-permission=destroy]'),'deny');
+    const destroy=$('.scope-editor [data-permission=destroy]');
+    check(!$('.scope-editor select') && destroy.textContent.includes('Automatic'),'preset updates the custom choices');
+    destroy.click();
+    check(all('#scopeOptions button').length===4 && $('#scopeOptionsTitle').textContent==='Destroy display',
+      'action names its four rules');
+    const layers=[...all('.sheet-scrim.open')];
+    check(layers.length===4 && layers.filter(s=>!s.inert).length===1 &&
+      layers.slice(0,-1).every(s=>s.classList.contains('covered')),'one interactive top layer');
+    for(const layer of layers) layer.querySelector('.sheet').getAnimations().forEach(a=>a.finish());
+    const tops=layers.map(s=>s.querySelector('.sheet').getBoundingClientRect().top);
+    check(tops.every((t,i)=>!i||t>tops[i-1]+12),'stepped sheet edges');
+    window.__bridgeHandleBack();
+    check(destroy.value==='auto' && $('.scope-open') && !$('#scopeOptionsScrim.open'),'back cancels only rule picker');
+    destroy.click();
+    drag($('#scopeOptionsScrim .sheet-handle'),0,175);
+    check(destroy.value==='auto' && $('.scope-open') && !$('#scopeOptionsScrim.open'),'drag cancels only rule picker');
+    choose(destroy,'deny');
     check($('.scope-editor').scrollWidth<=$('.scope-editor').clientWidth+1,'app rule editor fits');
     commitAccessSheet();
-    check($('.viewer-mode').parentElement.getBoundingClientRect().top===y &&
-      list.querySelectorAll('button').length===2,'changing app count keeps following settings in place');
+    check($('.viewer-mode').parentElement.offsetTop===y && parent.scrollTop===saved &&
+      !$('.scope-list') && $('.add-scope .scope-count').textContent.includes('2') && !appPicker,'changing app count keeps following settings in place');
     check(draft().permissions.apps['org.example.clock'].swipe==='auto'&&
           draft().permissions.apps['org.example.clock'].destroy==='deny'&&
           draft().permissions.message_packages.length===1 && draft().packages.length===2,'independent app and message permissions');
-    list.querySelectorAll('button')[1].click();
+    await openAppPicker(picker);
+    app('org.example.clock').click();
+    $('#scopeAppsNext').click();
     $('.scope-editor [data-preset=session]').click();
     window.__bridgeHandleBack();
     check(draft().permissions.apps['org.example.clock'].tap==='auto' && !$('.scope-open'),'cancel application subpage');
+    check(app('org.example.clock').checked && !$('#scopeAppsScrim').inert,'cancel returns to the same app selection');
+    const filter=text=>{ $('#scopeSearch').value=text; renderAppPicker(true); };
+    filter('CHAT');
+    app('org.example.chat').click();
+    filter('manually.added');
+    app('manually.added').click();
+    filter('');
+    check(all('#scopeCandidates input:checked').length===3 && !app('org.example.other').checked,'keep multi-select across search and manual entry');
+    $('#scopeAppsNext').click();
+    const tap=$('.scope-editor [data-permission=tap]');
+    check(tap.value==='mixed','do not overwrite different rules');
+    choose(tap,'session');
+    choose(tap,'mixed');
+    choose($('.scope-editor [data-permission=key]'),'once');
+    $('#scopeEditorDone').click();
+    const changes=draft().permissions.apps;
+    check(Object.keys(changes).length===3 && changes['org.example.clock'].tap==='auto' &&
+      changes['org.example.chat'].tap==='session' && changes['manually.added'].tap==='deny' &&
+      Object.values(changes).every(rule=>rule.key==='once') && !JSON.stringify(changes).includes('mixed'),
+      'only the chosen permission changes for the selected apps, new apps start with input blocked');
+    await openAppPicker(picker);
+    app('manually.added').click();
+    $('#scopeAppsNext').click();
+    $('.scope-editor .danger').click();
+    check(!draft().permissions.apps['manually.added'] && draft().packages.length===2,'remove just the selected rule');
+    let resume;
+    callRpc=()=>new Promise(resolve=>{resume=resolve;});
+    const late=openAppPicker(picker);
+    window.__bridgeHandleBack();
+    resume({ok:true,data:{apps:{'org.example.late':'Late'}}});
+    await late;
+    check(!appPicker && !$('#scopeAppsScrim.open') && !app('org.example.late'),'discard late launcher inventory');
+    callRpc=async()=>({ok:false,error:'APP_LIST_UNAVAILABLE'});
+    await openAppPicker(picker);
+    filter('io.local.phonebridge');
+    check(!app('io.local.phonebridge'),'no manual self selection');
+    filter('unknown.example');
+    check($('#scopeCandidates .app-note') && app('unknown.example'),'manual entry without device inventory');
+    window.__bridgeHandleBack();
+    callRpc=async()=>({ok:true,data:{apps:Object.fromEntries(Array.from({length:80},(_,i)=>['org.example.a'+i,'App '+i]))}});
+    await openAppPicker(picker);
+    for(let i=0;i<63;i++) app('org.example.a'+i).click();
+    check(appPicker.selected.size===62 && !app('org.example.a62').checked,'limit includes previously configured apps');
+    const list=$('#scopeCandidates');
+    list.scrollTop=180;
+    drag($('.app-row'),0,165);
+    check(list.scrollTop===180 && $('#scopeAppsScrim.open') && $('#scopeAppsNext').offsetHeight>=44,
+      'scrolling a long app list keeps its action visible and cannot dismiss the sheet');
+    drag($('#scopeAppsTitle'),0,235);
+    check(!appPicker && draft().packages.length===2,'drag header closes a scrolled list without applying');
     const id='b:'+'1'.repeat(32);
     callRpc=async (op,q)=>({ok:op==='manage_subscriptions'&&q.sha384===agent.sha384,data:{
       subscriptions:[{binding_id:id,subscription:'daily <img onerror=1>'}]}});
     await openScopeEditor($('.by-binding'),'bindings');
-    check(!$('.scope-editor img') && $('.scope-editor select').value==='inherit','binding editor escapes labels');
-    set($('.scope-editor select'),'auto');
+    check($('#accessScrim.open.covered') && $('#agentEditor').offsetHeight && $('#scopeEditorScrim.open') &&
+      $('#scopeEditorScrim .sheet').offsetHeight<$('#accessScrim .sheet').offsetHeight,'short binding editor leaves permissions visible');
+    check(!$('.scope-editor img') && $('.scope-editor .scope-choice').value==='inherit','binding editor escapes labels');
+    $('.scope-editor .scope-choice').click();
+    check(all('#scopeOptions button').length===5 && !$('#scopeOptionsTitle img') &&
+      $('#scopeOptionsTitle').textContent.includes('daily <img'),'binding name escaped and default available');
+    $('#scopeOptionsScrim').click();
+    choose($('.scope-editor .scope-choice'),'auto');
     commitAccessSheet();
+    const before=JSON.stringify(draft());
+    const body=$('#accessScrim .access-body');
+    body.scrollTop=102;
+    const lastScroll=body.scrollTop;
+    await openScopeEditor($('.open-preview'),'preview');
+    const preview=$('.scope-editor');
+    check($('#scopeEditorTitle').textContent==='After saving' && preview.textContent.includes('org.example.clock')
+      && preview.textContent.includes('Automatic') && preview.textContent.includes('Click & drag')
+      && !preview.querySelector('img,select') && !preview.innerHTML.includes(id)
+      && preview.textContent.includes('daily <img onerror=1>'),'draft preview shows effective rules and escapes binding names');
+    check(preview.scrollWidth<=preview.clientWidth+1,'preview fits');
+    commitAccessSheet();
+    check(JSON.stringify(draft())===before && !$('#saveAccessBtn').disabled && body.scrollTop===lastScroll,
+      'preview returns to the same unsaved draft and scroll position');
+    const mixed=effectiveApp({...uniformRules('auto'),tap:'once',text:'deny',submit:'session'},true,'control');
+    const actions=Object.fromEntries(mixed.actions);
+    check(actions.Drag==='once'&&actions['Tap send']==='once'&&actions.Enter==='session'
+      &&actions['Type & submit']==='deny'&&!mixed.desktop.includes('Click & drag')
+      &&mixed.desktop.includes('Scroll')&&!mixed.desktop.includes('Type text'),'effective composite and desktop permissions');
+    commitAccessSheet();
+    check($('#confirmSheetScrim.open')&&$('#confirmReview').textContent.includes('Click & drag')&&
+      $('#confirmReview').textContent.includes('daily <img')&&!$('#confirmReview img'),'review before save');
+    window.__bridgeHandleBack();
+    check(JSON.stringify(draft())===before,'review cancel preserves draft');
     $('.display-access[value=off]').click();
     const p=draft();
     check(p.display_access==='off'&&p.acknowledge&&p.permissions.progress==='deny'&&
       p.permissions.bindings[id]==='auto'&&p.permissions.viewer==='off'&&!p.permissions.viewer_destroy,'message-only policy with a stable binding override');
-    check($('.access-body').scrollWidth<=$('.access-body').clientWidth+1,'permission overview fits');
+    check($('#accessScrim .access-body').scrollWidth<=$('#accessScrim .access-body').clientWidth+1,'permission overview fits');
+    await openScopeEditor($('.open-preview'),'preview');
+    check(!preview.textContent.includes('org.example.clock') && !preview.textContent.includes('Click & drag')
+      && preview.textContent.includes('No display') && preview.textContent.includes('daily <img'),'hidden actions stay inactive');
+    window.__bridgeHandleBack();
+    check(!$('.scope-open') && draft().display_access==='off','back from preview');
     closeAccessSheet();
     const op={...queue[0],name:agent.name,sha384:agent.sha384,seconds:25,request:'12'.repeat(32),
       operation:{kind:'once',tool:'destroy',viewer:true,package:'org.example.clock'}};
@@ -1827,6 +1975,38 @@ async function exercise(width, theme) {
     callRpc=mock;
   }
 
+  // Rotate with the sheet open. A keyboard also leaves very little vertical space.
+  openRuleSheet()
+  $('#ruleFilters').open=true
+  const form=$('#ruleSheetScrim .access-body')
+  frameElement.width=640
+  frameElement.height=340
+  frameElement.getBoundingClientRect()
+  layoutSheets()
+  document.getAnimations().forEach(a=>a.finish())
+  const save=$('#btnSaveRule')
+  const saveTop=save.getBoundingClientRect().top
+  form.scrollTop=200
+  check(innerHeight===340 && form.scrollTop>0 && form.clientHeight>=80 &&
+    save.getBoundingClientRect().top===saveTop && save.getBoundingClientRect().bottom<=innerHeight,
+    'expanded rule fields scroll independently of the action in landscape '+[innerHeight,form.scrollTop,form.clientHeight,saveTop,save.getBoundingClientRect().bottom])
+  drag($('#ruleSheetTitle'),0,180)
+  check(!scrollLocked() && !$('main').inert,'drag dismisses scrolled capture rules and restores navigation')
+  openUtility('noteScrim')
+  const note=$('#noteScrim .editor')
+  note.scrollTop=150
+  const offset=note.scrollTop
+  openConfirm('Check','Synthetic content '.repeat(180),()=>{})
+  document.getAnimations().forEach(a=>a.finish())
+  const confirm=$('#confirmSheetScrim .confirm-body')
+  confirm.scrollTop=180
+  drag($('#confirmDesc'),0,170)
+  check($('main').inert && $('.topbar').inert && confirm.scrollTop>0 && $('#confirmSheetScrim.open') &&
+    $('#confirmOkBtn').getBoundingClientRect().bottom<=innerHeight,'confirmation scroll cannot dismiss or hide actions')
+  window.__bridgeHandleBack()
+  check(offset>0 && $('#noteScrim.open:not([inert])') && note.scrollTop===offset,'scrolled parent note survives confirmation')
+  window.__bridgeHandleBack()
+  check(!scrollLocked() && !$('main').inert && !$('.topbar').inert,'unlock after last sheet')
 }
 
 function checkViewport(dir, width, height) {
@@ -1856,7 +2036,7 @@ function checkViewport(dir, width, height) {
 const dir = mkdtempSync(join(tmpdir(), 'prism-inbox-'))
 try {
   for (const [width, height] of [[320,760], [360,780], [412,860]]) checkViewport(dir, width, height)
-  console.log('Manager layout, gestures, approvals and inbox passed at 320, 360 and 412px')
+  console.log('Manager layout, gestures, approvals and inbox passed at 320, 360 and 412px plus landscape sheets')
 } finally {
   rmSync(dir, {recursive:true, force:true, maxRetries:3})
 }

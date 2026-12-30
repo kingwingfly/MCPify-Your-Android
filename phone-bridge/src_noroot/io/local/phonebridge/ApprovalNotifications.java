@@ -8,4 +8,5 @@ final class ApprovalNotifications {
     ApprovalNotifications(Context context) {}
     boolean enabled() { return false; }
     void update(List<Object> operations) {}
+    void update(List<Object> operations, boolean pairingPending) {}
 }

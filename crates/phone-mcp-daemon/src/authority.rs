@@ -529,18 +529,8 @@ fn decide(
     }
 }
 
-/// Metadata only. No certificate, key, or arbitrary request text reaches the WebView.
-pub fn inventory(paths: &ModePaths) -> Result<(serde_json::Value, AllowedClients)> {
-    ensure!(
-        paths.pki_dir.join("authority.json").is_file(),
-        "phone authority required"
-    );
-    let clients = AllowedClients::load(&paths.allowed_clients_path)?;
-    let mut agents = vec![];
+fn pending_requests(paths: &ModePaths, clients: &AllowedClients) -> Result<Vec<serde_json::Value>> {
     let mut pending = vec![];
-    for entry in clients.clients.iter().filter(|c| c.role == ClientRole::Act) {
-        agents.push(serde_json::json!({"name":entry.label, "sha384":entry.sha384, "expires_at":entry.expires_at,"policy":entry.policy}));
-    }
     let dir = paths.pki_dir.join("pending");
     if dir.try_exists()? {
         for file in fs::read_dir(dir)? {
@@ -561,6 +551,27 @@ pub fn inventory(paths: &ModePaths) -> Result<(serde_json::Value, AllowedClients
         }
     }
     pending.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Ok(pending)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn pairing_pending(paths: &ModePaths) -> Result<bool> {
+    let clients = AllowedClients::load(&paths.allowed_clients_path)?;
+    Ok(!pending_requests(paths, &clients)?.is_empty())
+}
+
+/// Metadata only. No certificate, key, or arbitrary request text reaches the WebView.
+pub fn inventory(paths: &ModePaths) -> Result<(serde_json::Value, AllowedClients)> {
+    ensure!(
+        paths.pki_dir.join("authority.json").is_file(),
+        "phone authority required"
+    );
+    let clients = AllowedClients::load(&paths.allowed_clients_path)?;
+    let mut agents = vec![];
+    for entry in clients.clients.iter().filter(|c| c.role == ClientRole::Act) {
+        agents.push(serde_json::json!({"name":entry.label, "sha384":entry.sha384, "expires_at":entry.expires_at,"policy":entry.policy}));
+    }
+    let pending = pending_requests(paths, &clients)?;
     let server_expiry = certificate_expiry(&fs::read(&paths.server_cert_path)?)?;
     Ok((
         serde_json::json!({"managed": true, "pending":pending, "agents":agents,"server_expires_at":server_expiry,"server_sha384":server_pin(paths)?}),

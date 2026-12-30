@@ -8,6 +8,10 @@ public class View {
     public interface OnClickListener {
         void onClick(View v);
     }
+    public interface OnApplyWindowInsetsListener {
+        WindowInsets onApplyWindowInsets(View view, WindowInsets insets);
+    }
+    public void setOnApplyWindowInsetsListener(OnApplyWindowInsetsListener listener) {}
     public View(Context context) {}
     public void setScrollbarFadingEnabled(boolean enabled) {}
     public void setScrollBarDefaultDelayBeforeFade(int delay) {}

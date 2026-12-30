@@ -483,7 +483,7 @@ java -cp r8.jar com.android.tools.r8.D8 --release --min-api 31 \
 
 # 4. Compile standalone headless shell_helper.dex (ShellHelper and its dependencies)
 javac -encoding UTF-8 --release 11 -cp build/cls_stubs -d build/cls_helper \
-  helper/PeerIdentity.java \
+  helper/PeerIdentity.java helper/LauncherCatalog.java \
   src/io/local/vdhost/MiniJson.java \
   src/io/local/vdhost/EditorTarget.java \
   src/io/local/vdhost/TaskInset.java \

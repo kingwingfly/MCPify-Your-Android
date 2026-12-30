@@ -90,6 +90,15 @@ pub fn normalize_notif_conv_key(
 
 /// Independent IPC supervisors for each peer.
 pub fn spawn_peer_supervisors(state: DaemonState, cancel: CancellationToken) {
+    #[cfg(target_os = "linux")]
+    if state.mode == RuntimeMode::Root && state.paths.pki_dir.join("authority.json").is_file() {
+        let owner = state.clone();
+        let stop = cancel.clone();
+        tokio::spawn(async move {
+            stop.run_until_cancelled(manager_wake::watch_pairings(&owner))
+                .await;
+        });
+    }
     spawn_peer_supervisor(state.clone(), PeerRole::Bridge, cancel.clone());
     spawn_peer_supervisor(state.clone(), PeerRole::Capture, cancel.clone());
     spawn_peer_supervisor(state, PeerRole::VdHost, cancel);
@@ -100,18 +109,60 @@ pub fn spawn_peer_supervisors(state: DaemonState, cancel: CancellationToken) {
 #[cfg(target_os = "linux")]
 mod manager_wake {
     use futures_util::StreamExt;
-    use inotify::{EventStream, Inotify, WatchMask};
+    use inotify::{EventMask, EventStream, Inotify, WatchMask};
     use std::{ffi::OsStr, io, path::Path};
 
     type Events = EventStream<[u8; 1024]>;
 
     pub(super) fn arm(files: &Path) -> io::Result<Events> {
+        watch(files, WatchMask::CREATE | WatchMask::MOVED_TO)
+    }
+
+    fn watch(files: &Path, events: WatchMask) -> io::Result<Events> {
         let watcher = Inotify::init()?;
-        watcher.watches().add(
-            files,
-            WatchMask::CREATE | WatchMask::MOVED_TO | WatchMask::ONLYDIR | WatchMask::DONT_FOLLOW,
-        )?;
+        watcher
+            .watches()
+            .add(files, events | WatchMask::ONLYDIR | WatchMask::DONT_FOLLOW)?;
         watcher.into_event_stream([0; 1024])
+    }
+
+    // ADB submits through a separate authority process. Arm before taking
+    // the initial snapshot so a request arriving during startup cannot be lost.
+    // An event, including overflow, is only a hint to re-read the owner list.
+    pub(super) async fn watch_pairings(state: &super::DaemonState) {
+        let dir = state.paths.pki_dir.join("pending");
+        let changes = WatchMask::MOVED_TO
+            | WatchMask::MOVED_FROM
+            | WatchMask::DELETE
+            | WatchMask::DELETE_SELF
+            | WatchMask::MOVE_SELF;
+        loop {
+            let mut events = phone_mcp_core::pqc::create_private_dir_all(&dir)
+                .ok()
+                .and_then(|_| watch(&dir, changes).ok());
+            loop {
+                let paths = state.paths.clone();
+                let Ok(Ok(pending)) =
+                    tokio::task::spawn_blocking(move || crate::authority::pairing_pending(&paths))
+                        .await
+                else {
+                    break;
+                };
+                state.set_pairing_pending(pending);
+                let Some(stream) = events.as_mut() else { break };
+                let Some(Ok(event)) = stream.next().await else {
+                    break;
+                };
+                if event
+                    .mask
+                    .intersects(EventMask::IGNORED | EventMask::DELETE_SELF | EventMask::MOVE_SELF)
+                {
+                    break;
+                }
+            }
+            // Re-arm a lost watch and keep a slow fallback on unsupported filesystems.
+            tokio::time::sleep(super::Duration::from_secs(30)).await;
+        }
     }
 
     pub(super) async fn wait(mut events: Events) {
@@ -826,7 +877,7 @@ async fn handle_ui_rpc(
                 Ok(status)
             }
             UiRpcCmd::SetRetention => state.set_retention(payload).await,
-            UiRpcCmd::ListApprovalHistory | UiRpcCmd::ClearApprovalHistory |
+            UiRpcCmd::ListApprovalHistory | UiRpcCmd::ClearApprovalHistory | UiRpcCmd::ListLauncherApps |
             UiRpcCmd::ManageSubscriptions | UiRpcCmd::ListAgents | UiRpcCmd::DecideOperation | UiRpcCmd::EndTemporaryGrants | UiRpcCmd::DecideAgent | UiRpcCmd::SetAgentPolicy |
             UiRpcCmd::PairAgent | UiRpcCmd::StartLan | UiRpcCmd::StopLan | UiRpcCmd::RotateServer => {
                 if role != PeerRole::Bridge || state.mode != RuntimeMode::Root || state.is_identity_scoped() {
@@ -836,6 +887,14 @@ async fn handle_ui_rpc(
                     bail!("PHONE_LOCKED");
                 }
                 match cmd {
+                    UiRpcCmd::ListLauncherApps => {
+                        let apps = crate::launcher_apps::list(&state.paths.shell_helper_dex_path).await
+                            .map_err(|_| anyhow!("APP_LIST_UNAVAILABLE"))?;
+                        if crate::gate::probe_keyguard_locked().await {
+                            bail!("PHONE_LOCKED");
+                        }
+                        return Ok(serde_json::json!({"apps": apps}));
+                    }
                     UiRpcCmd::ListApprovalHistory | UiRpcCmd::ClearApprovalHistory => {
                         let clear = cmd == UiRpcCmd::ClearApprovalHistory;
                         let rows = state.store.approval_history(clear).await.context("HISTORY_UNAVAILABLE")?;
@@ -2962,9 +3021,10 @@ mod regressions {
     }
 
     #[tokio::test]
-    async fn approval_history_requires_unlocked_root_manager() {
+    async fn private_inventory_and_decisions_require_unlocked_root_manager() {
         let (_dir, mut state) = fixture();
         for cmd in [
+            UiRpcCmd::ListLauncherApps,
             UiRpcCmd::ListApprovalHistory,
             UiRpcCmd::ClearApprovalHistory,
             UiRpcCmd::DecideOperation,

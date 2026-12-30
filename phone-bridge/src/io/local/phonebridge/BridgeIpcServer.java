@@ -27,7 +27,10 @@ public final class BridgeIpcServer extends PeerIpc {
         changed();
     }
     @Override protected void receive(String type, Map<String, Object> message) {
-        if ("approval_changed".equals(type)) approvals.update(MiniJson.getList(message, "operations"));
+        if ("approval_changed".equals(type)) {
+            approvals.update(MiniJson.getList(message, "operations"),
+                    Boolean.TRUE.equals(message.get("pairing_pending")));
+        }
         if ("vd_state_event".equals(type) || "capture_changed".equals(type)
                 || "approval_changed".equals(type)) changed();
     }
@@ -35,7 +38,7 @@ public final class BridgeIpcServer extends PeerIpc {
     private static final Set<String> ALLOWED_UI_CMDS = Collections.unmodifiableSet(new HashSet<String>(Arrays.asList(
             "get_status",
             "pair_agent", "start_lan", "stop_lan", "rotate_server", "set_agent_policy", "set_retention",
-            "list_agents", "manage_subscriptions", "set_inbox_read",
+            "list_agents", "list_launcher_apps", "manage_subscriptions", "set_inbox_read",
             "list_approval_history", "clear_approval_history",
             "decide_operation", "end_temporary_grants",
             "decide_agent",

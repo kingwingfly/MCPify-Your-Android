@@ -15,7 +15,15 @@ use phone_mcp_core::{
     types::{ClientRole, RuntimeMode},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     sync::{Mutex as AsyncMutex, oneshot},
     time::Instant,
@@ -203,6 +211,9 @@ struct Pending {
 #[derive(Default)]
 pub(super) struct Queue {
     pending: Mutex<BTreeMap<String, Pending>>,
+    // ADB enrollment is reviewed separately. It must never appear in an
+    // agent's operations, authorization history or connection status.
+    pairing_pending: AtomicBool,
     // The TLS connection owns each grant. The Manager can count or retire
     // live grants but must never extend their lifetime or see session IDs.
     grants: Mutex<Vec<std::sync::Weak<Grant>>>,
@@ -450,6 +461,20 @@ impl DaemonState {
         anyhow::bail!("PKI_BUSY")
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_pairing_pending(&self, pending: bool) {
+        if self.mode == RuntimeMode::Root
+            && self
+                .approvals
+                .pairing_pending
+                .swap(pending, Ordering::AcqRel)
+                != pending
+        {
+            self.approvals_changed();
+            self.wake_approval_ui();
+        }
+    }
+
     pub(crate) fn approvals_changed(&self) {
         // Serialize snapshots with queue mutations, including the initial
         // empty snapshot on reconnect. Only the signed Manager sees them.
@@ -457,6 +482,7 @@ impl DaemonState {
         if let Some(tx) = self.bridge_push_tx.read().as_ref() {
             let _ = tx.send(IpcMessage::ApprovalChanged {
                 operations: self.snapshot(&queue),
+                pairing_pending: self.approvals.pairing_pending.load(Ordering::Acquire),
             });
         }
     }
@@ -1502,6 +1528,38 @@ pub(super) mod tests {
         owner.store.shutdown();
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn enrollment_hint_is_manager_only_and_independent_of_operations() {
+        use phone_mcp_core::types::PeerRole;
+        use tokio::sync::mpsc::unbounded_channel;
+        let (_tmp, owner, agent, _connection) = setup(AgentApproval::Phone);
+        let (tx, mut manager) = unbounded_channel();
+        owner.set_peer_push_tx(PeerRole::Bridge, Some(tx));
+        let (tx, mut display) = unbounded_channel();
+        owner.set_peer_push_tx(PeerRole::VdHost, Some(tx));
+        for (pending, reconnect) in [(true, false), (true, true), (false, false)] {
+            owner.set_pairing_pending(pending);
+            if reconnect {
+                assert!(manager.try_recv().is_err());
+                owner.approvals_changed();
+            }
+            let IpcMessage::ApprovalChanged {
+                operations,
+                pairing_pending,
+            } = manager.try_recv().unwrap()
+            else {
+                panic!("expected Manager snapshot")
+            };
+            assert_eq!(pairing_pending, pending);
+            assert!(operations.is_empty());
+            assert!(owner.approval_list().is_empty());
+            assert!(!agent.approval_pending());
+            assert!(display.try_recv().is_err());
+        }
+        owner.store.shutdown();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn only_manager_receives_prompts_and_expiry_or_pause_requires_a_new_decision() {
         use phone_mcp_core::types::PeerRole;
@@ -1515,7 +1573,10 @@ pub(super) mod tests {
         let mut previous = None;
         for i in 0..3 {
             let approve = async {
-                let IpcMessage::ApprovalChanged { operations } = manager.recv().await.unwrap()
+                let IpcMessage::ApprovalChanged {
+                    operations,
+                    pairing_pending: false,
+                } = manager.recv().await.unwrap()
                 else {
                     panic!("missing approval event")
                 };
@@ -1536,7 +1597,7 @@ pub(super) mod tests {
             .unwrap();
             result.unwrap();
             assert!(
-                matches!(manager.try_recv(), Ok(IpcMessage::ApprovalChanged { operations }) if operations.is_empty())
+                matches!(manager.try_recv(), Ok(IpcMessage::ApprovalChanged { operations, pairing_pending: false }) if operations.is_empty())
             );
             assert!(display.try_recv().is_err());
             if i == 0 {

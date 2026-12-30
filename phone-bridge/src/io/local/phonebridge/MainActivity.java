@@ -9,6 +9,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.content.res.Resources;
+import android.graphics.Insets;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.PersistableBundle;
@@ -17,6 +18,7 @@ import android.provider.Settings;
 import android.util.Log;
 import android.view.View;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebResourceRequest;
@@ -24,6 +26,7 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 
@@ -370,7 +373,19 @@ public final class MainActivity extends Activity {
 
             wv.addJavascriptInterface(new UiJsBridge(), "LocalBridge");
             mWebView = wv;
-            setContentView(wv);
+            // Some WebViews report zero CSS safe-area insets even when the
+            // navigation bar covers the center of an action. Give Chromium
+            // the usable viewport and pass on only unconsumed insets. The
+            // document still draws the top bar behind the status bar.
+            FrameLayout viewport = new FrameLayout(this);
+            viewport.setOnApplyWindowInsetsListener((view, insets) -> {
+                Insets edges = insets.getInsets(WindowInsets.Type.navigationBars()
+                        | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                view.setPadding(edges.left, 0, edges.right, edges.bottom);
+                return insets.inset(edges.left, 0, edges.right, edges.bottom);
+            });
+            viewport.addView(wv);
+            setContentView(viewport);
             wv.loadDataWithBaseURL(BASE_ORIGIN, html, "text/html", "UTF-8", null);
         } catch (Throwable t) {
             Log.e(TAG, "Failed initializing offline WebView", t);

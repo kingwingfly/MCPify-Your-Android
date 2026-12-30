@@ -76,6 +76,40 @@ public final class ApprovalNotificationsTest extends Context {
         worker.submit(() -> {}).get(3, TimeUnit.SECONDS);
     }
 
+    private void pairing(ApprovalNotifications alerts, ExecutorService worker) throws Exception {
+        alerts.update(List.of(), true);
+        drain(worker);
+        Notification pairing = lastAlert;
+        if (active != 1 || !ids.contains(0) || pairing.actions != null
+                || pairing.visibility != Notification.VISIBILITY_PRIVATE
+                || pairing.publicVersion == null || pairing.publicVersion.actions != null)
+            throw new AssertionError("Pairing must be a private review-only card");
+        alerts.update(List.of(), true);
+        drain(worker);
+        if (lastAlert != pairing) throw new AssertionError("Duplicate pairing alert");
+        List<Object> operations = List.of(ApprovalPromptTest.row(Map.of("kind", "session")));
+        alerts.update(operations, true);
+        drain(worker);
+        Notification session = lastAlert;
+        if (active != 2 || session == pairing) throw new AssertionError("Missing operation");
+        alerts.update(operations, false);
+        drain(worker);
+        if (active != 1 || ids.contains(0) || lastAlert != session)
+            throw new AssertionError("Clearing pairing changed the operation");
+        alerts.update(List.of(), true);
+        drain(worker);
+        alerts.update(null);
+        drain(worker);
+        if (active != 0) throw new AssertionError("Pairing alert survived disconnect");
+        channel = false;
+        alerts.update(List.of(), true);
+        drain(worker);
+        if (active != 0) throw new AssertionError("Pairing bypassed muted alerts");
+        channel = true;
+        alerts.update(List.of());
+        drain(worker);
+    }
+
     private void durations(ApprovalNotifications alerts, ExecutorService worker) throws Exception {
         BridgeIpcServer ipc = new BridgeIpcServer();
         String id = ApprovalPromptTest.ID;
@@ -254,7 +288,8 @@ public final class ApprovalNotificationsTest extends Context {
             app.handBack(alerts, worker);
             app.moveToPhone(alerts, worker);
             app.durations(alerts, worker);
-            System.out.println("Notification permissions, unlock, handback, stale actions and recovery passed");
+            app.pairing(alerts, worker);
+            System.out.println("Notification permissions, pairing, unlock, handback, stale actions and recovery passed");
         } finally {
             worker.shutdownNow();
         }

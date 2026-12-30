@@ -6,6 +6,7 @@ public class Intent {
     public static final int FLAG_GRANT_READ_URI_PERMISSION = 0x00000001;
     public Intent() {}
     public Intent(String action) {}
+    public Intent addCategory(String category) { return this; }
     public Intent(Context packageContext, Class<?> cls) {}
     public Intent setAction(String action) { return this; }
     public Intent setData(Uri data) { return this; }

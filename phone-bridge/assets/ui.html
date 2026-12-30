@@ -311,7 +311,7 @@
   .catalog-item .access-sub.warning { color:var(--danger); }
   .catalog-item:disabled { opacity:.6; }
   #definitionRows { min-height:0; height:min(60dvh,500px); }
-  #definitionRows .search-input, .share-search input {
+  #definitionRows .search-input, .share-search input, .scope-search input {
     background:var(--surface-container); border-radius:20px; padding-inline:14px; min-width:0;
   }
   #definitionRows .search-input { width:100%; margin:14px 0; }
@@ -927,7 +927,6 @@
   .field-pair .form-value { margin-top: 6px; color: var(--text); font-weight: 450; }
   input[type="checkbox"] { accent-color: var(--primary); width: 19px; height: 19px; flex: none; margin: 2px 0; }
   textarea { resize: vertical; }
-  #retentionCard > .btn { margin-top: 8px; width: 100%; }
   .setting-link, .runtime summary {
     width: 100%;
     display: flex;
@@ -967,7 +966,7 @@
   @container editor (max-width: 19em) {
     .editor .chip-row { grid-template-columns: 1fr 1fr; }
   }
-  #noteScrim .editor, .storage-usage { margin-bottom: 18px; }
+  .storage-usage { margin-bottom: 18px; }
   .storage-usage { display: flex; justify-content: space-between; color: var(--muted); }
 
   /* Rules and agent access */
@@ -1129,6 +1128,8 @@
     padding: 12px 18px max(22px, env(safe-area-inset-bottom));
     border-top: 1px solid var(--border);
   }
+  .access-footer.btn-row, .card-header.access-heading { margin:0; }
+  #requestsScrim .access-body { padding-bottom:max(22px,env(safe-area-inset-bottom)); }
   .access-footer button { min-height: 50px; border-radius: 25px; }
   .access-footer button:disabled { color: var(--muted); background: var(--surface-container); opacity: 1; }
   .access-section.mode-heading { margin: 4px 2px 10px; font-size: 1rem; }
@@ -1170,7 +1171,7 @@
   .approval-option strong, .access-setting strong { font-size: 1rem; font-weight: 610; }
   .approval-option:has(:checked) { background: var(--surface-tonal); box-shadow: inset 0 0 0 1.5px var(--primary); }
   .approval-option:has(:checked) :is(strong,.glyph) { color: var(--primary); }
-  .approval-option input {
+  .approval-option input, .app-row input {
     appearance: none; flex: none; margin: 0; border: 2px solid var(--muted);
     width: 20px; height: 20px; border-radius: 50%;
   }
@@ -1194,37 +1195,97 @@
   .access-setting input:disabled { opacity: .6; }
   .app-limits { margin-bottom: 14px; }
   .app-limits .hint { margin: 6px 2px; }
-  .scope-editor, .agent-policy.scope-open > :not(.scope-editor) { display:none; }
-  .agent-policy.scope-open > .scope-editor { display:block; overflow-wrap:anywhere; }
+  .scope-editor { overflow-wrap:anywhere; }
   .scope-choice, .scope-link {
     display:flex; align-items:center; justify-content:space-between; gap:10px; width:100%;
     min-height:54px; font-weight:550; font-size:1rem; padding:6px 0; margin:0; text-align:start;
     color:var(--text); border-top:1px solid var(--border);
   }
-  .scope-choice > span:first-child, .scope-link strong {
+  .scope-link strong {
     min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:550;
   }
-  .scope-value { position:relative; flex:none; width:min(47%,154px); }
-  .scope-value select {
-    appearance:none; -webkit-appearance:none; background:var(--surface); color:var(--primary);
-    font-size:.9375rem; font-weight:580; padding:6px 23px 6px 10px; min-height:40px; border-radius:13px;
-    border:1px solid var(--border); text-overflow:ellipsis;
+  .scope-choice > span:first-child { flex:1; min-width:0; overflow-wrap:anywhere; }
+  .scope-value {
+    display:flex; align-items:center; justify-content:space-between; gap:4px;
+    flex:none; width:min(51%,154px); background:var(--surface); color:var(--primary);
+    font-size:.9375rem; font-weight:580; padding:7px 9px 7px 12px; min-height:40px; border-radius:14px;
   }
-  .scope-value .glyph { position:absolute; right:7px; top:12px; width:16px; height:16px; transform:rotate(90deg); pointer-events:none; color:var(--primary); }
-  .scope-value select:disabled, .scope-link:disabled, .seg-btn:has(input:disabled) { opacity:.48; }
+  .scope-value .glyph { width:16px; height:16px; flex:none; transform:rotate(90deg); }
+  .scope-choice:disabled, .scope-link:disabled, .seg-btn:has(input:disabled) { opacity:.48; }
+  .scope-choice:active:not(:disabled) .scope-value { background:var(--surface-tonal); }
+  #scopeOptionsTitle { flex:1; min-width:0; font-size:1.25rem; line-height:1.3; margin:0; overflow-wrap:anywhere; }
+  #scopeOptionsScrim .access-heading { margin-bottom:0; }
+  #scopeOptions { display:grid; gap:6px; padding-bottom:max(22px,env(safe-area-inset-bottom)); }
+  .scope-option {
+    display:flex; align-items:center; gap:14px; padding:14px; text-align:start;
+    width:100%; min-height:72px; font-size:1rem; color:var(--text);
+    background:var(--surface-container); border-radius:17px;
+  }
+  .scope-option .access-sub { display:block; font-size:.9375rem; line-height:1.35; margin-top:3px; }
+  .scope-option::before {
+    content:""; flex:none; border:2px solid var(--muted); border-radius:50%; width:20px; height:20px;
+    box-sizing:border-box;
+  }
+  .scope-option[aria-checked=true] { background:var(--surface-tonal); color:var(--primary); }
+  .scope-option[aria-checked=true]::before { border:6px solid currentColor; background:var(--surface); }
+  .scope-option:active { transform:scale(.985); }
   .scope-link > span:last-of-type { margin-inline-start:auto; font-size:.9375rem; color:var(--muted); flex:none; }
   .scope-link .glyph { width:18px; height:18px; flex:none; color:var(--muted); }
-  .scope-list { height:132px; padding:0 12px; border-radius:15px; background:var(--surface); overflow:auto; overscroll-behavior:contain; }
-  .scope-list button:first-child,.scope-link.add-scope { border:0; }
-  .scope-link.add-scope, .scope-link.add-scope .glyph { color:var(--primary); justify-content:flex-start; }
-  .scope-empty { display:grid; place-content:center; height:100%; color:var(--muted); text-align:center; }
+  .scope-link.add-scope { border:0; color:var(--primary); }
+  .scope-apps .access-setting { border-top:1px solid var(--border); }
+  .scope-apps .scope-count { font-variant-numeric:tabular-nums; }
+  .scope-candidates { flex:1; min-height:0; }
+  .scope-search { flex:none; padding:0 18px 10px; }
+  .scope-search .search-input { width:100%; }
+  .scope-search .search-input:focus { box-shadow:inset 0 0 0 2px var(--primary); }
+  .scope-apps .add-scope { touch-action:pan-y; }
+  .scope-apps .add-scope:active, .scope-link.by-binding:active { opacity:.65; }
+  .app-group { margin:10px 0 4px; color:var(--primary); font-weight:620; }
+  .app-row {
+    display:flex; align-items:center; gap:11px; padding:12px; border-radius:16px;
+    margin-bottom:5px; cursor:pointer; background:var(--surface-container);
+  }
+  .app-row:has(:checked) { background:var(--surface-tonal); }
+  .app-row input { flex:none; }
+  .app-row > span { min-width:0; flex:1; }
+  .app-row bdi { display:block; font-weight:600; overflow-wrap:anywhere; line-height:1.3; }
+  .app-row .access-sub, .app-summary .access-sub { overflow-wrap:anywhere; line-height:1.35; }
+  .app-row .access-sub { font-size:.875rem; }
+  .app-row .app-policy { color:var(--primary); }
+  .app-summary { margin:0 0 12px; }
+  .app-summary summary { font-weight:610; color:var(--primary); }
+  .app-summary p { margin:.55rem 0; line-height:1.25; }
+  .scope-editor .danger { margin-top:12px; }
+  #scopeEditorBody { min-height:0; }
+  #scopeEditorScrim[data-kind="bindings"] .scope-editor { min-height:120px; }
+  #scopeEditorScrim[data-kind="bindings"] .scope-choice:first-of-type { margin-top:12px; }
+  #scopeEditorScrim .access-sub.mono { overflow-wrap:anywhere; }
+  #scopeAppsScrim .app-note { color:var(--muted); margin:8px 2px; }
+  #scopeAppsScrim .btn-tonal { margin:6px 0; width:100%; overflow-wrap:anywhere; }
   .scope-presets { display:flex; gap:6px; margin:12px 0; }
-  .scope-presets .chip { padding:6px 14px; color:var(--primary); background:var(--surface); }
   .scope-presets .seg-btn.active { color:var(--primary); background:var(--surface-tonal); }
+  .scope-link.open-preview {
+    justify-content:flex-start; padding:12px 16px; margin-bottom:16px; border:none;
+    border-radius:18px; background:var(--surface-tonal); color:var(--primary);
+  }
+  .open-preview .glyph { color:inherit; width:20px; height:20px; }
+  .open-preview .glyph:last-child { margin-inline-start:auto; }
+  .scope-editor.review-access { padding:0; background:transparent; }
+  .review-access { overflow-wrap:anywhere; }
+  .review-access .access-sub { margin:8px 0 0; line-height:1.45; }
+  .review-app { padding:12px; margin:10px 0 0; background:var(--surface); border-radius:14px; }
+  .review-rule { display:flex; gap:10px; align-items:baseline; margin-top:10px; line-height:1.4; }
+  .review-rule b { flex:0 0 38%; font-weight:600; color:var(--primary); }
+  .review-rule span { flex:1; min-width:0; }
+  .review-rule.deny b, .review-rule.deny span { color:var(--muted); }
+  .review-bindings { padding-top:4px; margin-top:10px; border-top:1px solid var(--border); }
+  #confirmSheetScrim .sheet { display:flex; flex-direction:column; overflow:hidden; }
+  #confirmSheetScrim .sheet > :not(.confirm-body) { flex:none; }
+  .confirm-body { overflow-y:auto; min-height:0; overscroll-behavior:contain; }
+  #confirmReview:empty { display:none; }
   .viewer-note { display:block; margin-top:10px; }
   @media(max-width:370px) {
-    .scope-value { width:52%; }
-    .scope-value select { padding-inline-start:7px; font-size:.875rem; }
+    .scope-value { width:54%; padding-inline:8px; font-size:.875rem; }
   }
   .agent-policy .packages { resize: vertical; min-height: 76px; }
   .agent-policy .danger { margin-top: 8px; }
@@ -1307,9 +1368,9 @@
   #shareOptions { display:flow-root; }
   .share-option { margin-bottom: 6px; }
   .share-option strong { overflow-wrap: anywhere; }
-  .share-option input { border-radius: 6px; }
-  .share-option input:checked { border: 2px solid var(--primary); background: var(--primary); }
-  .share-option input:checked::after { content: ""; display: block; width: 5px; height: 10px;
+  :is(.share-option,.app-row) input { border-radius: 6px; }
+  :is(.share-option,.app-row) input:checked { border: 2px solid var(--primary); background: var(--primary); }
+  :is(.share-option,.app-row) input:checked::after { content: ""; display: block; width: 5px; height: 10px;
     border: solid var(--primary-ink); border-width: 0 2px 2px 0; transform: translate(5px, 1px) rotate(45deg); }
   .share-option:has(:disabled) { opacity: .58; }
   .access-save-note { color: var(--primary); }
@@ -1365,7 +1426,7 @@
   #confirmTitle { overflow-wrap: anywhere; }
   #confirmSheetScrim .sheet { padding-inline: 20px; }
   #confirmDesc { font-size: 1rem; margin-block: 10px 16px; line-height: 1.55; overflow-wrap: anywhere; }
-  #confirmChats:not(:empty) { max-height:25dvh; padding:0 14px; margin-bottom:16px; }
+  #confirmChats:not(:empty) { max-height:none; overflow:visible; padding:0 14px; margin-bottom:16px; }
   #confirmChats:empty { display:none; }
   #confirmSheetScrim .btn { border-radius: 24px; }
   #confirmSheetScrim .btn-ghost { background: var(--surface-container); color: var(--text); }
@@ -1380,20 +1441,50 @@
   /* Bottom sheets */
   .sheet-scrim { display: flex; z-index: 30; align-items: flex-end; justify-content: center; overscroll-behavior: contain; }
   .sheet-scrim::before { content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none; }
-  .sheet-scrim:not(.open) .sheet, .drawer:not(.open) { pointer-events: none; }
+  .sheet-scrim:not(.open), .sheet-scrim[inert], .drawer:not(.open) { pointer-events: none; }
   .sheet {
     width: 100%;
     max-width: 580px;
-    max-height: calc(100dvh - var(--inset) - 12px);
+    max-height: calc(100dvh - var(--inset) - 14px - var(--depth,0) * clamp(22px,5dvh,46px));
     overflow-y: auto;
     overscroll-behavior: none;
     background: var(--surface);
     border-radius: 26px 26px 0 0;
     padding: 0 20px calc(max(16px, env(safe-area-inset-bottom)) + 10px);
     transform: translateY(100%);
-    transition: transform var(--settle), scrollbar-color .2s;
+    transform-origin: center top;
+    transition: transform var(--settle), box-shadow var(--settle), scrollbar-color .2s;
   }
   .sheet-scrim.open .sheet { transform: none; }
+  .sheet-scrim.open.stacked .sheet { box-shadow:0 -6px 24px #00000016; }
+  .sheet-scrim.open.stacked::before { opacity:calc(.5 * var(--shade,1)); }
+  .sheet-scrim.open.covered .sheet {
+    transform:translateY(calc((3px - var(--lift,0px)) * (1 - var(--reveal,0))))
+      scale(calc(1 - .025 * (var(--back,1) - var(--reveal,0))));
+    box-shadow:0 36px var(--surface);
+  }
+  .sheet-scrim .access-heading { transition:opacity .14s; }
+  .sheet-scrim.open.covered.edge-only .access-heading { opacity:var(--reveal,0); }
+  .sheet-scrim.revealing :is(.sheet,.access-heading) { transition:none; }
+  .sheet-scrim.open.covered .sheet-handle::before { background:var(--muted); }
+  .sheet-scrim .access-body { min-height:0; overflow-anchor:none; }
+  #scopeAppsScrim .sheet { height:min(86dvh,760px); }
+  #scopeEditorScrim .sheet { max-height:min(80dvh,calc(100dvh - var(--inset) - 14px - var(--depth,1) * clamp(22px,5dvh,46px))); }
+  #scopeOptionsScrim .sheet { max-height:min(70dvh,calc(100dvh - var(--inset) - 14px - var(--depth,1) * clamp(22px,5dvh,46px))); }
+  .sheet-scrim.stacked .access-heading { padding-bottom:13px; }
+  .sheet-scrim .access-heading .card-title, #scopeOptionsTitle, #confirmTitle {
+    display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;
+  }
+  .sheet-scrim .access-heading .card-title { font-weight:660; line-height:1.25; }
+  @media(max-height:500px) {
+    .sheet-scrim .sheet-handle { height:20px; }
+    .sheet-scrim .access-heading, .sheet-scrim.stacked .access-heading { padding-block:0 6px; }
+    .sheet-scrim .access-heading .card-title { -webkit-line-clamp:1; }
+    #scopeAppsHint, #scopeEditorSubtitle { display:none; }
+    .scope-search { padding-bottom:4px; }
+    .sheet-scrim .access-footer { padding-block:6px max(8px,env(safe-area-inset-bottom)); }
+    .sheet-scrim .access-footer button { min-height:42px; }
+  }
   .sheet-handle, .access-heading { touch-action: none; user-select: none; }
   .sheet-handle { display: grid; place-items: center; height: 28px; }
   .sheet-handle::before {
@@ -1897,13 +1988,13 @@
   </main>
 
   <div class="sheet-scrim" id="noteScrim" onclick="if(event.target===this)closeUtility(this)">
-    <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="noteHeading">
+    <section class="sheet access-sheet" role="dialog" aria-modal="true" aria-labelledby="noteHeading">
       <div class="sheet-handle"></div>
-      <div class="card-header">
+      <div class="card-header access-heading">
         <span class="card-title" id="noteHeading" data-i18n="nav_note"></span>
         <button class="icon-btn" data-label="close" onclick="closeUtility(this.closest('.sheet-scrim'))"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></svg></button>
       </div>
-      <div class="editor">
+      <div class="editor access-body">
         <input id="noteTitle" type="text" data-label="note_lbl_title" oninput="syncNoteTags()">
         <textarea id="noteText" data-label="note_lbl_body"></textarea>
         <div class="chip-row" id="tagChips">
@@ -1913,21 +2004,23 @@
           <button class="chip" data-tag="#链接" onclick="toggleNoteTag(this)">#链接</button>
         </div>
       </div>
-      <button class="btn btn-primary btn-full" onclick="submitNote()">
-        <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>
-        <span data-i18n="note_submit">保存到收件箱</span>
-      </button>
+      <div class="access-footer">
+        <button class="btn btn-primary btn-full" onclick="submitNote()">
+          <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>
+          <span data-i18n="note_submit">保存到收件箱</span>
+        </button>
+      </div>
     </section>
   </div>
 
   <div class="sheet-scrim" id="storageScrim" onclick="if(event.target===this)closeUtility(this)">
-    <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="storageHeading">
+    <section class="sheet access-sheet" role="dialog" aria-modal="true" aria-labelledby="storageHeading">
       <div class="sheet-handle"></div>
-      <div class="card-header">
+      <div class="card-header access-heading">
         <span class="card-title" id="storageHeading" data-i18n="inbox_storage"></span>
         <button class="icon-btn" data-label="close" onclick="closeUtility(this.closest('.sheet-scrim'))"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></svg></button>
       </div>
-      <div id="retentionCard" oninput="this.dataset.edited='1'">
+      <div class="access-body" id="retentionCard" oninput="this.dataset.edited='1'">
         <div class="storage-usage"><span data-i18n="storage_title"></span><span id="storageUsed"></span></div>
         <div class="field-pair">
           <label class="field-label"><span data-i18n="storage_days"></span>
@@ -1935,31 +2028,17 @@
           <label class="field-label"><span data-i18n="storage_max"></span>
             <input type="number" min="1" max="500000" class="form-value" id="retentionMax"></label>
         </div>
-        <button class="btn btn-tonal btn-sm" data-i18n="storage_save" onclick="saveRetention()"></button>
+      </div>
+      <div class="access-footer">
+        <button class="btn btn-tonal btn-full" data-i18n="storage_save" onclick="saveRetention()"></button>
       </div>
     </section>
   </div>
 
-  <div class="sheet-scrim" id="requestsScrim" onclick="if(event.target===this)closeUtility(this)">
-    <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="requestsHeading">
-      <div class="sheet-handle"></div>
-      <div class="card-header">
-        <span class="card-title" id="requestsHeading" data-i18n="requests"></span>
-        <button class="icon-btn" data-label="close" onclick="closeUtility(this.closest('.sheet-scrim'))"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></svg></button>
-      </div>
-      <button class="btn btn-tonal hidden" id="enableApprovals"
-        onclick="window.LocalBridge?.openApprovalSettings?.()"></button>
-      <div id="operationList" aria-live="polite"></div>
-      <div id="enrollmentList"></div>
-      <div class="empty-state" id="noRequests" data-i18n="no_requests"></div>
-    </section>
-  </div>
-
-  <!-- Rule Editor Bottom Sheet -->
   <div class="sheet-scrim" id="ruleSheetScrim" onclick="if(event.target===this)closeRuleSheet()">
-    <div class="sheet">
+    <div class="sheet access-sheet" role="dialog" aria-modal="true" aria-labelledby="ruleSheetTitle">
       <div class="sheet-handle"></div>
-      <div class="card-header">
+      <div class="card-header access-heading">
         <span class="card-title" id="ruleSheetTitle">新增捕获规则</span>
         <button class="icon-btn" onclick="closeRuleSheet()" data-label="close">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
@@ -1967,43 +2046,45 @@
           </svg>
         </button>
       </div>
-      <div class="chip-row" id="presetChips">
-        <button class="chip" data-pkg="com.tencent.mobileqq" onclick="selectPreset(this)">QQ</button>
-        <button class="chip" data-pkg="com.tencent.mm" onclick="selectPreset(this)">微信</button>
-        <button class="chip" data-pkg="" onclick="selectPreset(this)" data-i18n="preset_custom">自定义</button>
-      </div>
-      <label class="field-label" for="rulePkg" data-i18n="rule_pkg_lbl">应用包名</label>
-      <input id="rulePkg" type="text" class="mono" placeholder="com.tencent.mobileqq" oninput="syncPresetHighlight()">
-      <details id="ruleFilters">
-        <summary>
-          <span data-i18n="rule_filters">筛选标题和正文</span>
-          <svg class="glyph chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
-        </summary>
-        <label class="field-label" for="ruleTitleRe" data-i18n="rule_title_lbl">标题正则表达式</label>
-        <input id="ruleTitleRe" type="text" spellcheck="false">
-        <label class="field-label" for="ruleBodyRe" data-i18n="rule_body_lbl">正文正则表达式</label>
-        <input id="ruleBodyRe" type="text" spellcheck="false">
-      </details>
-      <fieldset class="rule-options">
-        <legend class="field-label" data-i18n="rule_action_lbl"></legend>
-        <label><input type="radio" name="ruleAction" value="capture_only" checked><span data-i18n="act_capture_only"></span></label>
-        <label><input type="radio" name="ruleAction" value="capture_and_dismiss"><span data-i18n="act_capture_dismiss"></span></label>
-        <label><input type="radio" name="ruleAction" value="ignore"><span data-i18n="act_ignore"></span></label>
-      </fieldset>
-      <div class="switch-row" style="margin-top:6px;">
-        <div>
-          <div class="switch-title" data-i18n="rule_pseudo_t">在 MCP 中使用化名</div>
-          <div class="switch-desc" data-i18n="rule_pseudo_d">管理界面仍显示原昵称</div>
+      <div class="access-body">
+        <div class="chip-row" id="presetChips">
+          <button class="chip" data-pkg="com.tencent.mobileqq" onclick="selectPreset(this)">QQ</button>
+          <button class="chip" data-pkg="com.tencent.mm" onclick="selectPreset(this)">微信</button>
+          <button class="chip" data-pkg="" onclick="selectPreset(this)" data-i18n="preset_custom">自定义</button>
         </div>
-        <button id="swPseudo" class="m3-switch on" role="switch" onclick="toggleFormBool('pseudo')"></button>
-      </div>
-      <div class="switch-row">
-        <div>
-          <div class="switch-title" data-i18n="rule_enabled_t">启用规则</div>
+        <label class="field-label" for="rulePkg" data-i18n="rule_pkg_lbl">应用包名</label>
+        <input id="rulePkg" type="text" class="mono" placeholder="com.tencent.mobileqq" oninput="syncPresetHighlight()">
+        <details id="ruleFilters">
+          <summary>
+            <span data-i18n="rule_filters">筛选标题和正文</span>
+            <svg class="glyph chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+          </summary>
+          <label class="field-label" for="ruleTitleRe" data-i18n="rule_title_lbl">标题正则表达式</label>
+          <input id="ruleTitleRe" type="text" spellcheck="false">
+          <label class="field-label" for="ruleBodyRe" data-i18n="rule_body_lbl">正文正则表达式</label>
+          <input id="ruleBodyRe" type="text" spellcheck="false">
+        </details>
+        <fieldset class="rule-options">
+          <legend class="field-label" data-i18n="rule_action_lbl"></legend>
+          <label><input type="radio" name="ruleAction" value="capture_only" checked><span data-i18n="act_capture_only"></span></label>
+          <label><input type="radio" name="ruleAction" value="capture_and_dismiss"><span data-i18n="act_capture_dismiss"></span></label>
+          <label><input type="radio" name="ruleAction" value="ignore"><span data-i18n="act_ignore"></span></label>
+        </fieldset>
+        <div class="switch-row" style="margin-top:6px;">
+          <div>
+            <div class="switch-title" data-i18n="rule_pseudo_t">在 MCP 中使用化名</div>
+            <div class="switch-desc" data-i18n="rule_pseudo_d">管理界面仍显示原昵称</div>
+          </div>
+          <button id="swPseudo" class="m3-switch on" role="switch" onclick="toggleFormBool('pseudo')"></button>
         </div>
-        <button id="swEnabled" class="m3-switch on" role="switch" onclick="toggleFormBool('enabled')"></button>
+        <div class="switch-row">
+          <div>
+            <div class="switch-title" data-i18n="rule_enabled_t">启用规则</div>
+          </div>
+          <button id="swEnabled" class="m3-switch on" role="switch" onclick="toggleFormBool('enabled')"></button>
+        </div>
       </div>
-      <div class="btn-row">
+      <div class="btn-row access-footer">
         <button class="btn btn-ghost" style="flex:1;" onclick="closeRuleSheet()" data-i18n="btn_cancel">取消</button>
         <button class="btn btn-primary" style="flex:2;" id="btnSaveRule" onclick="upsertRule()" data-i18n="btn_save">保存规则</button>
       </div>
@@ -2032,7 +2113,6 @@
         <div id="agentEditor"></div>
       </div>
       <div id="subscriptionPanel" class="access-body hidden"></div>
-      <div id="sharePicker" class="access-body hidden"></div>
       <div class="access-footer">
         <button class="btn btn-primary btn-full" id="saveAccessBtn" onclick="commitAccessSheet()"></button>
       </div>
@@ -2109,17 +2189,100 @@
     </section>
   </div>
 
+  <div class="sheet-scrim" id="bindingScrim" inert onclick="if(event.target===this)leaveSubscriptions()">
+    <section class="sheet access-sheet" role="dialog" aria-modal="true" aria-labelledby="bindingTitle">
+      <div class="sheet-handle"></div>
+      <div class="access-heading">
+        <div><div class="card-title" id="bindingTitle"></div><div class="access-sub" id="bindingSubtitle"></div></div>
+        <button class="icon-btn" data-label="btn_cancel" onclick="leaveSubscriptions()"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+      </div>
+      <div class="access-footer"><button class="btn btn-primary btn-full" id="bindingDone" onclick="saveSubscription()"></button></div>
+    </section>
+  </div>
+
+  <div class="sheet-scrim" id="shareScrim" inert onclick="if(event.target===this)finishSharePicker(false)">
+    <section class="sheet access-sheet" role="dialog" aria-modal="true" aria-labelledby="shareTitle">
+      <div class="sheet-handle"></div>
+      <div class="access-heading">
+        <div><div class="card-title" id="shareTitle"></div><div class="access-sub" id="shareSubtitle"></div></div>
+        <button class="icon-btn" data-label="btn_cancel" onclick="finishSharePicker(false)"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+      </div>
+      <div id="sharePicker" class="access-body"></div>
+      <div class="access-footer"><button class="btn btn-primary btn-full" id="shareDone" onclick="finishSharePicker(true)"></button></div>
+    </section>
+  </div>
+
+  <div class="sheet-scrim" id="scopeAppsScrim" inert onclick="if(event.target===this)closeAppPicker()">
+    <section class="sheet access-sheet" role="dialog" aria-modal="true" aria-labelledby="scopeAppsTitle">
+      <div class="sheet-handle"></div>
+      <div class="access-heading">
+        <div><div class="card-title" id="scopeAppsTitle"></div><div class="access-sub" id="scopeAppsHint"></div></div>
+        <button class="icon-btn" data-label="btn_cancel" onclick="closeAppPicker()"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+      </div>
+      <div class="scope-search">
+        <input id="scopeSearch" class="search-input" type="search" autocomplete="off" autocapitalize="off"
+          spellcheck="false" oninput="renderAppPicker(true)">
+      </div>
+      <div id="scopeCandidates" class="access-body scope-candidates"></div>
+      <div class="access-footer"><button class="btn btn-primary btn-full" id="scopeAppsNext" onclick="editSelectedApps()"></button></div>
+    </section>
+  </div>
+
+  <div class="sheet-scrim" id="scopeEditorScrim" inert onclick="if(event.target===this)finishScopeEditor(false)">
+    <section class="sheet access-sheet" role="dialog" aria-modal="true" aria-labelledby="scopeEditorTitle">
+      <div class="sheet-handle"></div>
+      <div class="access-heading">
+        <div><div class="card-title" id="scopeEditorTitle"></div><div class="access-sub" id="scopeEditorSubtitle"></div></div>
+        <button class="icon-btn" data-label="btn_cancel" onclick="finishScopeEditor(false)"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+      </div>
+      <div id="scopeEditorBody" class="access-body"><section class="scope-editor permission-block"></section></div>
+      <div class="access-footer"><button class="btn btn-primary btn-full" id="scopeEditorDone" onclick="finishScopeEditor(true)"></button></div>
+    </section>
+  </div>
+
+  <div class="sheet-scrim" id="scopeOptionsScrim" inert onclick="if(event.target===this)closeScopeOptions()">
+    <section class="sheet access-sheet" role="dialog" aria-modal="true" aria-labelledby="scopeOptionsTitle">
+      <div class="sheet-handle"></div>
+      <div class="card-header access-heading">
+        <h3 id="scopeOptionsTitle"></h3>
+        <button class="icon-btn" data-label="close" onclick="closeScopeOptions()"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg></button>
+      </div>
+      <div id="scopeOptions" class="access-body" role="radiogroup" aria-labelledby="scopeOptionsTitle"></div>
+    </section>
+  </div>
+
+  <div class="sheet-scrim" id="requestsScrim" onclick="if(event.target===this)closeUtility(this)">
+    <section class="sheet access-sheet" role="dialog" aria-modal="true" aria-labelledby="requestsHeading">
+      <div class="sheet-handle"></div>
+      <div class="card-header access-heading">
+        <span class="card-title" id="requestsHeading" data-i18n="requests"></span>
+        <button class="icon-btn" data-label="close" onclick="closeUtility(this.closest('.sheet-scrim'))"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></svg></button>
+      </div>
+      <div class="access-body">
+        <button class="btn btn-tonal hidden" id="enableApprovals"
+          onclick="window.LocalBridge?.openApprovalSettings?.()"></button>
+        <div id="operationList" aria-live="polite"></div>
+        <div id="enrollmentList"></div>
+        <div class="empty-state" id="noRequests" data-i18n="no_requests"></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Rule Editor Bottom Sheet -->
   <!-- Confirmation Bottom Sheet -->
   <div class="sheet-scrim" id="confirmSheetScrim" onclick="if(event.target===this)closeConfirm()">
-    <div class="sheet">
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
       <div class="sheet-handle"></div>
       <div class="card-title" id="confirmTitle" style="margin-bottom:6px;">--</div>
-      <p class="hint" id="confirmDesc">--</p>
-      <ul class="binding-chats access-body" id="confirmChats"></ul>
-      <div id="confirmLan"></div>
-      <div id="confirmIdentity" class="hidden">
-        <div class="field-label" data-i18n="access_identity"></div>
-        <code class="agent-pin" id="confirmFingerprint"></code>
+      <div class="confirm-body">
+        <p class="hint" id="confirmDesc">--</p>
+        <ul class="binding-chats access-body" id="confirmChats"></ul>
+        <div id="confirmLan"></div>
+        <div id="confirmReview" class="review-access"></div>
+        <div id="confirmIdentity" class="hidden">
+          <div class="field-label" data-i18n="access_identity"></div>
+          <code class="agent-pin" id="confirmFingerprint"></code>
+        </div>
       </div>
       <div class="btn-row">
         <button class="btn btn-ghost" style="flex:1;" onclick="closeConfirm()" data-i18n="btn_cancel">取消</button>
@@ -2719,50 +2882,62 @@
     }
   }
 
+  // Sheets are ordered from parents to children in the document. Keep each
+  // parent mounted and scrollable at the same position, but inert under a child.
+  function showSheet(scrim) {
+    scrim.classList.add('open');
+    syncScrollLock();
+  }
+
+  function hideSheet(scrim, cleanup) {
+    const exit=Symbol();
+    scrim.exit=exit;
+    scrim.inert=true;
+    scrim.classList.remove('open');
+    syncScrollLock();
+    if (!cleanup) return;
+    const motion=scrim.querySelector('.sheet').getAnimations();
+    const finish=()=>{ if (exit===scrim.exit && !scrim.classList.contains('open')) cleanup(); };
+    if (motion.length) Promise.allSettled(motion.map(a=>a.finished)).then(finish);
+    else finish();
+  }
+
   function openUtility(id) {
     if (document.querySelector('.sheet-scrim.open')) return;
     closeDrawer();
     const scrim = document.getElementById(id);
-    scrim.classList.add('open');
-    scrim.querySelector('.sheet').scrollTop = 0;
-    syncScrollLock();
+    showSheet(scrim);
+    for (const body of scrim.querySelectorAll('.sheet,.access-body')) body.scrollTop=0;
   }
 
   function closeUtility(scrim) {
-    scrim.classList.remove('open');
-    if (scrim.id === 'chatScrim') {
-      chatPage = null;
-      for (const id of ['chatTitle','chatSummary','chatRows']) document.getElementById(id).replaceChildren();
-    }
-    if (scrim.id === 'definitionScrim') {
-      definitionDraft = null;
-      document.getElementById('definitionRows').replaceChildren();
-    }
-    if (scrim.id === 'subscriptionScrim') {
-      ++subscriptionGeneration;
-      document.getElementById('subscriptionRows').replaceChildren();
-    }
+    if (scrim.id === 'chatScrim') chatPage = null;
+    if (scrim.id === 'definitionScrim') definitionDraft = null;
+    if (scrim.id === 'subscriptionScrim') ++subscriptionGeneration;
+    if (scrim.id === 'historyScrim') ++historyRequest;
+    hideSheet(scrim,()=>{
+      for (const el of scrim.querySelectorAll('#chatTitle,#chatSummary,#chatRows,#definitionRows,#subscriptionRows,#historyRows'))
+        el.replaceChildren();
+    });
     if (scrim.id === 'requestsScrim' && durationRequest) {
       durationRequest = '';
       updateRequestCount();
-    }
-    if (scrim.id === 'historyScrim') {
-      ++historyRequest;
-      document.getElementById('historyRows').replaceChildren();
     }
     if (scrim.id === 'storageScrim') {
       document.getElementById('retentionCard').dataset.edited = '';
       renderRetention(lastCheckStatus?.retention);
     }
-    syncScrollLock();
   }
 
   let durationRequest = '';
   function showRequests(request = '') {
-    if (!lastMeta.local_uds || document.querySelector('.sheet-scrim.open')) return;
+    if (!lastMeta.local_uds || pendingConfirmFn) return;
     durationRequest = request;
     updateRequestCount();
-    openUtility('requestsScrim');
+    const scrim=document.getElementById('requestsScrim');
+    closeDrawer();
+    showSheet(scrim);
+    scrim.querySelector('.access-body').scrollTop=0;
     loadAgents(true);
   }
 
@@ -2771,6 +2946,8 @@
       closeConfirm();
       return;
     }
+    const requests=document.querySelector('#requestsScrim.open');
+    if(requests)return closeUtility(requests);
     if (document.getElementById('accessScrim').classList.contains('open')) {
       closeAccessSheet();
       return;
@@ -2801,9 +2978,42 @@
     syncCanGoBack();
   };
 
+  function layoutSheets() {
+    const layers=[...document.querySelectorAll('.sheet-scrim.open')];
+    layers.forEach((scrim,i)=>{
+      const back=layers.length-1-i;
+      scrim.inert=back>0;
+      scrim.classList.toggle('covered',back>0);
+      scrim.classList.toggle('stacked',i>0);
+      scrim.style.setProperty('--depth',i);
+      scrim.style.setProperty('--back',back);
+    });
+    // Reveal the edge of a shorter parent even when its next sheet is tall.
+    let below=0;
+    for (const scrim of layers.reverse()) {
+      const h=scrim.querySelector('.sheet').offsetHeight;
+      const lift=Math.max(0,below-h);
+      scrim.style.setProperty('--lift',lift+'px');
+      scrim.classList.toggle('edge-only',h+lift-below<70);
+      below=h+lift+Math.min(40,innerHeight*.05);
+    }
+  }
+  window.addEventListener('resize', layoutSheets);
+  if (window.ResizeObserver) {
+    const sheetSizes=new ResizeObserver(entries=>{
+      if(entries.some(e=>e.target.closest('.sheet-scrim.open.stacked')))layoutSheets();
+    });
+    document.querySelectorAll('.sheet-scrim > .sheet').forEach(sheet=>sheetSizes.observe(sheet));
+  }
+
   function syncScrollLock() {
     cancelSwipe();
+    layoutSheets();
     const locked = !!document.querySelector('.drawer.open, .sheet-scrim.open');
+    document.querySelector('.topbar').inert=locked;
+    document.querySelector('main').inert=locked;
+    const drawer=document.getElementById('navDrawer');
+    drawer.inert=!drawer.classList.contains('open');
     document.documentElement.classList.toggle('drawer-open', locked);
     syncCanGoBack();
     if (activeThreadKey) scheduleVisibleRead();
@@ -2935,6 +3145,8 @@
     if (sheet) {
       scrim.classList.remove('dragging');
       scrim.style.removeProperty('--shade');
+      drag.parent?.classList.remove('revealing');
+      drag.parent?.style.removeProperty('--reveal');
       sheet.style.transform = '';
     } else if (drag.page) {
       settlePage(drag, false);
@@ -2966,13 +3178,19 @@
     if (peers && peers.scrollWidth > peers.clientWidth) return;
     const {clientX:x, clientY:y} = e.touches[0];
     const samples = [{distance:0, time:e.timeStamp}];
-    const scrim = document.querySelector('#confirmSheetScrim.open') || document.querySelector('.sheet-scrim.open');
+    const scrim = document.querySelector('.sheet-scrim.open:not([inert])');
     if (scrim) {
       const sheet = e.target.closest('.sheet');
       if (!sheet || !scrim.contains(sheet)) return;
       // The fixed heading is draggable even when the editor is scrolled.
-      const scroll = e.target.closest('.sheet-handle,.access-heading') ? null : e.target.closest('.access-body,.sheet');
-      swipe = {x, y, samples, sheet, scrim, scroll, scrolling:scroll?.scrollTop > 1};
+      const scrollers=[];
+      if (!e.target.closest('.sheet-handle,.access-heading,#confirmTitle')) {
+        for (let el=e.target; el && el!==scrim; el=el.parentElement) {
+          if (el.scrollHeight>el.clientHeight && /auto|scroll/.test(getComputedStyle(el).overflowY)) scrollers.push(el);
+        }
+      }
+      const scrolling=()=>scrollers.some(el=>el.scrollTop>1);
+      swipe = {x, y, samples, sheet, scrim, scrolling, wasScrolling:scrolling()};
       return;
     }
     const open = navDrawerEl.classList.contains('open');
@@ -2988,13 +3206,13 @@
     if (!drag) return;
     if (e.touches.length !== 1) return cancelSwipe();
     const {clientX:x, clientY:y} = e.touches[0];
-    const {sheet, scrim, scroll, row, open} = drag;
+    const {sheet, scrim, row, open} = drag;
     const dx = x - drag.x, dy = y - drag.y;
     if (!drag.dragging) {
       // Give the native scroller all movement up to its top edge. Only the
       // remaining pull counts towards dismissal, including for a single drag.
-      if (drag.scrolling || scroll?.scrollTop > 1) {
-        drag.scrolling = scroll.scrollTop > 1;
+      if (drag.wasScrolling || drag.scrolling?.()) {
+        drag.wasScrolling = drag.scrolling();
         drag.x = x;
         drag.y = y;
         drag.samples = [{distance:0, time:e.timeStamp}];
@@ -3005,6 +3223,8 @@
         if (dy < Math.abs(dx) * 1.15 || dy <= 0) return cancelSwipe();
         drag.size = sheet.offsetHeight;
         scrim.classList.add('dragging');
+        drag.parent=[...document.querySelectorAll('.sheet-scrim.open.covered')].at(-1);
+        drag.parent?.classList.add('revealing');
       } else {
         if (Math.abs(dx) < Math.abs(dy) * 1.2) return cancelSwipe();
         drag.direction = Math.sign(dx);
@@ -3038,6 +3258,7 @@
       const offset = Math.max(0, Math.min(size, dy - 6));
       sheet.style.transform = `translateY(${offset}px)`;
       scrim.style.setProperty('--shade', 1 - offset / size);
+      drag.parent?.style.setProperty('--reveal',offset / size);
     } else if (drag.page) {
       movePage(drag, dx);
     } else if (row) {
@@ -5126,6 +5347,7 @@
   }
 
   function openConfirm(title, desc, fn, fingerprint = '', approving = false) {
+    for(const id of ['confirmReview','confirmChats','confirmLan']) document.getElementById(id).replaceChildren();
     const code = document.getElementById('confirmFingerprint');
     code.textContent = fingerprint;
     document.getElementById('confirmIdentity').classList.toggle('hidden', !fingerprint);
@@ -5135,17 +5357,15 @@
     document.getElementById('confirmTitle').textContent = title;
     document.getElementById('confirmDesc').textContent = desc;
     pendingConfirmFn = fn;
-    document.getElementById('confirmSheetScrim').classList.add('open');
-    document.querySelector('#confirmSheetScrim .sheet').scrollTop = 0;
-    syncScrollLock();
+    showSheet(document.getElementById('confirmSheetScrim'));
+    document.querySelector('#confirmSheetScrim .confirm-body').scrollTop = 0;
   }
   function closeConfirm() {
-    document.getElementById('confirmChats').replaceChildren();
-    document.getElementById('confirmLan').replaceChildren();
-    document.getElementById('confirmOkBtn').disabled = false;
-    document.getElementById('confirmSheetScrim').classList.remove('open');
     pendingConfirmFn = null;
-    syncScrollLock();
+    document.getElementById('confirmOkBtn').disabled = false;
+    hideSheet(document.getElementById('confirmSheetScrim'),()=>{
+      for(const id of ['confirmReview','confirmChats','confirmLan','confirmFingerprint']) document.getElementById(id).replaceChildren();
+    });
   }
   async function runConfirmAction() {
     if (document.getElementById('confirmOkBtn').disabled) return;
@@ -5246,7 +5466,7 @@
     const r = ruleId ? cachedRules.find(item => String(item.id) === String(ruleId)) : null;
     editingRuleId = r ? r.id : null;
     document.getElementById('ruleFilters').open = !!(r && (r.title_regex || r.body_regex));
-    document.querySelector('#ruleSheetScrim .sheet').scrollTop = 0;
+    document.querySelector('#ruleSheetScrim .access-body').scrollTop = 0;
     document.getElementById('ruleSheetTitle').textContent = r ? tr('rule_edit_title') : tr('rule_new_title');
     document.getElementById('rulePkg').value = r ? (r.package || '') : '';
     document.getElementById('ruleTitleRe').value = r ? (r.title_regex || '') : '';
@@ -5258,13 +5478,11 @@
     formEnabled = r ? (r.enabled !== false) : true;
     renderFormSwitches();
     syncPresetHighlight();
-    document.getElementById('ruleSheetScrim').classList.add('open');
-    syncScrollLock();
+    showSheet(document.getElementById('ruleSheetScrim'));
   }
   function closeRuleSheet() {
-    document.getElementById('ruleSheetScrim').classList.remove('open');
     editingRuleId = null;
-    syncScrollLock();
+    hideSheet(document.getElementById('ruleSheetScrim'));
   }
 
   // Agent decisions always refer to the fingerprint displayed at confirmation.
@@ -5390,11 +5608,62 @@
       message_packages:policy.packages??null};
   }
 
+  const mixedLabel=()=>localText('保留各自设置','Keep existing');
+  let activeScopeChoice=null;
   function scopeChoice(key,title,selected,labels=ruleNames()) {
-    return `<label class="scope-choice"><span>${escapeHtml(title)}</span><span class="scope-value">
-      <select data-permission="${key}" aria-label="${escapeHtml(title)}">${Object.entries(labels).map(([id,text])=>
-        `<option value="${id}" ${selected===id?'selected':''}>${text}</option>`).join('')}</select>
-      ${accessIcon('next')}</span></label>`;
+    return `<button type="button" class="scope-choice" data-permission="${escapeHtml(key)}" value="${selected}" ${selected==='mixed'?'data-mixed':''}
+        aria-haspopup="dialog" aria-expanded="false" onclick="openScopeOptions(this)">
+      <span>${escapeHtml(title)}</span><span class="scope-value"><span>${selected==='mixed'?mixedLabel():labels[selected]}</span>${accessIcon('next')}</span></button>`;
+  }
+
+  function setScopeChoice(button,rule) {
+    button.value=rule;
+    button.querySelector('.scope-value span').textContent=rule==='mixed'?mixedLabel():ruleNames()[rule]||localText('默认','Default');
+  }
+
+  function openScopeOptions(button) {
+    if(activeScopeChoice || button.disabled || !editingAgent || agentSaving)return;
+    const scrim=document.getElementById('scopeOptionsScrim');
+    const options=document.getElementById('scopeOptions');
+    const binding=button.dataset.permission.startsWith('b:');
+    const progress=binding||button.dataset.permission==='progress';
+    const labels=binding?{inherit:localText('默认','Default'),...ruleNames()}:
+      button.hasAttribute('data-mixed')?{mixed:mixedLabel(),...ruleNames()}:ruleNames();
+    const help={
+      mixed:localText('保留原有规则，新应用默认禁止此操作','Keep each rule. Block this action for new apps.'),
+      inherit:localText('沿用当前的进度设置','Use the default progress setting'),
+      deny:localText('不允许，也不发起审批','Block without asking'),
+      once:localText('每次操作前在手机上确认','Ask on the phone before each action'),
+      session:progress?localText('本次连接按绑定授权，可选时长','Choose a duration for this binding and connection'):
+        localText('本次连接按应用授权，可选时长','Choose a duration for this app and connection'),
+      auto:progress?localText('允许自动确认进度','Allow progress updates without asking'):
+        localText('敏感操作仍需单独确认','Sensitive actions still ask')
+    };
+    activeScopeChoice=button;
+    button.setAttribute('aria-expanded','true');
+    document.getElementById('scopeOptionsTitle').textContent=button.firstElementChild.textContent;
+    options.innerHTML=Object.entries(labels).map(([rule,label])=>
+      `<button class="scope-option" type="button" role="radio" aria-checked="${button.value===rule}"
+        value="${rule}" onclick="closeScopeOptions(this.value)">
+        <span><strong>${label}</strong><span class="access-sub">${help[rule]}</span></span></button>`).join('');
+    showSheet(scrim);
+    options.scrollTop=0;
+    options.querySelector('[aria-checked=true]')?.focus({preventScroll:true});
+  }
+
+  function closeScopeOptions(rule) {
+    const button=activeScopeChoice;
+    if(!button)return;
+    activeScopeChoice=null;
+    const parent=button.closest('.sheet-scrim');
+    hideSheet(document.getElementById('scopeOptionsScrim'));
+    button.setAttribute('aria-expanded','false');
+    if(!parent?.classList.contains('open') || parent.inert || !button.isConnected || button.disabled)return;
+    if(rule && rule!==button.value){
+      setScopeChoice(button,rule);
+      button.dispatchEvent(new Event('input',{bubbles:true}));
+    }
+    button.focus({preventScroll:true});
   }
 
   function scopeSegments(type,title,choices,current) {
@@ -5406,7 +5675,9 @@
     const policy=item.policy, model=scopedModel(policy);
     const levels={off:localText('关闭','Off'),view:localText('仅观看','View'),control:localText('可操作','Control')};
     const display=localText('应用与副屏','Apps & displays'), viewer=localText('桌面投屏','Desktop viewer');
-    return `<section class="permission-block">
+    return `<button class="scope-link open-preview" onclick="openScopeEditor(this,'preview')">
+      ${accessIcon('shield')}<strong>${localText('预览有效权限','Preview access')}</strong>${accessIcon('next')}</button>
+    <section class="permission-block">
       <h3>${accessIcon('messages')}${localText('捕获的消息','Captured messages')}</h3>
       ${shareButton(policy)}
       ${scopeChoice('progress',localText('确认进度','Progress'),model.progress)}
@@ -5420,9 +5691,8 @@
       <h3>${accessIcon('allowed_apps')}${display}</h3>
       ${scopeSegments('display-access',display,levels,displayLevel(policy))}
       <div class="scope-apps">
-        <button class="scope-link add-scope" onclick="openScopeEditor(this,'app')">${accessIcon('plus')}${localText('添加应用','Add app')}</button>
-        <div class="scope-list"></div>
-        <label class="access-setting"><span><strong>${localText('其他应用','Other apps')}</strong><span class="access-sub scope-other"></span></span>
+        <button class="scope-link add-scope" onclick="openAppPicker(this)"><span>${localText('选择应用','Choose apps')}</span><span class="scope-count"></span>${accessIcon('next')}</button>
+        <label class="access-setting"><span><strong>${localText('未单独设置的应用','Unlisted apps')}</strong><span class="access-sub scope-other"></span></span>
           <input class="other-apps" type="checkbox" role="switch" ${policy.packages==null?'checked':''}></label>
       </div>
     </section>
@@ -5433,8 +5703,7 @@
       <label class="access-setting viewer-destroy"><span><strong>${localText('允许请求销毁副屏','Request display destruction')}</strong>
         <span class="access-sub">${localText('每次在手机上单独确认。','Requires a separate phone decision each time.')}</span></span>
         <input type="checkbox" role="switch" ${model.viewer_destroy?'checked':''}></label>
-    </section>
-    <section class="scope-editor permission-block"></section>`;
+    </section>`;
   }
 
   function scopedDraft(card) {
@@ -5452,6 +5721,82 @@
       shared_threads,display_access,acknowledge,permissions};
   }
 
+  // Mirrors the daemon's intersection for composite actions. The preview
+  // only describes the draft. It never issues a grant or predicts a window check.
+  function effectiveApp(rules, control, viewer) {
+    const order=['deny','once','session','auto'];
+    const effective=(...keys)=>!control?'deny':
+      order[Math.min(...keys.map(k=>order.indexOf(rules[k])))]||'deny';
+    const names=actionNames();
+    const actions=actionKeys.filter(k=>k!=='submit').map(k=>[k==='swipe'?localText('滑动','Swipe'):names[k],effective(k)]);
+    actions.push([localText('拖动','Drag'),effective('tap','swipe')]);
+    const submits=[['tap',localText('点按发送','Tap send')],['text',localText('输入并提交','Type & submit')],['key',localText('回车','Enter')]];
+    if (submits.every(([key])=>effective(key,'submit')==='deny')) {
+      actions.push([names.submit,'deny']);
+    } else {
+      for (const [key,label] of submits) actions.push([label,effective(key,'submit')]);
+    }
+    const desktop=[];
+    if(viewer==='control') {
+      const allow=(label,...keys)=>{
+        if(['session','auto'].includes(effective(...keys)))desktop.push(label);
+      };
+      allow(localText('点击与拖动','Click & drag'),'tap','swipe');
+      allow(localText('滚动','Scroll'),'swipe');
+      allow(names.text,'text');
+      allow(names.key,'key');
+      allow(localText('回车','Enter'),'key','submit');
+      allow(localText('重开','Reopen'),'launch');
+    }
+    return {actions,desktop};
+  }
+
+  function accessReview(policy,bindings,appLabels) {
+    const {permissions:p,display_access:level,packages,shared_threads:chats}=policy;
+    const blocked=level==='off'||packages?.length===0;
+    const control=level==='control';
+    const labels=ruleNames();
+    const note=text=>'<p class="access-sub">'+escapeHtml(text)+'</p>';
+    const section=(icon,title,body)=>`<section class="permission-block"><h3>${accessIcon(icon)}${title}</h3>${body}</section>`;
+    const line=(label,value,rule='')=>`<div class="review-rule ${rule}"><b>${escapeHtml(label)}</b><span>${escapeHtml(value)}</span></div>`;
+    const join=items=>items.join(localText('、',', '));
+    const view=displayLabel('view');
+    const apps=Object.entries(p.apps);
+    if(packages==null)apps.push([null,uniformRules('session')]);
+    const rows=blocked?note(level==='off'?displayLabel('off'):localText('未允许任何应用','No apps allowed')):
+      apps.map(([pkg,rules])=>{
+        const {actions,desktop}=effectiveApp(rules,control,p.viewer);
+        const title=pkg?appLabelFor(pkg,appLabels?.get(pkg)):localText('其他应用','Other apps');
+        const groups=['auto','session','once','deny'].map(rule=>{
+          const matches=actions.filter(([,r])=>r===rule).map(([label])=>label);
+          return matches.length?line(labels[rule],join(matches),rule):'';
+        }).join('');
+        return `<article class="review-app"><strong>${escapeHtml(title)}</strong>${pkg&&pkg!==title?note(pkg):''}${
+          actions.every(([,rule])=>rule==='deny')?note(view):groups}${
+          p.viewer==='control'?line(localText('电脑输入','Desktop input'),desktop.length?join(desktop):localText('禁止','Blocked')):''}</article>`;
+      }).join('');
+    const restrictions=blocked||!control?'':note(localText('敏感操作仍需确认。普通点按也可能发送图片或表情。','Sensitive actions still ask. A tap can also send a sticker or photo.'));
+    const viewer=blocked||p.viewer==='off'?localText('不投屏','Off'):p.viewer==='view'?view:
+      localText('控制时按应用单独确认','Control asks separately for each app');
+    const desktop=section('desktop',localText('桌面投屏','Desktop viewer'),note(viewer)+
+      (!blocked&&p.viewer==='control'?line(actionNames().destroy,labels[p.viewer_destroy?'once':'deny']):''));
+    let messages=note(localText('未共享会话','No shared chats'));
+    if(chats.length){
+      const count=chats.length;
+      messages=note(localText('只读脱敏消息 · 已选 '+count+' 个会话',count+' selected · Read masked messages'))+
+        (p.message_packages?note(localText('保留原消息来源限制','Previous source limits apply')):'')+
+        line(localText('默认进度确认','Default progress'),labels[p.progress]);
+      const overrides=Object.entries(p.bindings);
+      if(overrides.length) {
+        const names=new Map((bindings||[]).map(row=>[row.binding_id,row.subscription]));
+        messages+='<div class="review-bindings">'+overrides.map(([id,rule],i)=>
+          line(names.get(id)||localText('绑定例外 ','Override ')+(i+1),labels[rule])).join('')+'</div>';
+      }
+    }
+    return section('allowed_apps',localText('应用与副屏','Apps & displays'),rows+restrictions)+desktop+
+      section('messages',localText('捕获的消息','Captured messages'),messages);
+  }
+
   function updateScopedCard(card) {
     if (card.editingScope) return;
     const level=card.querySelector('.display-access:checked').value, control=level==='control';
@@ -5460,16 +5805,9 @@
     const other=card.querySelector('.other-apps').checked;
     card.querySelector('.scope-other').textContent=!other?localText('禁止','Blocked'):control?
       localText('手机会话确认，敏感操作另行确认。','Phone session. Sensitive actions still ask.'):displayLabel('view');
-    const apps=card.scope.apps;
-    const list=card.querySelector('.scope-list');
-    const oldScroll=list.scrollTop;
-    list.innerHTML=Object.entries(apps).map(([pkg,rules])=>{
-      const preset=new Set(Object.values(rules)).size===1?rules.tap:null;
-      const label=!control||preset==='deny'?displayLabel('view'):ruleNames()[preset]||localText('自定义','Custom');
-      return `<button class="scope-link" data-package="${escapeHtml(pkg)}" onclick="openScopeEditor(this,'app')">
-        <strong>${escapeHtml(appLabelFor(pkg))}</strong><span>${label}</span>${accessIcon('next')}</button>`;
-    }).join('')||`<div class="scope-empty">${other?localText('所有应用遵循下方设置','All apps use the setting below'):localText('尚未允许应用','No apps allowed')}</div>`;
-    list.scrollTop=oldScroll;
+    const configured=Object.keys(card.scope.apps).length;
+    card.querySelector('.add-scope .scope-count').textContent=configured
+      ?localText(configured+' 个已设置',configured+' configured'):localText('未设置','None');
     for (const input of card.querySelectorAll('.viewer-mode')) {
       input.disabled=input.value!=='off' && (disabled || input.value==='control' && !control);
       if(input.checked&&input.disabled)card.querySelector('.viewer-mode[value='+(disabled?'off':'view')+']').checked=true;
@@ -5482,7 +5820,7 @@
     const hasChats=chosenThreads(card.querySelector('.share-entry[data-ids]')).length>0;
     const progress=card.querySelector('[data-permission=progress]');
     progress.disabled=!hasChats;
-    if(!hasChats){progress.value='deny';card.scope.bindings={};}
+    if(!hasChats){setScopeChoice(progress,'deny');card.scope.bindings={};}
     const binding=card.querySelector('.by-binding');
     binding.disabled=!hasChats;
     const count=Object.keys(card.scope.bindings).length;
@@ -5498,12 +5836,12 @@
 
   function scopePreset(button,rule) {
     const panel=button.closest('.scope-editor');
-    for(const input of panel.querySelectorAll('select'))input.value=rule;
+    for(const input of panel.querySelectorAll('.scope-choice'))setScopeChoice(input,rule);
     showScopePreset(panel);
   }
 
   function showScopePreset(panel) {
-    const values=[...panel.querySelectorAll('select')].map(s=>s.value);
+    const values=[...panel.querySelectorAll('.scope-choice')].map(s=>s.value);
     for(const btn of panel.querySelectorAll('[data-preset]')) {
       const active=values.every(v=>v===btn.dataset.preset);
       btn.classList.toggle('active',active);
@@ -5511,54 +5849,185 @@
     }
   }
 
-  async function openScopeEditor(button,kind) {
+  // This selection is a working set for one edit. It is never the allow list.
+  let appPicker=null;
+  function validAppPackage(pkg) {
+    return pkg.length<=255 && /^[A-Za-z]\w*(?:\.[A-Za-z]\w*)+$/.test(pkg) &&
+      !['io.local.phonebridge','io.local.phonecapture','io.local.vdhost'].includes(pkg);
+  }
+
+  async function openAppPicker(button) {
     const card=button.closest('.agent-policy'), agent=editingAgent;
+    if(!card?.scope || appPicker || !agent || agentSaving || !lastMeta.local_uds)return;
+    const apps=new Map(Object.keys(card.scope.apps).map(pkg=>[pkg,appLabelFor(pkg,card.appLabels?.get(pkg))]));
+    const state=appPicker={card,apps,selected:new Set(),loading:true};
+    const search=document.getElementById('scopeSearch');
+    search.value='';
+    search.placeholder=localText('搜索应用或输入包名','Search apps or enter a package');
+    search.setAttribute('aria-label',search.placeholder);
+    document.getElementById('scopeAppsTitle').textContent=localText('选择应用','Choose apps');
+    document.getElementById('scopeAppsHint').textContent=localText('可多选，只修改选中的应用','Select one or more apps to edit');
+    renderAppPicker(true);
+    showSheet(document.getElementById('scopeAppsScrim'));
+    let result;
+    try { result=await callRpc('list_launcher_apps',{}); } catch {}
+    if(appPicker!==state || editingAgent!==agent || !card.isConnected)return;
+    state.loading=false;
+    const catalog=result?.ok && result.data?.apps;
+    state.unavailable=!catalog || typeof catalog!=='object' || Array.isArray(catalog);
+    if(!state.unavailable) {
+      for(const [pkg,label] of Object.entries(catalog)) {
+        if(validAppPackage(pkg)&&typeof label==='string') apps.set(pkg,appLabelFor(pkg,label));
+      }
+    }
+    renderAppPicker();
+  }
+
+  function closeAppPicker() {
+    if(!appPicker || appPicker.card.editingScope)return;
+    appPicker=null;
+    hideSheet(document.getElementById('scopeAppsScrim'),()=>{
+      document.getElementById('scopeCandidates').replaceChildren();
+      document.getElementById('scopeSearch').value='';
+    });
+  }
+
+  function updateAppCount() {
+    const n=appPicker.selected.size;
+    const next=document.getElementById('scopeAppsNext');
+    next.disabled=!n;
+    next.textContent=localText('设置权限','Edit permissions')+(n?' ('+n+')':'');
+  }
+
+  function toggleApp(input) {
+    const {selected,card}=appPicker;
+    if(input.checked) {
+      if(new Set([...Object.keys(card.scope.apps),...selected,input.value]).size>64){
+        input.checked=false;
+        return showToast(localText('最多可设置 64 个应用','Up to 64 apps can be configured'));
+      }
+      selected.add(input.value);
+      if(!appPicker.apps.has(input.value))appPicker.apps.set(input.value,appLabelFor(input.value));
+    } else selected.delete(input.value);
+    updateAppCount();
+  }
+
+  function renderAppPicker(reset=false) {
+    if(!appPicker)return;
+    const {apps,card,selected,loading,unavailable}=appPicker;
+    const query=document.getElementById('scopeSearch').value.trim(), match=query.toLowerCase();
+    const list=document.getElementById('scopeCandidates');
+    const control=card.querySelector('.display-access:checked').value==='control';
+    const configured=[], available=[];
+    const row=([pkg,name])=>{
+      const rules=card.scope.apps[pkg];
+      const preset=rules && new Set(Object.values(rules)).size===1?rules.tap:null;
+      const policy=!control||preset==='deny'?displayLabel('view'):ruleNames()[preset]||localText('自定义','Custom');
+      return `<label class="app-row"><input type="checkbox" value="${escapeHtml(pkg)}" ${selected.has(pkg)?'checked':''} onchange="toggleApp(this)">
+        <span><bdi>${escapeHtml(name)}</bdi>${name!==pkg?`<span class="access-sub">${escapeHtml(pkg)}</span>`:''}
+        ${rules?`<span class="access-sub app-policy">${policy}</span>`:''}</span></label>`;
+    };
+    for(const [pkg,name] of apps){
+      if(match && !pkg.toLowerCase().includes(match) && !name.toLowerCase().includes(match))continue;
+      (Object.hasOwn(card.scope.apps,pkg)?configured:available).push([pkg,name]);
+    }
+    const group=(title,items)=>items.length?`<div class="app-group">${title}</div>`+
+      items.sort((a,b)=>a[1].localeCompare(b[1],resolvedLang)).map(row).join(''):'';
+    let html=group(localText('已单独设置','Configured'),configured)+group(localText('可选应用','Available'),available);
+    if(validAppPackage(query)&&!apps.has(query)) {
+      html=group(localText('手动添加','Add by package'),[[query,appLabelFor(query)]])+html;
+    }
+    const note=loading?tr('msg_loading'):unavailable?localText('未能获取应用列表。可以手动输入包名。','App list unavailable. Enter a package name manually.'):
+      html?'':localText('没有匹配的应用。也可以输入完整包名。','No matches. You can enter a full package name.');
+    list.innerHTML=(note?`<p class="app-note">${note}</p>`:'')+html;
+    if(reset)list.scrollTop=0;
+    updateAppCount();
+  }
+
+  function editSelectedApps() {
+    if(!appPicker?.selected.size)return;
+    document.getElementById('scopeSearch').blur();
+    openScopeEditor(null,'app');
+  }
+
+  async function openScopeEditor(button,kind) {
+    const card=kind==='app'?appPicker?.card:button.closest('.agent-policy'), agent=editingAgent;
     if(!card?.scope || card.editingScope || !agent || agentSaving)return;
-    const body=card.closest('.access-body'), panel=card.querySelector('.scope-editor');
-    const pkg=button.dataset.package;
-    const page=card.editingScope={kind,pkg,scroll:body.scrollTop};
-    const save=document.getElementById('saveAccessBtn');
+    const scrim=document.getElementById('scopeEditorScrim');
+    const panel=scrim.querySelector('.scope-editor');
+    const page=card.editingScope={kind};
+    const save=document.getElementById('scopeEditorDone');
+    const title=document.getElementById('scopeEditorTitle');
     save.textContent=localText('完成','Done');
     save.disabled=kind==='bindings';
     card.classList.add('scope-open');
-    document.getElementById('accessTitle').textContent=kind==='bindings'?localText('确认进度','Confirm progress'):
-      (pkg?appLabelFor(pkg):localText('添加应用','Add app'));
-    const sub=document.getElementById('accessSubtitle');
-    sub.classList.remove('access-save-note');
-    sub.textContent=agent.name;
-    body.scrollTop=0;
+    scrim.dataset.kind=kind;
+    document.getElementById('scopeEditorSubtitle').textContent=agent.name;
+    panel.classList.toggle('review-access',kind==='preview');
+    panel.oninput=null;
+    const present=()=>{
+      showSheet(scrim);
+      document.getElementById('scopeEditorBody').scrollTop=0;
+    };
+    if(kind==='preview') {
+      const draft=scopedDraft(card);
+      const dirty=JSON.stringify(draft)!==initialAccess;
+      title.textContent=dirty?localText('保存后生效','After saving'):localText('有效权限','Effective access');
+      save.textContent=localText('返回设置','Back to settings');
+      panel.innerHTML=accessReview(draft,card.bindingLabels,card.appLabels);
+      present();
+      if(Object.keys(draft.permissions.bindings).length && !card.bindingLabels) {
+        const res=await callRpc('manage_subscriptions',{sha384:agent.sha384,op:'list'});
+        if(!card.isConnected || editingAgent!==agent || card.editingScope!==page)return;
+        if(res.ok&&Array.isArray(res.data?.subscriptions)){
+          card.bindingLabels=res.data.subscriptions;
+          panel.innerHTML=accessReview(draft,card.bindingLabels,card.appLabels);
+        }
+      }
+      return;
+    }
     if(kind==='bindings') {
+      title.textContent=localText('按绑定设置','By binding');
       panel.textContent=tr('msg_loading');
+      present();
       const res=await callRpc('manage_subscriptions',{sha384:agent.sha384,op:'list'});
       if(!card.isConnected || editingAgent!==agent || card.editingScope!==page)return;
       if(!res.ok||!Array.isArray(res.data?.subscriptions)){
         panel.textContent=localText('获取绑定失败，请返回重试。','Could not load bindings. Go back to retry.');
         return;
       }
+      card.bindingLabels=res.data.subscriptions;
       const names={inherit:localText('默认','Default'),...ruleNames()};
-      panel.innerHTML=`<h3>${localText('按绑定设置','By binding')}</h3><p class="access-sub">${localText('默认设置适用于新绑定。改名保留例外。','New bindings use the default. Overrides follow a rename.')}</p>`+
-        (res.data.subscriptions.map(row=>{
-          if(!/^b:[0-9a-f]{32}$/.test(row.binding_id))return '';
-          return scopeChoice(row.binding_id,row.subscription,card.scope.bindings[row.binding_id]||'inherit',names);
-        }).join('')||`<p>${localText('暂无绑定','No bindings yet')}</p>`);
+      const rows=res.data.subscriptions.filter(row=>/^b:[0-9a-f]{32}$/.test(row.binding_id));
+      const progress=card.querySelector('[data-permission=progress]').value;
+      panel.innerHTML=rows.length?`<p class="access-sub">${localText('默认进度确认','Default progress')} · ${ruleNames()[progress]}</p>`+
+        rows.map(row=>scopeChoice(row.binding_id,row.subscription,card.scope.bindings[row.binding_id]||'inherit',names)).join(''):
+        `<p>${localText('暂无绑定','No bindings yet')}</p>`;
       save.disabled=false;
+      if(!rows.length)save.textContent=localText('返回设置','Back to settings');
+      layoutSheets();
       return;
     }
-    const rules=card.scope.apps[pkg]||uniformRules('deny');
+    const packages=page.packages=[...appPicker.selected];
+    const n=packages.length;
+    const label=pkg=>appLabelFor(pkg,appPicker.apps.get(pkg));
+    title.textContent=n===1?label(packages[0]):localText(n+' 个应用的权限','Permissions for '+n+' apps');
     const control=card.querySelector('.display-access:checked').value==='control';
+    const originals=packages.map(pkg=>card.scope.apps[pkg]||uniformRules('deny'));
+    const rules=Object.fromEntries(actionKeys.map(k=>[k,originals.every(r=>r[k]===originals[0][k])?originals[0][k]:'mixed']));
     const removeLabel=card.querySelector('.other-apps').checked
-      ?localText('改用其他应用的设置','Use other apps setting')
-      :localText('移除应用','Remove app');
-    panel.innerHTML=(pkg?`<div class="access-sub mono">${escapeHtml(pkg)}</div>`:
-      `<input class="scope-package" type="text" autocomplete="off" spellcheck="false" autocapitalize="off" aria-label="${localText('应用包名','Package name')}" placeholder="${localText('应用包名','Android package name')}">
-      <div class="scope-presets">${['com.tencent.mobileqq','com.tencent.mm'].filter(p=>!Object.hasOwn(card.scope.apps,p)).map(p=>
-        `<button class="chip" onclick="this.closest('.scope-editor').querySelector('input').value='${p}'">${appLabelFor(p)}</button>`).join('')}</div>`)+
+      ?localText('改用未单独设置的规则','Use unlisted app rules')
+      :localText('移除应用','Remove from list');
+    panel.innerHTML=(n===1?`<div class="access-sub mono">${escapeHtml(packages[0])}</div>`:
+      `<details class="app-summary"><summary>${localText('已选应用','Selected apps')} · ${n}</summary>${packages.map(pkg=>
+        `<p><bdi>${escapeHtml(label(pkg))}</bdi>${label(pkg)!==pkg?`<span class="access-sub">${escapeHtml(pkg)}</span>`:''}</p>`).join('')}</details>`)+
       (control?`<div class="segmented scope-presets">${Object.entries({deny:localText('仅观看','View'),session:localText('手机确认','Ask'),auto:localText('自动','Auto')}).map(([r,t])=>
         `<button class="seg-btn" data-preset="${r}" onclick="scopePreset(this,'${r}')">${t}</button>`).join('')}</div>
         ${actionKeys.map(k=>scopeChoice(k,actionNames()[k],rules[k])).join('')}
         <p class="access-sub">${localText('敏感操作仍需确认。点按也可能发送表情或图片，仅观看可禁止所有输入。','Sensitive actions still ask. A tap can send a sticker or photo. Choose View to block all input.')}</p>`
         :`<p>${localText('仅允许查看副屏。','View only.')}</p>`)+
-      (pkg?`<button class="btn danger btn-full" onclick="finishScopeEditor(true,true)">${removeLabel}</button>`:'');
+      (packages.every(pkg=>Object.hasOwn(card.scope.apps,pkg))?`<button class="btn danger btn-full" onclick="finishScopeEditor(true,true)">${removeLabel}</button>`:'');
+    present();
     panel.oninput=()=>showScopePreset(panel);
     showScopePreset(panel);
   }
@@ -5566,28 +6035,35 @@
   function finishScopeEditor(apply,remove=false) {
     const card=document.querySelector('#agentEditor .agent-policy'),page=card?.editingScope;
     if (!page)return;
-    const panel=card.querySelector('.scope-editor');
-    if(apply) {
-      const entries=[...panel.querySelectorAll('select')].map(s=>[s.dataset.permission,s.value]);
+    const scrim=document.getElementById('scopeEditorScrim');
+    const panel=scrim.querySelector('.scope-editor');
+    if(apply && document.getElementById('scopeEditorDone').disabled)return;
+    if(apply && page.kind!=='preview') {
+      const entries=[...panel.querySelectorAll('.scope-choice')].map(s=>[s.dataset.permission,s.value]);
       if(page.kind==='bindings'){
-        card.scope.bindings=Object.fromEntries(entries.filter(([,r])=>r!=='inherit'));
+        for(const [id,rule] of entries) {
+          if(rule==='inherit')delete card.scope.bindings[id];
+          else card.scope.bindings[id]=rule;
+        }
       }else{
-        const pkg=page.pkg||panel.querySelector('.scope-package').value.trim();
-        if(!/^[A-Za-z][\w]*(?:\.[A-Za-z][\w]*)+$/.test(pkg)||pkg.length>255)
-          return showToast(localText('请输入有效的应用包名','Enter a valid package name'));
-        if(!page.pkg && (Object.hasOwn(card.scope.apps,pkg)||Object.keys(card.scope.apps).length>=64))
-          return showToast(localText('已添加或已达到上限','Already listed or limit reached'));
-        if(remove)delete card.scope.apps[pkg];
-        else card.scope.apps[pkg]=entries.length?Object.fromEntries(entries):card.scope.apps[pkg]||uniformRules('deny');
+        card.appLabels??=new Map();
+        for(const pkg of page.packages){
+          if(remove) {
+            delete card.scope.apps[pkg];
+            card.appLabels.delete(pkg);
+            continue;
+          }
+          const original=card.scope.apps[pkg]||uniformRules('deny');
+          card.scope.apps[pkg]=entries.length?Object.fromEntries(entries.map(([k,r])=>[k,r==='mixed'?original[k]:r])):original;
+          card.appLabels.set(pkg,appPicker.apps.get(pkg));
+        }
       }
     }
     card.editingScope=null;
-    panel.replaceChildren();
-    panel.oninput=null;
     card.classList.remove('scope-open');
-    document.getElementById('accessTitle').textContent=editingAgent.name;
+    hideSheet(scrim,()=>panel.replaceChildren());
+    if(apply && page.kind==='app')closeAppPicker();
     updateScopedCard(card);
-    card.closest('.access-body').scrollTop=page.scroll;
   }
 
   function displayPermissions(policy) {
@@ -5972,9 +6448,9 @@
     const granted=new Set(available.map(c=>c.conversation_id));
     const full=subscriptions.length>=limit;
     page.form={picking:true};
-    document.getElementById('accessTitle').textContent=localText('选择订阅','Choose subscription');
-    document.getElementById('accessSubtitle').textContent=editingAgent.name;
-    const save=document.getElementById('saveAccessBtn');
+    page.title.textContent=localText('选择订阅','Choose subscription');
+    page.subtitle.textContent=editingAgent.name;
+    const save=page.save;
     save.disabled=true;
     save.textContent='';
     const choices=definitions.map((d,i)=>{
@@ -6010,9 +6486,9 @@
     const ids=new Set(def.threads);
     const shared=available.filter(c=>ids.has(c.conversation_id));
     const full=subscriptions.length>=limit;
-    const save=document.getElementById('saveAccessBtn');
-    document.getElementById('accessTitle').textContent=localText('新建绑定','New binding');
-    document.getElementById('accessSubtitle').textContent='';
+    const save=page.save;
+    page.title.textContent=localText('新建绑定','New binding');
+    page.subtitle.textContent='';
     save.textContent=additions.length ? localText('保存会话授权','Save chat access') : localText('绑定','Bind');
     save.disabled=full || (!shared.length && !additions.length);
     const review=shared.length<ids.size && !full && hasConversationSharing;
@@ -6069,7 +6545,7 @@
     openConfirm(localText('共享给 ','Share with ')+name,note,async()=>{
       if (!current() || page.busy || agentSaving) return;
       page.busy=page.panel.inert=true;
-      document.getElementById('saveAccessBtn').disabled=true;
+      page.save.disabled=true;
       try {
         const chats={add:additions.map(row=>row.id),remove:[],
           subscription:{definition_id:def.id,revision:def.revision}};
@@ -6150,8 +6626,7 @@
         closeUtility(scrim);
         openAccessSheet(index);
         if (editingAgent?.sha384 !== sha384) return;
-        openSubscriptions(document.querySelector('#agentEditor .share-entry:not([data-ids])'));
-        if (subscriptionPage) subscriptionPage.overviewScroll = position;
+        openSubscriptions(document.querySelector('#agentEditor .share-entry:not([data-ids])'),{overviewScroll:position});
       };
       section.append(button);
     }
@@ -6173,12 +6648,20 @@
     if (JSON.stringify(policyDraft(card)) !== initialAccess) return saveAgentPolicy(true);
     const body = button.closest('.access-body');
     const panel = document.getElementById('subscriptionPanel');
-    subscriptionPage = {...origin,body,panel,scroll:body.scrollTop,pin:editingAgent.sha384,card,busy:false};
-    body.classList.add('hidden');
+    const nested=!origin.fromCatalog && !origin.direct && origin.overviewScroll===undefined;
+    const scrim=document.getElementById(nested?'bindingScrim':'accessScrim');
+    const page=subscriptionPage = {...origin,body,panel,scroll:body.scrollTop,pin:editingAgent.sha384,card,busy:false,
+      title:scrim.querySelector('.access-heading .card-title'),subtitle:scrim.querySelector('.access-heading .access-sub'),
+      save:scrim.querySelector('.access-footer button')};
+    if (nested) scrim.querySelector('.access-footer').before(panel);
+    else body.classList.add('hidden');
     panel.classList.remove('hidden');
+    panel.inert=false;
     panel.textContent = tr('msg_loading');
-    document.getElementById('accessTitle').textContent = subscriptionsTitle();
-    document.getElementById('accessSubtitle').textContent = editingAgent.name;
+    page.title.textContent=subscriptionsTitle();
+    page.subtitle.textContent=editingAgent.name;
+    page.save.textContent=localText('完成','Done');
+    if(nested)showSheet(scrim);
     return subscriptionRequest({op:'list'});
   }
 
@@ -6207,16 +6690,17 @@
       closeAccessSheet();
       return showSubscriptionOverview(page.overviewScroll);
     }
-    restoreAccessBody();
+    hideSheet(document.getElementById('bindingScrim'),()=>{
+      if(!subscriptionPage)restoreAccessBody();
+    });
     page.body.scrollTop = page.scroll;
-    document.getElementById('accessTitle').textContent = editingAgent.name;
     updateAccessEditor(page.card);
   }
 
   async function subscriptionRequest(request) {
     const page = subscriptionPage;
     if (!page || page.busy || page.pin !== editingAgent?.sha384) return;
-    const save = document.getElementById('saveAccessBtn');
+    const save = page.save;
     save.disabled = true;
     page.busy = true;
     page.panel.inert = true;
@@ -6295,9 +6779,9 @@
     const page = subscriptionPage;
     const {subscriptions,available,limit} = page.data;
     page.form = null;
-    document.getElementById('accessTitle').textContent = subscriptionsTitle();
-    document.getElementById('accessSubtitle').textContent = editingAgent.name;
-    const save = document.getElementById('saveAccessBtn');
+    page.title.textContent = subscriptionsTitle();
+    page.subtitle.textContent = editingAgent.name;
+    const save = page.save;
     save.disabled = false;
     save.textContent = localText('完成','Done');
     const picking = supportsCatalog;
@@ -6352,9 +6836,9 @@
     if (!item?.revision) return;
     page.form={rename:item};
     const def=page.data.definitions?.find(d=>d.id===item.definition_id);
-    document.getElementById('accessTitle').textContent=localText('修改绑定名','Rename binding');
-    document.getElementById('accessSubtitle').textContent=def?'':editingAgent.name;
-    const save=document.getElementById('saveAccessBtn');
+    page.title.textContent=localText('修改绑定名','Rename binding');
+    page.subtitle.textContent=def?'':editingAgent.name;
+    const save=page.save;
     save.textContent=localText('保存','Save');
     save.disabled=true;
     page.panel.innerHTML=`${bindingContext(def)}
@@ -6410,9 +6894,9 @@
     const name = previous?.subscription || (subscriptions.some(s=>s.subscription==='default')?'':'default');
     const title = def ? localText('新建绑定','New binding') :
       previous ? localText('重设进度','Reset progress') : localText('新建订阅','New subscription');
-    document.getElementById('accessTitle').textContent=title;
-    document.getElementById('accessSubtitle').textContent=def ? '' : editingAgent.name;
-    document.getElementById('saveAccessBtn').textContent = def ? localText('绑定','Bind') :
+    page.title.textContent=title;
+    page.subtitle.textContent=def ? '' : editingAgent.name;
+    page.save.textContent = def ? localText('绑定','Bind') :
       previous ? localText('重设进度','Reset progress') : localText('启用订阅','Enable subscription');
     const field = supportsCatalog && selected
       ? `<span class="binding-title">${accessIcon('link')}${localText('绑定名称','Binding name')}</span>`
@@ -6453,7 +6937,7 @@
     if (!page || page.busy || !lastMeta.local_uds || page.pin!==editingAgent?.sha384) return;
     if (!page.data) return subscriptionRequest({op:'list'});
     if (!page.form) return leaveSubscriptions();
-    if (page.form.picking || document.getElementById('saveAccessBtn').disabled) return;
+    if (page.form.picking || page.save.disabled) return;
     if (page.form.additions?.length) return saveBindingAccess(page);
     const {previous,start,def,rename}=page.form;
     const name=document.getElementById('subscriptionName').value.trim();
@@ -6504,12 +6988,10 @@
     const {button,selected,scroll,binding}=state;
     sharePicker=null;
     const panel=document.getElementById('sharePicker');
-    panel.classList.add('hidden');
-    panel.replaceChildren();
+    hideSheet(document.getElementById('shareScrim'),()=>panel.replaceChildren());
     if (binding) {
       if (subscriptionPage!==binding || binding.pin!==editingAgent?.sha384) return;
       if (apply) binding.form.additions=state.choices.filter(row=>selected.has(row.id));
-      binding.panel.classList.remove('hidden');
       renderBindingAccess(binding);
       binding.panel.scrollTop=scroll;
       return;
@@ -6519,9 +7001,7 @@
       button.querySelector('.access-sub').textContent=sharingLabel(selected.size);
     }
     const body=button.closest('.access-body');
-    body.classList.remove('hidden');
     body.scrollTop=scroll;
-    document.getElementById('accessTitle').textContent=editingAgent.name;
     updateAccessEditor(button.closest('.agent-policy'));
   }
 
@@ -6530,8 +7010,8 @@
     const ready=!loading && !failed;
     const count=selected.size-(binding?0:missing.length);
     const status=binding ? localText('新增 '+count+' 个会话',count+' to share') : localText('已选 '+count+' 个会话',count+' selected');
-    document.getElementById('accessSubtitle').textContent=editingAgent.name+(ready?' · '+status:'');
-    document.getElementById('saveAccessBtn').disabled=!ready;
+    document.getElementById('shareSubtitle').textContent=editingAgent.name+(ready?' · '+status:'');
+    document.getElementById('shareDone').disabled=!ready;
     const clear=document.getElementById('clearShared');
     if (clear) clear.disabled=!ready || !count;
     const select=document.getElementById('selectListed');
@@ -6681,10 +7161,8 @@
       packages:draft.permissions?draft.permissions.message_packages:draft.packages,capacity:64-(binding?grants.length:0),
       original:new Set(grants),selected:new Set(binding ? binding.form.additions.map(row=>row.id) : grants),
       entries:new Map(),missing:[],loading:true,failed:false};
-    body.classList.add('hidden');
-    document.getElementById('accessTitle').textContent=binding
+    document.getElementById('shareTitle').textContent=binding
       ? localText('新增共享会话','Share chats') : localText('选择会话','Choose chats');
-    document.getElementById('accessSubtitle').classList.remove('access-save-note');
     panel.innerHTML=`<div class="share-note">${localText(
       '授权后，共用此身份的客户端可随时读取历史和新消息。发送人用化名，群名和正文可见。',
       'All clients using this identity can read past and new messages without prompts. Senders use aliases. Group names and text are visible.')}</div>
@@ -6698,9 +7176,9 @@
           <button class="btn btn-tonal btn-sm" id="selectListed" onclick="selectListChats()"></button></div>`:''}
       </div>
       <div id="shareOptions"></div>`;
-    panel.classList.remove('hidden');
+    showSheet(document.getElementById('shareScrim'));
     panel.scrollTop=0;
-    document.getElementById('saveAccessBtn').textContent=localText('完成选择','Use selection');
+    document.getElementById('shareDone').textContent=localText('完成选择','Use selection');
     renderShareOptions();
     const current=()=>sharePicker===state;
     try {
@@ -6826,15 +7304,15 @@
     const editor=document.getElementById('agentEditor');
     editor.innerHTML=agentDetails(agent,hasPhoneApproval);
     const card=editor.querySelector('.agent-policy');
-    if(card.querySelector('.scope-editor'))card.scope=scopedModel(agent.policy);
+    if(card.querySelector('.scope-apps'))card.scope=scopedModel(agent.policy);
     initialAccess=JSON.stringify(policyDraft(card));
     updateAccessEditor(card);
     return card;
   }
 
-  let accessOpening = 0;
   function restoreAccessBody() {
     const panel = document.getElementById('subscriptionPanel');
+    document.querySelector('#accessScrim .access-footer').before(panel);
     panel.classList.add('hidden');
     panel.replaceChildren();
     document.querySelector('#accessScrim .access-body').classList.remove('hidden');
@@ -6846,11 +7324,9 @@
     editingAgent = pairing ? null : registeredAgents[index];
     if (!pairing && !editingAgent) return;
     const scrim = document.getElementById('accessScrim');
-    ++accessOpening;
     restoreAccessBody();
     const editor = document.getElementById('agentEditor');
     const save = document.getElementById('saveAccessBtn');
-    scrim.inert = false;
     editor.textContent = '';
     document.getElementById('inviteForm').classList.toggle('hidden', !pairing);
     document.getElementById('accessTitle').textContent = pairing ? tr('pair_new') : editingAgent.name;
@@ -6865,26 +7341,20 @@
     } else {
       mountAgentPolicy(editingAgent);
     }
-    scrim.classList.add('open');
+    showSheet(scrim);
     scrim.querySelector('.access-body').scrollTop = 0;
-    syncScrollLock();
   }
 
   function closeAccessSheet() {
+    if(activeScopeChoice)return closeScopeOptions();
     if(document.querySelector('#agentEditor .scope-open'))return finishScopeEditor(false);
+    if(appPicker)return closeAppPicker();
     if (sharePicker) return finishSharePicker(false);
     if (subscriptionPage) return leaveSubscriptions();
     editingAgent = null;
     const scrim = document.getElementById('accessScrim');
-    scrim.classList.remove('open');
-    scrim.inert = true;
     document.getElementById('inviteCode').value = '';
-    syncScrollLock();
-    // Keep the sheet at its original height while it slides offscreen.
-    const opening = accessOpening;
-    const motion = scrim.querySelector('.sheet').getAnimations();
-    Promise.allSettled(motion.map(a => a.finished)).then(() => {
-      if (opening !== accessOpening || scrim.classList.contains('open')) return;
+    hideSheet(scrim,()=>{
       document.getElementById('agentEditor').textContent = '';
       document.getElementById('pairApproval').textContent = '';
       restoreAccessBody();
@@ -6892,7 +7362,9 @@
   }
 
   function commitAccessSheet() {
+    if(activeScopeChoice)return;
     if(document.querySelector('#agentEditor .scope-open'))return finishScopeEditor(true);
+    if(appPicker)return editSelectedApps();
     if (sharePicker) return finishSharePicker(true);
     if (subscriptionPage) return saveSubscription();
     if (editingAgent) saveAgentPolicy();
@@ -7379,8 +7851,6 @@
     else if (editingAgent.policy?.shared_threads?.length) summary.push(localText('撤销全部消息共享','Stop sharing all conversations'));
     if(policy.permissions) {
       const scopes=policy.permissions;
-      if(shared_threads.length)summary.push(localText('确认进度 · ','Progress · ')+ruleNames()[scopes.progress]+
-        (Object.keys(scopes.bindings).length?localText('，含绑定例外',' with overrides'):''));
       const before=scopedModel(agent.policy);
       if(before.message_packages && !scopes.message_packages)
         summary.push(localText('移除原有消息来源限制','Remove previous message source limits'));
@@ -7389,15 +7859,6 @@
           if(!Object.hasOwn(scopes.apps,pkg))summary.push(appLabelFor(pkg)+localText(' 改用其他应用的设置',' will use the other apps setting'));
         }
       }
-      if(policy.display_access==='control'){
-        for(const [pkg,rules] of Object.entries(scopes.apps)){
-          if(JSON.stringify(before.apps[pkg])===JSON.stringify(rules) && displayLevel(agent.policy)==='control')continue;
-          const changes=actionKeys.filter(k=>!before.apps[pkg]||before.apps[pkg][k]!==rules[k]||displayLevel(agent.policy)!=='control');
-          const labels=changes.map(k=>actionNames()[k]+' · '+ruleNames()[rules[k]]);
-          summary.push(appLabelFor(pkg)+' — '+(new Set(Object.values(rules)).size===1?(rules.tap==='deny'?displayLabel('view'):ruleNames()[rules.tap]):labels.join(', ')));
-        }
-      }
-      summary.push(localText('投屏 · ','Viewer · ')+displayLabel(scopes.viewer)+(scopes.viewer_destroy?localText('，可申请销毁',' with destruction requests'):''));
     }else if (shared_threads?.length && policy.display_access) summary.push(policy.acknowledge
       ? localText('可确认订阅进度','Progress confirmation allowed') : localText('消息只读','Read-only messages'));
     if (continueToSubscriptions) summary.unshift(localText('保存授权并进入消息订阅','Save changes and open Subscriptions'));
@@ -7420,6 +7881,11 @@
         }
       } finally { card.inert = false; }
     }, groupedFingerprint(sha384), true);
+    if(policy.permissions) {
+      const review=document.getElementById('confirmReview');
+      review.innerHTML=accessReview(policy,card.bindingLabels,card.appLabels);
+      review.parentElement.scrollTop=0;
+    }
   }
 
   function changeLan(btn, stop, canDiscover) {
@@ -7552,8 +8018,10 @@
   }
 
   function postponeAgentRefresh() {
-    return document.hidden || pendingConfirmFn ||
-      document.querySelector('#accessScrim.open, #definitionScrim.open, #view-system.active #phoneService details[open], #requestsScrim.open .approval-choice[data-edited]');
+    if(document.hidden || pendingConfirmFn)return true;
+    if(document.querySelector('#requestsScrim.open'))
+      return !!document.querySelector('#requestsScrim.open .approval-choice[data-edited]');
+    return !!document.querySelector('#accessScrim.open, #definitionScrim.open, #view-system.active #phoneService details[open]');
   }
 
   async function loadAgents(quiet = false) {
@@ -7961,9 +8429,11 @@
   window.__bridgeConfigChanged = refreshAll;
   window.__reviewOperations = (request = '') => {
     if (!lastMeta.local_uds || pendingConfirmFn) return;
-    if (document.querySelector('.sheet-scrim.open')) window.__bridgeHandleBack();
-    selectView('agents');
-    window.scrollTo(0, 0);
+    // A notification may interrupt a local draft several sheets deep.
+    if (!document.querySelector('.sheet-scrim.open')) {
+      selectView('agents');
+      window.scrollTo(0, 0);
+    }
     showRequests(request);
     refreshAll();
   };

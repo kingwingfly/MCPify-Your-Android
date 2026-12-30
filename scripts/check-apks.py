@@ -231,6 +231,7 @@ def check(package, flavor):
         if flavor == "root":
             assert all(tag != "queries" for tag, _ in manifest)
         dex = archive.read("classes.dex")
+        assert b"LauncherCatalog" not in dex
         receivers = [a for tag, a in manifest if tag == "receiver" and a.get("name") == ".ApprovalReceiver"]
         assert len(receivers) == int(approvals)
         assert all(a.get("exported") is False for a in receivers)
@@ -250,7 +251,7 @@ def check(package, flavor):
             assert all(p.get("exported") is True and p.get("permission") ==
                        "android.permission.INTERACT_ACROSS_USERS_FULL" for p in providers), apk.name
             assert (b"get_secret" in dex) == (flavor == "noroot")
-        for cmd in (b"list_agents", b"decide_agent", b"decide_operation", b"end_temporary_grants", b"list_approval_history",
+        for cmd in (b"list_agents", b"list_launcher_apps", b"decide_agent", b"decide_operation", b"end_temporary_grants", b"list_approval_history",
                     b"clear_approval_history", b"set_agent_policy", b"rotate_server", b"pair_agent",
                     b"start_lan", b"stop_lan", b"set_retention", b"manage_subscriptions", b"set_inbox_read"):
             assert (cmd in dex) == (package == "phone-bridge"), (apk.name, cmd)
@@ -293,6 +294,8 @@ if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Run without -O to keep assertions enabled")
     signers, artwork = set(), set()
+    helper = (ROOT / "phone-vd-host/dist/shell_helper.dex").read_bytes()
+    assert b"Lio/local/phonemcp/LauncherCatalog;" in helper
     for package in ("phone-bridge", "phone-capture", "phone-vd-host"):
         signer, icons = check(package, "root")
         assert (signer, icons) == check(package, "noroot")

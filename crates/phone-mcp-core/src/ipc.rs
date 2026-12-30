@@ -64,6 +64,7 @@ pub enum UiRpcCmd {
     StopLan,
     SetRetention,
     ListAgents,
+    ListLauncherApps,
     ListApprovalHistory,
     ClearApprovalHistory,
     DecideOperation,
@@ -118,6 +119,7 @@ impl UiRpcCmd {
                     | Self::StopLan
                     | Self::SetRetention
                     | Self::ListAgents
+                    | Self::ListLauncherApps
                     | Self::ListApprovalHistory
                     | Self::ClearApprovalHistory
                     | Self::DecideOperation
@@ -347,6 +349,9 @@ pub enum IpcMessage {
     },
     ApprovalChanged {
         operations: Vec<serde_json::Value>,
+        /// A navigation hint for the signed Manager, never a decision token.
+        #[serde(default)]
+        pairing_pending: bool,
     },
     VdStateEvent {
         #[serde(default)]
@@ -552,6 +557,7 @@ mod tests {
         assert!(!UiRpcCmd::VdHumanRelease.allowed_for(PeerRole::Bridge));
         for cmd in [
             UiRpcCmd::ListAgents,
+            UiRpcCmd::ListLauncherApps,
             UiRpcCmd::ListApprovalHistory,
             UiRpcCmd::ClearApprovalHistory,
             UiRpcCmd::DecideOperation,

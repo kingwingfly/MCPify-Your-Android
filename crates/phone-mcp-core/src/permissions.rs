@@ -152,7 +152,7 @@ impl Permissions {
         Ok(())
     }
 }
-pub(crate) fn valid_package(pkg: &str) -> bool {
+pub fn valid_package(pkg: &str) -> bool {
     pkg.len() <= 255
         && pkg.contains('.')
         && pkg.split('.').all(|part| {

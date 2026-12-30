@@ -6,6 +6,7 @@ mod bridge_ipc;
 mod gate;
 mod image_som;
 mod lan;
+mod launcher_apps;
 mod mcp_access;
 mod mcp_act;
 mod mcp_readonly;

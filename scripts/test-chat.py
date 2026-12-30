@@ -20,7 +20,7 @@ from xml.etree import ElementTree
 
 from chat_client import metric, run_model, verify_flow
 from emulator_input import CHAT, CHAT_APK
-from emulator_sdk import CACHE, emulator, prepare
+from emulator_sdk import CACHE, GuestCommandError, emulator, prepare
 from mcp_test import BIN, INIT, ROOT, call, panel, process, require
 
 MANAGER = ROOT / "phone-bridge/dist/phone-bridge-root.apk"
@@ -186,11 +186,111 @@ class ChatGuest:
         else:
             raise RuntimeError("Temporary Gateway not ready")
         if not client:
-            self.act = self.connect(
-                stack, "act", {"manage_virtual_display", "launch_app", "handoff", "tap", "batch"}
-            )
+            actions = {"manage_virtual_display", "launch_app", "handoff", "tap", "batch"}
+            self.act = self.connect(stack, "act", actions)
+            self.other = self.connect(stack, "act", actions)
             self.read = self.connect(stack, "readonly", {"get_screen_tree", "get_screen_image", "wait_for"})
             self.needs_approval = True
+            self.pairing_alert()
+
+    def pairing_alert(self):
+        """Exercise the separate ADB submitter while the signed Manager is in the background."""
+        pki = self.home / "pending" / "pki"
+        name = "prism-candidate"
+        subprocess.run(
+            [BIN / "phone-mcp-ctl", "--pki-dir", pki, "agent", "request", "--name", name],
+            check=True, timeout=20, capture_output=True,
+        )
+        data = (pki / "request.json").read_bytes()
+        authority = f"{self.base}/bin/phone-mcpd --mode root --data-dir {self.base} authority"
+        identity = f"--name {name} --sha384 {digest(data)}"
+        shell = self.guest.shell
+
+        def wait_for_alert(present):
+            for _ in range(40):
+                if ("|io.local.phonebridge|0|" in shell("cmd notification list")) == present:
+                    return
+                time.sleep(.2)
+            raise RuntimeError("Pairing alert did not follow the pending list")
+
+        wait_for_alert(False)
+        self.root(f"{authority} submit {identity}", data)
+        wait_for_alert(True)
+        shell("cmd statusbar expand-notifications; sleep .7")
+        rows = [(k, b) for k, pkg, b in self.items() if pkg == "com.android.systemui"]
+        require(not any(name in k or digest(data)[:12] in k for k, _ in rows), "Pairing details on alert")
+        cards = [bounds for k, bounds in rows if k == "pairing request"]
+        require(len(cards) == 1, "Expected one private pairing alert")
+        x, y, r, b = cards[0]
+        require(0 <= x < r <= 900 and 0 <= y < b <= 1860, "Unexpected pairing alert bounds")
+        shell(f"input tap {(x + r) // 2} {(y + b) // 2}")
+        # SystemUI hands focus over before WebView publishes its accessibility
+        # tree. Allow time between UiAutomation connections. Never repeat the tap.
+        for _ in range(30):
+            if "io.local.phonebridge" in shell("dumpsys window | grep mCurrentFocus || true"):
+                break
+            time.sleep(.3)
+        else:
+            raise RuntimeError("Pairing alert did not open Manager")
+        for _ in range(4):
+            labels = {k for k, pkg, _ in self.items() if pkg == "io.local.phonebridge"}
+            if {"requests", name, "pair only", "approve"} <= labels:
+                break
+            time.sleep(1.5)
+        else:
+            raise RuntimeError("Pairing alert did not open the pending request")
+        self.root(f"{authority} decide {identity} --action reject")
+        wait_for_alert(False)
+        print("PASS  ADB pairing alert opened Manager for review and cleared on rejection")
+        self.check_app_picker()
+        shell("input keyevent KEYCODE_HOME")
+
+    def check_app_picker(self):
+        """Use the signed Manager on the disposable guest, leaving its policy untouched."""
+        shell = self.guest.shell
+
+        def rows(*required):
+            # WebView may briefly expose the outgoing layer after a transition.
+            for _ in range(4):
+                labels = {key: bounds for key, pkg, bounds in self.items() if pkg == "io.local.phonebridge"}
+                if all(key in labels for key in required):
+                    return labels
+                time.sleep(.7)
+            raise RuntimeError("Missing Manager labels " + ", ".join(k for k in required if k not in labels))
+
+        def bounds_for(key):
+            for attempt in range(3):
+                # WebView combines a button's title, status and count.
+                matches = [bounds for label, bounds in rows().items() if label == key or label.startswith(key + " ")]
+                if len(matches) == 1:
+                    x, y, r, b = matches[0]
+                    require(0 <= x < r <= 900 and 0 <= y < b <= 1860, "Unexpected Manager control bounds")
+                    return (x+r)//2, (y+b)//2
+                time.sleep(.5)
+            raise RuntimeError("Missing Manager control " + key)
+
+        def tap(key):
+            x, y = bounds_for(key)
+            shell(f"input tap {x} {y}; sleep .5")
+
+        shell("input keyevent KEYCODE_BACK; sleep .5")
+        tap("prism-test")
+        x, y = bounds_for("choose apps")
+        shell(f"input swipe {x} {y} {x} {y-520} 400; sleep .5")
+        x, moved = bounds_for("choose apps")
+        require(moved < y-100, "App summary intercepted the editor scroll")
+        shell(f"input tap {x} {moved}; sleep .7")
+        tap("com.android.deskclock")
+        tap(CHAT.lower())
+        tap("edit permissions (2)")
+        editor = rows("permissions for 2 apps", "tap keep existing")
+        require("open navigation" not in editor, "Underlying navigation remained accessible")
+        shell("input keyevent KEYCODE_BACK; sleep .5")
+        rows("edit permissions (2)")
+        shell("input keyevent KEYCODE_BACK; sleep .5")
+        rows("access is up to date")
+        shell("input keyevent KEYCODE_BACK")
+        print("PASS  Manager launcher query, multi-select and nested Back without a policy change")
 
     def connect(self, stack, role, expected):
         client = stack.enter_context(
@@ -210,15 +310,27 @@ class ChatGuest:
             g.adb("forward", "--remove", "tcp:" + port)
 
     def items(self):
-        self.guest.verify()
-        raw = self.guest.shell("uiautomator dump /data/local/tmp/s.xml >/dev/null && cat /data/local/tmp/s.xml")
+        # SystemUI can briefly detach the active window while opening the
+        # shade. Retry the snapshot only. Never replay input or reuse old XML.
+        for attempt in range(3):
+            self.guest.verify()
+            try:
+                raw = self.guest.shell(
+                    "f=/data/local/tmp/s.xml; rm -f $f && uiautomator dump $f >/dev/null && cat $f"
+                )
+                tree = ElementTree.fromstring(raw[raw.index("<hierarchy") :])
+                break
+            except (GuestCommandError, ValueError, ElementTree.ParseError):
+                if attempt == 2:
+                    raise
+                time.sleep(.5)
         return [
             (
                 node.get("text").lower(),
                 node.get("package"),
                 list(map(int, re.findall(r"-?\d+", node.get("bounds")))),
             )
-            for node in ElementTree.fromstring(raw[raw.index("<hierarchy") :]).iter("node")
+            for node in tree.iter("node")
             if node.get("text")
         ]
 
@@ -326,6 +438,26 @@ class ChatGuest:
                 self.needs_approval = False
         old = result["virtual_display"]["display_id"]
         first = screen_of(result, old)
+        if approval:
+            # A second client using the same pair cannot inherit the first grant.
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                refusal = executor.submit(self.action, "deny", "create display")
+                reply = call(self.other, "tools/call", {
+                    "name": "manage_virtual_display", "arguments": {"op": "create", "package": CHAT}
+                }, 3, timeout=35)
+                refusal.result()
+                require("PHONE_APPROVAL_DECLINED" in json.dumps(reply), "App grant crossed MCP connections")
+            reply = call(self.act, "tools/call", {"name": "batch", "arguments": {
+                "display_id": old, "expected_package": CHAT, "steps": [
+                    {"op": "tap", "x": 10, "y": 10, "layout_id": first.get("layout_id")},
+                    {"op": "press_key", "key": "back"},
+                ]}}, next(seq))
+            data = reply["result"]["structuredContent"]
+            require(data["reason"] == "ACTION_NOT_ALLOWED" and data["permission"] == "key"
+                    and data["next"] == "review_access" and data["stopped_at"] == 2
+                    and data["completed"] == 0 and not data["auto_retry"] and CHAT not in json.dumps(data),
+                    "Batch did not stop before the first step or disclosed arguments")
+            print("PASS  Independent app approvals and batch preflight")
         help_args = first["if_text_input_needed"]["arguments"]
         require(
             help_args == {"op": "request_help", "display_id": old, "reason": "main_screen_input"},
