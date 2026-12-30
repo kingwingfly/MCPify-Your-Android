@@ -6,6 +6,7 @@ mod bridge_ipc;
 mod gate;
 mod image_som;
 mod lan;
+mod mcp_access;
 mod mcp_act;
 mod mcp_readonly;
 mod pairing;
@@ -460,21 +461,7 @@ async fn dispatch_authed_http(
                 .map_or_else(|| "global".to_owned(), |apps| apps.len().to_string());
             reply = reply.header("x-prism-app-scope", scope);
             if let Some(perms) = &leaf.policy.permissions {
-                use phone_mcp_core::permissions::Action::*;
-                let actions = [
-                    (Launch, "launch"),
-                    (Tap, "tap"),
-                    (Swipe, "swipe"),
-                    (Text, "text"),
-                    (Key, "key"),
-                    (Submit, "submit"),
-                    (Destroy, "destroy"),
-                ];
-                let enabled = actions
-                    .into_iter()
-                    .filter_map(|(a, name)| leaf.policy.may_use(state.mode, a).then_some(name))
-                    .collect::<Vec<_>>()
-                    .join(",");
+                let enabled = mcp_access::enabled_actions(&leaf.policy, state.mode).join(",");
                 reply = reply
                     .header(
                         "x-prism-actions",

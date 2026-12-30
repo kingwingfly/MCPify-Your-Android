@@ -549,8 +549,13 @@ async fn poll<F: Future<Output = Result<CachedSnapshot, McpError>>>(
         .validate()
         .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
     let policy = current_policy(state, auth)?;
-    if params.package.as_ref().is_some_and(|p| !policy.allows(p)) {
-        return Err(McpError::invalid_request("APP_NOT_ALLOWED", None));
+    if let Some(pkg) = &params.package
+        && !policy.allows(pkg)
+    {
+        if phone_mcp_core::safety::is_capture_denied_package(pkg) {
+            return Err(McpError::invalid_request("APP_NOT_ALLOWED", None));
+        }
+        return Err(crate::mcp_access::Setting::Apps.error(state, None));
     }
     let baseline = params
         .snapshot_id

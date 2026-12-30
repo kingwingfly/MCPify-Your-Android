@@ -1,3 +1,4 @@
+use crate::mcp_access::Setting;
 use crate::state::approval::{ConnectionPermit, Operation, Target};
 use phone_mcp_core::permissions::Action as Cap;
 use std::time::Duration;
@@ -459,10 +460,25 @@ impl ActMcpServer {
             .get::<ConnectionPermit>()
             .ok_or_else(|| McpError::invalid_request("AGENT_REQUIRED", None))?;
         let commit = Self::commit_permit(ctx)?;
+        let explain = |e: anyhow::Error| {
+            if matches!(
+                e.to_string().as_str(),
+                "ACTION_NOT_ALLOWED" | "ACK_NOT_ALLOWED"
+            ) && let Some(client) = access.subscription_client()
+            {
+                let pkg = match target {
+                    Target::App(pkg, ..) | Target::Drag(pkg) | Target::Help(pkg) => Some(pkg),
+                    _ => None,
+                };
+                return Setting::denied(&client.policy, self.state.mode, target)
+                    .error(&self.state, pkg);
+            }
+            input_error(e)
+        };
         // An operation-specific prompt replaces the ordinary session prompt.
         // It neither grants a session nor overrides a forbidden capability.
         if sensitive {
-            access.rule(&self.state, target).map_err(input_error)?;
+            access.rule(&self.state, target).map_err(explain)?;
             self.check_access(ctx)?;
             return Ok(true);
         }
@@ -474,7 +490,7 @@ impl ActMcpServer {
         access
             .authorize(&self.state, session, &commit, tool, target)
             .await
-            .map_err(input_error)
+            .map_err(explain)
     }
 
     fn dispatch_check(&self, ctx: &RequestContext<RoleServer>) -> Result<(), McpError> {
@@ -482,6 +498,19 @@ impl ActMcpServer {
             .run(|| Ok(()))
             .map_err(input_error)?;
         self.check_access(ctx)
+    }
+
+    fn check_launch_app(&self, pkg: &str) -> Result<(), McpError> {
+        self.state.check_app(pkg).map_err(|error| {
+            // A held app can also fail this check. Never suggest changing its scope.
+            if !phone_mcp_core::safety::is_capture_denied_package(pkg)
+                && self.state.identity_policy().is_ok_and(|p| !p.allows(pkg))
+            {
+                Setting::Apps.error(&self.state, None)
+            } else {
+                input_error(error)
+            }
+        })
     }
 
     fn require_switch(&self, ctx: &RequestContext<RoleServer>, old: &str) -> Result<(), McpError> {
@@ -648,12 +677,13 @@ impl ActMcpServer {
         // or replacement must never redirect a pending decision.
         let query = subscriptions::Request::resolve_ack(&self.state.paths, client, p.subscription)
             .map_err(input_error)?;
-        let resolved = self
-            .state
-            .store
-            .subscriptions(query)
-            .await
-            .map_err(|_| McpError::invalid_request("ACK_UNAVAILABLE", None))?;
+        let resolved = self.state.store.subscriptions(query).await.map_err(|e| {
+            if e.to_string() == "ACK_NOT_ALLOWED" {
+                Setting::Binding.error(&self.state, None)
+            } else {
+                McpError::invalid_request("ACK_UNAVAILABLE", None)
+            }
+        })?;
         p.subscription = resolved
             .as_str()
             .ok_or_else(|| McpError::invalid_request("ACK_UNAVAILABLE", None))?
@@ -737,7 +767,7 @@ impl ActMcpServer {
                     Some(pkg) => {
                         validate_launch_target(ks.act_paused, pkg, clean_activity)
                             .map_err(input_error)?;
-                        self.state.check_app(pkg).map_err(input_error)?;
+                        self.check_launch_app(pkg)?;
                         Target::App(pkg, Cap::Launch, false)
                     }
                     None if self
@@ -780,9 +810,7 @@ impl ActMcpServer {
 
                 // Fail-closed pre-create validation when `package` is requested (zero orphan VDs!)
                 if let Some(pkg) = clean_pkg {
-                    self.state
-                        .check_app(pkg)
-                        .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+                    self.check_launch_app(pkg)?;
                     validate_launch_target(ks.act_paused, pkg, clean_activity)
                         .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
@@ -1673,9 +1701,7 @@ impl ActMcpServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let display_id = p.display_id.unwrap_or(0);
-        self.state
-            .check_app(p.package.trim())
-            .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        self.check_launch_app(p.package.trim())?;
         validate_launch_target(
             self.state.kill_switch().act_paused,
             &p.package,
@@ -1840,6 +1866,13 @@ impl ServerHandler for ActMcpServer {
             .iter()
             .any(|tool| tool.name == request.name)
         {
+            access.check(&self.state).map_err(input_error)?;
+            if let Some(setting) = access
+                .subscription_client()
+                .and_then(|client| Setting::hidden(request.name.as_ref(), &client.policy))
+            {
+                return Err(setting.error(&self.state, None));
+            }
             return Err(McpError::invalid_request("unknown tool", None));
         }
         let permit = access
@@ -1908,7 +1941,7 @@ impl ServerHandler for ActMcpServer {
     #[allow(deprecated)]
     fn get_info(&self) -> McpServerConfig {
         McpServerConfig::new(ServerCapabilities::builder().enable_tools().enable_logging().build())
-                .with_instructions("For chat summaries use the Readonly shared conversation tools. If unavailable, explain that the owner must share conversations in Prism Manager. Do not create displays, open apps or search local files as a fallback. For explicit screen tasks create your own display with package and observe=tree_or_image. Check launch.ready before acting. If false use wait_for. Otherwise inspect the returned screen when present. Pass display_id and the latest layout_id for coordinates when present. Use feedback for compact changes or feedback={image:true} for visual verification. Request owner help once. For EDITOR_TREE_UNAVAILABLE use the returned main_screen_input handoff. While help_requested or owner_assisting, stop input and follow the returned handoff wait arguments. After last_help=returned use the returned reopen arguments once if provided, adding observe=tree_or_image. Verify completed work on the new screen. Follow error.data.next. Never repeat confirmed or uncertain writes. Stop on denied, unavailable or expired approval. Do not ask for help to bypass a denial. Phone-wide actions are reserved for the owner.")
+                .with_instructions("For chat summaries use the Readonly shared conversation tools. If unavailable, explain that the owner must share conversations in Prism Manager. Do not create displays, open apps or search local files as a fallback. For explicit screen tasks create your own display with package and observe=tree_or_image. Check launch.ready before acting. If false use wait_for. Otherwise inspect the returned screen when present. Pass display_id and the latest layout_id for coordinates when present. Use feedback for compact changes or feedback={image:true} for visual verification. Request owner help once. For EDITOR_TREE_UNAVAILABLE use the returned main_screen_input handoff. While help_requested or owner_assisting, stop input and follow the returned handoff wait arguments. After last_help=returned use the returned reopen arguments once if provided, adding observe=tree_or_image. Verify completed work on the new screen. Follow error.data.next. On review_access explain the missing permission and manager_path to the owner. For a missing tool check Readonly phone://status for this identity. Never repeat confirmed or uncertain writes. Stop on denied, unavailable or expired approval. Do not ask for help to bypass a denial. Phone-wide actions are reserved for the owner.")
     }
 
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {

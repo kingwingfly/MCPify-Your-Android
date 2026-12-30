@@ -4,7 +4,7 @@ use super::{DaemonState, now_epoch_ms};
 use crate::gate::DeviceWindowState;
 use anyhow::{Context, Result, ensure};
 use phone_mcp_core::{
-    config::{AllowedClients, IdentityPolicy},
+    config::{AllowedClientEntry, AllowedClients, IdentityPolicy},
     types::ClientRole,
 };
 
@@ -86,16 +86,20 @@ impl DaemonState {
     }
 
     pub(crate) fn identity_policy(&self) -> Result<IdentityPolicy> {
-        let Some(id) = self.identity_scope.as_deref() else {
+        if self.identity_scope.is_none() {
             return Ok(IdentityPolicy::default());
-        };
+        }
+        Ok(self.identity_entry()?.policy)
+    }
+
+    pub(crate) fn identity_entry(&self) -> Result<AllowedClientEntry> {
+        let id = self.identity_scope.as_deref().context("AGENT_INACTIVE")?;
         let clients = AllowedClients::load(&self.paths.allowed_clients_path)
             .map_err(|_| anyhow::anyhow!("AGENT_POLICY_UNAVAILABLE"))?;
         clients
             .clients
             .into_iter()
             .find(|c| c.scope() == id && c.role == ClientRole::Act && c.is_current())
-            .map(|c| c.policy)
             .context("AGENT_INACTIVE")
     }
     pub fn can_view_displays(&self) -> bool {

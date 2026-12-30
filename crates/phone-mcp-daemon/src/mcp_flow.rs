@@ -6,7 +6,7 @@ use super::{
     TapParams, VdCloseReason, input_text_requires_elicitation, validate_input_text_args,
     validate_raw_tap_bounds,
 };
-use super::{Cap, Target};
+use super::{Cap, Setting, Target};
 use crate::act_auth::ActBudget;
 use crate::actuation::{
     VdTarget, resolve_eid_from_snapshot, resolve_snapshot_for_action, vd_target,
@@ -214,7 +214,7 @@ impl Action {
                     p.rules(state.mode, package).submit == phone_mcp_core::permissions::Rule::Deny
                 })
             {
-                return Err(invalid("ACTION_NOT_ALLOWED"));
+                return Err(Setting::Submit.error(state, Some(package)));
             }
             if !element.enabled {
                 return Err(invalid("ELEMENT_DISABLED"));
@@ -278,6 +278,7 @@ impl Action {
             Ok(_) => Err(Stop {
                 reason: "STEP_FAILED",
                 uncertain: true,
+                permission: None,
             }),
             Err(error) => Err(Stop::action_error(error, multi_stage)),
         }
@@ -404,6 +405,7 @@ pub(super) fn with_recovery(
 struct Stop {
     reason: &'static str,
     uncertain: bool,
+    permission: Option<Setting>,
 }
 
 impl Stop {
@@ -420,6 +422,12 @@ impl Stop {
 
     fn action_error(error: McpError, multi_stage: bool) -> Self {
         let reason = reason(&error.message);
+        let permission = error
+            .data
+            .as_ref()
+            .and_then(|v| v.get("permission"))
+            .and_then(|v| serde_json::from_value::<Setting>(v.clone()).ok())
+            .filter(|p| p.reason() == reason);
         // Even an internal tree-read failure is known to precede the first
         // write. Conversely an editor can fail *after* writing the text.
         let before_write = matches!(
@@ -447,8 +455,11 @@ impl Stop {
             || reason.starts_with("PHONE_APPROVAL_");
         Self {
             reason,
+            permission,
             uncertain: reason == "GESTURE_INTERRUPTED"
-                || (!before_write && (multi_stage || error.code == ErrorCode::INTERNAL_ERROR)),
+                || (permission.is_none()
+                    && !before_write
+                    && (multi_stage || error.code == ErrorCode::INTERNAL_ERROR)),
         }
     }
 
@@ -456,6 +467,7 @@ impl Stop {
         Self {
             reason,
             uncertain: false,
+            permission: None,
         }
     }
 
@@ -501,12 +513,25 @@ impl Stop {
     }
 
     fn report_for(self, display_id: u32, completed: usize, can_help: bool) -> CallToolResult {
+        self.report_step(display_id, completed, completed + 1, can_help)
+    }
+
+    fn report_step(
+        self,
+        display_id: u32,
+        completed: usize,
+        stopped_at: usize,
+        can_help: bool,
+    ) -> CallToolResult {
         let (can_resume, next) = self.guidance();
         let mut report = json!({
-            "display_id": display_id, "completed": completed, "stopped_at": completed + 1, "auto_retry": false,
+            "display_id": display_id, "completed": completed, "stopped_at": stopped_at, "auto_retry": false,
             "reason": self.reason, "can_resume": can_resume, "uncertain": self.uncertain, "next": next
         });
         suggest_help(&mut report, can_help.then_some(display_id));
+        if let Some(setting) = self.permission {
+            setting.batch(&mut report, can_help);
+        }
         CallToolResult::structured_error(report)
     }
 }
@@ -527,6 +552,7 @@ impl Progress {
             Stop {
                 reason: "ACT_PAUSED_BY_USER",
                 uncertain: current.dispatched,
+                permission: None,
             }
             .report(current.display_id, current.completed)
         })
@@ -573,12 +599,16 @@ pub(super) async fn batch(
     if !budget.reserve_batch(p.steps.len()) {
         return Ok(Stop::before("RATE_LIMIT_EXCEEDED").report(id, 0));
     }
-    for step in &p.steps {
-        if let Err(e) = access.rule(
-            state,
-            step.action.permission(&p.expected_package, initial.dpi),
-        ) {
-            return Ok(Stop::before(reason(&e.to_string())).report(id, 0));
+    for (index, step) in p.steps.iter().enumerate() {
+        let target = step.action.permission(&p.expected_package, initial.dpi);
+        if let Err(e) = access.rule(state, target) {
+            let mut stop = Stop::before(reason(&e.to_string()));
+            if stop.reason == "ACTION_NOT_ALLOWED"
+                && let Some(client) = access.subscription_client()
+            {
+                stop.permission = Some(Setting::denied(&client.policy, state.mode, target));
+            }
+            return Ok(stop.report_step(id, 0, index + 1, state.supports_help()));
         }
     }
     let progress = ctx

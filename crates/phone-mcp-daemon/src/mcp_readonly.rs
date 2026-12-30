@@ -621,7 +621,18 @@ impl ServerHandler for ReadonlyMcpServer {
             "get_screen_tree" | "get_screen_image" | "wait_for"
         );
         if screen && !self.state.can_view_displays() {
-            return Err(McpError::invalid_request("DISPLAY_ACCESS_DISABLED", None));
+            return Err(crate::mcp_access::Setting::Display.error(&self.state, None));
+        }
+        if self.sharing.is_none()
+            && matches!(
+                request.name.as_ref(),
+                "list_shared_conversations"
+                    | "read_shared_messages"
+                    | "list_message_subscriptions"
+                    | "pull_shared_messages"
+            )
+        {
+            return Err(crate::mcp_access::Setting::Messages.error(&self.state, None));
         }
         let display = request
             .arguments
@@ -697,10 +708,11 @@ impl ServerHandler for ReadonlyMcpServer {
         let uri = request.uri.as_str();
         let json = match uri {
             "phone://status" if self.state.is_identity_scoped() => {
-                let policy = self
+                let entry = self
                     .state
-                    .identity_policy()
+                    .identity_entry()
                     .map_err(|_| McpError::invalid_request("AGENT_INACTIVE", None))?;
+                let policy = &entry.policy;
                 let displays = if policy.display() == phone_mcp_core::config::DisplayAccess::Off {
                     vec![]
                 } else {
@@ -713,6 +725,8 @@ impl ServerHandler for ReadonlyMcpServer {
                     "approval_pending": self.state.approval_pending(),
                     "approval": policy.approval.managed(self.state.mode),
                     "display_access": policy.display(),
+                    "available_actions": crate::mcp_access::enabled_actions(policy,self.state.mode),
+                    "manager_path": self.state.supports_help().then(||crate::mcp_access::manager_path(&entry.label)),
                     "acknowledge": policy.can_ack(),
                 })
                 .to_string()

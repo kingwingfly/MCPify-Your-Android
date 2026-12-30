@@ -459,17 +459,37 @@ def check_headless(root, binaries, wait_for_expiry=False):
         require(names(report) == {"ack_shared_messages"}, "message-only Act leaked screen control")
         require(names(client("report", "readonly")) == {"list_message_subscriptions", "pull_shared_messages",
                 "list_shared_conversations", "read_shared_messages"}, "message-only reader leaked screen access")
-        require("error" in call(report, "tools/call", params, 9), "direct screen call bypassed permission")
+        def denied(reply, permission, identity):
+            error = reply.get("error", {})
+            data = error.get("data") or {}
+            require(data.get("permission") == permission and data.get("next") == "review_access"
+                    and data.get("auto_retry") is False and data.get("uncertain") is False
+                    and f"Identities > {identity} >" in data.get("manager_path", "")
+                    and data["manager_path"] in error["message"] and "private-fixture" not in json.dumps(reply),
+                    f"missing or unsafe guidance for {permission}")
+            return data
+        denied(call(report, "tools/call", params, 9), "display", "report")
         gestures = client("screen")
         screen = names(gestures)
         require({"tap", "swipe", "batch", "read_scroll_feed"} <= screen and
                 not screen.intersection({"input_text", "press_key", "launch_app", "ack_shared_messages"}),
                 "capability-specific tools were not filtered")
-        require("error" in call(gestures, "tools/call", {"name":"input_text","arguments":{"text":"test"}}, 9),
-                "direct call to a hidden tool was accepted")
+        for seq, (name, permission) in enumerate([("input_text", "text"), ("ack_shared_messages", "progress")], 9):
+            denied(call(gestures, "tools/call", {"name": name, "arguments": {"text": "private-fixture"}}, seq),
+                   permission, "screen")
+        unknown = call(gestures, "tools/call", {"name": "unknown_tool", "arguments": {}}, 11)
+        require("error" in unknown and "review_access" not in json.dumps(unknown), "unknown tool suggests a grant")
+        request = {"name": "manage_virtual_display", "arguments": {"op": "create", "package": "org.private-fixture"}}
+        denied(call(gestures, "tools/call", request, 12), "apps", "screen")
+        reader = client("screen", "readonly")
+        status = call(reader, "resources/read", {"uri": "phone://status"}, 9)
+        summary = json.loads(status["result"]["contents"][0]["text"])
+        require(summary["available_actions"] == ["tap", "swipe"] and summary["manager_path"].endswith(" > screen")
+                and "org.example.calculator" not in json.dumps(summary), "wrong status projection")
         blocked = call(gestures, "tools/call", {"name":"manage_virtual_display",
-                       "arguments":{"op":"create","package":"org.example.calculator"}}, 10)
-        require("ACTION_NOT_ALLOWED" in json.dumps(blocked), "create bypassed the app launch policy")
+                       "arguments":{"op":"create","package":"org.example.calculator"}}, 13)
+        require("org.example.calculator > Launch & reopen" in denied(blocked, "launch", "screen")["manager_path"]
+                and "ACTION_NOT_ALLOWED" in json.dumps(blocked), "create bypassed the app launch policy")
         print("Independent conversation, progress and display permissions passed")
         # Legacy computer policies must now trigger phone confirmation on root.
         waiting = client("old")
@@ -630,7 +650,8 @@ def check_package(archive, root):
     """Verify our own release archive in a disposable install root without a running user bus."""
     stage = root / "stage"
     stage.mkdir()
-    run("bsdtar", "-xf", archive, "-C", stage, "usr")
+    # Compare the package's actual modes even under a restrictive caller umask.
+    run("bsdtar", "-xpf", archive, "-C", stage, "usr")
     unit = "phone-mcp-gateway.service"
     unit_dir = stage / "usr/lib/systemd/user"
     files = {
