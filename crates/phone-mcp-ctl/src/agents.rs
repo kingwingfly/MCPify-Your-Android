@@ -50,7 +50,7 @@ pub enum Operation {
         #[arg(long, requires = "svg", hide = true)]
         panel: bool,
     },
-    /// Submit a USB pairing request for approval by the unlocked root Manager.
+    /// Submit an ADB pairing request for approval by the unlocked root Manager.
     /// Repeat with --collect after comparing the digest and approving on the phone.
     PairUsb {
         #[arg(long)]
@@ -59,6 +59,10 @@ pub enum Operation {
         serial: Option<String>,
         #[arg(long)]
         collect: bool,
+        /// Panel-only. Check the original request without submitting it. Without
+        /// --collect this only reports availability, never installing credentials.
+        #[arg(long, hide = true, value_name = "SHA384")]
+        check: Option<String>,
     },
     /// Request an owner-preauthorized renewal over the pinned Act channel if due.
     Sync {
@@ -247,8 +251,15 @@ fn verify_digest(raw: &[u8], digest: &str) -> Result<()> {
 
 /// Resolve the selected device once. Both steps must target the same ADB
 /// device, and neither is allowed to issue a grant on the owner's behalf.
-fn pair_usb(pki: &Path, name: &str, serial: Option<String>, collect: bool) -> Result<()> {
+fn pair_usb(
+    pki: &Path,
+    name: &str,
+    serial: Option<String>,
+    collect: bool,
+    check: Option<&str>,
+) -> Result<()> {
     validate_name(name)?;
+    let submit = !collect && check.is_none();
     ensure!(
         !resolve_proxy_config_path(pki, None).try_exists()?,
         "profile already installed"
@@ -274,7 +285,7 @@ fn pair_usb(pki: &Path, name: &str, serial: Option<String>, collect: bool) -> Re
         data_dir: None,
     };
     let file = pki.join("request.json");
-    let raw = if !collect && !file.try_exists()? {
+    let raw = if submit && !file.try_exists()? {
         request(pki, name)?
     } else {
         fs::read(&file)?
@@ -287,23 +298,37 @@ fn pair_usb(pki: &Path, name: &str, serial: Option<String>, collect: bool) -> Re
     let digest = sha384_hex(&raw);
     let pending = pki.join("usb.pending");
     let binding = format!("{}\n{digest}", sha384_hex(target.as_bytes()));
-    if collect || pending.try_exists()? {
+    if let Some(expected) = check {
+        ensure!(digest == expected, "the displayed request has changed");
+    }
+    if !submit || pending.try_exists()? {
         ensure!(
             fs::read_to_string(&pending)? == binding,
             "different device or request"
         );
     }
-    if !collect {
+    if submit {
         write_secret_file(&pending, binding.as_bytes())?;
         phone.invoke(&format!("submit --name {name} --sha384 {digest}"), &raw)?;
         println!("READY {digest}");
     } else {
-        let response = phone.invoke(&format!("collect --name {name} --sha384 {digest}"), &[])?;
+        let response = phone.invoke(&format!("collect --name {name} --sha384 {digest}"), &[]);
+        // Older phones return the same nonzero status for pending and declined.
+        // Only a valid reply for this exact request can advance the panel.
+        if !collect && response.is_err() {
+            println!("UNAVAILABLE");
+            return Ok(());
+        }
+        let response = response?;
         let grant: AgentGrant = serde_json::from_str(&response)?;
         ensure!(
             grant.name == name && grant.request_sha384 == digest,
             "unexpected grant"
         );
+        if !collect {
+            println!("APPROVED");
+            return Ok(());
+        }
         install(
             pki,
             response.as_bytes(),
@@ -566,7 +591,8 @@ pub fn run(pki: &Path, operation: Operation) -> Result<()> {
             name,
             serial,
             collect,
-        } => pair_usb(pki, &name, serial, collect)?,
+            check,
+        } => pair_usb(pki, &name, serial, collect, check.as_deref())?,
         Operation::Pair {
             name,
             listen,

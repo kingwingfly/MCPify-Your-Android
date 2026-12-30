@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline Linux panel setup with disposable profiles and a local USB stand-in."""
+"""Offline Linux panel setup with disposable profiles and a local ADB stand-in."""
 import hashlib
 import inspect
 import json
@@ -60,31 +60,53 @@ def test_usb(root, daemon):
     os.environ.update(MOCK_SERIAL=SERIAL, MOCK_CALLS=str(calls),
                       MOCK_DAEMON=json.dumps(list(map(str, daemon))))
     pair = [BIN / "phone-mcp-ctl", "--pki-dir", pki, "agent", "pair-usb", "--name", "usb"]
+    run(*pair, "--check", "0" * 96, expect=False)
+    require(not pki.exists() and not calls.exists(), "check created or submitted a request")
     ready = run(*pair)
     request = (pki / "request.json").read_bytes()
     digest = hashlib.sha384(request).hexdigest()
     require(ready.strip() == f"READY {digest}".encode(), "USB did not return the submitted digest")
     require((root / "phone/pki/pending/usb.json").read_bytes() == request, "wrong public request")
     require(pending.stat().st_mode & 0o777 == 0o600, "pending binding is not private")
+    check = [*pair, "--check", digest]
+    binding = pending.read_bytes()
+    before = calls.read_bytes()
+    run(*pair, "--check", "0" * 96, expect=False)
+    run(*pair, "--collect", "--check", "0" * 96, expect=False)
+    pending.unlink()
+    run(*check, expect=False)
+    require(calls.read_bytes() == before and not pending.exists(), "check bypassed request binding")
+    pending.write_bytes(binding)
+    pending.chmod(0o600)
+    require(run(*check).strip() == b"UNAVAILABLE", "pending request was accepted")
     run(*pair, "--collect", expect=False)
     require(not profile.exists() and pending.is_file(), "unapproved pairing was installed or lost")
+    run(*daemon, "authority", "decide", "--action", "reject", "--name", "usb", "--sha384", digest)
+    require(run(*check).strip() == b"UNAVAILABLE" and not (root / "phone/pki/pending/usb.json").exists(),
+            "check resurrected a rejected request")
     require(run(*pair, "--serial", SERIAL) == ready, "resubmission changed the request")
     run(*daemon, "authority", "decide", "--action", "approve", "--name", "usb", "--sha384", digest)
 
     before = calls.read_bytes()
     with patch.dict(os.environ, MOCK_SERIAL="other-device"):
+        run(*check, expect=False)
+        run(*check, "--collect", expect=False)
         run(*pair, "--collect", expect=False)
         run(*pair, expect=False)
     require(calls.read_bytes() == before, "request or grant sent to a different device")
     require(not profile.exists() and pending.is_file(), "device mismatch changed the pairing")
-    run(*pair, "--collect")
+    require(run(*check).strip() == b"APPROVED", "approved grant was not recognized")
+    require(not profile.exists() and pending.read_bytes() == binding, "probe installed credentials")
+    run(*pair, "--collect", "--check", "0" * 96, expect=False)
+    require(not profile.exists(), "wrong panel request collected the grant")
+    run(*check, "--collect")
     require(not pending.exists() and tomllib.loads(profile.read_text())["adb_serial"] == SERIAL,
             "approved profile was not bound to its device")
     require(not (pki / "ca.key").exists(), "phone authority key left the phone")
     original = profile.read_bytes()
     run(*pair, "--collect", expect=False)
     require(profile.read_bytes() == original, "repeated collection overwrote an installed profile")
-    print("USB submission, pending approval, device binding and collection passed")
+    print("ADB submission, read-only checks, rejection, device and request binding, collection passed")
 
 
 def test_configure(root):

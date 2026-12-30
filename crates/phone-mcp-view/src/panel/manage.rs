@@ -10,7 +10,7 @@ use tokio::sync::oneshot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Method {
-    Usb,
+    Adb,
     Scan,
     Existing,
 }
@@ -23,11 +23,14 @@ pub(super) enum Page {
     Review(RouteDraft),
     Remove,
     Export(ClientExport),
-    Restart,
+    Saved,
+    Restart { after_save: bool },
 }
 
 pub(super) struct Editor {
     pub original: Option<String>,
+    pub paired: Option<String>,
+    pub advanced: bool,
     pub method: Method,
     pub name: Entity<Field>,
     pub path: Entity<Field>,
@@ -46,10 +49,12 @@ impl Editor {
         let owner = unsafe { libc::geteuid() };
         Self {
             original: route.map(|r| r.name.clone()),
+            paired: None,
+            advanced: false,
             method: if route.is_some() {
                 Method::Existing
             } else {
-                Method::Usb
+                Method::Adb
             },
             name: Field::create(route.map_or("", |r| r.name.as_str()), "office", cx),
             path: Field::create(
@@ -179,6 +184,7 @@ pub(in crate::panel) struct Manager {
     pub(super) page: Page,
     pub(super) form: Editor,
     pub digest: String,
+    pub approval: Option<oneshot::Receiver<setup::AdbStatus>>,
     pub endpoint: String,
     pub problem: Option<&'static str>,
     pub restart: bool,
@@ -198,6 +204,7 @@ impl Manager {
             qr: None,
             form: Editor::new(None, cx),
             digest: String::new(),
+            approval: None,
             endpoint: String::new(),
             busy: true,
             problem: None,
@@ -230,6 +237,7 @@ pub(super) enum Action {
     Add,
     Edit,
     How(Method),
+    ToggleAdvanced,
     Access(bool),
     Adb(bool),
     Discovery(bool),
@@ -306,9 +314,13 @@ impl Panel {
         };
         self.manager.saved = reply.routes;
         match request {
-            Some(SetupRequest::SaveRoute { route, .. }) => {
+            Some(SetupRequest::SaveRoute { route, original }) => {
                 self.selected = Some(route.name);
-                self.manager.page = Page::Home;
+                self.manager.page = if original.is_none() {
+                    Page::Saved
+                } else {
+                    Page::Home
+                };
                 self.manager.restart = true;
             }
             Some(SetupRequest::RemoveRoute { .. }) => {
@@ -358,6 +370,7 @@ impl Panel {
     fn paired(&mut self, adb: bool, cx: &mut Context<Self>) {
         let name = self.manager.form.name.read(cx).value.clone();
         self.manager.form.path = Field::create(&setup::profile(&name), "proxy.toml", cx);
+        self.manager.form.paired = Some(name);
         self.manager.form.method = Method::Existing;
         self.manager.form.adb = adb;
         self.manager.page = Page::Edit;
@@ -385,13 +398,45 @@ impl Panel {
                 }
             }
         }
+        if let Some(approval) = self.manager.approval.as_mut() {
+            use oneshot::error::TryRecvError;
+            let status = match approval.try_recv() {
+                Ok(value) => Some(value),
+                Err(TryRecvError::Closed) => Some(setup::AdbStatus::Interrupted),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(status) = status {
+                self.manager.approval = None;
+                match status {
+                    setup::AdbStatus::Approved => self.manage(Action::Collect, w, cx),
+                    setup::AdbStatus::TimedOut => {
+                        self.manager.problem = Some(self.tr(
+                            "两分钟内未收到授权。若已在手机上批准，可手动取回。",
+                            "No grant after two minutes. If approved, collect it below.",
+                        ))
+                    }
+                    setup::AdbStatus::Interrupted => {
+                        self.manager.problem = Some(self.tr(
+                            "自动检查已停止。请确认连接的是提交申请时的 ADB 设备。",
+                            "Check stopped. Reconnect the original ADB device to collect access.",
+                        ))
+                    }
+                }
+                cx.notify();
+            }
+        }
         while let Ok(reply) = self.manager.setup.updates.try_recv() {
             match reply {
                 Update::Config(reply) => self.on_config(reply),
                 Update::Restarted(ok) => {
                     self.manager.busy = false;
                     self.manager.restart = !ok;
-                    self.manager.page = Page::Home;
+                    self.manager.page =
+                        if matches!(self.manager.page, Page::Restart { after_save: true }) {
+                            Page::Saved
+                        } else {
+                            Page::Home
+                        };
                     if !ok {
                         self.manager.problem = Some(self.tr(
                             "无法重启用户服务，请检查安装与服务状态。",
@@ -399,24 +444,29 @@ impl Panel {
                         ));
                     }
                 }
-                Update::Usb { collect, result } => {
+                Update::Submitted(result) => {
                     self.manager.busy = false;
-                    if let Some(digest) = result {
-                        if collect {
-                            self.paired(true, cx);
-                        } else {
-                            self.manager.digest = digest;
-                            self.manager.page = Page::Approve;
-                        }
-                    } else if collect {
-                        self.manager.problem = Some(self.tr(
-                            "未取回授权。检查手机上的审批结果和 USB 连接。",
-                            "Grant unavailable. Check approval on the phone and the USB connection.",
-                        ));
+                    if let Some(request) = result {
+                        self.manager.form.name = Field::create(&request.name, "office", cx);
+                        self.manager.digest = request.digest;
+                        self.manager.approval = Some(request.approval);
+                        self.manager.page = Page::Approve;
                     } else {
                         self.manager.problem = Some(self.tr(
                             "提交未确认。请检查 ADB 连接和手机上的待审批列表。",
                             "Submission unconfirmed. Check ADB and pending requests on the phone.",
+                        ));
+                    }
+                }
+                Update::Collected(result) => {
+                    self.manager.busy = false;
+                    if let Some(name) = result {
+                        self.manager.form.name = Field::create(&name, "office", cx);
+                        self.paired(true, cx);
+                    } else {
+                        self.manager.problem = Some(self.tr(
+                            "未取回授权。检查手机上的审批结果和原 ADB 连接。",
+                            "Grant unavailable. Check approval on the phone and the original ADB connection.",
                         ));
                     }
                 }
@@ -497,10 +547,7 @@ impl Panel {
             return;
         }
         match form.method {
-            Method::Usb => self.submit(Job::Usb {
-                name,
-                collect: false,
-            }),
+            Method::Adb => self.submit(Job::SubmitAdb { name }),
             Method::Scan => {
                 let Some(ip) = form
                     .ip
@@ -594,6 +641,7 @@ impl Panel {
             }
             Reload => self.submit(Job::Configure(SetupRequest::List)),
             How(m) => self.manager.form.method = m,
+            ToggleAdvanced => self.manager.form.advanced = !self.manager.form.advanced,
             Access(on) => self.manager.form.act = on,
             Adb(on) => self.manager.form.adb = on,
             Discovery(on) => self.manager.form.discovery = on,
@@ -607,10 +655,9 @@ impl Panel {
                         "Enter the identity name used for the original request.",
                     ));
                 } else {
-                    self.submit(Job::Usb {
-                        name,
-                        collect: true,
-                    });
+                    let digest = matches!(self.manager.page, Page::Approve)
+                        .then(|| self.manager.digest.clone());
+                    self.submit(Job::CollectAdb { name, digest });
                 }
             }
             Confirm => {
@@ -710,12 +757,18 @@ impl Panel {
                     self.manager.copied = true;
                 }
             }
-            Restart => self.manager.page = Page::Restart,
+            Restart => {
+                self.manager.page = Page::Restart {
+                    after_save: matches!(self.manager.page, Page::Saved),
+                }
+            }
             Apply => self.submit(Job::Restart),
             Back => {
                 self.manager.confirm.take();
+                self.manager.approval.take();
                 self.manager.clear_qr(w);
                 self.manager.page = match self.manager.page {
+                    Page::Restart { after_save: true } => Page::Saved,
                     Page::Review(_) | Page::Remove | Page::Approve | Page::Fingerprint => {
                         Page::Edit
                     }

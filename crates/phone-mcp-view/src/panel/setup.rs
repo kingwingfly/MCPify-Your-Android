@@ -34,9 +34,12 @@ pub enum Job {
         client_uid: u32,
         reply: oneshot::Sender<SubscriptionList>,
     },
-    Usb {
+    SubmitAdb {
         name: String,
-        collect: bool,
+    },
+    CollectAdb {
+        name: String,
+        digest: Option<String>,
     },
     Pair {
         name: String,
@@ -48,10 +51,8 @@ pub enum Job {
 
 pub enum Update {
     Config(Option<SetupReply>),
-    Usb {
-        collect: bool,
-        result: Option<String>,
-    },
+    Submitted(Option<AdbRequest>),
+    Collected(Option<String>),
     Invitation {
         endpoint: SocketAddrV4,
         digest: String,
@@ -60,6 +61,18 @@ pub enum Update {
     Confirm,
     Paired(bool),
     Restarted(bool),
+}
+
+pub enum AdbStatus {
+    Approved,
+    TimedOut,
+    Interrupted,
+}
+
+pub struct AdbRequest {
+    pub name: String,
+    pub digest: String,
+    pub approval: oneshot::Receiver<AdbStatus>,
 }
 
 pub struct Setup {
@@ -143,16 +156,14 @@ impl Setup {
                                 Job::Restart => {
                                     Update::Restarted(default_config && restart().await)
                                 }
-                                Job::Usb { name, collect } => Update::Usb {
-                                    collect,
-                                    result: timeout(
-                                        Duration::from_secs(40),
-                                        pair_usb(&cfg, &name, collect),
-                                    )
-                                    .await
-                                    .ok()
-                                    .and_then(Result::ok),
-                                },
+                                Job::SubmitAdb { name } => Update::Submitted(
+                                    timeout(Duration::from_secs(40), submit_adb(&cfg, name))
+                                        .await.ok().and_then(Result::ok),
+                                ),
+                                Job::CollectAdb { name, digest } => Update::Collected(
+                                    timeout(Duration::from_secs(40), adb_command(&cfg, &name, AdbCommand::Collect(digest.as_deref())))
+                                        .await.ok().and_then(Result::ok).map(|_| name),
+                                ),
                                 Job::Pair {
                                     name,
                                     ip,
@@ -262,14 +273,23 @@ fn pki(cfg: &Path, name: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-async fn pair_usb(cfg: &Path, name: &str, collect: bool) -> Result<String> {
+enum AdbCommand<'a> {
+    Submit,
+    Check(&'a str),
+    Collect(Option<&'a str>),
+}
+
+async fn adb_command(cfg: &Path, name: &str, command: AdbCommand<'_>) -> Result<String> {
     let mut ctl = sibling("phone-mcp-ctl")?;
     ctl.arg("--pki-dir")
         .arg(pki(cfg, name)?)
         .args(["agent", "pair-usb", "--name", name])
         .stdin(Stdio::null());
-    if collect {
+    if matches!(command, AdbCommand::Collect(_)) {
         ctl.arg("--collect");
+    }
+    if let AdbCommand::Check(digest) | AdbCommand::Collect(Some(digest)) = command {
+        ctl.args(["--check", digest]);
     }
     let mut child = ctl.spawn()?;
     let mut line = String::new();
@@ -280,10 +300,24 @@ async fn pair_usb(cfg: &Path, name: &str, collect: bool) -> Result<String> {
         .take(512)
         .read_to_string(&mut line)
         .await?;
-    ensure!(child.wait().await?.success(), "USB pairing unavailable");
-    if collect {
-        return Ok(String::new());
+    ensure!(child.wait().await?.success(), "ADB pairing unavailable");
+    Ok(line)
+}
+
+async fn wait_for_approval(cfg: &Path, name: &str, digest: &str) -> Result<()> {
+    loop {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let line = adb_command(cfg, name, AdbCommand::Check(digest)).await?;
+        match line.trim_end() {
+            "APPROVED" => return Ok(()),
+            "UNAVAILABLE" => continue,
+            _ => anyhow::bail!("unexpected approval response"),
+        }
     }
+}
+
+async fn submit_adb(cfg: &Path, name: String) -> Result<AdbRequest> {
+    let line = adb_command(cfg, &name, AdbCommand::Submit).await?;
     let digest = line
         .trim_end()
         .strip_prefix("READY ")
@@ -292,7 +326,30 @@ async fn pair_usb(cfg: &Path, name: &str, collect: bool) -> Result<String> {
         digest.len() == 96 && digest.bytes().all(|c| c.is_ascii_hexdigit()),
         "invalid request digest"
     );
-    Ok(digest.to_owned())
+    // Only the page that owns this receiver can start installation. Leaving
+    // it cancels the read-only checks, even when the next page reuses the name.
+    let (mut tx, approval) = oneshot::channel();
+    let submitted = AdbRequest {
+        name: name.clone(),
+        digest: digest.to_owned(),
+        approval,
+    };
+    let path = cfg.to_owned();
+    let expected = digest.to_owned();
+    tokio::spawn(async move {
+        let check = wait_for_approval(&path, &name, &expected);
+        tokio::select! {
+            _ = tx.closed() => {}
+            result = timeout(Duration::from_secs(120), check) => {
+                let _ = tx.send(match result {
+                    Ok(Ok(())) => AdbStatus::Approved,
+                    Err(_) => AdbStatus::TimedOut,
+                    Ok(Err(_)) => AdbStatus::Interrupted,
+                });
+            }
+        }
+    });
+    Ok(submitted)
 }
 
 pub fn profile(name: &str) -> String {

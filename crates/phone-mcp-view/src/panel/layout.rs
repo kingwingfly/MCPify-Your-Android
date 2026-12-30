@@ -363,6 +363,10 @@ impl Panel {
                                     self.tr("正在连接", "Connecting")
                                 } else if self.data.is_some() {
                                     self.tr("网关正在运行", "Gateway running")
+                                } else if self.manager.saved.is_empty()
+                                    && self.manager.problem.is_none()
+                                {
+                                    self.tr("等待配置", "Setup needed")
                                 } else {
                                     self.tr("网关未连接", "Gateway unavailable")
                                 },
@@ -1193,7 +1197,9 @@ impl Render for Panel {
                 body = body.child(self.saved_details(route, t));
             } else {
                 body = body.child(
+                    // Give Add a separate click target from the sidebar action.
                     col()
+                        .id("first-phone")
                         .gap(px(14.))
                         .items_center()
                         .justify_center()
@@ -1212,8 +1218,8 @@ impl Render for Panel {
                         .when(!self.loading && !self.manager.busy, |s| {
                             s.child(label(
                                 self.tr(
-                                    "通过 USB 或二维码配对，也可以使用已有的配对配置。",
-                                    "Pair over USB, scan a QR code or add an existing profile.",
+                                    "通过 ADB 或二维码配对，也可以使用已有的配对配置。",
+                                    "Pair with ADB, scan a QR code or add an existing profile.",
                                 ),
                                 15.,
                                 t.muted,
