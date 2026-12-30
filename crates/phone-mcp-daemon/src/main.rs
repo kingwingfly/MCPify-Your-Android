@@ -989,6 +989,7 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                                     {
                                         continue;
                                     }
+                                    connection_use.policy_changed();
                                     connection_use.can_finish_renewal(&latest)
                                 };
                                 // The authority commits the replacement pins before returning

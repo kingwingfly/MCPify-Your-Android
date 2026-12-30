@@ -311,7 +311,7 @@
   .catalog-item .access-sub.warning { color:var(--danger); }
   .catalog-item:disabled { opacity:.6; }
   #definitionRows { min-height:0; height:min(60dvh,500px); }
-  #definitionRows .search-input, .share-search input, .scope-search input {
+  #definitionRows .search-input, .share-search input, .scope-search input, #auditSearch {
     background:var(--surface-container); border-radius:20px; padding-inline:14px; min-width:0;
   }
   #definitionRows .search-input { width:100%; margin:14px 0; }
@@ -1063,6 +1063,53 @@
   #historyScrim .access-heading > div { flex: 1; }
   #historyScrim .access-heading { gap: 8px; }
   #historyScrim .danger { color: var(--danger); }
+  .access-shortcuts { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin:0 0 16px; }
+  .access-shortcuts button {
+    display:flex; min-height:52px; min-width:0; align-items:center; justify-content:center;
+    gap:8px; padding:6px; background:var(--surface-container); color:var(--primary);
+    border-radius:16px; line-height:1.2; font-weight:600;
+  }
+  .access-shortcuts button:active, .audit-row:active { background:var(--surface-tonal); }
+  .access-shortcuts .glyph { flex:none; width:20px; height:20px; }
+  #liveCount { font-size:.875rem; font-variant-numeric:tabular-nums; line-height:1.45;
+    background:var(--primary); color:var(--surface); padding:0 6px; border-radius:20px; }
+  #liveCount:empty { display:none; }
+  #auditScrim .sheet { height:min(88dvh,810px); }
+  #grantsScrim .sheet { height:min(78dvh,700px); }
+  :is(#grantsScrim,#auditScrim) .access-heading > div { flex:1; }
+  #auditSearch { width:calc(100% - 36px); margin:0 18px 10px; flex:none; }
+  .audit-row { display:flex; align-items:center; gap:12px; width:100%; text-align:start; padding:14px 2px; border-bottom:1px solid var(--border); }
+  .audit-row > span:first-child, .grant-row strong { flex:1; min-width:0; overflow-wrap:anywhere; }
+  .audit-row .glyph { color:var(--muted); width:18px; height:18px; flex:none; }
+  .audit-row > span:nth-child(2) { flex:none; color:var(--muted); font-size:.9375rem; }
+  #auditDetailScrim .access-heading > div { flex:1; overflow-wrap:anywhere; }
+  #grantsScrim .grant-row header strong { flex:auto; }
+  #grantsScrim .grant-row header { gap:4px 10px; }
+  .audit-row b { font-weight:600; }
+  .audit-row .access-sub, .grant-row .access-sub { display:block; }
+  .grant-row, .access-delta { padding:14px; margin:0 0 12px; border-radius:18px; background:var(--surface-container); overflow-wrap:anywhere; }
+  .grant-row header, .grant-row footer { display:flex; align-items:center; gap:10px; justify-content:space-between; flex-wrap:wrap; }
+  .grant-row header button, .grant-row footer button { margin:0; min-height:42px; }
+  .grant-row footer { margin-top:8px; }
+  .grant-row .review-rule { font-size:.94rem; }
+  .grant-row .review-rule b { flex-basis:42%; }
+  .grant-row .grant-scope { padding:10px 0; border-bottom:1px solid var(--border); }
+  .grant-scope time { color:var(--primary); display:block; font-variant-numeric:tabular-nums; }
+  .access-delta h3 { font-size:1rem; margin:0; font-weight:650; }
+  .access-delta ul { list-style:none; padding:0; margin:0; }
+  .access-delta li { margin-top:10px; display:flex; gap:9px; line-height:1.45; }
+  .access-delta li b { flex:none; color:var(--primary); }
+  .access-delta li.reduce b { color:var(--muted); }
+  .access-delta li.expand b { color:var(--danger); }
+  .access-delta li span { min-width:0; }
+  .history-entry .history-meta { margin:5px 0; color:var(--primary); font-size:.9375rem; }
+  @media(max-width:355px) {
+    #grantsLink:has(#liveCount:not(:empty)) .glyph { display:none; }
+    .access-delta li { flex-direction:column; gap:3px; }
+    .access-shortcuts { gap:6px; }
+    .access-shortcuts button { font-size:.94rem; gap:5px; }
+    .access-shortcuts .glyph { width:17px; height:17px; }
+  }
   #historyRows { padding-bottom: max(22px, env(safe-area-inset-bottom)); }
   .history-entry { padding-block: 14px; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
   .history-entry > div { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
@@ -1237,7 +1284,7 @@
   .scope-candidates { flex:1; min-height:0; }
   .scope-search { flex:none; padding:0 18px 10px; }
   .scope-search .search-input { width:100%; }
-  .scope-search .search-input:focus { box-shadow:inset 0 0 0 2px var(--primary); }
+  .scope-search .search-input:focus, #auditSearch:focus { box-shadow:inset 0 0 0 2px var(--primary); }
   .scope-apps .add-scope { touch-action:pan-y; }
   .scope-apps .add-scope:active, .scope-link.by-binding:active { opacity:.65; }
   .app-group { margin:10px 0 4px; color:var(--primary); font-weight:620; }
@@ -1840,6 +1887,10 @@
           <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
         </button>
       </div>
+      <div class="access-shortcuts hidden" id="accessShortcuts">
+        <button onclick="showAppsAudit()" id="auditLink"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"/></svg><span data-i18n="by_app"></span></button>
+        <button onclick="showLiveAccess()" id="grantsLink"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 6v6l4 2"/></svg><span data-i18n="sessions"></span><span id="liveCount"></span></button>
+      </div>
       <div class="toolbar access-toolbar">
         <span class="card-title" data-i18n="agent_registered"></span>
         <div class="access-tools">
@@ -2091,6 +2142,49 @@
     </div>
   </div>
 
+  <div class="sheet-scrim" id="auditScrim" inert onclick="if(event.target===this)closeUtility(this)">
+    <section class="sheet access-sheet" role="dialog" aria-modal="true" aria-labelledby="auditTitle">
+      <div class="sheet-handle"></div>
+      <div class="access-heading">
+        <div><div class="card-title" id="auditTitle" data-i18n="by_app"></div><div class="access-sub" id="auditSubtitle"></div></div>
+        <button class="icon-btn" data-label="close" onclick="closeUtility(this.closest('.sheet-scrim'))">
+          <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></svg>
+        </button>
+      </div>
+      <input class="search-input" type="search" id="auditSearch" spellcheck="false" autocomplete="off" oninput="renderAppsAudit(true)">
+      <div class="access-body" id="auditRows"></div>
+    </section>
+  </div>
+
+  <div class="sheet-scrim" id="auditDetailScrim" inert onclick="if(event.target===this)closeUtility(this)">
+    <section class="sheet access-sheet" role="dialog" aria-modal="true" aria-labelledby="auditDetailTitle">
+      <div class="sheet-handle"></div>
+      <div class="access-heading">
+        <div><div class="card-title" id="auditDetailTitle"></div><div class="access-sub" id="auditPackage"></div></div>
+        <button class="icon-btn" data-label="close" onclick="closeUtility(this.closest('.sheet-scrim'))">
+          <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></svg>
+        </button>
+      </div>
+      <div class="access-body" id="auditDetailRows"></div>
+    </section>
+  </div>
+
+  <div class="sheet-scrim" id="grantsScrim" inert onclick="if(event.target===this)closeUtility(this)">
+    <section class="sheet access-sheet" role="dialog" aria-modal="true" aria-labelledby="grantsTitle">
+      <div class="sheet-handle"></div>
+      <div class="access-heading">
+        <div><div class="card-title" id="grantsTitle" data-i18n="sessions"></div></div>
+        <button class="icon-btn" data-label="agent_refresh" onclick="loadLiveAccess()">
+          <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M20 4v6h-6M4 20v-6h6M4.6 9a8 8 0 0 1 15-1L20 10M4 14l.4 2a8 8 0 0 1-15-1"/></svg>
+        </button>
+        <button class="icon-btn" data-label="close" onclick="closeUtility(this.closest('.sheet-scrim'))">
+          <svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></svg>
+        </button>
+      </div>
+      <div class="access-body" id="grantRows" aria-live="polite"></div>
+    </section>
+  </div>
+
   <div class="sheet-scrim" id="accessScrim" onclick="if(event.target===this)closeAccessSheet()">
     <section class="sheet access-sheet" role="dialog" aria-modal="true" aria-labelledby="accessTitle">
       <div class="sheet-handle"></div>
@@ -2321,6 +2415,7 @@
       nav_inbox: '收件箱', nav_messages: '消息', nav_subscriptions:'订阅', nav_rules: '捕获规则', short_rules:'捕获规则', nav_note: '随手记',
       nav_remote: '远程访问', nav_agents: '配对身份', nav_displays: '副屏',
       create: '新建', requests: '待审批', no_requests: '暂无待审批请求',
+      by_app:'按应用', sessions:'临时授权',
       history: '历史', history_title: '授权历史', history_limit: '最近 100 次手机审批',
       subscriptions: '消息订阅', by_source:'按订阅', by_agent:'按身份',
       history_clear: '清空授权历史', history_empty: '尚无手机审批记录',
@@ -2515,6 +2610,7 @@
       nav_inbox: 'Inbox', nav_messages: 'Messages', nav_subscriptions:'Subscriptions', nav_rules: 'Capture rules', short_rules:'Rules', nav_note: 'Quick note',
       nav_remote: 'Remote', nav_agents: 'Identities', nav_displays: 'Displays',
       create: 'Create', requests: 'Requests', no_requests: 'No pending requests',
+      by_app:'By app', sessions:'Live access',
       history: 'History', history_title: 'Approval history', history_limit: 'Last 100 phone requests',
       subscriptions: 'Subscriptions', by_source:'By list', by_agent:'By identity',
       history_clear: 'Clear approval history', history_empty: 'No phone requests yet',
@@ -2911,12 +3007,20 @@
   }
 
   function closeUtility(scrim) {
+    if (scrim.id === 'auditScrim') {
+      auditPage=null;
+      const search=document.getElementById('auditSearch');
+      search.blur();
+      search.value='';
+    }
+    if (scrim.id === 'auditDetailScrim' && auditPage) auditPage.pkg=null;
+    if (scrim.id === 'grantsScrim') { clearInterval(livePage?.timer); livePage=null; }
     if (scrim.id === 'chatScrim') chatPage = null;
     if (scrim.id === 'definitionScrim') definitionDraft = null;
     if (scrim.id === 'subscriptionScrim') ++subscriptionGeneration;
     if (scrim.id === 'historyScrim') ++historyRequest;
     hideSheet(scrim,()=>{
-      for (const el of scrim.querySelectorAll('#chatTitle,#chatSummary,#chatRows,#definitionRows,#subscriptionRows,#historyRows'))
+      for (const el of scrim.querySelectorAll('#auditRows,#auditDetailTitle,#auditPackage,#auditDetailRows,#grantRows,#chatTitle,#chatSummary,#chatRows,#definitionRows,#subscriptionRows,#historyRows'))
         el.replaceChildren();
     });
     if (scrim.id === 'requestsScrim' && durationRequest) {
@@ -2956,7 +3060,7 @@
       closeRuleSheet();
       return;
     }
-    const utility = document.querySelector('.sheet-scrim.open');
+    const utility = document.querySelector('.sheet-scrim.open:not([inert])');
     if (utility) return closeUtility(utility);
     if (document.getElementById('navDrawer').classList.contains('open')) {
       closeDrawer();
@@ -5751,6 +5855,75 @@
     return {actions,desktop};
   }
 
+  // Compare the saved draft with what will actually take effect, including
+  // fallback rules when an explicit package or binding override is removed.
+  function accessChanges(before,after,bindings,labels) {
+    if(!before?.permissions||!after.permissions)return '';
+    const a=before.permissions, b=after.permissions;
+    const rows=[], order=['deny','once','session','auto'];
+    const words={expand:localText('扩大','Expanded'),reduce:localText('收回','Reduced'),edit:localText('更改','Changed')};
+    const push=(text,direction)=>rows.push({text,kind:direction>0?'expand':direction<0?'reduce':'edit'});
+    const change=(name,old,next,direction)=>push(name+' · '+old+' → '+next,direction);
+    const flag=(name,old,next)=>{
+      if(!!old!==!!next)push(name+(next?localText('已开启',' enabled'):localText('已关闭',' disabled')),next?1:-1);
+    };
+    const level=(name,old,next)=>{
+      const levels=['off','view','control'];
+      if(old!==next)change(name,displayLabel(old),displayLabel(next),levels.indexOf(next)-levels.indexOf(old));
+    };
+    const rule=(name,old,next)=>{
+      if(old!==next)change(name,ruleNames()[old],ruleNames()[next],order.indexOf(next)-order.indexOf(old));
+    };
+    level(localText('副屏','Displays'),before.display_access,after.display_access);
+    flag(localText('未单独设置的应用','Unlisted apps'),before.packages==null,after.packages==null);
+    for(const pkg of new Set([...Object.keys(a.apps),...Object.keys(b.apps)])) {
+      const title=appLabelFor(pkg,labels?.get(pkg)), name=title===pkg?pkg:title+' · '+pkg;
+      const old=appAccess(before,pkg,a), next=appAccess(after,pkg,b);
+      if(!!old!==!!next)push(name+(next?localText(' · 新增副屏访问',' · Display access added'):localText(' · 移除副屏访问',' · Display access removed')),next?1:-1);
+      if(!next)continue;
+      const changes=new Map();
+      for(const k of actionKeys){
+        const from=old?.control?old.rules[k]:'deny', to=next.control?next.rules[k]:'deny';
+        if(from===to)continue;
+        const id=from+'-'+to;
+        if(!changes.has(id))changes.set(id,{from,to,names:[]});
+        changes.get(id).names.push(actionNames()[k]);
+      }
+      for(const {from,to,names} of changes.values())rule(name+' · '+(names.length===actionKeys.length?
+        localText('全部操作','All actions'):names.join(localText('、',', '))),from,to);
+      if(!changes.size && old && old.custom!==next.custom)
+        push(name+(next.custom?localText(' · 单独设置',' · App rule'):localText(' · 沿用其他应用设置',' · Unlisted app rules')),0);
+    }
+    level(localText('桌面投屏','Desktop viewer'),a.viewer,b.viewer);
+    flag(localText('允许从电脑销毁副屏','End displays from viewer'),a.viewer_destroy,b.viewer_destroy);
+    flag(localText('自动续期','Auto-renewal'),before.auto_renew,after.auto_renew);
+    const added=after.shared_threads.filter(id=>!before.shared_threads.includes(id)).length;
+    const removed=before.shared_threads.filter(id=>!after.shared_threads.includes(id)).length;
+    if(added)push(localText('新增共享会话 '+added+' 个',added+' chats shared'),1);
+    if(removed)push(localText('撤销共享会话 '+removed+' 个',removed+' chats unshared'),-1);
+    if(a.message_packages && !b.message_packages)
+      push(localText('解除消息来源限制','Message source limits removed'),1);
+    rule(localText('默认进度确认','Default progress'),a.progress,b.progress);
+    const names=new Map((bindings||[]).map(row=>[row.binding_id,row.subscription]));
+    let n=0;
+    for(const id of new Set([...Object.keys(a.bindings),...Object.keys(b.bindings)])){
+      ++n;
+      const title=names.get(id)||localText('绑定例外 ','Override ')+n;
+      const old=a.bindings[id]??a.progress, next=b.bindings[id]??b.progress;
+      if(old===next && a.bindings[id]!==b.bindings[id])push(title+(b.bindings[id]?localText(' · 单独设置',' · Override'):localText(' · 使用默认值',' · Use default')),0);
+      else rule(title,old,next);
+    }
+    if(!rows.length)return '';
+    rows.sort((a,b)=>Number(b.kind==='expand')-Number(a.kind==='expand'));
+    return `<section class="access-delta"><h3>${localText('本次变更','Changes')}</h3><ul>${rows.map(row=>
+      `<li class="${row.kind}"><b>${words[row.kind]}</b><span>${escapeHtml(row.text)}</span></li>`).join('')}</ul></section>`;
+  }
+
+  function reviewDraft(policy,card) {
+    return accessChanges(JSON.parse(initialAccess),policy,card.bindingLabels,card.appLabels)+
+      accessReview(policy,card.bindingLabels,card.appLabels);
+  }
+
   function accessReview(policy,bindings,appLabels) {
     const {permissions:p,display_access:level,packages,shared_threads:chats}=policy;
     const blocked=level==='off'||packages?.length===0;
@@ -5974,14 +6147,14 @@
       const dirty=JSON.stringify(draft)!==initialAccess;
       title.textContent=dirty?localText('保存后生效','After saving'):localText('有效权限','Effective access');
       save.textContent=localText('返回设置','Back to settings');
-      panel.innerHTML=accessReview(draft,card.bindingLabels,card.appLabels);
+      panel.innerHTML=reviewDraft(draft,card);
       present();
       if(Object.keys(draft.permissions.bindings).length && !card.bindingLabels) {
         const res=await callRpc('manage_subscriptions',{sha384:agent.sha384,op:'list'});
         if(!card.isConnected || editingAgent!==agent || card.editingScope!==page)return;
         if(res.ok&&Array.isArray(res.data?.subscriptions)){
           card.bindingLabels=res.data.subscriptions;
-          panel.innerHTML=accessReview(draft,card.bindingLabels,card.appLabels);
+          panel.innerHTML=reviewDraft(draft,card);
         }
       }
       return;
@@ -7415,6 +7588,10 @@
       remove.disabled = res.error !== 'HISTORY_UNAVAILABLE';
       return;
     }
+    const sources={notification:localText('通知按钮','Notification'),manager:localText('管理页面','Manager')};
+    const lifetimes={active:localText('授权中','Active'),expired:localText('已到期','Expired'),
+      ended_by_owner:localText('机主已结束','Ended by owner'),disconnected:localText('连接已断开','Disconnected'),
+      policy_changed:localText('权限或安全策略变化','Policy changed'),service_stopped:localText('服务已重启','Service restarted')};
     const results = {
       allowed:localText('已允许','Allowed'), denied:localText('已拒绝','Denied'),
       timed_out:localText('已超时','Timed out'), cancelled:localText('已取消','Cancelled')
@@ -7433,9 +7610,13 @@
       const {action, outcome} = item;
       if (!Object.hasOwn(results, outcome) || !Number.isSafeInteger(item.at_ms)) return '';
       const label = action.kind==='once'?(action.viewer?localText('投屏','Viewer'):'MCP')+' · '+(operationLabel(action.tool)||localText('单次确认','Once')):action.kind === 'session' ? 'MCP · ' + (operationLabel(action.tool) || localText('访问请求','Access request')) : actions[action.kind];
+      const source=Object.hasOwn(sources,item.source)?sources[item.source]:
+        ['allowed','denied'].includes(outcome)?localText('来源未知','Unknown source'):'';
+      const meta=[source,Object.hasOwn(lifetimes,item.lifetime)?lifetimes[item.lifetime]:''].filter(Boolean);
       return `<div class="history-entry">
         <div><strong>${escapeHtml(item.name)}</strong><span class="result ${outcome}">${results[outcome]}</span></div>
         <div>${escapeHtml(label)}${item.duration ? ' · ' + grantDurationLabel(item.duration) : ''}</div>
+        ${meta.length?`<div class="history-meta">${meta.join(' · ')}</div>`:''}
         <div class="access-sub"><span>${escapeHtml(date.format(item.at_ms))}</span>
           <span class="mono">${escapeHtml(item.fingerprint)}</span></div>
       </div>`;
@@ -7652,7 +7833,7 @@
     ++agentGeneration;
     agentLoading = false;
     try {
-      const decision = helpAction ? {help_action:helpAction} : {allow};
+      const decision = helpAction ? {help_action:helpAction} : {allow,source:'manager'};
       const slider = allow && !helpAction && card.querySelector('.grant-slider');
       if (slider) decision.duration = grantDuration(slider);
       const res = await callRpc('decide_operation', {request, sha384:pin, ...decision});
@@ -7677,6 +7858,215 @@
     }
   }
 
+
+  // The app overview is a projection of current display rules. Chat sharing
+  // stays separate, under the conversation's own owner-only access page.
+  let auditPage=null, livePage=null;
+
+  function appAccess(policy, pkg, p=scopedModel(policy)) {
+    const level=displayLevel(policy);
+    if(level==='off'||(policy.packages!=null && !policy.packages.includes(pkg)))return null;
+    const fallback=policy.packages==null?'session':'deny';
+    const rules=p.apps[pkg]||uniformRules(fallback);
+    const control=level==='control' && policy.approval!=='read_only';
+    return {rules,control,viewer:p.viewer,custom:Object.hasOwn(p.apps,pkg)};
+  }
+
+  async function showAppsAudit() {
+    if(!lastMeta.local_uds||auditPage||document.querySelector('.sheet-scrim.open'))return;
+    const page=auditPage={catalog:new Map(),loading:true,pkg:null,items:[]};
+    const search=document.getElementById('auditSearch');
+    search.value='';
+    search.placeholder=localText('搜索应用或包名','Search by app or package');
+    search.setAttribute('aria-label',search.placeholder);
+    openUtility('auditScrim');
+    renderAppsAudit(true);
+    let result;
+    try {result=await callRpc('list_launcher_apps',{});}catch{}
+    if(page!==auditPage)return;
+    page.loading=false;
+    const list=result?.ok && result.data?.apps;
+    page.unavailable=!list||typeof list!=='object'||Array.isArray(list);
+    if(!page.unavailable)for(const [pkg,name] of Object.entries(list)) {
+      if(validAppPackage(pkg)&&typeof name==='string')page.catalog.set(pkg,name);
+    }
+    renderAppsAudit();
+  }
+
+  function renderAppsAudit(reset=false) {
+    const page=auditPage;
+    if(!page)return;
+    if(!inventoryAvailable||!lastMeta.local_uds) {
+      if(page.pkg)closeUtility(document.getElementById('auditDetailScrim'));
+      closeUtility(document.getElementById('auditScrim'));
+      return;
+    }
+    const now=Date.now(), apps=new Map(page.catalog);
+    const current=registeredAgents.filter(a=>a.policy && (!Number.isSafeInteger(a.expires_at)||a.expires_at*1000>now));
+    page.owners=current.map(agent=>({agent,model:scopedModel(agent.policy)}));
+    const listed=new Set();
+    for(const {agent,model} of page.owners) {
+      for(const pkg of [...(agent.policy.packages||[]),...Object.keys(model.apps)]) {
+        if(!validAppPackage(pkg))continue;
+        if(!apps.has(pkg))apps.set(pkg,appLabelFor(pkg));
+        listed.add(pkg);
+      }
+    }
+    const box=document.getElementById('auditRows');
+    const search=document.getElementById('auditSearch').value.toLowerCase().trim();
+    const label=localText('仅显示副屏和投屏权限','Display and viewer access');
+    document.getElementById('auditSubtitle').textContent=label;
+    const items=[];
+    for(const [pkg,name] of apps) {
+      if(search && !pkg.toLowerCase().includes(search)&&!name.toLowerCase().includes(search))continue;
+      let count=0;
+      for(const {agent,model} of page.owners)if(appAccess(agent.policy,pkg,model))++count;
+      items.push({pkg,name,count,rank:listed.has(pkg)?0:count?1:2});
+    }
+    items.sort((a,b)=>a.rank-b.rank||a.name.localeCompare(b.name,resolvedLang));
+    page.items=items;
+    const hint=page.loading?tr('checking'):page.unavailable?
+      localText('本机列表不可用，仅显示单独设置的应用。','App list unavailable. Showing configured apps only.'):'';
+    let html=hint?`<p class="access-sub">${hint}</p>`:'';
+    for(const [i,{pkg,name,count}] of items.entries()) {
+      html+=`<button class="audit-row" onclick="showAppOwners(${i})"><span><bdi><b>${escapeHtml(name)}</b></bdi>
+        ${pkg===name?'':`<span class="access-sub">${escapeHtml(pkg)}</span>`}</span>
+        <span>${count?localText(count+' 个身份',count===1?'1 identity':count+' identities'):localText('无','None')}</span>${accessIcon('next')}</button>`;
+    }
+    updateRows(box,html||`<div class="empty-state">${localText('没有匹配的应用','No matching apps')}</div>`);
+    if(reset)box.scrollTop=0;
+    if(page.pkg)renderAppOwners();
+  }
+
+  function showAppOwners(index) {
+    const item=auditPage?.items[index];
+    if(!item)return;
+    document.getElementById('auditSearch').blur();
+    auditPage.pkg=item.pkg;
+    document.getElementById('auditDetailTitle').textContent=item.name;
+    document.getElementById('auditPackage').textContent=item.pkg===item.name?'':item.pkg;
+    renderAppOwners();
+    showSheet(document.getElementById('auditDetailScrim'));
+    document.getElementById('auditDetailRows').scrollTop=0;
+  }
+
+  function renderAppOwners() {
+    const {pkg,owners}=auditPage;
+    const labels=ruleNames(), join=items=>items.join(localText('、',', '));
+    const line=(name,text)=>`<div class="review-rule"><b>${escapeHtml(name)}</b><span>${escapeHtml(text)}</span></div>`;
+    const rows=owners.map(({agent,model},i)=>{
+      const access=appAccess(agent.policy,pkg,model);
+      if(!access)return '';
+      const {rules,control,viewer,custom}=access;
+      const {actions,desktop}=effectiveApp(rules,control,viewer);
+      const source=custom?localText('单独设置','App rule'):localText('沿用其他应用设置','Unlisted app rules');
+      const groups=['auto','session','once'].map(rule=>{
+        const names=actions.filter(([,r])=>r===rule).map(([name])=>name);
+        return names.length?line(labels[rule],join(names)):'';
+      }).join('');
+      const cast=viewer==='off'?localText('关闭','Off'):displayLabel('view');
+      return `<article class="grant-row"><header><strong>${escapeHtml(agent.name)}</strong>
+        <button class="btn btn-tonal btn-sm" onclick="editAppOwner(${i})">${localText('管理','Manage')}</button></header>
+        <div class="access-sub">${source}</div>
+        ${groups||line('MCP',displayLabel('view'))}
+        ${line(localText('电脑投屏','Viewer'),desktop.length?join(desktop):cast)}
+        ${viewer==='control' && model.viewer_destroy?line(localText('电脑销毁副屏','End in viewer'),labels.once):''}
+        </article>`;
+    }).join('');
+    const note=localText('仅列出允许的操作，敏感操作仍需确认。','Only allowed actions are listed. Sensitive actions still ask.');
+    updateRows(document.getElementById('auditDetailRows'),rows?
+      rows+`<p class="access-sub">${note}</p>`:`<div class="empty-state">${localText('没有身份可访问此应用的副屏','No identity can access this app on a display')}</div>`);
+  }
+
+  function editAppOwner(i) {
+    // Periodic inventory refreshes replace row objects even when a
+    // policy is unchanged. Resolve the current owner by its exact pin.
+    const pin=auditPage?.owners[i]?.agent.sha384;
+    const index=registeredAgents.findIndex(a=>a.sha384===pin);
+    const agent=registeredAgents[index];
+    if(!agent||!appAccess(agent.policy,auditPage.pkg))return;
+    openAccessSheet(index);
+    const card=document.querySelector('#agentEditor .agent-policy');
+    if(editingAgent!==agent||!card?.scope)return;
+    card.appLabels=new Map(auditPage.catalog);
+    card.querySelector('.scope-apps').scrollIntoView({block:'center'});
+  }
+
+  function showLiveAccess() {
+    if(!lastMeta.local_uds||livePage||document.querySelector('.sheet-scrim.open'))return;
+    openUtility('grantsScrim');
+    const page=livePage={rows:[],generation:0};
+    page.timer=setInterval(()=>{
+      if(!document.hidden && !page.busy && !pendingConfirmFn && !agentSaving &&
+          !document.getElementById('grantsScrim').inert)loadLiveAccess(true);
+    },5000);
+    return loadLiveAccess();
+  }
+
+  function liveCaption(row) {
+    const types=new Set(row.grants.map(g=>g.viewer?localText('投屏','Viewer'):'MCP'));
+    const time=new Date(row.started_ms).toLocaleTimeString(resolvedLang==='zh'?'zh-CN':'en',{hour12:false});
+    return [...types].join(' + ')+' · '+time;
+  }
+
+  function scopeCaption(g) {
+    return g.kind==='app'?g.package:g.kind==='progress'?
+      localText('确认订阅进度','Confirm progress'):localText('副屏管理','Display management');
+  }
+
+  async function loadLiveAccess(quiet=false) {
+    const page=livePage;
+    if(!page||pendingConfirmFn||agentSaving)return;
+    const generation=++page.generation;
+    const box=document.getElementById('grantRows');
+    page.busy=true;
+    if(!quiet&&!page.rows.length)box.textContent=tr('checking');
+    let res;
+    try{res=await callRpc('list_temporary_grants',{});}catch{}
+    if(livePage!==page||generation!==page.generation)return;
+    page.busy=false;
+    if(pendingConfirmFn||agentSaving)return;
+    if(!res?.ok||!Array.isArray(res.data?.connections)) {
+      page.rows=[];
+      box.textContent=res?.error==='PHONE_LOCKED'?tr('agent_locked'):tr('agent_failure');
+      return;
+    }
+    page.rows=res.data.connections;
+    const rows=page.rows.map((row,i)=>{
+      const scopes=row.grants.map(g=>{
+        const minutes=Math.ceil(g.seconds/60);
+        const remaining=g.seconds===null?localText('不限时 · 至断开','Until disconnect'):
+          localText('剩余 '+minutes+' 分钟',minutes+' min left');
+        return `<div class="grant-scope">${escapeHtml(scopeCaption(g))}<time>${remaining}</time></div>`;
+      }).join('');
+      return `<article class="grant-row"><header><strong>${escapeHtml(row.name)}</strong>
+        <span class="access-sub">${escapeHtml(liveCaption(row))}</span></header>${scopes}
+        <footer><span class="access-sub">${localText('连接 ','#')}${i+1}</span>
+        <button class="btn btn-tonal btn-sm danger" onclick="endLiveAccess(${i})">${localText('结束授权','End access')}</button></footer></article>`;
+    }).join('');
+    updateRows(box,rows||`<div class="empty-state">${localText('暂无临时授权','No temporary access')}</div>`);
+  }
+
+  function endLiveAccess(index) {
+    const page=livePage, row=page?.rows[index];
+    if(!row||agentSaving||pendingConfirmFn)return;
+    const caption=row.name+' · '+liveCaption(row)+' · #'+(index+1);
+    const note=localText('仅断开这条连接。其余连接和长期权限保留。','Disconnect just this connection. Other connections and saved permissions stay in place.');
+    openConfirm(localText('结束这条连接的授权？','End access for this connection?'),caption+'\n'+note,async()=>{
+      if(page!==livePage||agentSaving)return;
+      agentSaving=true;
+      try {
+        const res=await callRpc('end_temporary_connection',{sha384:row.sha384,handle:row.handle});
+        showToast(res.ok?localText('已结束授权','Access ended'):res.error==='GRANT_CHANGED'?
+          localText('授权已变化，请重新核对。','Access changed. Review the updated list.'):accessFailure(res.error));
+      } finally {
+        agentSaving=false;
+        if(page===livePage)await loadLiveAccess();
+        loadAgents(true);
+      }
+    },groupedFingerprint(row.sha384));
+    document.getElementById('confirmReview').innerHTML=row.grants.map(g=>`<div class="review-app">${escapeHtml(scopeCaption(g))}</div>`).join('');
+  }
 
   function temporaryAccess(item) {
     const grants = item.temporary_grants;
@@ -7883,7 +8273,7 @@
     }, groupedFingerprint(sha384), true);
     if(policy.permissions) {
       const review=document.getElementById('confirmReview');
-      review.innerHTML=accessReview(policy,card.bindingLabels,card.appLabels);
+      review.innerHTML=reviewDraft(policy,card);
       review.parentElement.scrollTop=0;
     }
   }
@@ -7950,10 +8340,19 @@
 
   function renderAgents(data) {
     document.getElementById('historyLink').classList.toggle('hidden', !lastMeta.local_uds || data?.approval_history !== true);
+    const tools = !!lastMeta.local_uds && data?.managed && data?.grant_management===true;
+    document.getElementById('accessShortcuts').classList.toggle('hidden', !tools);
+    const count = (data?.agents||[]).reduce((n,a)=>n+(a.temporary_grants?.connections||0),0);
+    document.getElementById('liveCount').textContent=count?String(count):'';
     const box = document.getElementById('agentList');
     const enrollment = document.getElementById('enrollmentList');
     inventoryAvailable = !!data?.managed && Array.isArray(data.agents);
     registeredAgents = inventoryAvailable ? data.agents : [];
+    if(auditPage) {
+      const key=JSON.stringify(registeredAgents.map(a=>[a.sha384,a.policy_revision,a.expires_at*1000>Date.now()]));
+      if(auditPage.key!==key||!inventoryAvailable)renderAppsAudit();
+      if(auditPage)auditPage.key=key;
+    }
     supportsSubscriptions = inventoryAvailable && lastMeta.local_uds && data.message_subscriptions === true;
     supportsCatalog = supportsSubscriptions && data.subscription_catalog === true;
     supportsChatAccess = supportsCatalog && data.chat_access === true;

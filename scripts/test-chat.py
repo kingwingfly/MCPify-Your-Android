@@ -233,7 +233,12 @@ class ChatGuest:
         else:
             raise RuntimeError("Pairing alert did not open Manager")
         for _ in range(4):
-            labels = {k for k, pkg, _ in self.items() if pkg == "io.local.phonebridge"}
+            try:
+                labels = {k for k, pkg, _ in self.items() if pkg == "io.local.phonebridge"}
+            except GuestCommandError:
+                # Opening a cold WebView can outlast the first XML dump.
+                time.sleep(1.5)
+                continue
             if {"requests", name, "pair only", "approve"} <= labels:
                 break
             time.sleep(1.5)
@@ -261,7 +266,12 @@ class ChatGuest:
         def bounds_for(key):
             for attempt in range(3):
                 # WebView combines a button's title, status and count.
-                matches = [bounds for label, bounds in rows().items() if label == key or label.startswith(key + " ")]
+                # In the app overview the localized label can precede
+                # the package. Match the exact token, never a suffix.
+                snapshot = rows()
+                matches = [bounds for label, bounds in snapshot.items() if label == key or label.startswith(key + " ")]
+                if not matches and key == CHAT:
+                    matches = [bounds for label, bounds in snapshot.items() if key in label.split()]
                 if len(matches) == 1:
                     x, y, r, b = matches[0]
                     require(0 <= x < r <= 900 and 0 <= y < b <= 1860, "Unexpected Manager control bounds")
@@ -274,6 +284,21 @@ class ChatGuest:
             shell(f"input tap {x} {y}; sleep .5")
 
         shell("input keyevent KEYCODE_BACK; sleep .5")
+        tap("live access")
+        rows("no temporary access")
+        shell("input keyevent KEYCODE_BACK; sleep .5")
+        tap("by app")
+        tap(CHAT.lower())
+        rows("app rule", "manage")
+        tap("manage")
+        _, y = bounds_for("choose apps")
+        require(y < bounds_for("access is up to date")[1] - 100, "App entry hidden under the save bar")
+        shell("input keyevent KEYCODE_BACK; sleep .5")
+        rows("app rule", "manage")
+        shell("input keyevent KEYCODE_BACK; sleep .5")
+        bounds_for(CHAT.lower())
+        shell("input keyevent KEYCODE_BACK; sleep .5")
+        print("PASS  Manager scoped app inventory and empty temporary access on the signed owner channel")
         tap("prism-test")
         x, y = bounds_for("choose apps")
         shell(f"input swipe {x} {y} {x} {y-520} 400; sleep .5")

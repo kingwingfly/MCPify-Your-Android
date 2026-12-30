@@ -151,6 +151,7 @@ impl DaemonState {
         report["conversation_sharing"] =
             (self.mode == phone_mcp_core::types::RuntimeMode::Root).into();
         report["resolved_groups"] = (self.mode == phone_mcp_core::types::RuntimeMode::Root).into();
+        report["grant_management"] = report["message_subscriptions"].clone();
         report["approval_history"] = (self.mode == phone_mcp_core::types::RuntimeMode::Root).into();
         let displays = self.active_vds();
         if let Some(rows) = report["agents"].as_array_mut() {

@@ -1,7 +1,7 @@
 //! Root Manager decisions. Every request lives only as long as its waiting
 //! operation. A decision cannot be carried to another connection or operation.
 use super::{ActCommit, DaemonState, now_epoch_ms};
-use crate::storage::approval_history::{Action, Entry, GrantDuration, Outcome};
+use crate::storage::approval_history::{Action, Entry, GrantDuration, Lifetime, Outcome, Source};
 use anyhow::{Context, Result, ensure};
 use parking_lot::Mutex;
 use phone_mcp_core::{
@@ -66,6 +66,10 @@ pub(crate) enum Target<'a> {
 }
 
 struct Grant {
+    // Random per grant. Discarded with it, never a session or a pin.
+    ticket: [u8; 16],
+    created_ms: i64,
+    reason: Arc<Mutex<Option<Lifetime>>>,
     scope: Scope,
     transport: std::sync::Weak<Mutex<ConnectionUse>>,
     pin: String,
@@ -76,6 +80,32 @@ struct Grant {
 }
 
 impl Grant {
+    // One row per actual TLS transport, even for multiplexed grants. A
+    // scope added or expired after review invalidates the owner's handle.
+    fn connections(grants: &[std::sync::Weak<Self>], now: Instant) -> Vec<Vec<Arc<Self>>> {
+        let mut groups = Vec::<Vec<Arc<Self>>>::new();
+        for grant in grants
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(|g| g.live(now))
+        {
+            if let Some(group) = groups
+                .iter_mut()
+                .find(|group| group[0].transport.ptr_eq(&grant.transport))
+            {
+                group.push(grant);
+            } else {
+                groups.push(vec![grant]);
+            }
+        }
+        groups
+    }
+
+    fn handle(group: &[Arc<Self>]) -> String {
+        let tickets: Vec<_> = group.iter().flat_map(|grant| grant.ticket).collect();
+        hex_encode(&sha384(&tickets)[..16])
+    }
+
     fn live(&self, now: Instant) -> bool {
         !self.stop.is_cancelled()
             && !self.policy.is_cancelled()
@@ -108,6 +138,7 @@ pub(crate) struct ConnectionPermit {
     pub stop: CancellationToken,
     pub(super) client: Option<Arc<AllowedClientEntry>>,
     usage: Arc<Mutex<ConnectionUse>>,
+    reason: Arc<Mutex<Option<Lifetime>>>,
     mcp_grant: Arc<AsyncMutex<Vec<Arc<Grant>>>>,
     viewer_grant: Arc<AsyncMutex<Vec<Arc<Grant>>>>,
 }
@@ -205,7 +236,7 @@ struct Pending {
     client: Arc<AllowedClientEntry>,
     operation: Operation,
     expires: Instant,
-    response: oneshot::Sender<Verdict>,
+    response: oneshot::Sender<(Verdict, Option<Source>)>,
 }
 
 #[derive(Default)]
@@ -227,6 +258,7 @@ pub(crate) struct Decision {
     allow: bool,
     #[serde(default)]
     notification_once: bool,
+    source: Option<Source>,
     duration: Option<GrantDuration>,
 }
 
@@ -281,7 +313,7 @@ impl Queue {
             .context("APPROVAL_EXPIRED")?;
         request
             .response
-            .send(verdict)
+            .send((verdict, answer.source))
             .map_err(|_| anyhow::anyhow!("APPROVAL_EXPIRED"))
     }
 }
@@ -292,6 +324,8 @@ struct Waiting<'a> {
     client: &'a AllowedClientEntry,
     action: Option<Action>,
     outcome: Outcome,
+    source: Option<Source>,
+    marker: Option<Arc<()>>,
     duration: Option<GrantDuration>,
 }
 impl Drop for Waiting<'_> {
@@ -307,6 +341,9 @@ impl Drop for Waiting<'_> {
                 action,
                 outcome: self.outcome,
                 duration: self.duration,
+                source: self.source,
+                lifetime: self.marker.as_ref().map(|_| Lifetime::Active),
+                marker: self.marker.take(),
             });
         }
         self.state.approvals_changed();
@@ -318,6 +355,7 @@ impl DaemonState {
         let now = Instant::now();
         let mut mcp = 0;
         let mut seen = Vec::new();
+        let mut connections = std::collections::HashSet::new();
         let mut viewer = 0;
         let mut longest = Some(0);
         for grant in self
@@ -330,6 +368,7 @@ impl DaemonState {
             if grant.pin != pin || !grant.live(now) {
                 continue;
             }
+            connections.insert(grant.transport.as_ptr());
             let key = (grant.transport.as_ptr(), grant.session);
             if !seen.contains(&key) {
                 seen.push(key);
@@ -342,12 +381,61 @@ impl DaemonState {
                 .zip(grant.until)
                 .map(|(n, t)| n.max((t - now).as_secs().max(1)));
         }
-        serde_json::json!({"mcp":mcp, "viewer":viewer, "max_seconds":longest})
+        serde_json::json!({"mcp":mcp, "viewer":viewer, "connections":connections.len(), "max_seconds":longest})
+    }
+
+    pub(crate) fn list_temporary_grants(&self) -> Result<serde_json::Value> {
+        ensure!(
+            self.mode == RuntimeMode::Root && !self.is_identity_scoped(),
+            "IPC_CMD_FORBIDDEN"
+        );
+        let clients = AllowedClients::load(&self.paths.allowed_clients_path)?;
+        let now = Instant::now();
+        let groups = Grant::connections(&self.approvals.grants.lock(), now);
+        let mut rows = Vec::new();
+        for group in groups {
+            let first = &group[0];
+            let Some(client) = clients.find_by_sha384(&parse_sha384_hex(&first.pin)?) else {
+                continue;
+            };
+            if client.role != ClientRole::Act {
+                continue;
+            }
+            let scopes = group.iter().map(|g| {
+                let (kind, package) = match &g.scope {
+                    Scope::App(pkg) => ("app", Some(pkg.as_str())),
+                    Scope::Progress(_) => ("progress", None),
+                    Scope::Pool => ("pool", None),
+                };
+                serde_json::json!({"viewer": g.session == Session::Viewer, "kind": kind, "package":package,
+                    "seconds":g.until.map(|t| (t-now).as_secs().max(1))})
+            }).collect::<Vec<_>>();
+            rows.push(serde_json::json!({"name":client.label,"sha384":first.pin,
+                "handle":Grant::handle(&group),"started_ms":first.created_ms,"grants":scopes}));
+        }
+        let data = serde_json::json!({"connections":rows});
+        ensure!(
+            serde_json::to_vec(&data)?.len() < phone_mcp_core::ipc::MAX_FRAME_LEN - 1024,
+            "TOO_MANY_GRANTS"
+        );
+        Ok(data)
+    }
+
+    pub(crate) fn end_temporary_grants(&self, pin: &str) -> Result<()> {
+        self.end_access(pin, None)
+    }
+
+    pub(crate) fn end_temporary_connection(&self, pin: &str, handle: &str) -> Result<()> {
+        ensure!(
+            handle.len() == 32 && handle.bytes().all(|c| c.is_ascii_hexdigit()),
+            "GRANT_CHANGED"
+        );
+        self.end_access(pin, Some(handle))
     }
 
     /// End only Act transports with a live temporary grant for this exact leaf.
     /// Pairing, reads, persistent policy and any phone-held display survive.
-    pub(crate) fn end_temporary_grants(&self, pin: &str) -> Result<()> {
+    fn end_access(&self, pin: &str, handle: Option<&str>) -> Result<()> {
         ensure!(
             self.mode == RuntimeMode::Root && !self.is_identity_scoped(),
             "IPC_CMD_FORBIDDEN"
@@ -364,21 +452,23 @@ impl DaemonState {
                 && client.policy.approval.managed(self.mode).uses_phone(),
             "APPROVAL_MISMATCH"
         );
+        // Serialize with action commits and new grant publication. A stale
+        // single-connection request can never fall back to ending all access.
+        let _turn = self.policy.write();
         let mut live = self.approvals.grants.lock();
         let now = Instant::now();
-        live.retain(|weak| {
-            let Some(grant) = weak.upgrade() else {
-                return false;
-            };
-            if !grant.live(now) {
-                return false;
+        let mut found = false;
+        for group in Grant::connections(&live, now) {
+            let grant = &group[0];
+            if grant.pin == pin && handle.is_none_or(|requested| Grant::handle(&group) == requested)
+            {
+                grant.reason.lock().get_or_insert(Lifetime::EndedByOwner);
+                grant.stop.cancel();
+                found = true;
             }
-            if grant.pin != pin {
-                return true;
-            }
-            grant.stop.cancel();
-            false
-        });
+        }
+        live.retain(|weak| weak.upgrade().is_some_and(|g| g.live(now)));
+        ensure!(handle.is_none() || found, "GRANT_CHANGED");
         Ok(())
     }
 
@@ -521,6 +611,8 @@ impl DaemonState {
     async fn ask_owner(
         &self,
         client: &Arc<AllowedClientEntry>,
+        connection: &ConnectionPermit,
+        policy: &CancellationToken,
         operation: Operation,
     ) -> Result<Verdict> {
         ensure!(
@@ -572,6 +664,8 @@ impl DaemonState {
             client,
             action: Some(action),
             outcome: Outcome::Cancelled,
+            source: None,
+            marker: None,
             duration: None,
         };
         self.approvals_changed();
@@ -583,21 +677,59 @@ impl DaemonState {
                 "PHONE_APPROVAL_TIMEOUT: open Prism Manager > Remote > Identities > Requests before trying again"
             );
         }
-        let verdict = reply?.context("PHONE_APPROVAL_CANCELLED")?;
+        let (verdict, source) = reply?.context("PHONE_APPROVAL_CANCELLED")?;
+        waiting.source = source;
         if matches!(verdict, Verdict::Denied) {
             waiting.outcome = Outcome::Denied;
             anyhow::bail!("PHONE_APPROVAL_DECLINED: do not retry without owner permission");
         }
         current(&self.paths, client)?;
         waiting.outcome = Outcome::Allowed;
-        if let Verdict::Session { duration, .. } = verdict {
+        if let Verdict::Session { duration, until } = verdict {
             waiting.duration = Some(duration);
+            let marker = Arc::new(());
+            waiting.marker = Some(marker.clone());
+            // Queue the row before dispatching the end event, including
+            // simultaneous disconnection and approval.
+            drop(waiting);
+            connection.track_lifetime(self, marker, until, policy.clone());
         }
         Ok(verdict)
     }
 }
 
 impl ConnectionPermit {
+    pub(crate) fn policy_changed(&self) {
+        self.reason.lock().get_or_insert(Lifetime::PolicyChanged);
+    }
+
+    fn track_lifetime(
+        &self,
+        state: &DaemonState,
+        marker: Arc<()>,
+        until: Option<Instant>,
+        policy: CancellationToken,
+    ) {
+        let store = state.store.clone();
+        let reason = self.reason.clone();
+        let stop = self.stop.clone();
+        tokio::spawn(async move {
+            let expiry = async {
+                match until {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let ended = tokio::select! {
+                biased;
+                _ = expiry => Lifetime::Expired,
+                _ = policy.cancelled() => Lifetime::PolicyChanged,
+                _ = stop.cancelled() => reason.lock().unwrap_or(Lifetime::Disconnected),
+            };
+            store.finish_approval(marker, ended);
+        });
+    }
+
     /// Called after check() on the live Act transport. Never wait behind a
     /// prompt, renew a deadline, or report another session's grant.
     pub(crate) fn mcp_grant_status(&self, state: &DaemonState, session: &[u8]) -> Option<String> {
@@ -642,6 +774,7 @@ impl ConnectionPermit {
             stop,
             client: client.map(Arc::new),
             usage: Default::default(),
+            reason: Default::default(),
             mcp_grant: Default::default(),
             viewer_grant: Default::default(),
         }
@@ -973,12 +1106,16 @@ impl ConnectionPermit {
         // A failed or expired DOWN must not trigger new prompts on MOVE/UP.
         ensure!(allow_prompt, "APPROVAL_EXPIRED");
         ensure!(grant.len() < 96, "GRANT_LIMIT");
+        let ticket = random_bytes::<16>()?;
         let Verdict::Session { until, .. } = self.wait_for_owner(state, operation, &policy).await?
         else {
             anyhow::bail!("APPROVAL_MISMATCH");
         };
         commit.limit(until);
         let granted = Arc::new(Grant {
+            ticket: *ticket,
+            created_ms: now_epoch_ms(),
+            reason: self.reason.clone(),
             scope,
             transport: Arc::downgrade(&self.usage),
             pin: self
@@ -1020,7 +1157,7 @@ impl ConnectionPermit {
             biased;
             _ = self.stop.cancelled() => anyhow::bail!("CLIENT_DISCONNECTED"),
             _ = policy.cancelled() => anyhow::bail!("ACT_PAUSED_BY_USER"),
-            result = state.ask_owner(self.client.as_ref().context("AGENT_REQUIRED")?,operation) => result?,
+            result = state.ask_owner(self.client.as_ref().context("AGENT_REQUIRED")?,self,policy,operation) => result?,
         };
         ensure!(!policy.is_cancelled(), "ACT_PAUSED_BY_USER");
         self.check(state)?;
@@ -1400,6 +1537,7 @@ pub(super) mod tests {
                         sha384: item["sha384"].as_str().unwrap().into(),
                         allow,
                         notification_once: false,
+                        source: Some(Source::Manager),
                         duration: None,
                     };
                 }
@@ -1935,6 +2073,90 @@ pub(super) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn one_transport_at_a_time_and_private_lifetime_history() {
+        let (_tmp, owner, agent, first) = setup(AgentApproval::Phone);
+        let client = first.client.as_deref().unwrap();
+        let pin = &client.sha384;
+        let second = ConnectionPermit::new(CancellationToken::new(), Some(client.clone()));
+        let third = ConnectionPermit::new(CancellationToken::new(), Some(client.clone()));
+        let allow = async |source| {
+            let mut answer = pending(&owner, true).await;
+            answer.source = Some(source);
+            owner.resolve_approval(answer).await.unwrap();
+        };
+        let rows = || {
+            owner.list_temporary_grants().unwrap()["connections"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        assert!(agent.list_temporary_grants().is_err());
+        tokio::join!(
+            first.authorize_tool(&agent, Some(b"private-session"), "tap"),
+            allow(Source::Notification)
+        )
+        .0
+        .unwrap();
+        let stale = rows()[0]["handle"].as_str().unwrap().to_string();
+        tokio::join!(first.authorize_viewer(&agent), allow(Source::Manager))
+            .0
+            .unwrap();
+        tokio::join!(second.authorize_viewer(&agent), allow(Source::Manager))
+            .0
+            .unwrap();
+        tokio::join!(
+            third.authorize_tool(&agent, Some(b"separate"), "tap"),
+            allow(Source::Manager)
+        )
+        .0
+        .unwrap();
+        let list = rows();
+        assert_eq!(list.len(), 3);
+        assert_eq!(owner.temporary_grants(pin)["connections"], list.len());
+        assert_eq!(list[0]["grants"].as_array().unwrap().len(), 2);
+        assert!(
+            !serde_json::to_string(&list)
+                .unwrap()
+                .contains("private-session")
+        );
+        let handle = list[0]["handle"].as_str().unwrap();
+        assert!(agent.end_temporary_connection(pin, handle).is_err());
+        assert!(owner.end_temporary_connection(pin, "").is_err());
+        assert!(owner.end_temporary_connection(pin, &stale).is_err());
+        assert!(
+            owner
+                .end_temporary_connection(&"12".repeat(48), handle)
+                .is_err()
+        );
+        assert!(!first.stop.is_cancelled());
+        owner.end_temporary_connection(pin, handle).unwrap();
+        assert!(owner.end_temporary_connection(pin, handle).is_err());
+        assert!(
+            first.stop.is_cancelled() && !second.stop.is_cancelled() && !third.stop.is_cancelled()
+        );
+        assert_eq!(rows().len(), 2);
+        second.stop.cancel();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(601)).await;
+        tokio::task::yield_now().await;
+        assert!(rows().is_empty());
+        let history = owner.store.approval_history(false).await.unwrap();
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[3].source, Some(Source::Notification));
+        assert_eq!(history[1].source, Some(Source::Manager));
+        assert_eq!(history[3].lifetime, Some(Lifetime::EndedByOwner));
+        assert_eq!(history[2].lifetime, Some(Lifetime::EndedByOwner));
+        assert_eq!(history[1].lifetime, Some(Lifetime::Disconnected));
+        assert_eq!(history[0].lifetime, Some(Lifetime::Expired));
+        let json = serde_json::to_string(&history).unwrap();
+        assert!(
+            !json.contains(handle) && !json.contains("private-session") && !json.contains("marker")
+        );
+        current(&owner.paths, client).unwrap();
+        owner.store.shutdown();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn ending_temporary_access_is_pin_scoped_and_preserves_pairing() {
         let (_tmp, owner, agent, mcp) = setup(AgentApproval::Phone);
         let client = mcp.client.as_deref().unwrap();
@@ -1975,7 +2197,7 @@ pub(super) mod tests {
         .unwrap();
         assert_eq!(
             owner.temporary_grants(pin),
-            serde_json::json!({"mcp":1,"viewer":1,"max_seconds":null})
+            serde_json::json!({"mcp":1,"viewer":1,"connections":2,"max_seconds":null})
         );
         assert!(agent.end_temporary_grants(pin).is_err());
         assert!(owner.end_temporary_grants(&"45".repeat(48)).is_err());

@@ -32,7 +32,7 @@ public final class ApprovalPromptTest {
             String reply = ApprovalPrompt.decision(queue, ID, action);
             boolean allow = action.equals(expectedAction);
             if (allow || ApprovalReceiver.DENY.equals(action)) {
-                Map<String, Object> expected = new java.util.HashMap<>(Map.of("request", ID, "sha384", PIN, "allow", allow));
+                Map<String, Object> expected = new java.util.HashMap<>(Map.of("request", ID, "sha384", PIN, "allow", allow, "source", "notification"));
                 if (ApprovalReceiver.ALLOW_ONCE.equals(action)) expected.put("notification_once", true);
                 check(MiniJson.parseObject(reply).equals(expected));
             } else {

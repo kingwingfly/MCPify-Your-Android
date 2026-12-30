@@ -128,7 +128,7 @@ public final class ApprovalNotificationsTest extends Context {
         if (ipc.decisions != 0 || active != 1) throw new AssertionError("Picker changed access");
         alerts.handle(ipc, ApprovalReceiver.ALLOW, id, new BroadcastReceiver.PendingResult());
         drain(worker);
-        if (ipc.decisions != 1 || ipc.last.containsKey("duration"))
+        if (ipc.decisions != 1 || ipc.last.containsKey("duration") || !"notification".equals(ipc.last.get("source")))
             throw new AssertionError("Notification must keep the ten-minute default");
         alerts.update(List.of());
         drain(worker);
@@ -232,7 +232,7 @@ public final class ApprovalNotificationsTest extends Context {
             alerts.handle(ipc, ApprovalReceiver.ALLOW_ONCE, id, new BroadcastReceiver.PendingResult());
             drain(worker);
             if (app.active != 1 || ipc.decisions != 4 || !ipc.last.equals(Map.of("request", id,
-                    "sha384", ApprovalPromptTest.PIN, "allow", true, "notification_once", true))) throw new AssertionError("Chat decision");
+                    "sha384", ApprovalPromptTest.PIN, "allow", true, "notification_once", true, "source", "notification"))) throw new AssertionError("Chat decision");
             alerts.update(List.of());
             alerts.handle(ipc, ApprovalReceiver.ALLOW_ONCE, id, new BroadcastReceiver.PendingResult());
             drain(worker);

@@ -878,7 +878,7 @@ async fn handle_ui_rpc(
             }
             UiRpcCmd::SetRetention => state.set_retention(payload).await,
             UiRpcCmd::ListApprovalHistory | UiRpcCmd::ClearApprovalHistory | UiRpcCmd::ListLauncherApps |
-            UiRpcCmd::ManageSubscriptions | UiRpcCmd::ListAgents | UiRpcCmd::DecideOperation | UiRpcCmd::EndTemporaryGrants | UiRpcCmd::DecideAgent | UiRpcCmd::SetAgentPolicy |
+            UiRpcCmd::ManageSubscriptions | UiRpcCmd::ListAgents | UiRpcCmd::DecideOperation | UiRpcCmd::ListTemporaryGrants | UiRpcCmd::EndTemporaryConnection | UiRpcCmd::EndTemporaryGrants | UiRpcCmd::DecideAgent | UiRpcCmd::SetAgentPolicy |
             UiRpcCmd::PairAgent | UiRpcCmd::StartLan | UiRpcCmd::StopLan | UiRpcCmd::RotateServer => {
                 if role != PeerRole::Bridge || state.mode != RuntimeMode::Root || state.is_identity_scoped() {
                     bail!("IPC_CMD_FORBIDDEN: signed root Manager required");
@@ -903,6 +903,13 @@ async fn handle_ui_rpc(
                     UiRpcCmd::ManageSubscriptions => {
                         let req = crate::storage::shared::subscriptions::Request::manager(&state.paths, serde_json::from_value(payload)?)?;
                         return state.store.subscriptions(req).await;
+                    }
+                    UiRpcCmd::ListTemporaryGrants => return state.list_temporary_grants(),
+                    UiRpcCmd::EndTemporaryConnection => {
+                        let pin = payload["sha384"].as_str().context("missing fingerprint")?;
+                        let handle = payload["handle"].as_str().context("missing grant")?;
+                        state.end_temporary_connection(pin, handle)?;
+                        return Ok(serde_json::json!({}));
                     }
                     UiRpcCmd::EndTemporaryGrants => {
                         let pin = payload["sha384"].as_str().context("missing fingerprint")?;
@@ -3028,6 +3035,8 @@ mod regressions {
             UiRpcCmd::ListApprovalHistory,
             UiRpcCmd::ClearApprovalHistory,
             UiRpcCmd::DecideOperation,
+            UiRpcCmd::ListTemporaryGrants,
+            UiRpcCmd::EndTemporaryConnection,
             UiRpcCmd::EndTemporaryGrants,
         ] {
             for (role, mode, error) in [

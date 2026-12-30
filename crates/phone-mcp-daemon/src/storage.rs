@@ -193,6 +193,7 @@ enum DbCmd {
         reply: oneshot::Sender<Result<serde_json::Value>>,
     },
     RecordApproval(Entry),
+    FinishApproval(std::sync::Arc<()>, approval_history::Lifetime),
     ApprovalHistory {
         clear: bool,
         reply: oneshot::Sender<Result<Vec<Entry>>>,
@@ -437,6 +438,14 @@ impl EventStore {
         let _ = self.tx.send(DbCmd::RecordApproval(entry));
     }
 
+    pub(crate) fn finish_approval(
+        &self,
+        marker: std::sync::Arc<()>,
+        reason: approval_history::Lifetime,
+    ) {
+        let _ = self.tx.send(DbCmd::FinishApproval(marker, reason));
+    }
+
     pub(crate) async fn approval_history(&self, clear: bool) -> Result<Vec<Entry>> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -449,6 +458,7 @@ impl EventStore {
 struct StorageActor {
     arrivals: broadcast::Sender<String>,
     approval_file: PathBuf,
+    approval_markers: std::collections::VecDeque<Option<std::sync::Arc<()>>>,
     disk: Connection,
     mem: Connection,
     master_key: Zeroizing<[u8; 32]>,
@@ -609,6 +619,7 @@ impl StorageActor {
         let mut actor = Self {
             arrivals: broadcast::channel(128).0,
             approval_file: db_path.with_file_name("approval-history.bin"),
+            approval_markers: Default::default(),
             disk,
             mem,
             master_key,
@@ -791,6 +802,11 @@ impl StorageActor {
                 DbCmd::RecordApproval(entry) => {
                     if self.append_approval(entry).is_err() {
                         tracing::warn!("could not persist approval history");
+                    }
+                }
+                DbCmd::FinishApproval(marker, reason) => {
+                    if self.finish_approval(&marker, reason).is_err() {
+                        tracing::warn!("could not update approval history");
                     }
                 }
                 DbCmd::ApprovalHistory { clear, reply } => {

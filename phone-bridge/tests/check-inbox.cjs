@@ -1072,7 +1072,7 @@ async function exercise(width, theme) {
   check(all('.grant-slider')[1] === slider && slider.value === '6' && all('.grant-slider')[0].value === '0',
     'same card preserves the gesture while another connection starts at ten')
   await decideOperation(all('#operationList .btn-primary')[1],true)
-  check(decision.duration === 'until_disconnect' && decision.request === timed.request,
+  check(decision.source === 'manager' && decision.duration === 'until_disconnect' && decision.request === timed.request,
     'approve only this MCP session until disconnect')
   renderOperations([other])
   $('#operationList .grant-slider').value = 1
@@ -1195,6 +1195,8 @@ async function exercise(width, theme) {
     action:{kind:['session','viewer','tap','input'][i],tool:'handoff'}
   }))
   entries[0].duration = 'until_disconnect'
+  entries[0].source = 'notification'
+  entries[0].lifetime = 'ended_by_owner'
   let cleared = false
   callRpc = async method => {
     if (method === 'clear_approval_history') cleared = true
@@ -1205,6 +1207,8 @@ async function exercise(width, theme) {
   check($('#historyScrim.open') && all('.history-entry').length === 4 && !$('#historyRows img') &&
     $('#historyRows').textContent.includes('Manual display control') && $('#historyRows').textContent.includes('MCP · Display handoff · Until disconnect'),
     'phone decisions have separate labels and escaped content')
+  check($('#historyRows').textContent.includes('Notification · Ended by owner') &&
+    $('#historyRows').textContent.includes('Unknown source'), 'source and end reason do not guess older decisions')
   entries[0].action.tool = 'ack_shared_messages'
   await loadApprovalHistory(false)
   check($('#historyRows').textContent.includes('MCP · Confirm subscription progress · Until disconnect'),
@@ -1784,6 +1788,74 @@ async function exercise(width, theme) {
       resolved_groups:true,message_subscriptions:true,agents:[demo]};
     check(scopedModel({...demo.policy,shared_threads:[]}).message_packages[0]==='org.example.chat',
       'first chat in a legacy limited identity respects the existing source limit');
+    const packageName='org.example.chat';
+    const policyOwner={...demo,temporary_grants:{connections:2,mcp:2,viewer:1,max_seconds:null},policy:{...demo.policy,permissions:scopedModel(demo.policy)}};
+    const inherited={...agent,sha384:'fd'.repeat(48),name:'inherited',policy:{approval:'phone',packages:null,display_access:'control'}};
+    const expired={...inherited,sha384:'cb'.repeat(48),name:'old',expires_at:1};
+    const blocked={...inherited,sha384:'fc'.repeat(48),name:'blocked',policy:{approval:'read_only',packages:[]}};
+    const roster41={...fixture,grant_management:true,agents:[policyOwner,inherited,expired,blocked]};
+    let lateGrants, endedRow, changes41=0;
+    const connections=[false,true].map((v,i)=>({name:'synthetic <img src=x>',sha384:agent.sha384,
+      handle:(i?'db':'ef').repeat(16),started_ms:Date.now(),grants:[{kind:'app',viewer:v,package:packageName,seconds:v?null:91}]}));
+    callRpc=async(method,args)=>{
+      if(method==='list_agents')return {ok:true,data:roster41};
+      if(method==='list_launcher_apps')return {ok:true,data:{apps:{[packageName]:'<img src=x> Alpha','org.fixture.alt':'Else'}}};
+      if(method==='list_temporary_grants')return {ok:true,data:{connections:[...connections]}};
+      if(method==='end_temporary_connection') {
+        endedRow=args;
+        ++changes41;
+        connections.splice(1,1);
+        return {ok:true};
+      }
+      return {ok:false};
+    };
+    renderAgents(roster41);
+    check(!$('#accessShortcuts').classList.contains('hidden') && $('#liveCount').textContent==='2',
+      'access shortcuts count connections, not multiplexed session grants');
+    await showAppsAudit();
+    const auditSearch=$('#auditSearch');
+    auditSearch.value='alpha';
+    auditSearch.dispatchEvent(new Event('input'));
+    check(all('#auditRows .audit-row').length===1 && $('#auditRows').textContent.includes('2 identities')
+      && !$('#auditRows img') && $('#auditRows').scrollWidth<=$('#auditRows').clientWidth+1,
+      'app search, inherited access, empty list, expired identity and escaped names');
+    $('#auditRows button').click();
+    check($('#auditDetailScrim.open') && $('#auditScrim').inert && all('#auditDetailRows article').length===2 &&
+      $('#auditDetailRows').textContent.includes('Unlisted app rules') && !$('#auditDetailRows').textContent.includes('blocked'),
+      'per-app access lists explicit and inherited rules');
+    // Routine polls can replace the roster without changing a policy.
+    renderAgents(structuredClone(roster41));
+    renderAgents(structuredClone(roster41));
+    $('#auditDetailRows button').click();
+    check($('#accessScrim.open') && editingAgent.sha384===demo.sha384 &&
+      $('#agentEditor .agent-policy').appLabels?.has(packageName),'manage the correct paired identity after polling');
+    window.__bridgeHandleBack();
+    check(!$('#auditDetailScrim').inert && $('#auditScrim').inert,'audit detail survives editing');
+    window.__bridgeHandleBack();
+    check($('#auditScrim.open') && !$('#auditScrim').inert && auditSearch.value==='alpha','audit search preserved');
+    window.__bridgeHandleBack();
+    await showLiveAccess();
+    check(all('#grantRows article').length===2 && !$('#grantRows img') &&
+      $('#grantRows').textContent.includes('Until disconnect')&&$('#grantRows').textContent.includes('2 min left')
+      && $('#grantRows').scrollWidth<=$('#grantRows').clientWidth+1,'separate temporary scopes');
+    $('#grantRows button').click();
+    window.__bridgeHandleBack();
+    check(!changes41 && !$('#grantsScrim').inert,'cancel leaves all sessions active');
+    const selected=connections[1].handle;
+    all('#grantRows button')[1].click();
+    check($('#confirmReview').textContent.includes(packageName),'confirm exact transport grants');
+    await runConfirmAction();
+    check(changes41===1 && endedRow.handle===selected && endedRow.sha384===demo.sha384 &&
+      all('#grantRows article').length===1,'end only reviewed connection and requery');
+    window.__bridgeHandleBack();
+    callRpc=async method=>method==='list_temporary_grants'?new Promise(resolve=>{lateGrants=resolve}):mock(method,{});
+    const waiting41=showLiveAccess();
+    window.__bridgeHandleBack();
+    lateGrants({ok:true,data:{connections}});
+    await waiting41;
+    await finishDismissal('#grantsScrim');
+    check(!livePage && !$('#grantRows').textContent,'ignore delayed grants after closing');
+    callRpc=mock;
     renderAgents(fixture);
     openAccessSheet('pair');
     check($('#pairApproval .approval-mode:checked').value==='disabled','pair only by default');
@@ -1939,7 +2011,15 @@ async function exercise(width, theme) {
       && preview.textContent.includes('Automatic') && preview.textContent.includes('Click & drag')
       && !preview.querySelector('img,select') && !preview.innerHTML.includes(id)
       && preview.textContent.includes('daily <img onerror=1>'),'draft preview shows effective rules and escapes binding names');
-    check(preview.scrollWidth<=preview.clientWidth+1,'preview fits');
+    check(preview.querySelector('.access-delta .expand') && preview.scrollWidth<=preview.clientWidth+1,'preview change list fits');
+    const sample41=JSON.parse(initialAccess), diff41=JSON.parse(initialAccess);
+    diff41.packages=null;
+    diff41.permissions.apps[packageName].tap='deny';
+    diff41.shared_threads=['c_'+'1'.repeat(32)];
+    const markup41=accessChanges(sample41,diff41);
+    check(markup41.includes('Unlisted apps enabled') && markup41.includes('Tap · Per session → Deny') &&
+      markup41.includes('chats shared') && markup41.includes('chats unshared') && !markup41.includes('c_1111'),
+      'preview distinguishes additions and removed grants even with the same shared count');
     commitAccessSheet();
     check(JSON.stringify(draft())===before && !$('#saveAccessBtn').disabled && body.scrollTop===lastScroll,
       'preview returns to the same unsaved draft and scroll position');
@@ -1949,7 +2029,7 @@ async function exercise(width, theme) {
       &&actions['Type & submit']==='deny'&&!mixed.desktop.includes('Click & drag')
       &&mixed.desktop.includes('Scroll')&&!mixed.desktop.includes('Type text'),'effective composite and desktop permissions');
     commitAccessSheet();
-    check($('#confirmSheetScrim.open')&&$('#confirmReview').textContent.includes('Click & drag')&&
+    check($('#confirmSheetScrim.open')&&$('#confirmReview .access-delta')&&$('#confirmReview').textContent.includes('Click & drag')&&
       $('#confirmReview').textContent.includes('daily <img')&&!$('#confirmReview img'),'review before save');
     window.__bridgeHandleBack();
     check(JSON.stringify(draft())===before,'review cancel preserves draft');

@@ -5,7 +5,7 @@ use phone_mcp_core::pqc::{
     aes256_gcm_open, aes256_gcm_seal, hkdf_sha384_aes256_key, random_bytes, write_secret_file,
 };
 use serde::{Deserialize, Serialize};
-use std::{fs, io::ErrorKind};
+use std::{fs, io::ErrorKind, sync::Arc};
 use zeroize::Zeroizing;
 
 const CONTEXT: &[u8] = b"phone-mcp:v1:approval-history";
@@ -40,6 +40,24 @@ pub(crate) enum GrantDuration {
     UntilDisconnect,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Source {
+    Manager,
+    Notification,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Lifetime {
+    Active,
+    Expired,
+    EndedByOwner,
+    Disconnected,
+    PolicyChanged,
+    ServiceStopped,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Entry {
     pub name: String,
@@ -49,15 +67,26 @@ pub(crate) struct Entry {
     pub outcome: Outcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<GrantDuration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime: Option<Lifetime>,
+    // Only an in-memory link to a position in this actor's bounded history.
+    // Never persist or return a request, session or revocation handle.
+    #[serde(skip)]
+    pub marker: Option<Arc<()>>,
 }
 
 impl StorageActor {
-    pub(super) fn read_approvals(&self, clear: bool) -> Result<Vec<Entry>> {
+    pub(super) fn read_approvals(&mut self, clear: bool) -> Result<Vec<Entry>> {
         if clear {
-            match fs::remove_file(&self.approval_file) {
-                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
-                _ => return Ok(Vec::new()),
+            if let Err(e) = fs::remove_file(&self.approval_file)
+                && e.kind() != ErrorKind::NotFound
+            {
+                return Err(e.into());
             }
+            self.approval_markers.clear();
+            return Ok(Vec::new());
         }
         let bytes = match fs::read(&self.approval_file) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -74,15 +103,50 @@ impl StorageActor {
             CONTEXT,
             &bytes[44..],
         )?);
-        let rows: Vec<Entry> = serde_json::from_slice(&plain)?;
+        let mut rows: Vec<Entry> = serde_json::from_slice(&plain)?;
         ensure!(rows.len() <= LIMIT, "invalid history size");
+        // Old records have no known lifetime. An active row from before a
+        // restart cannot represent live access in this process.
+        for row in rows.iter_mut().skip(self.approval_markers.len()) {
+            if row.lifetime == Some(Lifetime::Active) {
+                row.lifetime = Some(Lifetime::ServiceStopped);
+            }
+        }
         Ok(rows)
     }
 
-    pub(super) fn append_approval(&self, entry: Entry) -> Result<()> {
+    pub(super) fn append_approval(&mut self, mut entry: Entry) -> Result<()> {
         let mut rows = self.read_approvals(false)?;
+        let marker = entry.marker.take();
         rows.insert(0, entry);
         rows.truncate(LIMIT);
+        self.save_approvals(&rows)?;
+        self.approval_markers.push_front(marker);
+        self.approval_markers.truncate(rows.len());
+        Ok(())
+    }
+
+    pub(super) fn finish_approval(&mut self, marker: &Arc<()>, reason: Lifetime) -> Result<()> {
+        let Some(index) = self
+            .approval_markers
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|item| Arc::ptr_eq(marker, item)))
+        else {
+            return Ok(()); // Cleared or aged out. Never recreate a deleted row.
+        };
+        let mut rows = self.read_approvals(false)?;
+        let Some(row) = rows.get_mut(index) else {
+            return Ok(());
+        };
+        if row.lifetime == Some(Lifetime::Active) {
+            row.lifetime = Some(reason);
+            self.save_approvals(&rows)?;
+        }
+        self.approval_markers[index] = None;
+        Ok(())
+    }
+
+    fn save_approvals(&self, rows: &[Entry]) -> Result<()> {
         let salt = random_bytes::<32>()?;
         let nonce = random_bytes::<12>()?;
         let key = hkdf_sha384_aes256_key(self.master_key.as_ref(), salt.as_ref(), CONTEXT)?;
@@ -99,6 +163,41 @@ mod tests {
     use crate::storage::EventStore;
 
     #[tokio::test]
+    async fn grant_history_survives_restart_but_handles_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            EventStore::open(dir.path().join("events.db"), Zeroizing::new([0x67; 32]), 0).unwrap()
+        };
+        let store = open();
+        let first = Arc::new(());
+        let active = |marker| Entry {
+            name: "demo".into(),
+            fingerprint: "00".repeat(6),
+            action: Action::Viewer,
+            at_ms: 123,
+            outcome: Outcome::Allowed,
+            duration: Some(GrantDuration::UntilDisconnect),
+            source: Some(Source::Manager),
+            lifetime: Some(Lifetime::Active),
+            marker: Some(marker),
+        };
+        store.record_approval(active(first.clone()));
+        assert!(store.approval_history(true).await.unwrap().is_empty());
+        store.record_approval(active(Arc::new(())));
+        store.finish_approval(first, Lifetime::Disconnected);
+        let rows = store.approval_history(false).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].lifetime, Some(Lifetime::Active));
+        store.shutdown();
+        let store = open();
+        assert_eq!(
+            store.approval_history(false).await.unwrap()[0].lifetime,
+            Some(Lifetime::ServiceStopped)
+        );
+        store.shutdown();
+    }
+
+    #[tokio::test]
     async fn private_bounded_history_survives_restart_and_clears_independently() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -113,6 +212,9 @@ mod tests {
                 fingerprint: "a1".repeat(6),
                 action: Action::Viewer,
                 duration: None,
+                source: None,
+                lifetime: None,
+                marker: None,
                 outcome: Outcome::Allowed,
             });
         }

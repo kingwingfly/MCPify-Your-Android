@@ -236,6 +236,7 @@ final class ApprovalPrompt {
         boolean allow = action.equals(prompt.allowAction());
         if (!allow && !ApprovalReceiver.DENY.equals(action)) return null;
         reply.put("allow", allow);
+        reply.put("source", "notification");
         if (ApprovalReceiver.ALLOW_ONCE.equals(action)) reply.put("notification_once", true);
         return MiniJson.stringify(reply);
     }
