@@ -2758,6 +2758,14 @@ impl DaemonState {
     /// Process a single unsolicited async event pushed from `ShellHelper`'s stdout demux loop.
     pub async fn handle_shell_event(&self, ev: ShellHelperEvent) {
         match ev {
+            ShellHelperEvent::VdTopInsetNeeded { display_id } => {
+                // A relaunch can hold the lifecycle lock while waiting for
+                // VdAppReady on this same event stream.
+                let state = self.clone();
+                tokio::spawn(async move {
+                    let _ = state.sync_task_top(display_id).await;
+                });
+            }
             ShellHelperEvent::VdInsetDetached {
                 display_id,
                 attach_token,

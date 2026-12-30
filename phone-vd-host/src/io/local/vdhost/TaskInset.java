@@ -11,7 +11,7 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
- * A local bottom obstruction on one Android task. This object lives only in
+ * A local obstruction on one Android task. This object lives only in
  * the trusted helper. Its Binder owns the source, never a global system bar.
  */
 final class TaskInset {
@@ -33,7 +33,21 @@ final class TaskInset {
 
     static TaskInset target(Object atm, int display, String pkg, long attachment, int bottom)
             throws ReflectiveOperationException {
-        if (atm == null || display <= 0 || pkg == null || pkg.isEmpty()) return null;
+        if (pkg == null || pkg.isEmpty()) return null;
+        TaskInset task = visible(atm, display, attachment, bottom);
+        return task != null && pkg.equals(task.pkg) ? task : null;
+    }
+
+    static TaskInset topTarget(Object atm, int display, List<?> packages)
+            throws ReflectiveOperationException {
+        if (packages == null || packages.isEmpty()) return null;
+        TaskInset task = visible(atm, display, 0, 0);
+        return task != null && packages.contains(task.pkg) ? task : null;
+    }
+
+    private static TaskInset visible(Object atm, int display, long attachment, int bottom)
+            throws ReflectiveOperationException {
+        if (atm == null || display <= 0) return null;
         List<?> roots = (List<?>) atm.getClass().getMethod("getAllRootTaskInfosOnDisplay", int.class)
                 .invoke(atm, display);
         TaskInset result = null;
@@ -44,9 +58,9 @@ final class TaskInset {
             ComponentName top = (ComponentName) cls.getField("topActivity").get(task);
             int id = cls.getField("taskId").getInt(task);
             Object token = cls.getField("token").get(task);
-            if (result != null || top == null || !pkg.equals(top.getPackageName())
+            if (result != null || top == null || top.getPackageName() == null || top.getPackageName().isEmpty()
                     || id <= 0 || token == null) return null;
-            result = new TaskInset(id, pkg, token, attachment, bottom, new Binder());
+            result = new TaskInset(id, top.getPackageName(), token, attachment, bottom, new Binder());
         }
         return result;
     }
@@ -67,21 +81,30 @@ final class TaskInset {
         frame.top = height - bottom;
         frame.right = width;
         frame.bottom = height;
-        transact(frame);
+        // The IME lives on the phone. Use a visible, task-local bottom bar.
+        transact(WindowInsets.Type.navigationBars(), frame);
     }
 
     void remove() throws ReflectiveOperationException {
-        transact(null);
+        transact(WindowInsets.Type.navigationBars(), null);
     }
 
-    private void transact(Rect frame) throws ReflectiveOperationException {
+    void applyTop(int width, int pixels) throws ReflectiveOperationException {
+        Rect frame = new Rect();
+        frame.right = width;
+        frame.bottom = pixels;
+        transact(WindowInsets.Type.statusBars(), frame);
+    }
+
+    void removeTop() throws ReflectiveOperationException {
+        transact(WindowInsets.Type.statusBars(), null);
+    }
+
+    private void transact(int type, Rect frame) throws ReflectiveOperationException {
         Class<?> container = Class.forName("android.window.WindowContainerToken");
         Class<?> txn = Class.forName("android.window.WindowContainerTransaction");
         Class<?> organizer = Class.forName("android.window.WindowOrganizer");
         Object change = txn.getConstructor().newInstance();
-        // The IME lives on the phone. An IME source on the private display
-        // defaults to invisible. Use a visible, task-local bottom bar instead.
-        int type = WindowInsets.Type.navigationBars();
         if (frame == null) {
             txn.getMethod("removeInsetsSource", container, IBinder.class, int.class, int.class)
                     .invoke(change, token, owner, 0, type);

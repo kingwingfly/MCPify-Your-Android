@@ -21,6 +21,9 @@ use crate::screen_tree::{PruneOptions, RawShellNode, parse_uiautomator_xml, prun
 use crate::sys_unix;
 
 pub const VDHOST_PACKAGE: &str = DEFAULT_VDHOST_PACKAGE;
+// Exact Android package names. Weixin draws two headers with a zero status
+// bar inset. Keep this task-local exception out of the IME and touch paths.
+pub(crate) const TOP_INSET_PACKAGES: &[&str] = &["com.tencent.mm"];
 const SHELL_HELPER_CLASS: &str = "io.local.vdhost.ShellHelper";
 const SHELL_HELPER_DEX_FILENAME: &str = "shell_helper.dex";
 const VDHOST_WAKE_SERVICE_SUFFIX: &str = "/.VdHostService";
@@ -345,6 +348,9 @@ pub enum ShellHelperEvent {
     VdInsetDetached {
         display_id: u32,
         attach_token: i64,
+    },
+    VdTopInsetNeeded {
+        display_id: u32,
     },
     VdResized {
         display_id: u32,
@@ -1166,6 +1172,7 @@ impl AndroidBridge {
             "height": height,
             "dpi": dpi,
             "allow_lockscreen": allow_lockscreen,
+            "top_inset_packages": TOP_INSET_PACKAGES,
         })
         .to_string();
         let line = self.send_worker_line(&req).await?;
@@ -1202,15 +1209,36 @@ impl AndroidBridge {
         } else {
             req["cmd"] = "vd-resize".into();
         }
-        let req = req.to_string();
-        let line = self.send_worker_line_checked(&req, check).await?;
+        self.vd_layout(req, check).await
+    }
+
+    pub(crate) async fn vd_sync_top(
+        &self,
+        display_id: u32,
+        check: impl FnMut() -> Result<()>,
+    ) -> Result<bool> {
+        self.vd_layout(
+            serde_json::json!({"cmd": "vd-sync-top", "display_id": display_id}),
+            check,
+        )
+        .await
+    }
+
+    async fn vd_layout(
+        &self,
+        req: serde_json::Value,
+        check: impl FnMut() -> Result<()>,
+    ) -> Result<bool> {
+        let line = self
+            .send_worker_line_checked(&req.to_string(), check)
+            .await?;
         #[derive(Deserialize)]
         struct Reply {
             ok: bool,
             changed: Option<bool>,
         }
         let resp: Reply =
-            serde_json::from_str(line.trim()).context("parse ShellHelper vd-resize response")?;
+            serde_json::from_str(line.trim()).context("parse ShellHelper layout response")?;
         if !resp.ok {
             bail!("VD_RESIZE_REJECTED");
         }
@@ -2199,6 +2227,10 @@ mod tests {
         assert_eq!(
             classify_worker_stdout_line(r#"{"event":"vd_human_input","display_id":7}"#),
             WorkerStdoutLine::Event(ShellHelperEvent::VdHumanInput { display_id: 7 })
+        );
+        assert_eq!(
+            classify_worker_stdout_line(r#"{"event":"vd_top_inset_needed","display_id":7}"#),
+            WorkerStdoutLine::Event(ShellHelperEvent::VdTopInsetNeeded { display_id: 7 })
         );
         assert_eq!(
             classify_worker_stdout_line(

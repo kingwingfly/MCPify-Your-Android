@@ -1,5 +1,5 @@
-//! The Bubble supplies its viewport. The daemon owns geometry changes, in the
-//! same order as gesture dispatch, display replacement and destruction.
+//! The daemon serializes Bubble geometry and task insets with gesture
+//! dispatch, display replacement and destruction.
 use super::{DaemonState, ManagedVdEntry};
 use crate::screen_tree::CachedSnapshot;
 use anyhow::{Context, Result, ensure};
@@ -79,6 +79,57 @@ impl DaemonState {
         self.reflow_bubble(request, false).await
     }
 
+    // The helper resolves the actual visible task again on its command FIFO.
+    // Neither a callback nor a launch argument can nominate a task or a size.
+    pub(crate) async fn sync_task_top(&self, id: u32) -> Result<()> {
+        ensure!(id > 0, "INVALID_DISPLAY_ID");
+        let lifecycle = self.vd_lifecycle.lock().await;
+        let expected = self.active_vd(id).context("INVALID_DISPLAY_ID")?;
+        let layout = expected.input.layout.write().await;
+        // An old hint can be a no-op. Let an in-flight gesture finish.
+        let turn = expected.input.turn.lock().await;
+        let changed = self
+            .android
+            .vd_sync_top(id, || {
+                ensure!(
+                    self.active_vd(id).is_some_and(|vd| Arc::ptr_eq(
+                        &vd.input.turn,
+                        &expected.input.turn
+                    ) && vd.input.layout_id
+                        == expected.input.layout_id),
+                    "DISPLAY_CHANGED"
+                );
+                Ok(())
+            })
+            .await?;
+        if changed {
+            self.commit_layout(&expected, None)?;
+            drop(turn);
+            drop(layout);
+            drop(lifecycle);
+            self.notify_vd_state_changed().await;
+            let _ = self.write_health_file().await;
+        }
+        Ok(())
+    }
+
+    fn commit_layout(&self, expected: &ManagedVdEntry, size: Option<(u32, u32)>) -> Result<()> {
+        let id = expected.display_id;
+        let mut displays = self.vds.write();
+        let current = displays
+            .get_mut(&id)
+            .filter(|vd| Arc::ptr_eq(&vd.input.turn, &expected.input.turn))
+            .context("DISPLAY_CHANGED")?;
+        if let Some((width, height)) = size {
+            current.update_layout(width, height, expected.dpi);
+        } else {
+            current.invalidate_layout();
+        }
+        self.snapshots.clear_display(id);
+        self.clear_vd_gate_cache(Some(id));
+        Ok(())
+    }
+
     pub(super) async fn reflow_bubble(
         &self,
         mut request: VdResizePayload,
@@ -120,20 +171,11 @@ impl DaemonState {
         {
             return Ok(());
         }
-        {
-            let mut displays = self.vds.write();
-            let current = displays
-                .get_mut(&id)
-                .filter(|vd| Arc::ptr_eq(&vd.input.turn, &expected.input.turn))
-                .context("DISPLAY_CHANGED")?;
-            if request.ime_bottom.is_some() {
-                current.invalidate_layout();
-            } else {
-                current.update_layout(request.width, request.height, expected.dpi);
-            }
-            self.snapshots.clear_display(id);
-            self.clear_vd_gate_cache(Some(id));
-        }
+        let size = request
+            .ime_bottom
+            .is_none()
+            .then_some((request.width, request.height));
+        self.commit_layout(&expected, size)?;
         drop(turn);
         drop(layout);
         drop(lifecycle);
@@ -172,6 +214,46 @@ impl DaemonState {
 #[cfg(test)]
 mod tests {
     use super::fit_viewport;
+
+    #[tokio::test]
+    async fn top_inset_changes_retire_layout_only_on_the_original_display() {
+        assert_eq!(crate::android::TOP_INSET_PACKAGES, &["com.tencent.mm"]);
+        let (_dir, state, display) = crate::actuation::tests::test_display();
+        state.insert_vd_entry(display).unwrap();
+        let before = state.active_vd(7).unwrap();
+        let original = crate::screen_tree::make_snapshot(
+            "before-top".into(),
+            0,
+            7,
+            "example.clock".into(),
+            600,
+            960,
+            vec![],
+        );
+        state.publish_snapshot(original.clone()).unwrap();
+        state.record_vd_gate_ok(7);
+        state.commit_layout(&before, None).unwrap();
+        let installed = state.active_vd(7).unwrap();
+        assert!(!state.is_recent_vd_gate_ok(7));
+        assert!(state.snapshots.get("before-top").is_none());
+        assert!(state.publish_snapshot(original).is_err());
+        assert_ne!(before.input.layout_id, installed.input.layout_id);
+        state.commit_layout(&installed, None).unwrap();
+        let removed = state.active_vd(7).unwrap();
+        assert_ne!(installed.input.layout_id, removed.input.layout_id);
+        assert_eq!(
+            (removed.width, removed.height, removed.dpi),
+            (600, 960, 280)
+        );
+        let mut replaced = removed.clone();
+        replaced.input = Default::default();
+        assert!(state.commit_layout(&replaced, None).is_err());
+        assert_eq!(
+            removed.input.layout_id,
+            state.active_vd(7).unwrap().input.layout_id
+        );
+        assert!(state.sync_task_top(0).await.is_err());
+    }
 
     #[tokio::test]
     async fn keyboard_reflows_retire_coordinates_without_resizing_the_display() {

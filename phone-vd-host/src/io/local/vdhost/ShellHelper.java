@@ -187,6 +187,7 @@ public final class ShellHelper {
             Collections.newSetFromMap(new ConcurrentHashMap<Integer, Boolean>());
     private static volatile Object sAtmService = null;
     private static volatile TaskStackListener sTaskStackListener = null;
+    private static boolean sTopCheckPending = false; // guarded by VD_LOCK
 
     // Cached reflection handles for sub-millisecond Android 17 InputManagerGlobal injection
     private static Object sInputManagerInstance = null;
@@ -210,6 +211,10 @@ public final class ShellHelper {
         long currentAttachToken = 0L;
         TaskInset inset;
         boolean insetDetached;
+        // The task owns its top source even when no Bubble is attached.
+        final List<?> topInsetPackages;
+        TaskInset topInset;
+        int topWidth;
         StreamSession activeStream = null;
         String lastReportedPkg = null;
         volatile boolean destroying = false;
@@ -217,7 +222,7 @@ public final class ShellHelper {
 
         VdEntry(int displayId, String name, int width, int height, int dpi, boolean allowLockscreen,
                 boolean usesVdm, int displayGroupId, IBinder wakeLockToken,
-                VirtualDisplay vd, ImageReader reader) {
+                VirtualDisplay vd, ImageReader reader, List<?> topInsetPackages) {
             this.displayId = displayId;
             this.name = name;
             this.width = width;
@@ -229,6 +234,7 @@ public final class ShellHelper {
             this.wakeLockToken = wakeLockToken;
             this.vd = vd;
             this.reader = reader;
+            this.topInsetPackages = topInsetPackages;
         }
 
         // Binder callbacks publish a request. Only the daemon orders the
@@ -247,10 +253,21 @@ public final class ShellHelper {
             insetDetached = false;
         }
 
+        boolean needsTopUpdate(TaskInset task) {
+            return task == null ? topInset != null : !task.sameTask(topInset) || topWidth != width;
+        }
+
+        void removeTopInset() throws ReflectiveOperationException {
+            if (topInset != null) topInset.removeTop();
+            topInset = null;
+            topWidth = 0;
+        }
+
         void closeQuietly() {
             destroying = true;
             closed = true;
             try { removeInset(); } catch (Exception ignored) {}
+            try { removeTopInset(); } catch (Exception ignored) {}
             IBinder wl = wakeLockToken;
             wakeLockToken = null;
             if (wl != null) {
@@ -381,7 +398,11 @@ public final class ShellHelper {
                     int dpi = MiniJson.getInt(req, "dpi", VD_DEFAULT_DPI);
                     String name = MiniJson.getString(req, "name");
                     boolean allowLockscreen = MiniJson.getBool(req, "allow_lockscreen", false);
-                    return runVdCreate(w, h, dpi, name, allowLockscreen);
+                    return runVdCreate(w, h, dpi, name, allowLockscreen,
+                            MiniJson.getList(req, "top_inset_packages"));
+                }
+                if ("vd-sync-top".equals(c)) {
+                    return runVdSyncTop(MiniJson.getInt(req, "display_id", -1));
                 }
                 if ("vd-inset".equals(c)) {
                     return runVdInset(MiniJson.getInt(req, "display_id", -1),
@@ -1543,12 +1564,38 @@ public final class ShellHelper {
     }
 
     private static void checkInsetTask(int taskId, int displayId) {
+        scheduleTopCheck();
         synchronized (VD_LOCK) {
             for (VdEntry entry : sVds.values()) {
                 if (entry.inset != null && entry.inset.taskId == taskId && entry.displayId != displayId) {
                     entry.detachInsetLocked();
                 }
             }
+        }
+    }
+
+    // Task callbacks can arrive in bursts or before the task is visible.
+    // Only notify the daemon. Its serialized command rechecks the live token.
+    private static void scheduleTopCheck() {
+        synchronized (VD_LOCK) {
+            if (sVdImgHandler == null || sVds.isEmpty() || sTopCheckPending) return;
+            sTopCheckPending = sVdImgHandler.postDelayed(() -> {
+                synchronized (VD_LOCK) { sTopCheckPending = false; }
+                for (int id : snapshotActiveVdIds()) {
+                    VdEntry entry;
+                    synchronized (VD_LOCK) { entry = sVds.get(id); }
+                    if (entry == null || entry.topInsetPackages == null) continue;
+                    try {
+                        TaskInset task = TaskInset.topTarget(getActivityTaskManagerService(), id,
+                                entry.topInsetPackages);
+                        synchronized (VD_LOCK) {
+                            if (sVds.get(id) != entry || entry.closed || entry.destroying
+                                    || !entry.needsTopUpdate(task)) continue;
+                        }
+                        emitEvent("{\"event\":\"vd_top_inset_needed\",\"display_id\":" + id + "}");
+                    } catch (ReflectiveOperationException ignored) {}
+                }
+            }, 60);
         }
     }
 
@@ -1559,7 +1606,11 @@ public final class ShellHelper {
             if (atm == null) return;
             TaskStackListener listener = new TaskStackListener() {
                 @Override
+                public void onTaskStackChanged() { scheduleTopCheck(); }
+
+                @Override
                 public void onTaskCreated(int taskId, ComponentName componentName) {
+                    scheduleTopCheck();
                     try {
                         syncTasksForAllActiveVds();
                         Integer vid = sTaskToVd.get(Integer.valueOf(taskId));
@@ -2339,7 +2390,8 @@ public final class ShellHelper {
         } catch (Throwable ignored) {}
     }
 
-    private static String runVdCreate(int width, int height, int dpi, String rawName, boolean allowLockscreen) {
+    private static String runVdCreate(int width, int height, int dpi, String rawName,
+            boolean allowLockscreen, List<?> topInsetPackages) {
         if (width < VD_MIN_DIM || width > VD_MAX_DIM
                 || height < VD_MIN_DIM || height > VD_MAX_DIM
                 || dpi < VD_MIN_DPI || dpi > VD_MAX_DPI) {
@@ -2495,7 +2547,7 @@ public final class ShellHelper {
 
                 VdEntry entry = new VdEntry(
                         displayId, name, width, height, dpi, allowLockscreen,
-                        usesVdm, displayGroupId, wakeLockToken, vd, reader);
+                        usesVdm, displayGroupId, wakeLockToken, vd, reader, topInsetPackages);
                 sVds.put(Integer.valueOf(displayId), entry);
 
                 setDisplayImePolicyQuietly(displayId, 0);
@@ -2530,6 +2582,43 @@ public final class ShellHelper {
         synchronized (INPUT_LOCK) {
             return !sTouchDownTimeMs.containsKey(Integer.valueOf(id))
                     || injectTouchInternal(id, MotionEvent.ACTION_CANCEL, 0f, 0f);
+        }
+    }
+
+    private static String runVdSyncTop(int id) {
+        final String changed = "{\"ok\":true,\"changed\":true}";
+        synchronized (VD_LOCK) {
+            VdEntry e = sVds.get(id);
+            if (id <= 0 || e == null || e.closed || e.destroying) return errJson("stale_display");
+            TaskInset old = e.topInset;
+            boolean applied = false;
+            try {
+                Object atm = getActivityTaskManagerService();
+                TaskInset next = sTaskStackListener == null ? null
+                        : TaskInset.topTarget(atm, id, e.topInsetPackages);
+                if (!e.needsTopUpdate(next)) return "{\"ok\":true,\"changed\":false}";
+                if (!cancelDrag(id)) return errJson("cancel_failed");
+                if (next != null && next.sameTask(old)) next = old;
+                else if (old != null) e.removeTopInset();
+                if (next == null) return changed;
+                next.applyTop(e.width, 1);
+                applied = true;
+                e.topInset = next;
+                e.topWidth = e.width;
+                // A task can leave the display while Android applies the transaction.
+                boolean valid = false;
+                try {
+                    valid = next.sameTask(TaskInset.topTarget(atm, id, e.topInsetPackages));
+                } finally {
+                    if (!valid) {
+                        scheduleTopCheck();
+                        e.removeTopInset();
+                    }
+                }
+                return changed;
+            } catch (Exception unavailable) {
+                return applied || old != e.topInset ? changed : errJson("insets_unavailable");
+            }
         }
     }
 
@@ -2608,6 +2697,7 @@ public final class ShellHelper {
             vd.resize(w, h, entry.dpi);
             entry.width = w;
             entry.height = h;
+            if (entry.topInset != null) scheduleTopCheck();
             if (entry.activeStream != null && !entry.activeStream.stopRequested) {
                 entry.activeStream.targetWidth = w;
                 entry.activeStream.targetHeight = h;

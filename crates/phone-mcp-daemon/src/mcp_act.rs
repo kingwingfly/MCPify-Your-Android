@@ -916,6 +916,9 @@ impl ActMcpServer {
                         .wait_for_vd_app_ready(display_id, pkg, VD_APP_READY_TIMEOUT)
                         .await;
                     let meta_changed = self.state.refresh_vd_app_metadata(display_id, pkg).await;
+                    if !changed || crate::android::TOP_INSET_PACKAGES.contains(&pkg) {
+                        let _ = self.state.sync_task_top(display_id).await;
+                    }
                     if !ready || meta_changed {
                         let _ = self.state.write_health_file().await;
                         self.state.notify_vd_state_changed().await;
@@ -1771,6 +1774,13 @@ impl ActMcpServer {
                 .state
                 .refresh_vd_app_metadata(display_id, pkg_trimmed)
                 .await;
+            if crate::android::TOP_INSET_PACKAGES.contains(&pkg_trimmed)
+                || prev_fg
+                    .as_deref()
+                    .is_some_and(|pkg| crate::android::TOP_INSET_PACKAGES.contains(&pkg))
+            {
+                let _ = self.state.sync_task_top(display_id).await;
+            }
             if !ready || meta_changed || prev_fg.as_deref() == Some(pkg_trimmed) {
                 let _ = self.state.write_health_file().await;
                 self.state.notify_vd_state_changed().await;
