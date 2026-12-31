@@ -149,13 +149,23 @@ async fn main() -> Result<()> {
 }
 
 fn init_tracing() {
-    use tracing_subscriber::{EnvFilter, fmt};
+    use tracing_subscriber::{EnvFilter, util::SubscriberInitExt};
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .with_writer(std::io::stderr)
-        .init();
+    daemon_tracing(filter).init();
+}
+
+fn daemon_tracing(filter: tracing_subscriber::EnvFilter) -> impl tracing::Subscriber + Send + Sync {
+    use tracing::level_filters::LevelFilter;
+    use tracing_subscriber::{filter::Targets, fmt, layer::SubscriberExt};
+    // rmcp includes session IDs and peer-supplied metadata in INFO events
+    // and parent spans. Keep this boundary independent of RUST_LOG.
+    let targets = Targets::new()
+        .with_default(LevelFilter::TRACE)
+        .with_target("rmcp", LevelFilter::OFF);
+    tracing_subscriber::registry()
+        .with(targets)
+        .with(filter)
+        .with(fmt::layer().with_target(false).with_writer(std::io::stderr))
 }
 
 fn decode_noroot_secret_bytes(raw: &str) -> Result<Zeroizing<[u8; 32]>> {
@@ -1073,6 +1083,20 @@ mod tests {
 
     use crate::storage::NewEvent;
     use phone_mcp_core::pqc::generate_server_key_and_csr;
+
+    #[test]
+    fn verbose_logging_excludes_mcp_sessions_and_peer_metadata() {
+        use tracing::Level;
+        let filter = tracing_subscriber::EnvFilter::new("info,rmcp=trace");
+        tracing::subscriber::with_default(daemon_tracing(filter), || {
+            assert!(tracing::enabled!(Level::INFO));
+            assert!(!tracing::enabled!(target: "rmcp::service", Level::INFO));
+            assert!(!tracing::enabled!(
+                target: "rmcp::transport::streamable_http_server::session::local",
+                Level::WARN
+            ));
+        });
+    }
 
     #[test]
     fn existing_connection_requires_current_pin_and_role() {
