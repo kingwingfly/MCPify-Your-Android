@@ -2,16 +2,18 @@
 # One disposable x86 Android guest. Never select a USB device or a user's AVD.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-usage="Usage: $0 [--skip-build] [--touch | --chat [--editor] [--client codex|agy]]"
+usage="Usage: $0 [--skip-build] [--touch | --viewer | --chat [--editor] [--client codex|agy]]"
 build=1
 chat=0
 touch_args=()
 client=()
 editor=()
+viewer=()
 while (($#)); do
   case "$1" in
     --skip-build) build=0 ;;
     --chat) chat=1 ;;
+    --viewer) viewer=(--viewer) ;;
     --editor) editor=(--editor) ;;
     --touch) touch_args=(--touch) ;;
     --client)
@@ -23,7 +25,7 @@ while (($#)); do
   esac
   shift
 done
-((!chat || !${#touch_args[@]})) || { echo "$usage" >&2; exit 2; }
+((chat + ${#viewer[@]} + ${#touch_args[@]} <= 1)) || { echo "$usage" >&2; exit 2; }
 if ((${#touch_args[@]})); then
   python3 -c 'from PIL import Image, ImageChops' || { echo 'Touch calibration requires Pillow.' >&2; exit 1; }
 fi
@@ -31,6 +33,12 @@ fi
 [[ $(uname -sm) == 'Linux x86_64' && -r /dev/kvm && -w /dev/kvm ]] || {
   echo 'Linux x86_64 and access to /dev/kvm are required.' >&2; exit 1;
 }
+if ((${#viewer[@]})); then
+  chat=1  # Share the signed Manager and offline app fixture.
+  command -v dbus-daemon >/dev/null && command -v gnome-shell >/dev/null || {
+    echo 'Viewer test needs GNOME Shell, D-Bus and a working Vulkan driver.' >&2; exit 1;
+  }
+fi
 for tool in adb curl unzip python3 flock; do
   command -v "$tool" >/dev/null || { echo "Missing tool: $tool" >&2; exit 1; }
 done
@@ -41,6 +49,7 @@ exec 9>"$cache/test.lock"
 flock -n 9 || { echo 'An emulator test is already running.' >&2; exit 1; }
 if ((build)); then
   ./scripts/build-linux.sh
+  if ((${#viewer[@]})); then ./scripts/build-view.sh; fi
   triple=x86_64-unknown-linux-musl
   if [[ ! -d "$(rustc --print target-libdir --target "$triple")" ]]; then
     rustup target add "$triple"
@@ -73,6 +82,6 @@ subprocess.run(["strip", "-o", sys.argv[1], binary], check=True)' "$cache/chat-g
 fi
 python3 scripts/check-apks.py
 if ((chat)); then
-  exec python3 -u scripts/test-chat.py "${client[@]}" "${editor[@]}"
+  exec python3 -u scripts/test-chat.py "${viewer[@]}" "${client[@]}" "${editor[@]}"
 fi
 exec python3 -u scripts/test-emulator.py "${touch_args[@]}"

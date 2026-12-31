@@ -17,6 +17,14 @@ pub(crate) struct Forward {
     state: Arc<Mutex<State>>,
 }
 
+// Capture the link while the mapping is locked. A subsequent dial may
+// replace the very same loopback port with a different ADB transport.
+pub(crate) struct MappingTarget {
+    pub addr: SocketAddr,
+    #[cfg(target_os = "linux")]
+    pub link: phone_mcp_core::desktop::AdbLink,
+}
+
 struct State {
     serial: Option<String>,
     local: Option<u16>,
@@ -65,6 +73,33 @@ fn mapping(list: &str, serial: &str, local: &str, remote: &str) -> Mapping {
         }
     }
     Mapping::Absent
+}
+
+#[cfg(target_os = "linux")]
+async fn classify(serial: &str) -> phone_mcp_core::desktop::AdbLink {
+    use phone_mcp_core::desktop::AdbLink;
+    let link = AdbLink::classify(serial, false);
+    if link != AdbLink::Unknown {
+        return link;
+    }
+    // A bare serial does not prove USB. This optional label must never
+    // prevent connecting to a valid mapping.
+    let usb = tokio::time::timeout(Duration::from_millis(500), adb(None, &["devices", "-l"]))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|list| is_usb(&list, serial));
+    AdbLink::classify(serial, usb)
+}
+
+#[cfg(target_os = "linux")]
+fn is_usb(list: &str, serial: &str) -> bool {
+    list.lines().any(|row| {
+        let mut fields = row.split_ascii_whitespace();
+        fields.next() == Some(serial)
+            && fields.next() == Some("device")
+            && fields.any(|f| f.starts_with("usb:"))
+    })
 }
 
 impl Forward {
@@ -116,7 +151,7 @@ impl Forward {
 
     // Serialize only adb operations on this route. Never rebind a listener
     // belonging to another phone, another service, or a different Gateway.
-    pub(crate) async fn ensure(&self) -> Result<SocketAddr> {
+    pub(crate) async fn ensure(&self) -> Result<MappingTarget> {
         #[cfg(target_os = "linux")]
         if let Some(preferred) = &self.preferred {
             // Keep waiting callers cancellable. Only the in-progress update must
@@ -159,37 +194,16 @@ impl Forward {
             state.local = Some(port);
             port
         };
-        Ok(([127, 0, 0, 1], port).into())
+        Ok(MappingTarget {
+            addr: ([127, 0, 0, 1], port).into(),
+            #[cfg(target_os = "linux")]
+            link: classify(state.serial.as_deref().unwrap()).await,
+        })
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn active_address(&self) -> Result<SocketAddr> {
-        let port = self
-            .state
-            .try_lock()
-            .ok()
-            .and_then(|s| s.local)
-            .context("no active ADB mapping")?;
-        Ok(([127, 0, 0, 1], port).into())
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) async fn active_link(&self) -> Option<phone_mcp_core::desktop::AdbLink> {
-        use phone_mcp_core::desktop::AdbLink;
-        let serial = self.state.lock().await.serial.clone()?;
-        let link = AdbLink::classify(&serial, false);
-        if link != AdbLink::Unknown {
-            return Some(link);
-        }
-        // A bare ADB serial alone does not prove a USB connection.
-        let list = adb(None, &["devices", "-l"]).await.ok()?;
-        let usb = list.lines().any(|row| {
-            let mut fields = row.split_ascii_whitespace();
-            fields.next() == Some(&serial)
-                && fields.next() == Some("device")
-                && fields.any(|f| f.starts_with("usb:"))
-        });
-        (usb && self.state.lock().await.serial.as_deref() == Some(&serial)).then_some(AdbLink::Usb)
+    pub(crate) fn usb_preferred(&self) -> bool {
+        self.preferred.is_some()
     }
 
     #[cfg(target_os = "linux")]

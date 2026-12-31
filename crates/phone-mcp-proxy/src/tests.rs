@@ -368,9 +368,15 @@ async fn act_signed_h2_bidirectional_elicitation_and_progress_roundtrip() {
         forward: None,
         #[cfg(target_os = "linux")]
         discovery: None,
+        #[cfg(target_os = "linux")]
+        targets: None,
+        #[cfg(target_os = "linux")]
+        link: Default::default(),
         conn: Mutex::new(Some(ActiveUpstream {
             #[cfg(target_os = "linux")]
-            loopback: true,
+            target: GatewayTarget::direct("127.0.0.1:8765".parse().unwrap()),
+            #[cfg(target_os = "linux")]
+            setup: Duration::ZERO,
             sender: UpstreamSender::Http2(h2_sender.clone()),
             exporter_key: cli_exporter,
             alpn: "h2".into(),
@@ -668,9 +674,15 @@ async fn stdio_recovers_404_once_without_replaying_stale_actions() {
         forward: None,
         #[cfg(target_os = "linux")]
         discovery: None,
+        #[cfg(target_os = "linux")]
+        targets: None,
+        #[cfg(target_os = "linux")]
+        link: Default::default(),
         conn: Mutex::new(Some(ActiveUpstream {
             #[cfg(target_os = "linux")]
-            loopback: true,
+            target: GatewayTarget::direct("127.0.0.1:8765".parse().unwrap()),
+            #[cfg(target_os = "linux")]
+            setup: Duration::ZERO,
             sender: UpstreamSender::Http2(h2_sender),
             exporter_key: cli_exporter,
             alpn: "h2".into(),
@@ -927,9 +939,15 @@ async fn vd_state_sse_push_syncs_native_viewer_silently_without_stdout_and_recon
         forward: None,
         #[cfg(target_os = "linux")]
         discovery: None,
+        #[cfg(target_os = "linux")]
+        targets: None,
+        #[cfg(target_os = "linux")]
+        link: Default::default(),
         conn: Mutex::new(Some(ActiveUpstream {
             #[cfg(target_os = "linux")]
-            loopback: true,
+            target: GatewayTarget::direct("127.0.0.1:8765".parse().unwrap()),
+            #[cfg(target_os = "linux")]
+            setup: Duration::ZERO,
             sender: UpstreamSender::Http2(h2_sender),
             exporter_key: cli_exporter,
             alpn: "h2".into(),
@@ -1170,6 +1188,10 @@ async fn review_post_lost_reply_is_not_retried() {
         forward: None,
         #[cfg(target_os = "linux")]
         discovery: None,
+        #[cfg(target_os = "linux")]
+        targets: None,
+        #[cfg(target_os = "linux")]
+        link: Default::default(),
         conn: Mutex::new(None),
     });
     let payload = Bytes::from_static(

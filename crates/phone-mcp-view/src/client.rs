@@ -30,10 +30,14 @@ use crate::decoder::{
     DecodedFrame, PMV1_FLAG_DIMENSION_CHANGE, PMV1_FLAG_PAUSED_SENSITIVE, Pmv1Event,
     Pmv1StreamReader, VideoDecoder, parse_dimension_change_payload,
 };
+#[cfg(target_os = "linux")]
+use phone_mcp_core::desktop::link::{GatewayTarget, LinkIssue, LinkPath, LinkPhase, ViewerReport};
 
-#[derive(Debug, Clone, Builder)]
+#[derive(Clone, Builder)]
 pub struct ViewerClientConfig {
-    pub target_addr: watch::Receiver<String>,
+    pub target_addr: String,
+    #[cfg(target_os = "linux")]
+    pub gateway: Option<watch::Receiver<GatewayTarget>>,
     pub server_name: String,
     pub server_cert_sha384: String,
     pub ca_cert_path: PathBuf,
@@ -94,6 +98,7 @@ pub enum ViewerEvent {
         width: u32,
         height: u32,
     },
+    StreamEnded(u32),
     StreamAccess {
         display_id: u32,
         blocked: Option<StreamBlock>,
@@ -388,6 +393,8 @@ impl FrameMailbox {
 }
 
 pub struct ViewerBackendHandle {
+    #[cfg(target_os = "linux")]
+    report: Arc<SyncMutex<ViewerReport>>,
     cmd_tx: mpsc::UnboundedSender<ViewerCommand>,
     control: Option<Arc<AtomicBool>>,
     pub event_rx: cb::Receiver<ViewerEvent>,
@@ -395,7 +402,16 @@ pub struct ViewerBackendHandle {
 }
 
 impl ViewerBackendHandle {
+    #[cfg(target_os = "linux")]
+    pub fn show_video(&self, present: bool) {
+        self.report.lock().video = present;
+    }
+
     pub fn stop_control(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.report.lock().control = false;
+        }
         if let Some(live) = self.control.take() {
             live.store(false, Ordering::Release);
         }
@@ -405,6 +421,10 @@ impl ViewerBackendHandle {
         let live = Arc::new(AtomicBool::new(true));
         self.send(ViewerCommand::BeginControl(id, live.clone()));
         self.control = Some(live);
+        #[cfg(target_os = "linux")]
+        {
+            self.report.lock().control = true;
+        }
     }
     pub fn send(&self, cmd: ViewerCommand) {
         let _ = self.cmd_tx.send(cmd);
@@ -442,6 +462,8 @@ impl ActiveConn {
 }
 
 struct PqcViewerClient {
+    #[cfg(target_os = "linux")]
+    report: Arc<SyncMutex<ViewerReport>>,
     cfg: ViewerClientConfig,
     connector: TlsConnector,
     signer: Arc<ActRequestSigner>,
@@ -475,11 +497,114 @@ impl PqcViewerClient {
             connector: TlsConnector::from(tls_cfg),
             signer,
             conn: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            report: Default::default(),
         })
     }
 
+    // An old stream may fail after another worker has already reconnected.
+    // Retire only the transport which carried that request.
+    async fn forget(&self, exporter: &[u8; 32]) {
+        let mut current = self.conn.lock().await;
+        if current
+            .as_ref()
+            .is_some_and(|c| &*c.exporter_key == exporter)
+        {
+            *current = None;
+            #[cfg(target_os = "linux")]
+            self.report.lock().link.offline(LinkIssue::Interrupted);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn current_report(&self) -> ViewerReport {
+        let active = self.conn.try_lock().ok();
+        let mut report = self.report.lock();
+        if let Some(conn) = active {
+            if matches!(
+                report.link.phase,
+                LinkPhase::Connecting | LinkPhase::Reconnecting
+            ) {
+                report.link.offline(LinkIssue::Interrupted);
+            } else if report.link.phase == LinkPhase::Online
+                && conn.as_ref().is_none_or(|c| match &c.sender {
+                    UpstreamSender::Http2(s) => s.is_closed(),
+                    UpstreamSender::Http1(s) => s.is_closed(),
+                })
+            {
+                report.link.offline(LinkIssue::Closed);
+            }
+        }
+        let mut snapshot = *report;
+        snapshot.control &= snapshot.link.phase == LinkPhase::Online;
+        snapshot.video &= snapshot.link.phase == LinkPhase::Online;
+        snapshot
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn report_to_gateway(&self) {
+        use tokio::io::AsyncWriteExt;
+        let mut out = tokio::io::stdout();
+        let mut previous = None;
+        loop {
+            let current = self.current_report();
+            if previous != Some(current) {
+                let Ok(mut line) = serde_json::to_vec(&current) else {
+                    return;
+                };
+                line.push(b'\n');
+                if out.write_all(&line).await.is_err() || out.flush().await.is_err() {
+                    return;
+                }
+                previous = Some(current);
+            }
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+    }
+
     async fn dial(&self) -> Result<ActiveConn> {
-        let addr = self.cfg.target_addr.borrow().clone();
+        #[cfg(target_os = "linux")]
+        {
+            let mut report = self.report.lock();
+            report.link.connecting();
+            report.video = false;
+            report.control = false;
+        }
+        let result = tokio::time::timeout(Duration::from_secs(12), self.connect())
+            .await
+            .context("viewer handshake timeout")
+            .and_then(|r| r);
+        #[cfg(target_os = "linux")]
+        if let Err(e) = &result {
+            let issue = if e.is::<tokio::time::error::Elapsed>() {
+                LinkIssue::Timeout
+            } else if e.is::<rustls::Error>()
+                || e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|err| err.kind() == std::io::ErrorKind::InvalidData)
+            {
+                LinkIssue::Handshake
+            } else {
+                LinkIssue::Unreachable
+            };
+            self.report.lock().link.offline(issue);
+        }
+        result
+    }
+
+    async fn connect(&self) -> Result<ActiveConn> {
+        let addr = self.cfg.target_addr.clone();
+        #[cfg(target_os = "linux")]
+        let (addr, path) = self
+            .cfg
+            .gateway
+            .as_ref()
+            .map(|rx| {
+                let target = *rx.borrow();
+                (target.addr.to_string(), target.path)
+            })
+            .unwrap_or((addr, LinkPath::Tunnel));
+        #[cfg(target_os = "linux")]
+        let started = Instant::now();
         let tcp = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(addr))
             .await
             .context("viewer connect timeout")?
@@ -493,6 +618,8 @@ impl PqcViewerClient {
             .await
             .context("CNSA 2.0 PQC mTLS handshake failed")?;
 
+        #[cfg(target_os = "linux")]
+        let elapsed = started.elapsed();
         let (_, conn) = tls.get_ref();
         let suite = conn
             .negotiated_cipher_suite()
@@ -537,6 +664,8 @@ impl PqcViewerClient {
             UpstreamSender::Http1(s)
         };
 
+        #[cfg(target_os = "linux")]
+        self.report.lock().link.online(path, elapsed);
         Ok(ActiveConn {
             sender,
             exporter_key,
@@ -572,6 +701,7 @@ impl PqcViewerClient {
                     Some(u) => !u.is_ready(),
                 };
                 if need_dial {
+                    *guard = None;
                     *guard = Some(self.dial().await?);
                 }
                 let active = guard.as_ref().unwrap();
@@ -635,8 +765,9 @@ impl PqcViewerClient {
                 match guard.as_mut() {
                     Some(ActiveConn {
                         sender: UpstreamSender::Http1(s),
+                        exporter_key: current,
                         ..
-                    }) => {
+                    }) if current.as_ref() == exporter_key.as_ref() => {
                         s.ready().await.context("viewer h1 not ready")?;
                         s.send_request(req)
                             .await
@@ -650,10 +781,10 @@ impl PqcViewerClient {
                 Ok(resp) => return Ok(resp),
                 Err(e) if attempt == 0 && matches!(method, Method::GET | Method::HEAD) => {
                     warn!(error = %e, "viewer PQC request failed; reconnecting once");
-                    *self.conn.lock().await = None;
+                    self.forget(&exporter_key).await;
                 }
                 Err(e) => {
-                    *self.conn.lock().await = None;
+                    self.forget(&exporter_key).await;
                     return Err(e)
                         .context("request outcome unknown; check device state before retrying");
                 }
@@ -860,6 +991,8 @@ fn spawn_decoder_thread(frames: Arc<FrameMailbox>) -> cb::Sender<DecoderTaskMsg>
 pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHandle> {
     // Validate TLS certs & pin eagerly before opening the GPUI window!
     let client = Arc::new(PqcViewerClient::new(cfg)?);
+    #[cfg(target_os = "linux")]
+    let report = client.report.clone();
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ViewerCommand>();
     let (event_tx, event_rx) = cb::unbounded::<ViewerEvent>();
     let frames = Arc::new(FrameMailbox::default());
@@ -875,6 +1008,11 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                 .expect("failed to build viewer tokio runtime");
 
             rt.block_on(async move {
+                #[cfg(target_os = "linux")]
+                if client.cfg.gateway.is_some() {
+                    let reporter = client.clone();
+                    tokio::spawn(async move { reporter.report_to_gateway().await; });
+                }
                 let (selected_tx, selected_rx) = watch::channel::<Option<u32>>(None);
                 let (paused_tx, paused_rx) = watch::channel::<bool>(false);
                 let (shutdown_tx, shutdown_rx) = watch::channel::<bool>(false);
@@ -1216,6 +1354,9 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
                                         }
                                     }
                                 }
+                                stream_frames.clear();
+                                let _ = stream_dec_tx.send(DecoderTaskMsg::Reset);
+                                let _ = stream_ev_tx.send(ViewerEvent::StreamEnded(display_id));
                                 if started_at.elapsed() >= Duration::from_secs(3) {
                                     backoff = Duration::from_millis(200);
                                 }
@@ -1409,6 +1550,8 @@ pub fn start_viewer_backend(cfg: ViewerClientConfig) -> Result<ViewerBackendHand
         .context("failed to spawn viewer backend network thread")?;
 
     Ok(ViewerBackendHandle {
+        #[cfg(target_os = "linux")]
+        report,
         cmd_tx,
         control: None,
         event_rx,
@@ -1516,6 +1659,8 @@ mod tests {
     fn each_control_mode_has_a_fresh_revocable_lease() {
         let (cmd_tx, mut rx) = mpsc::unbounded_channel();
         let mut backend = ViewerBackendHandle {
+            #[cfg(target_os = "linux")]
+            report: Default::default(),
             cmd_tx,
             control: None,
             event_rx: cb::unbounded().1,

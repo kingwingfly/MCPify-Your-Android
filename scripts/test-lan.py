@@ -178,6 +178,7 @@ set -eu
 test -f '{marker}' || exit 1
 p=$(cat '{marker}')
 case "$*" in
+  'devices -l') echo 'lab-usb device usb:1-1' ;;
   'forward --list') echo "lab-usb tcp:$p tcp:{port}" ;;
   '-s lab-usb forward tcp:0 tcp:{port}') echo "$p" ;;
   *) exit 1 ;;
@@ -199,7 +200,16 @@ esac
         require("result" in call(client, "tools/list", {}, 2), f"{role} tool discovery failed")
         return client
 
+    def live():
+        rows = panel(cfg, "clients", "lab", client_uid=os.geteuid())
+        require("10.96." not in str(rows) and "lab-usb" not in str(rows)
+                and "127.0.0.1" not in str(rows), "live client row leaked its endpoint")
+        return [r["link"] for r in rows if r["role"] == "readonly"]
+
     reader = connect("readonly")
+    first_link, = live()
+    require(first_link["path"] == {"adb": "Usb"} and first_link["phase"] == "online"
+            and first_link["setup_ms"] > 0, "missing authenticated USB session")
     require(usb.connections > 0, "USB was not selected")
     print("PASS USB primary")
     marker.unlink()
@@ -209,6 +219,9 @@ esac
     announce(stack, wrong)
     require("error" in call(reader, "tools/list", {}, 3), "different phone accepted")
     require(wrong.connections > 0, "no candidate tested")
+    down, = live()
+    require(down["path"] is None and down["phase"] in ("offline", "reconnecting") and
+            down["setup_ms"] is None and down["last_issue"], "stale USB link after failure")
     print("PASS authenticated rejection of another phone on the same port")
     wrong.close()
     invalid = Relay(stack, ("10.96.40.3", port), port)
@@ -216,6 +229,7 @@ esac
     phone = Relay(stack, ("10.96.40.4", port), port)
     announce(stack, phone)
     require("result" in call(reader, "tools/list", {}, 4), "LAN did not restore the same client")
+    first_act = time.monotonic()
     connect("act")
     require(phone.connections >= 2 and not invalid.connections, "unexpected LAN endpoint")
     for _ in range(100):
@@ -236,7 +250,44 @@ esac
     marker.write_text(str(usb.server_address[1]))
     connect("readonly")
     require(usb.connections > 0, "new connection did not prefer restored USB")
-    print("PASS address change, USB restored and preferred on new connections")
+    panel(cfg, "refresh", "lab")
+    for _ in range(100):
+        summary = panel(cfg)["routes"][0]
+        if not summary["checking"] and summary.get("adb_link") == "Usb":
+            break
+        time.sleep(.08)
+    mixed = live()
+    require(summary.get("adb_link") == "Usb" and not summary["using_lan"]
+            and [s["path"] for s in mixed] == ["lan", {"adb": "Usb"}]
+            and [v["path"] for role, v in summary["links"] if role == "readonly"] == ["lan", {"adb": "Usb"}]
+            and all(s["phase"] == "online" and s["setup_ms"] for s in mixed)
+            and mixed[0]["last_issue"] and not mixed[1]["last_issue"],
+            "health probe overwrote the older LAN session or mixed disconnect history")
+    require("result" in call(reader, "tools/list", {}, 6), "live LAN session was displaced")
+    print("PASS restored USB probe and new session alongside a live LAN session")
+
+    # Lose the first USB response after the signed request has left the
+    # connector. Only the following catalog read may resume on the LAN.
+    # Two initializations plus the reconnect share one real phone-side
+    # budget (burst 10, one token per two seconds). Pace the setup, never
+    # the interrupted request or its immediate follow-up.
+    time.sleep(max(0, first_act + 8.2 - time.monotonic()))
+    writer = connect("act")
+    marker.unlink()
+    usb.drop_reply.set()
+    reply = call(writer, "tools/call", {
+        "name": "manage_virtual_display", "arguments": {"op": "list"}
+    }, 7)
+    outcome = reply.get("error", {}).get("data", {})
+    require(not usb.drop_reply.is_set() and outcome.get("uncertain") is True
+            and outcome.get("auto_retry") is False, "lost USB action did not remain uncertain")
+    usb.close()
+    require("result" in call(writer, "tools/list", {}, 8), "Act catalog did not recover over LAN")
+    latest = panel(cfg, "clients", "lab", client_uid=os.geteuid())[-1]
+    require(latest["role"] == "act" and latest["link"]["path"] == "lan" and
+            latest["link"]["last_issue"] and not latest["waiting"],
+            "restored Act connection has stale USB or approval state")
+    print("PASS lost USB action not replayed, same Act connector continued over LAN")
 
     # Direct routes use the configured private address first. Simulate a stale
     # profile and give this Gateway no adb executable in its search path.

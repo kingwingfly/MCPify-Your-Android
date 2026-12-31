@@ -23,6 +23,8 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     server::conn::auto::Builder as AutoServerBuilder,
 };
+#[cfg(target_os = "linux")]
+use phone_mcp_core::desktop::link::{GatewayTarget, LinkIssue, LinkPath, LinkPhase, LinkStatus};
 use phone_mcp_core::{
     config::ProxyConfig,
     pqc::{
@@ -130,7 +132,9 @@ enum UpstreamSender {
 
 struct ActiveUpstream {
     #[cfg(target_os = "linux")]
-    loopback: bool,
+    target: GatewayTarget,
+    #[cfg(target_os = "linux")]
+    setup: Duration,
     sender: UpstreamSender,
     /// Bound to this exact TLS 1.3 session for `/mcp/act` detached ML-DSA-87 signing.
     exporter_key: Zeroizing<[u8; 32]>,
@@ -173,6 +177,10 @@ struct PqcMtlsClient {
     forward: Option<Arc<adb::Forward>>,
     #[cfg(target_os = "linux")]
     discovery: Option<Arc<gateway::lan::Discovery>>,
+    #[cfg(target_os = "linux")]
+    targets: Option<tokio::sync::watch::Sender<Option<GatewayTarget>>>,
+    #[cfg(target_os = "linux")]
+    link: parking_lot::Mutex<LinkStatus>,
     conn: Mutex<Option<ActiveUpstream>>,
 }
 
@@ -242,6 +250,10 @@ impl PqcMtlsClient {
             forward,
             #[cfg(target_os = "linux")]
             discovery: None,
+            #[cfg(target_os = "linux")]
+            targets: None,
+            #[cfg(target_os = "linux")]
+            link: Default::default(),
             conn: Mutex::new(None),
         })
     }
@@ -253,31 +265,96 @@ impl PqcMtlsClient {
         }
     }
 
+    // Never wait for a dial, a request or a new probe to render a row.
+    #[cfg(target_os = "linux")]
+    fn link_status(&self) -> LinkStatus {
+        let conn = self.conn.try_lock().ok();
+        let mut link = self.link.lock();
+        if let Some(conn) = conn {
+            if matches!(link.phase, LinkPhase::Connecting | LinkPhase::Reconnecting) {
+                // A cancelled dial released the transport lock.
+                link.offline(LinkIssue::Interrupted);
+            } else if link.phase == LinkPhase::Online
+                && conn.as_ref().is_none_or(|c| match &c.sender {
+                    UpstreamSender::Http2(s) => s.is_closed(),
+                    UpstreamSender::Http1(s) => s.is_closed(),
+                })
+            {
+                link.offline(LinkIssue::Closed);
+            }
+        }
+        *link
+    }
+
+    // The caller holds the connection lock through publication. In particular
+    // a failed fallback must never replace a working viewer's next target.
     async fn dial(&self) -> Result<ActiveUpstream> {
+        #[cfg(target_os = "linux")]
+        self.link.lock().connecting();
+        let result = self.select_transport().await;
+        #[cfg(target_os = "linux")]
+        match &result {
+            Ok(active) => {
+                self.link.lock().online(active.target.path, active.setup);
+                if let Some(tx) = &self.targets {
+                    tx.send_if_modified(|old| old.replace(active.target) != Some(active.target));
+                }
+            }
+            Err(e) => {
+                let issue = if e.is::<tokio::time::error::Elapsed>() {
+                    LinkIssue::Timeout
+                } else if e.is::<ActDisabled>() {
+                    LinkIssue::Access
+                } else {
+                    match e.downcast_ref::<DialFailure>() {
+                        Some(DialFailure::Adb) => LinkIssue::Adb,
+                        Some(DialFailure::Handshake) => LinkIssue::Handshake,
+                        None => LinkIssue::Unreachable,
+                    }
+                };
+                self.link.lock().offline(issue);
+            }
+        }
+        result
+    }
+
+    async fn select_transport(&self) -> Result<ActiveUpstream> {
         #[cfg(target_os = "linux")]
         if let Some(discovery) = &self.discovery {
             return discovery.dial(self).await;
         }
-        let addr = if let Some(forward) = &self.forward {
-            forward
-                .ensure()
-                .await
-                .context(DialFailure::Adb)?
-                .to_string()
-        } else {
-            self.config.target_addr.clone()
+        let mapped = match &self.forward {
+            Some(forward) => Some(forward.ensure().await.context(DialFailure::Adb)?),
+            None => None,
         };
-        tokio::time::timeout(Duration::from_secs(10), self.handshake(&addr))
+        let addr = mapped
+            .as_ref()
+            .map(|m| m.addr.to_string())
+            .unwrap_or_else(|| self.config.target_addr.clone());
+        let active = tokio::time::timeout(Duration::from_secs(10), self.handshake(&addr))
             .await
-            .context("upstream connect timed out")?
+            .context("upstream connect timed out")??;
+        #[cfg(target_os = "linux")]
+        if let Some(target) = mapped {
+            return Ok(ActiveUpstream {
+                target: GatewayTarget {
+                    addr: target.addr,
+                    path: LinkPath::Adb(target.link),
+                },
+                ..active
+            });
+        }
+        Ok(active)
     }
 
     async fn handshake(&self, addr: &str) -> Result<ActiveUpstream> {
+        #[cfg(target_os = "linux")]
+        let started = std::time::Instant::now();
         let tcp = TcpStream::connect(addr)
             .await
             .context("failed to connect to phone")?;
         #[cfg(target_os = "linux")]
-        let loopback = tcp.peer_addr()?.ip().is_loopback();
+        let target = GatewayTarget::direct(tcp.peer_addr()?);
         let _ = tcp.set_nodelay(true);
         let sni = ServerName::try_from(self.config.server_name.clone())
             .context("invalid server_name for SNI")?;
@@ -287,6 +364,8 @@ impl PqcMtlsClient {
             .await
             .context(DialFailure::Handshake)?;
 
+        #[cfg(target_os = "linux")]
+        let setup = started.elapsed();
         let (_, conn) = tls.get_ref();
         let suite = conn
             .negotiated_cipher_suite()
@@ -343,7 +422,9 @@ impl PqcMtlsClient {
 
         let mut active = ActiveUpstream {
             #[cfg(target_os = "linux")]
-            loopback,
+            target,
+            #[cfg(target_os = "linux")]
+            setup,
             sender,
             exporter_key,
             alpn,
@@ -424,13 +505,21 @@ impl PqcMtlsClient {
 
     // Another stream may already have negotiated a replacement transport.
     // Never let a late error tear down that connection or its new grant.
-    async fn forget_transport(&self, exporter: &[u8; 32]) {
+    async fn forget_transport(&self, exporter: &[u8; 32], denied: bool) {
         let mut current = self.conn.lock().await;
         if current
             .as_ref()
             .is_some_and(|c| &*c.exporter_key == exporter)
         {
             *current = None;
+            #[cfg(target_os = "linux")]
+            self.link.lock().offline(if denied {
+                LinkIssue::Access
+            } else {
+                LinkIssue::Interrupted
+            });
+            #[cfg(not(target_os = "linux"))]
+            let _ = denied;
         }
     }
 
@@ -467,6 +556,7 @@ impl PqcMtlsClient {
                     if policy == ConnectionPolicy::ExistingOnly {
                         bail!("session connection is no longer available");
                     }
+                    *guard = None;
                     *guard = Some(self.dial().await?);
                 }
                 let active = guard.as_ref().unwrap();
@@ -557,16 +647,16 @@ impl PqcMtlsClient {
                         && method == Method::GET
                         && path_and_query == self.endpoint_path()
                     {
-                        self.forget_transport(&exporter_key).await;
+                        self.forget_transport(&exporter_key, true).await;
                     }
                     return Ok(resp);
                 }
                 Err(e) if attempt == 0 && matches!(method, Method::GET | Method::HEAD) => {
                     warn!(error = %e, "upstream request failed; reconnecting PQC mTLS and re-signing once");
-                    self.forget_transport(&exporter_key).await;
+                    self.forget_transport(&exporter_key, false).await;
                 }
                 Err(e) => {
-                    self.forget_transport(&exporter_key).await;
+                    self.forget_transport(&exporter_key, false).await;
                     return Err(e).context(TransportInterrupted);
                 }
             }

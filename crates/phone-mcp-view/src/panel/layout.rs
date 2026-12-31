@@ -11,6 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod access;
 #[path = "clients.rs"]
 mod clients;
+#[path = "links.rs"]
+mod links;
 pub(super) use clients::Clients;
 #[path = "input.rs"]
 mod input;
@@ -665,7 +667,7 @@ impl Panel {
                 } else {
                     "panel/link.svg"
                 },
-                self.tr("连接方式", "Transport"),
+                self.tr("最近探测", "Last probe"),
                 transport.to_owned(),
             ),
             (
@@ -1120,10 +1122,10 @@ impl Panel {
                 col()
                     .gap(px(6.))
                     .child(pairing_row)
-                    .child(summary)
+                    .child(summary.child(self.live_links(r, t)))
                     .child(current)
                     .when_some(self.clients_for(r), |s, clients| {
-                        s.child(self.clients_view(clients, t, cx))
+                        s.child(self.clients_view(clients, r, t, cx))
                     }),
             )
             .child(col().gap(px(10.)).child(screen_header).child(screen_body))

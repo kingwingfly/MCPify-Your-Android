@@ -133,6 +133,12 @@ transport = "direct"
             require("result" in call(conn, "initialize", INIT, 1), "MCP connection failed")
             call(conn, "notifications/initialized", {})
             require("result" in call(conn, "tools/list", {}, 2), "MCP discovery failed")
+            rows = panel(cfg, "clients", name, client_uid=os.geteuid())
+            link = rows[-1]["link"]
+            require(rows[-1]["role"] == role and link["phase"] == "online"
+                    and link["path"] == {"adb": "Usb" if expected == USB else "Wireless"}
+                    and link["setup_ms"] > 0 and USB not in str(rows) and "192.0.2." not in str(rows),
+                    "incorrect or identifying link on the live MCP session")
         active = forwarded()
         require(len(active) == 2 and active["1200"] == unrelated["1200"], "unrelated forward changed")
         port = next(p for p in active if p != "1200")
@@ -146,7 +152,7 @@ transport = "direct"
             if not row["checking"]:
                 break
             time.sleep(.05)
-        require(not row["checking"] and row.get("adb_link") == expected
+        require(row["usb_preferred"] and not row["checking"] and row.get("adb_link") == expected
                 and not row["using_lan"] and row.get("issue") == issue,
                 "wrong ADB link on the authenticated status probe")
         require(USB not in str(row) and "192.0.2." not in str(row), "ADB target leaked into panel status")

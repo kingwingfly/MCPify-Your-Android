@@ -50,7 +50,7 @@ class ChatGuest:
         require(result.returncode == 0, "Failed to configure disposable guest")
         return result.stdout
 
-    def install(self, scripted):
+    def install(self, scripted, viewer):
         g = self.guest
         g.verify()
         require(g.shell("getprop ro.build.type; su 0 id -u").splitlines() == ["userdebug", "0"], "Unexpected AVD")
@@ -109,7 +109,7 @@ class ChatGuest:
             "display_access": "control",
             "acknowledge": False,
             "permissions": dict(
-                apps={CHAT: rules}, progress="deny", bindings={}, viewer="off", viewer_destroy=False
+                apps={CHAT: rules}, progress="deny", bindings={}, viewer="view" if viewer else "off", viewer_destroy=False
             ),
         }
         self.root(
@@ -120,8 +120,8 @@ class ChatGuest:
     def health(self):
         return json.loads(self.root(f"cat {self.base}/run/health.json"))
 
-    def start(self, stack, client):
-        self.install(scripted=not client)
+    def start_phone(self, stack, client, *, viewer=False):
+        self.install(scripted=not client, viewer=viewer)
         g = self.guest
         g.verify()
         # AOSP userdebug lacks Magisk's shell context switch. Keep the worker under
@@ -164,6 +164,10 @@ class ChatGuest:
         port = g.adb("forward", "tcp:0", "tcp:8765").decode().strip()
         require(port.isdigit(), "Missing AVD forward")
         stack.callback(self.remove_forward, port)
+        return port
+
+    def start(self, stack, client):
+        port = self.start_phone(stack, client)
         profile = self.home / "chat/proxy.toml"
         raw = profile.read_text()
         require("127.0.0.1:8765" in raw, "Unexpected local target")
@@ -590,7 +594,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--editor", action="store_true", help="Test a single editor tap before handing off")
     parser.add_argument("--client", choices=("codex", "agy"), help="Use a logged-in model in a temporary project")
+    parser.add_argument("--viewer", action="store_true", help="Isolated GNOME viewer reconnect instead of handback")
     options = parser.parse_args()
+    require(not options.viewer or not (options.editor or options.client), "Do not mix viewer and client scenarios")
     if options.client:
         require(shutil.which(options.client), "Selected client is not installed")
     require((CACHE / "chat-guest").is_file() and CHAT_APK.is_file(), "Build with test-emulator.sh --chat first")
@@ -600,6 +606,10 @@ def main():
         home.chmod(0o700)
         with emulator(prepare(), home, "chat" + secrets.token_hex(7)) as guest, ExitStack() as stack:
             chat = ChatGuest(guest, home)
+            if options.viewer:
+                from emulator_viewer import exercise
+                exercise(chat, stack)
+                return
             chat.start(stack, options.client)
             for send in (True, False):
                 chat.scenario(options.client, send, check_editor=options.editor)

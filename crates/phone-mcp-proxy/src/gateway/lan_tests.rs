@@ -91,7 +91,7 @@ async fn usb_hint_without_multicast() {
     let wifi = TcpListener::bind("10.96.40.4:0").await.unwrap();
     let local = usb.local_addr().unwrap();
     let target = wifi.local_addr().unwrap();
-    let (hint, advertised) = watch::channel(Some(target));
+    let (hint, advertised) = tokio::sync::watch::channel(Some(target));
     let task = tokio::spawn(async move {
         loop {
             let (tcp, _) = tokio::select! {

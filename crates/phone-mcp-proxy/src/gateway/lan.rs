@@ -7,14 +7,14 @@ use http_body_util::Full;
 use hyper::body::Bytes;
 use parking_lot::Mutex;
 use phone_mcp_core::{
-    desktop::LanFallback,
+    desktop::{LanFallback, link::LinkPath},
     lan::{self, Interface},
 };
 use std::{
     net::{Ipv4Addr, SocketAddr},
     time::Duration,
 };
-use tokio::sync::watch;
+
 use tokio::{net::UdpSocket, time::timeout};
 
 pub(crate) struct Discovery {
@@ -22,7 +22,7 @@ pub(crate) struct Discovery {
     automatic: bool,
     fallback: Option<LanFallback>,
     // Shared only inside one owner route. No credentials, grants or sessions.
-    active: watch::Sender<Option<SocketAddr>>,
+    active: Mutex<Option<SocketAddr>>,
     // Learned over a verified ADB forward. Never publish it as active until
     // an independent LAN connection authenticates and confirms discovery.
     forwarded_hint: Mutex<Option<SocketAddr>>,
@@ -100,7 +100,7 @@ impl Discovery {
             port,
             automatic,
             fallback,
-            active: watch::channel(None).0,
+            active: Mutex::new(None),
             forwarded_hint: Mutex::new(None),
             search: tokio::sync::Mutex::new(()),
         }
@@ -125,11 +125,7 @@ impl Discovery {
     }
 
     pub fn active(&self) -> Option<SocketAddr> {
-        *self.active.borrow()
-    }
-
-    pub fn subscribe(&self) -> watch::Receiver<Option<SocketAddr>> {
-        self.active.subscribe()
+        *self.active.lock()
     }
 
     async fn try_address(
@@ -157,22 +153,28 @@ impl Discovery {
         } else if from_forward && advertised(client, &mut upstream).await != Some(addr) {
             bail!("LAN discovery is no longer enabled at the advertised endpoint");
         }
-        self.active
-            .send_if_modified(|old| old.replace(addr) != Some(addr));
+        *self.active.lock() = Some(addr);
         Ok(upstream)
     }
 
     pub(crate) async fn dial(&self, client: &PqcMtlsClient) -> Result<ActiveUpstream> {
         // USB/explicit transport first. A live session is never moved merely
         // because a different transport became available.
-        let preferred = if let Some(forward) = &client.forward {
-            forward.ensure().await.ok()
+        let mapped = match &client.forward {
+            Some(forward) => forward.ensure().await.ok(),
+            None => None,
+        };
+        let preferred = if client.forward.is_some() {
+            mapped.as_ref().map(|m| m.addr)
         } else {
             client.config.target_addr.parse().ok()
         };
         if let Some(addr) = preferred
-            && let Ok(upstream) = self.try_address(client, addr, false).await
+            && let Ok(mut upstream) = self.try_address(client, addr, false).await
         {
+            if let Some(mapped) = mapped {
+                upstream.target.path = LinkPath::Adb(mapped.link);
+            }
             return Ok(upstream);
         }
         timeout(Duration::from_secs(6), self.discover(client, preferred))

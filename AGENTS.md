@@ -160,7 +160,7 @@ python3 scripts/test-gateway.py --soak-seconds 170 --rapid-reconnect
 python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-linux-$(uname -m).tar.gz
 # On Arch x86_64
 ./scripts/package-linux.sh --arch --with-view
-python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-32-x86_64.pkg.tar.zst
+python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-33-x86_64.pkg.tar.zst
 desktop-file-validate packaging/linux/io.local.phonemcp.{Gateway,Viewer}.desktop
 # Local temporary shell daemon with test certificates and the release CLI
 cargo test -p phone-mcp-daemon --locked --test renewal -- --ignored
@@ -181,6 +181,8 @@ node phone-bridge/tests/check-inbox.cjs phone-bridge/dist/phone-bridge-root.apk
 ./scripts/test-emulator.sh
 # Task-local top insets, scaled MCP frames and rotated Bubbles on a disposable guest. Requires Pillow.
 ./scripts/test-emulator.sh --touch
+# GPUI on private headless GNOME Wayland, with a real guest and two simulated ADB paths.
+./scripts/test-emulator.sh --viewer
 # Signed Manager pairing decisions, isolated root handback and synthetic chat.
 # Only the verified x86_64 musl guest test runner uses the sibling daemon for
 # authority decisions. The normal daemon must execute its own binary.
@@ -208,6 +210,8 @@ Use `--viewer` from the signed-in desktop to test viewer startup. `--live-previe
 
 Run the [full non-root setup](README.md#非-root-安装) on a separate device or emulator. Both flavors use the same package IDs. Test starting Shizuku with Manager already open, the three authenticated connections after reboot, a synthetic Capture allow/deny pair and an interactive Bubble. The isolated ADB smoke test does not install the APKs.
 
+Prefer disposable guests and isolated Linux networks for routine verification. Reserve physical devices for behavior that needs actual hardware or the owner’s system and obtain permission first.
+
 The [emulator test](README.md#模拟器测试) owns its AVD and selects it by serial after checking its random console name, API level, shell UID and SELinux mode. Never fall back to the default ADB device. Keep the fixed test geometry and DeskClock checks in sync with the pinned image. Keep guest state and test credentials out of reports. Verify that input on a Prism display leaves the primary keyboard connection intact. Only enable the blank keyboard in the guest for Bubble layout tests and restore the previous IME. Keep the production display's top-focus protection. Weixin text input experiments are [archived](HANDOFF.md#微信文本输入实验归档).
 
 ---
@@ -220,6 +224,7 @@ The [emulator test](README.md#模拟器测试) owns its AVD and selects it by se
 - The Gateway is an MCP server to clients and a pinned mTLS client to the phone. Linux Gateway honors per-route `auto_preview` (off by default). Keep both `--headless` and `--preview` overrides out of the systemd unit. Desktop discovery must never delay MCP replies. The desktop owner can open `phone-mcp-view --panel` and start a viewer explicitly on an Act route in either mode. Closing either window must leave the Gateway running. The single-profile stdio command uses `--preview silent` to suppress GPUI. Preview settings never change approval policy.
 - The stdio transports use session-based MCP. Handle a client's initial `server/discover` probe locally with a correlated MethodNotFound reply so it can fall back to `initialize`. Exercise both the probe and direct initialization in regression tests.
 - Keep Wayland and X11 enabled on Linux. Start window moves from the initiating pointer press. Run the viewer as the signed-in desktop user. For a separate client account, use [Gateway routes](README.md#常驻-gateway). Keep Python out of the runtime. The optional systemd user service uses default.target and requires an owner-supplied config. Resolve GUI variables from the owner user manager on demand, never from the connecting client.
+- Bind link diagnostics to the current authenticated transport. Keep the last probe and next dial order separate from live MCP and viewer paths. Return only bounded categories and setup times. Use a private per-child pipe for Gateway viewer reports. A report can prompt an independent pinned Readonly check while disconnected, never select an endpoint, restore a grant or replay input. Clear video and control on stream loss.
 - Keep the live task indicator limited to fixed tool categories, counts and elapsed time. Keep the route's aggregate approval flag separate. Only on the owner's selected route may the panel request client rows, including an allowlisted client family and default binding selector. Both are untrusted and convey no rights. Check waiting status on the very same live Act connection. Never infer it from a route, name, binding or sibling session. Never expose tool arguments, session or approval IDs, or another route's queue.
 - Limit app and conversation scope summaries to policy tags and configured counts. Resolve binding names only through the scoped on-demand lookup. For an expanded client row, query temporary approval on the existing authenticated Act HTTP/2 connection with its current MCP session. Discard results on a transport or session change. Never reconnect for this check, trigger an approval or include grants in route snapshots. Preserve unknown status when information is missing.
 - Limit the pairing picker to the desktop owner's local `adb devices -l` inventory. Bind submission, polling and collection to the selected authorized target. Verify the serial with ADB and never silently switch after a refresh. Keep serials out of labels, logs and exports. Use only fixed transport and failure categories in status replies. A successful probe describes its own connection.

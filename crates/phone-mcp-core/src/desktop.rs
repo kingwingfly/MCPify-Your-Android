@@ -5,6 +5,8 @@ use std::{
     io, net::Ipv4Addr, os::linux::net::SocketAddrExt, os::unix::net::SocketAddr, path::Path,
 };
 
+pub mod link;
+
 pub const MAX_REPLY: usize = 1024 * 1024;
 pub const MAX_COMMAND: u64 = 1024;
 
@@ -288,6 +290,13 @@ pub struct RouteInfo {
     pub readers: u8,
     pub controllers: u8,
     pub viewer: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_report: Option<link::ViewerReport>,
+    #[serde(default)]
+    pub usb_preferred: bool,
+    /// One entry per live local MCP connection, independent of the health probe.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<(crate::types::ClientRole, link::LinkStatus)>,
     #[serde(default)]
     pub auto_preview: bool,
     /// Absent on older Gateways and false when a command line flag overrides the route.
@@ -305,6 +314,8 @@ pub struct RouteInfo {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectedClient {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<link::LinkStatus>,
     pub client: Option<crate::client_config::ClientFormat>,
     pub role: crate::types::ClientRole,
     pub binding: Option<crate::types::BindingId>,

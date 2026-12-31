@@ -116,6 +116,13 @@ def check_link_loss(root, binaries):
                 response = call(conn, "tools/list", {}, 3)
                 require(not relay.drop_reply.is_set(), "link fault did not fire")
                 require(response.get("result") == expected, f"{role} catalog lost with the transport")
+                # Readonly detail never opens a new stream. The Act detail
+                # reads only its exact existing transport and session.
+                rows = panel(cfg, "clients", route, client_uid=os.geteuid())
+                link = rows[-1]["link"]
+                require(link["path"] == "tunnel" and link["phase"] == "online"
+                        and link["last_issue"] in ("closed", "interrupted")
+                        and link["setup_ms"], "reconnect diagnostics not scoped to this socket")
                 if role == "act":
                     relay.drop_reply.set()
                     args = {"name": "manage_virtual_display", "arguments": {"action": "list"}}
@@ -261,6 +268,9 @@ transport = "direct"
         main.wait(timeout=6)
         require("error" in call(alpha, "tools/list", {}, 4), "stopped phone still reachable")
         require("result" in call(beta, "tools/list", {}, 4), "phone failure crossed routes")
+        failed = panel(cfg, "clients", alpha_name, client_uid=uid)
+        require(any(s["role"] == "readonly" and s["link"]["path"] is None and
+                    s["link"]["last_issue"] for s in failed), "stale link after daemon stopped")
         start(stack, one)
         # The connector, Gateway and original MCP session remain in place.
         for tag, client_proc in [("primary", alpha), ("observer", observer), ("act", act)]:

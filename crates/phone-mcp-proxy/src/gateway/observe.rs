@@ -192,6 +192,7 @@ fn reader(profile: &super::Profile) -> Result<PqcMtlsClient> {
     let mut client = PqcMtlsClient::new(profile.config.clone(), ClientRole::Readonly, false)?;
     client.forward = profile.forward.clone();
     client.discovery = profile.discovery.clone();
+    client.targets = Some(profile.targets.clone());
     Ok(client)
 }
 
@@ -268,19 +269,20 @@ pub(super) async fn subscriptions(route: &Route) -> Result<SubscriptionList> {
     result
 }
 
-/// Renewal already holds the exclusive route lease. Authenticate a separate
+/// The caller holds a route lease. Authenticate a separate
 /// read-only session before handing the sibling CLI a short-lived address.
-pub(super) async fn renewal_target(profile: &super::Profile) -> Result<std::net::SocketAddr> {
+pub(super) async fn verify_route(profile: &super::Profile) -> Result<std::net::SocketAddr> {
     let client = reader(profile)?;
     let mut headers = HeaderMap::new();
     let result = initialize(&client, &mut headers).await;
     client.close_readonly_session(&headers).await;
     result?;
-    profile
-        .discovery
+    let active = client.conn.lock().await;
+    Ok(active
         .as_ref()
-        .and_then(|d| d.active())
-        .context("no verified transport")
+        .context("no verified transport")?
+        .target
+        .addr)
 }
 
 pub(super) struct Probe {
@@ -330,12 +332,9 @@ pub(super) async fn probe(route: &Route) -> Result<Probe, ProbeIssue> {
     .await;
     // Report the path used by the status request. Other clients can be on a
     // different transport, or switch while this probe is still in progress.
-    let lan = client
-        .conn
-        .lock()
-        .await
-        .as_ref()
-        .is_some_and(|c| !c.loopback);
+    let path = client.conn.lock().await.as_ref().map(|c| c.target.path);
+    use phone_mcp_core::desktop::link::LinkPath;
+    let lan = path == Some(LinkPath::Lan);
     client.close_readonly_session(&headers).await;
     let mut status = response?;
     // Keep owner metadata out of MCP. Older phones can still supply display status.
@@ -354,11 +353,8 @@ pub(super) async fn probe(route: &Route) -> Result<Probe, ProbeIssue> {
         attach_identity(&mut status, res.headers());
     }
     let mut adb_link = None;
-    if !lan && let Some(forward) = &profile.forward {
-        adb_link = tokio::time::timeout(Duration::from_secs(1), forward.active_link())
-            .await
-            .ok()
-            .flatten();
+    if let (Some(LinkPath::Adb(link)), Some(forward)) = (path, &profile.forward) {
+        adb_link = Some(link);
         if status.battery_pct.is_none()
             && let Ok(Some((level, charging))) =
                 tokio::time::timeout(Duration::from_secs(2), forward.battery()).await

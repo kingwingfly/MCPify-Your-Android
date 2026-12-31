@@ -122,12 +122,34 @@ fn session_grant(headers: &http::HeaderMap) -> Option<SessionGrant> {
     }
 }
 
+// Other status probes can still be in flight when this one completes.
+// Bind the result to the exact live upstream until the row is assembled.
+struct GrantObservation {
+    transport: zeroize::Zeroizing<[u8; 32]>,
+    id: String,
+    pending: bool,
+    grant: Option<SessionGrant>,
+}
+
+impl GrantObservation {
+    fn current(&self, token: &SessionInfo) -> Option<(bool, Option<SessionGrant>)> {
+        let client = token.upstream.upgrade()?;
+        let state = token.stdio.get()?.upgrade()?;
+        let conn = client.conn.try_lock().ok()?;
+        let active = conn.as_ref()?;
+        if !matches!(&active.sender, crate::UpstreamSender::Http2(s) if !s.is_closed())
+            || active.exporter_key.as_ref() != self.transport.as_ref()
+            || state.try_lock().ok()?.session_id.as_ref() != Some(&self.id)
+        {
+            return None;
+        }
+        Some((self.pending, self.grant))
+    }
+}
+
 // Probe only the already connected HTTP/2 sender. No dial, approval request,
 // session recovery or signable action can result from opening the panel.
-async fn on_phone(
-    client: &PqcMtlsClient,
-    token: &SessionInfo,
-) -> Option<(bool, Option<SessionGrant>)> {
+async fn on_phone(client: &PqcMtlsClient, token: &SessionInfo) -> Option<GrantObservation> {
     if !client.role.allows_act() {
         return None;
     }
@@ -151,18 +173,19 @@ async fn on_phone(
         .ok()?;
     sender.ready().await.ok()?;
     let reply = sender.send_request(request).await.ok()?;
-    if reply.status() != http::StatusCode::NO_CONTENT
-        || sender.is_closed()
-        || client.conn.try_lock().ok()?.as_ref()?.exporter_key.as_ref() != transport.as_ref()
-        || state.try_lock().ok()?.session_id.as_deref() != Some(id.as_str())
-    {
+    if reply.status() != http::StatusCode::NO_CONTENT || sender.is_closed() {
         return None;
     }
     let pending = reply
         .headers()
         .get("x-prism-approval-pending")
         .is_some_and(|v| v == "1");
-    Some((pending, session_grant(reply.headers())))
+    Some(GrantObservation {
+        transport,
+        id,
+        pending,
+        grant: session_grant(reply.headers()),
+    })
 }
 
 pub(crate) struct InFlight {
@@ -323,12 +346,14 @@ impl Control {
             .iter()
             .map(|(role, token)| {
                 let current = local.current_for(Some(token));
+                let link = token.upstream.upgrade().map(|u| u.link_status());
                 let (pending, grant) = observed
                     .iter()
                     .find(|(v, _)| Arc::ptr_eq(v, token))
-                    .map(|(_, v)| *v)
+                    .and_then(|(_, v)| v.current(token))
                     .unwrap_or_default();
                 ConnectedClient {
+                    link,
                     role: *role,
                     client: token.client.get().copied().flatten(),
                     binding: token.binding.get().cloned().flatten(),
@@ -438,10 +463,11 @@ impl Route {
 
     async fn overview(&self) -> RouteInfo {
         let profile = &self.profile;
-        let viewer = match self.preview.get() {
-            Some(Some(manager)) => manager.is_viewer_running().await,
-            _ => false,
-        };
+        let (viewer, viewer_report) = self
+            .preview
+            .get()
+            .and_then(Option::as_ref)
+            .map_or((false, None), |manager| manager.viewer_status());
         let mut ro = 0;
         let mut act = 0;
         let cfg = &profile.config;
@@ -487,6 +513,13 @@ impl Route {
             readers: ro,
             controllers: act,
             viewer,
+            viewer_report,
+            usb_preferred: profile.forward.as_ref().is_some_and(|f| f.usb_preferred()),
+            links: local
+                .sessions
+                .iter()
+                .filter_map(|(role, s)| Some((*role, s.upstream.upgrade()?.link_status())))
+                .collect(),
             auto_preview: self.auto_preview.load(Ordering::Acquire),
             can_set_auto_preview: profile.access.allows_act() && self.preview_override.is_none(),
             checking: local.checking,
@@ -496,7 +529,7 @@ impl Route {
         }
     }
 
-    async fn show_display(&self) -> Result<bool> {
+    async fn show_display(self: &Arc<Self>) -> Result<bool> {
         let _lease = self.renewal.try_read()?;
         let id = {
             let local = self.control.0.lock();

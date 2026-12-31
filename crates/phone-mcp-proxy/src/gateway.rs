@@ -8,6 +8,7 @@ mod observe;
 pub(crate) use observe::verify_forward;
 mod renewal;
 mod subscription;
+pub(crate) mod viewer;
 
 use crate::{
     ClientRole, NativePreviewManager, PqcMtlsClient, PreviewMode, build_preview_manager,
@@ -246,7 +247,7 @@ pub(crate) fn connect(args: Connect) -> Result<()> {
     Ok(())
 }
 
-struct Route {
+pub(crate) struct Route {
     profile: Profile,
     preview_override: Option<bool>,
     auto_preview: Arc<AtomicBool>,
@@ -257,7 +258,10 @@ struct Route {
 }
 
 impl Route {
-    async fn viewer(&self, client: &Arc<PqcMtlsClient>) -> Option<Arc<NativePreviewManager>> {
+    async fn viewer(
+        self: &Arc<Self>,
+        client: &Arc<PqcMtlsClient>,
+    ) -> Option<Arc<NativePreviewManager>> {
         self.preview
             .get_or_init(|| async {
                 let manager = build_preview_manager(
@@ -269,8 +273,8 @@ impl Route {
                 )?;
                 manager.attach_gateway(
                     self.auto_preview.clone(),
-                    self.profile.forward.clone(),
-                    self.profile.discovery.clone(),
+                    self.profile.targets.subscribe(),
+                    Arc::downgrade(self),
                 );
                 Some(manager)
             })
@@ -278,7 +282,7 @@ impl Route {
             .clone()
     }
 
-    async fn session(&self, socket: UnixStream, role: ClientRole) -> Result<()> {
+    async fn session(self: &Arc<Self>, socket: UnixStream, role: ClientRole) -> Result<()> {
         let profile = &self.profile;
         // Keep a read lease until this session ends. A renewal replaces both
         // leaves and would otherwise retire a live connection on the phone.
@@ -286,6 +290,7 @@ impl Route {
         let mut client = PqcMtlsClient::new(profile.config.clone(), role, false)?;
         client.forward = profile.forward.clone();
         client.discovery = profile.discovery.clone();
+        client.targets = Some(profile.targets.clone());
         let client = Arc::new(client);
         // Attach on Act even when the route switch is initially off so existing
         // sessions see owner changes. Never open an ADB forward just for a viewer.
@@ -324,6 +329,22 @@ impl Route {
                     });
                 }
             }
+        }
+    }
+
+    // A viewer can outlive the last MCP process. Repair its route on loss
+    // without requiring a panel refresh or submitting a viewer action.
+    pub(crate) async fn recover_viewer(&self) {
+        let Some(stop) = self.control.token() else {
+            return;
+        };
+        let Ok(_lease) = self.renewal.try_read() else {
+            return;
+        };
+        tokio::select! {
+            _ = stop.cancelled() => {},
+            _ = tokio::time::timeout(std::time::Duration::from_secs(18),
+                observe::verify_route(&self.profile)) => {},
         }
     }
 

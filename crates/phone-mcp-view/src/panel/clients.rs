@@ -89,16 +89,23 @@ impl Panel {
         let Some(view) = &mut self.clients else {
             return;
         };
-        if !self.manager.home()
-            || self.selected.as_ref() != Some(&view.route)
-            || !self
-                .data
-                .as_ref()
-                .is_some_and(|s| s.routes.iter().any(|r| view.matches(r)))
-        {
+        let route = self.data.as_ref().and_then(|s| {
+            s.routes
+                .iter()
+                .find(|r| !r.paused && r.name == view.route && r.client_uid == view.uid)
+        });
+        let Some(route) =
+            route.filter(|_| self.manager.home() && self.selected.as_ref() == Some(&view.route))
+        else {
             self.clients = None;
             cx.notify();
             return;
+        };
+        if !view.matches(route) {
+            // A probe can go offline while another client is still working.
+            // Keep the selected tab, but discard its rows and in-flight lookups.
+            *view = Clients::new(route, view.tab);
+            cx.notify();
         }
         if receive(&mut view.pending, &mut view.rows) {
             cx.notify();
@@ -359,7 +366,13 @@ impl Panel {
         }
     }
 
-    pub(super) fn clients_view(&self, view: &Clients, t: Palette, cx: &Context<Self>) -> Div {
+    pub(super) fn clients_view(
+        &self,
+        view: &Clients,
+        r: &RouteInfo,
+        t: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
         let caption = row()
             .gap(px(8.))
             .justify_between()
@@ -407,7 +420,7 @@ impl Panel {
             .bg(rgb(t.rail))
             .py(px(10.))
             .px(px(16.))
-            .h(px(180.))
+            .h(px(if view.tab == Tab::Clients { 224. } else { 180. }))
             .flex_shrink_0();
         if view.tab == Tab::Bindings {
             return frame.child(self.binding_rows(view, t)).child(caption);
@@ -416,13 +429,13 @@ impl Panel {
             .h(px(24.))
             .flex_shrink_0()
             .gap(px(10.))
-            .child(label(self.tr("客户端", "Client"), 13., t.muted).w(px(78.)))
-            .child(label(self.tr("端点", "Endpoint"), 13., t.muted).w(px(66.)))
-            .child(label(self.tr("默认绑定", "Default binding"), 13., t.muted).flex_1())
-            .child(label(self.tr("临时授权", "Time left"), 13., t.muted).w(px(114.)))
+            .child(label(self.tr("客户端", "Client"), 13., t.muted).w(px(96.)))
+            .child(label(self.tr("当前连接", "Live link"), 13., t.muted).w(px(129.)))
+            .child(label(self.tr("默认绑定", "Binding"), 13., t.muted).flex_1())
+            .child(label(self.tr("临时授权", "Time left"), 13., t.muted).w(px(98.)))
             .child(label(self.tr("当前状态", "Status"), 13., t.muted).flex_1());
         let empty = match &view.rows {
-            Some(data) if !data.is_empty() => None,
+            Some(data) if !data.is_empty() || r.viewer => None,
             Some(_) => Some(self.tr("暂无客户端连接", "No clients connected")),
             None if view.pending.is_some() => Some(self.tr("正在获取连接", "Loading clients")),
             None => Some(self.tr("暂时无法读取连接", "Client list unavailable")),
@@ -434,6 +447,34 @@ impl Panel {
             .overflow_y_scroll()
             .when_some(empty, |s, msg| {
                 s.child(label(msg, 14., t.muted).pt(px(16.)))
+            })
+            .when(r.viewer, |s| {
+                let link = r.viewer_report.map(|v| v.link);
+                let mode = match r.viewer_report {
+                    Some(v) if v.control => self.tr("控制模式", "Control mode"),
+                    Some(v) if v.video => self.tr("仅观看", "View only"),
+                    Some(v) if v.link.phase == phone_mcp_core::desktop::link::LinkPhase::Online => {
+                        self.tr("暂无画面", "No video")
+                    }
+                    _ => "—",
+                };
+                s.child(
+                    row()
+                        .gap(px(10.))
+                        .h(px(50.))
+                        .flex_shrink_0()
+                        .child(bold(self.tr("投屏", "Viewer"), 14., t.text).w(px(96.)))
+                        .child(self.link_cell(link, t))
+                        .child(label("—", 14., t.muted).flex_1())
+                        .child(label("—", 14., t.muted).w(px(98.)))
+                        .child(
+                            col()
+                                .min_w_0()
+                                .flex_1()
+                                .child(label(mode, 14., t.text).truncate())
+                                .child(self.last_issue(link, t)),
+                        ),
+                )
             })
             .children(view.rows.iter().flatten().map(|c| {
                 let role = if c.role.allows_act() {
@@ -464,15 +505,17 @@ impl Panel {
                     (self.tr("空闲", "Idle").to_owned(), t.muted)
                 };
                 row()
-                    .h(px(34.))
+                    .h(px(50.))
                     .flex_shrink_0()
                     .gap(px(10.))
                     .child(
-                        bold(self.client_name(c.client), 14., t.text)
-                            .w(px(78.))
-                            .truncate(),
+                        col()
+                            .w(px(96.))
+                            .flex_shrink_0()
+                            .child(bold(self.client_name(c.client), 14., t.text).truncate())
+                            .child(label(role, 13., t.muted)),
                     )
-                    .child(label(role, 14., t.muted).w(px(66.)))
+                    .child(self.link_cell(c.link, t))
                     .child(
                         label(self.binding_name(view, c), 14., t.text)
                             .flex_1()
@@ -481,20 +524,18 @@ impl Panel {
                     )
                     .child(
                         label(self.grant_label(c), 14., t.text)
-                            .w(px(114.))
+                            .w(px(98.))
                             .truncate(),
                     )
                     .child(
-                        row()
+                        col()
                             .flex_1()
                             .min_w_0()
-                            .gap(px(7.))
-                            .child(dot(color))
                             .child(
                                 label(status, 14., if c.waiting { color } else { t.text })
-                                    .min_w_0()
                                     .truncate(),
-                            ),
+                            )
+                            .child(self.last_issue(c.link, t)),
                     )
             }));
         frame.child(heading).child(rows).child(caption)

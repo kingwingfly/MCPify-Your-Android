@@ -89,25 +89,31 @@ fn parse_endpoint_addr(endpoint: &str) -> Result<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn next_gateway_address(reader: &mut impl std::io::BufRead) -> Result<String> {
+use phone_mcp_core::desktop::link::GatewayTarget;
+
+#[cfg(target_os = "linux")]
+fn next_gateway_address(reader: &mut impl std::io::BufRead) -> Result<GatewayTarget> {
     use std::io::{BufRead, Read};
-    use std::net::{IpAddr, SocketAddr};
     let mut line = String::new();
-    reader.take(64).read_line(&mut line)?;
-    let addr: SocketAddr = line
+    reader.take(192).read_line(&mut line)?;
+    let value = line
         .strip_suffix('\n')
-        .context("missing Gateway endpoint")?
-        .parse()?;
-    if addr.port() == 0
-        || !(addr.ip().is_loopback() || matches!(addr.ip(), IpAddr::V4(ip) if ip.is_private()))
-    {
+        .context("missing Gateway endpoint")?;
+    // A running older service may still supply a bare address. Never infer
+    // a USB connection from a loopback address.
+    let target = if value.starts_with('{') {
+        serde_json::from_str::<GatewayTarget>(value)?
+    } else {
+        GatewayTarget::direct(value.parse()?)
+    };
+    if !target.valid() {
         bail!("invalid Gateway endpoint")
     }
-    Ok(addr.to_string())
+    Ok(target)
 }
 
 #[cfg(target_os = "linux")]
-fn gateway_addresses() -> Result<tokio::sync::watch::Receiver<String>> {
+fn gateway_addresses() -> Result<tokio::sync::watch::Receiver<GatewayTarget>> {
     let mut reader = std::io::BufReader::new(std::io::stdin());
     let (tx, rx) = tokio::sync::watch::channel(next_gateway_address(&mut reader)?);
     std::thread::Builder::new()
@@ -134,14 +140,6 @@ fn resolve_client_config(cli: &Cli) -> Result<ViewerClientConfig> {
             .as_ref()
             .map(|c| c.target_addr.clone())
             .unwrap_or_else(|| "127.0.0.1:8765".to_string()),
-    };
-
-    let target_addr = tokio::sync::watch::channel(target_addr).1;
-    #[cfg(target_os = "linux")]
-    let target_addr = if cli.gateway_stdin {
-        gateway_addresses()?
-    } else {
-        target_addr
     };
 
     let server_name = cli
@@ -194,7 +192,7 @@ fn resolve_client_config(cli: &Cli) -> Result<ViewerClientConfig> {
         _ => "h264".to_string(),
     };
 
-    Ok(ViewerClientConfig::builder()
+    let cfg = ViewerClientConfig::builder()
         .target_addr(target_addr)
         .server_name(server_name)
         .server_cert_sha384(server_cert_sha384)
@@ -203,8 +201,10 @@ fn resolve_client_config(cli: &Cli) -> Result<ViewerClientConfig> {
         .act_key_path(act_key_path)
         .codec(codec)
         .bitrate(cli.bitrate.clamp(500_000, 20_000_000))
-        .fps(cli.fps.clamp(10, 60))
-        .build())
+        .fps(cli.fps.clamp(10, 60));
+    #[cfg(target_os = "linux")]
+    let cfg = cfg.maybe_gateway(cli.gateway_stdin.then(gateway_addresses).transpose()?);
+    Ok(cfg.build())
 }
 
 const PREFERRED_CJK_FONT_FAMILIES: &[&str] = &[
@@ -521,9 +521,24 @@ mod tests {
     #[test]
     fn gateway_pipe_only_accepts_complete_local_addresses() {
         let mut input = &b"127.0.0.1:45123\n10.20.30.4:8765\n"[..];
-        assert_eq!(next_gateway_address(&mut input).unwrap(), "127.0.0.1:45123");
-        assert_eq!(next_gateway_address(&mut input).unwrap(), "10.20.30.4:8765");
+        assert_eq!(
+            next_gateway_address(&mut input).unwrap().addr.to_string(),
+            "127.0.0.1:45123"
+        );
+        assert_eq!(
+            next_gateway_address(&mut input).unwrap().addr.to_string(),
+            "10.20.30.4:8765"
+        );
+        let target = GatewayTarget {
+            addr: "127.0.0.1:8765".parse().unwrap(),
+            path: phone_mcp_core::desktop::link::LinkPath::Adb(
+                phone_mcp_core::desktop::AdbLink::Usb,
+            ),
+        };
+        let line = format!("{}\n", serde_json::to_string(&target).unwrap());
+        assert!(next_gateway_address(&mut line.as_bytes()).unwrap() == target);
         for raw in [
+            "{\"addr\":\"127.0.0.1:8765\",\"path\":\"lan\"}\n",
             "",
             "10.0.0.1:8765",
             "192.0.2.9:8765\n",

@@ -1,11 +1,11 @@
 //! Owner-enabled USB preference for one already enrolled Gateway route.
 //! ADB identifiers only select transports. The pinned read-only client proves
 //! the device identity before a new forward is made available to any caller.
-use super::{Mapping, State, adb, mapping};
+use super::{Mapping, MappingTarget, State, adb, mapping};
 use crate::{ProxyConfig, gateway::verify_forward};
 use anyhow::{Context, Result, ensure};
 use phone_mcp_core::desktop::AdbLink;
-use std::{net::SocketAddr, time::Duration};
+use std::time::Duration;
 
 pub(crate) struct Preference {
     hardware: String,
@@ -97,11 +97,14 @@ impl Preference {
         }
     }
 
-    async fn select(&self) -> Result<String> {
+    async fn select(&self) -> Result<(String, AdbLink)> {
         let list = adb(None, &["devices", "-l"]).await?;
         for serial in candidates(&list, &self.hardware, self.fallback.as_deref()) {
             if same_device(serial, &self.hardware).await {
-                return Ok(serial.to_owned());
+                return Ok((
+                    serial.to_owned(),
+                    AdbLink::classify(serial, super::is_usb(&list, serial)),
+                ));
             }
         }
         anyhow::bail!("paired phone unavailable over USB or authorized wireless ADB")
@@ -144,8 +147,8 @@ impl Preference {
         verified
     }
 
-    pub(super) async fn ensure(&self, state: &mut State) -> Result<SocketAddr> {
-        let serial = tokio::time::timeout(Duration::from_secs(8), self.select())
+    pub(super) async fn ensure(&self, state: &mut State) -> Result<MappingTarget> {
+        let (serial, link) = tokio::time::timeout(Duration::from_secs(8), self.select())
             .await
             .context("ADB transport selection timed out")??;
         let remote = format!("tcp:{}", self.config.adb_port);
@@ -153,7 +156,12 @@ impl Preference {
         let mut reuse = None;
         if let (Some(old), Some(port)) = (&state.serial, state.local) {
             match owned(old, port, &remote).await? {
-                Mapping::Ours if old == &serial => return Ok(([127, 0, 0, 1], port).into()),
+                Mapping::Ours if old == &serial => {
+                    return Ok(MappingTarget {
+                        addr: ([127, 0, 0, 1], port).into(),
+                        link,
+                    });
+                }
                 Mapping::Ours => remove_old = Some((old, port)),
                 Mapping::Absent => reuse = Some(port),
                 // The old port was recycled by another route. Leave it alone.
@@ -169,7 +177,10 @@ impl Preference {
         }
         state.serial = Some(serial);
         state.local = Some(port);
-        Ok(([127, 0, 0, 1], port).into())
+        Ok(MappingTarget {
+            addr: ([127, 0, 0, 1], port).into(),
+            link,
+        })
     }
 }
 

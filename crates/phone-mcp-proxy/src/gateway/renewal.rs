@@ -101,12 +101,12 @@ async fn sync(profile: &Profile) -> Result<()> {
         Some(
             timeout(
                 Duration::from_secs(20),
-                super::observe::renewal_target(profile),
+                super::observe::verify_route(profile),
             )
             .await??,
         )
     } else if let Some(forward) = &profile.forward {
-        Some(forward.ensure().await?)
+        Some(forward.ensure().await?.addr)
     } else {
         None
     };

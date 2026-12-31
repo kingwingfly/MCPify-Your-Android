@@ -58,6 +58,8 @@ pub enum VdSyncUpdate {
 }
 
 struct RunningViewer {
+    #[cfg(target_os = "linux")]
+    reports: crate::gateway::viewer::Reports,
     generation: u64,
     kill_tx: Option<oneshot::Sender<()>>,
 }
@@ -65,8 +67,8 @@ struct RunningViewer {
 #[cfg(target_os = "linux")]
 struct GatewaySettings {
     automatic: Arc<std::sync::atomic::AtomicBool>,
-    forward: Option<Arc<crate::adb::Forward>>,
-    discovery: Option<Arc<crate::gateway::lan::Discovery>>,
+    targets: crate::gateway::viewer::Targets,
+    route: std::sync::Weak<crate::gateway::Route>,
 }
 
 #[derive(Default)]
@@ -158,16 +160,27 @@ impl NativePreviewManager {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn viewer_status(
+        &self,
+    ) -> (bool, Option<phone_mcp_core::desktop::link::ViewerReport>) {
+        self.state
+            .lock()
+            .running
+            .as_ref()
+            .map_or((false, None), |v| (true, *v.reports.borrow()))
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn attach_gateway(
         &self,
         automatic: Arc<std::sync::atomic::AtomicBool>,
-        forward: Option<Arc<crate::adb::Forward>>,
-        discovery: Option<Arc<crate::gateway::lan::Discovery>>,
+        targets: crate::gateway::viewer::Targets,
+        route: std::sync::Weak<crate::gateway::Route>,
     ) {
         self.state.lock().gateway = Some(GatewaySettings {
             automatic,
-            forward,
-            discovery,
+            targets,
+            route,
         });
     }
 
@@ -347,44 +360,42 @@ impl NativePreviewManager {
                 return;
             }
             let mut spec = self.launch_spec.clone();
-            let mut targets = None;
-            if let Some(discovery) = st.gateway.as_ref().and_then(|g| g.discovery.as_ref()) {
-                if discovery.active().is_none() {
+            let targets = if let Some(g) = &st.gateway {
+                if g.targets.borrow().is_none() {
                     return;
                 }
-                targets = Some(discovery.subscribe());
                 spec.endpoint_url.clear();
-            } else if let Some(forward) = st.gateway.as_ref().and_then(|g| g.forward.as_ref()) {
-                let Ok(address) = forward.active_address() else {
-                    return;
-                };
-                spec.endpoint_url = format!("https://{address}");
-            }
+                Some((g.targets.clone(), g.route.clone()))
+            } else {
+                None
+            };
             (spec, targets)
         };
+        #[cfg(target_os = "linux")]
+        let piped = targets.is_some();
         #[cfg(not(target_os = "linux"))]
-        let (spec, targets) = (self.launch_spec.clone(), None);
+        let (spec, piped) = (self.launch_spec.clone(), false);
         let args = build_native_viewer_args(&spec);
         let mut cmd = Command::from(launch);
         cmd.args(&args)
-            .stdin(if targets.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::null())
+            .stdin(if piped { Stdio::piped() } else { Stdio::null() })
+            .stdout(if piped { Stdio::piped() } else { Stdio::null() })
             .stderr(Stdio::null())
             .kill_on_drop(true);
 
         match cmd.spawn() {
             Ok(mut child) => {
                 let (kill_tx, kill_rx) = oneshot::channel::<()>();
+                #[cfg(target_os = "linux")]
+                let (reports, rx) = tokio::sync::watch::channel(None);
                 let inserted = {
                     let mut st = self.state.lock();
                     if !st.may_open(manual) || (!manual && !st.ready) {
                         false
                     } else {
                         st.running = Some(RunningViewer {
+                            #[cfg(target_os = "linux")]
+                            reports: rx,
                             generation,
                             kill_tx: Some(kill_tx),
                         });
@@ -403,9 +414,15 @@ impl NativePreviewManager {
 
                 let state = self.state.clone();
                 tokio::spawn(async move {
+                    #[cfg(target_os = "linux")]
                     let updates = targets
                         .zip(child.stdin.take())
-                        .map(|(rx, pipe)| tokio::spawn(send_targets(rx, pipe)));
+                        .zip(child.stdout.take())
+                        .map(|(((targets, route), pipe), input)| {
+                            tokio::spawn(crate::gateway::viewer::exchange(
+                                route, targets, pipe, input, reports,
+                            ))
+                        });
                     let unexpected_exit = tokio::select! {
                         _ = kill_rx => {
                             let _ = child.kill().await;
@@ -415,6 +432,7 @@ impl NativePreviewManager {
                         res = child.wait() => Some(res),
                     };
 
+                    #[cfg(target_os = "linux")]
                     if let Some(updates) = updates {
                         updates.abort();
                     }
@@ -509,28 +527,6 @@ pub fn build_native_viewer_args(spec: &NativeViewerLaunchSpec) -> Vec<String> {
     }
     args.push("--auto-exit-when-empty".to_string());
     args
-}
-
-// Only a sibling process inherits the pipe. A changed address is used on
-// the next dial, without interrupting a healthy viewer or sharing its grant.
-async fn send_targets(
-    mut targets: tokio::sync::watch::Receiver<Option<std::net::SocketAddr>>,
-    mut pipe: impl tokio::io::AsyncWrite + Unpin,
-) {
-    use tokio::io::AsyncWriteExt;
-    loop {
-        let Some(addr) = *targets.borrow_and_update() else {
-            break;
-        };
-        if pipe
-            .write_all(format!("{addr}\n").as_bytes())
-            .await
-            .is_err()
-            || targets.changed().await.is_err()
-        {
-            break;
-        }
-    }
 }
 
 pub fn locate_viewer_binary() -> Option<PathBuf> {
@@ -764,7 +760,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(target_os = "linux")]
     async fn viewer_reconnect_address_is_private_and_follows_the_route() {
+        use crate::gateway::viewer::send_targets;
+        use phone_mcp_core::desktop::link::GatewayTarget;
         use tokio::io::{AsyncBufReadExt, BufReader};
         let mut spec = sample_spec();
         spec.endpoint_url.clear();
@@ -775,13 +774,19 @@ mod tests {
                 .iter()
                 .any(|v| v.contains("127.0.0.1") || v == "--endpoint")
         );
-        let (tx, rx) = tokio::sync::watch::channel(Some("127.0.0.1:38761".parse().unwrap()));
-        let (writer, reader) = tokio::io::duplex(64);
+        let first = GatewayTarget::direct("127.0.0.1:38761".parse().unwrap());
+        let next = GatewayTarget::direct("10.1.1.2:8765".parse().unwrap());
+        let (tx, rx) = tokio::sync::watch::channel(Some(first));
+        let (writer, reader) = tokio::io::duplex(128);
         let task = tokio::spawn(send_targets(rx, writer));
         let mut lines = BufReader::new(reader).lines();
-        assert_eq!(lines.next_line().await.unwrap().unwrap(), "127.0.0.1:38761");
-        tx.send_replace(Some("10.1.1.2:8765".parse().unwrap()));
-        assert_eq!(lines.next_line().await.unwrap().unwrap(), "10.1.1.2:8765");
+        for target in [first, next] {
+            if target == next {
+                tx.send_replace(Some(next));
+            }
+            let line = lines.next_line().await.unwrap().unwrap();
+            assert!(serde_json::from_str::<GatewayTarget>(&line).unwrap() == target);
+        }
         drop(tx);
         task.await.unwrap();
     }
@@ -921,7 +926,10 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let mgr = NativePreviewManager::new_with_binary(fake_viewer(), sample_spec());
         let enabled = Arc::new(AtomicBool::new(false));
-        mgr.attach_gateway(enabled.clone(), None, None);
+        let target =
+            phone_mcp_core::desktop::link::GatewayTarget::direct("127.0.0.1:8765".parse().unwrap());
+        let (_tx, rx) = tokio::sync::watch::channel(Some(target));
+        mgr.attach_gateway(enabled.clone(), rx, std::sync::Weak::new());
         let ready = serde_json::json!({"active_displays":[
             {"active":true, "display_id":45, "foreground_pkg":"org.example.app"}
         ],"act_paused":false});

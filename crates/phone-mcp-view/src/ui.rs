@@ -590,6 +590,7 @@ pub struct PhoneViewerApp {
     phone_handoff: Option<VdHandoff>,
     reopen_pending: Option<Instant>,
     stream_block: Option<StreamBlock>,
+    stream_open: bool,
     view_only: bool,
     control: Option<DisplayTarget>,
     control_available: bool,
@@ -682,6 +683,7 @@ impl PhoneViewerApp {
             phone_handoff: None,
             reopen_pending: None,
             stream_block: None,
+            stream_open: false,
             view_only: false,
             control: None,
             control_available: false,
@@ -712,6 +714,8 @@ impl PhoneViewerApp {
         if let Some(RenderedFrame::Bgra { image: old, .. }) = self.current_frame.take() {
             let _ = window.drop_image(old);
         }
+        #[cfg(target_os = "linux")]
+        self.backend.show_video(next.is_some());
         self.current_frame = next;
     }
 
@@ -824,14 +828,25 @@ impl PhoneViewerApp {
                         changed = true;
                     }
                 }
+                ViewerEvent::StreamEnded(id) => {
+                    if self.selected_id == Some(id) {
+                        self.stream_open = false;
+                        self.stop_control();
+                        self.replace_frame(None, window);
+                        changed = true;
+                    }
+                }
                 ViewerEvent::StreamAccess {
                     display_id,
                     blocked,
                     view_only,
                 } => {
                     if self.selected_id == Some(display_id)
-                        && (self.stream_block != blocked || self.view_only != view_only)
+                        && (!self.stream_open
+                            || self.stream_block != blocked
+                            || self.view_only != view_only)
                     {
+                        self.stream_open = blocked.is_none();
                         self.stream_block = blocked;
                         self.view_only = view_only;
                         if view_only || blocked.is_some() {
@@ -906,6 +921,7 @@ impl PhoneViewerApp {
                         self.marked_text.clear();
                         self.marked_selected_utf16 = 0..0;
                         self.selected_id = None;
+                        self.stream_open = false;
                         self.stream_block = None;
                         self.view_only = false;
                         self.replace_frame(None, window);
@@ -923,6 +939,7 @@ impl PhoneViewerApp {
                                 && self.selected_id != Some(fid)
                             {
                                 self.selected_id = Some(fid);
+                                self.stream_open = false;
                                 self.stream_block = None;
                                 self.view_only = false;
                                 self.replace_frame(None, window);
@@ -938,6 +955,7 @@ impl PhoneViewerApp {
                         if !still_valid {
                             let target = focus_valid.or(self.displays[0].display_id);
                             self.selected_id = target;
+                            self.stream_open = false;
                             self.stream_block = None;
                             self.view_only = false;
                             self.replace_frame(None, window);
@@ -970,6 +988,7 @@ impl PhoneViewerApp {
 
         if let Some((frame_id, decoded)) = self.backend.frames.take()
             && self.selected_id == Some(frame_id)
+            && self.stream_open
             && !self.act_paused
             && self.stream_block.is_none()
         {
@@ -1065,6 +1084,7 @@ impl PhoneViewerApp {
         self.selected_vd().filter(|vd| {
             self.conn_state == ConnState::Connected
                 && self.control_available
+                && (vd.app_exited || (self.stream_open && self.current_frame.is_some()))
                 && self.stream_block.is_none()
                 && !self.act_paused
                 && !vd.human_locked
@@ -1301,6 +1321,7 @@ impl PhoneViewerApp {
         if self.selected_id != Some(id) {
             self.stop_control();
             self.selected_id = Some(id);
+            self.stream_open = false;
             self.stream_block = None;
             self.view_only = false;
             self.replace_frame(None, window);
