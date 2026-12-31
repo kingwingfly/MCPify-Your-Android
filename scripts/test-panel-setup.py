@@ -33,7 +33,7 @@ def fake_adb():
     args = sys.argv[1:]
     serial = os.environ["MOCK_SERIAL"]
     if args in (["get-serialno"], ["-s", serial, "get-serialno"]):
-        print(serial)
+        print(os.environ.get("MOCK_RESOLVED", serial))
         return
     with Path(os.environ["MOCK_CALLS"]).open("a") as log:
         log.write("shell\n")
@@ -62,7 +62,10 @@ def test_usb(root, daemon):
     pair = [BIN / "phone-mcp-ctl", "--pki-dir", pki, "agent", "pair-usb", "--name", "usb"]
     run(*pair, "--check", "0" * 96, expect=False)
     require(not pki.exists() and not calls.exists(), "check created or submitted a request")
-    ready = run(*pair)
+    with patch.dict(os.environ, MOCK_RESOLVED="different-handset"):
+        run(*pair, "--serial", SERIAL, expect=False)
+    require(not pki.exists() and not calls.exists(), "changed device received a pairing request")
+    ready = run(*pair, "--serial", SERIAL)
     request = (pki / "request.json").read_bytes()
     digest = hashlib.sha384(request).hexdigest()
     require(ready.strip() == f"READY {digest}".encode(), "USB did not return the submitted digest")
@@ -99,7 +102,7 @@ def test_usb(root, daemon):
     require(not profile.exists() and pending.read_bytes() == binding, "probe installed credentials")
     run(*pair, "--collect", "--check", "0" * 96, expect=False)
     require(not profile.exists(), "wrong panel request collected the grant")
-    run(*check, "--collect")
+    run(*check, "--collect", "--serial", SERIAL)
     require(not pending.exists() and tomllib.loads(profile.read_text())["adb_serial"] == SERIAL,
             "approved profile was not bound to its device")
     require(not (pki / "ca.key").exists(), "phone authority key left the phone")

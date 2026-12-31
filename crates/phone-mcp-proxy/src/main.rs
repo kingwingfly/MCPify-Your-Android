@@ -129,6 +129,8 @@ enum UpstreamSender {
 }
 
 struct ActiveUpstream {
+    #[cfg(target_os = "linux")]
+    loopback: bool,
     sender: UpstreamSender,
     /// Bound to this exact TLS 1.3 session for `/mcp/act` detached ML-DSA-87 signing.
     exporter_key: Zeroizing<[u8; 32]>,
@@ -178,6 +180,21 @@ struct PqcMtlsClient {
 enum ConnectionPolicy {
     AllowDial,
     ExistingOnly,
+}
+
+#[derive(Debug)]
+enum DialFailure {
+    Adb,
+    Handshake,
+}
+
+impl std::fmt::Display for DialFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Adb => f.write_str("ADB forwarding unavailable"),
+            Self::Handshake => f.write_str("PQC mTLS handshake failed"),
+        }
+    }
 }
 
 impl PqcMtlsClient {
@@ -242,7 +259,11 @@ impl PqcMtlsClient {
             return discovery.dial(self).await;
         }
         let addr = if let Some(forward) = &self.forward {
-            forward.ensure().await?.to_string()
+            forward
+                .ensure()
+                .await
+                .context(DialFailure::Adb)?
+                .to_string()
         } else {
             self.config.target_addr.clone()
         };
@@ -255,6 +276,8 @@ impl PqcMtlsClient {
         let tcp = TcpStream::connect(addr)
             .await
             .context("failed to connect to phone")?;
+        #[cfg(target_os = "linux")]
+        let loopback = tcp.peer_addr()?.ip().is_loopback();
         let _ = tcp.set_nodelay(true);
         let sni = ServerName::try_from(self.config.server_name.clone())
             .context("invalid server_name for SNI")?;
@@ -262,7 +285,7 @@ impl PqcMtlsClient {
             .connector
             .connect(sni, tcp)
             .await
-            .context("PQC mTLS handshake failed")?;
+            .context(DialFailure::Handshake)?;
 
         let (_, conn) = tls.get_ref();
         let suite = conn
@@ -319,6 +342,8 @@ impl PqcMtlsClient {
         };
 
         let mut active = ActiveUpstream {
+            #[cfg(target_os = "linux")]
+            loopback,
             sender,
             exporter_key,
             alpn,

@@ -137,6 +137,16 @@ enum Style {
 }
 
 impl Panel {
+    fn adb_label(&self, link: phone_mcp_core::desktop::AdbLink) -> &'static str {
+        use phone_mcp_core::desktop::AdbLink;
+        match link {
+            AdbLink::Usb => "USB · ADB",
+            AdbLink::Wireless => self.tr("无线 ADB", "Wireless ADB"),
+            AdbLink::Emulator => self.tr("模拟器", "Emulator"),
+            AdbLink::Unknown => "ADB",
+        }
+    }
+
     fn button(
         &self,
         title: impl IntoElement,
@@ -218,6 +228,82 @@ impl Panel {
             Connection::Online(_) => (self.tr("在线", "Online"), t.green, t.mint),
             Connection::Pending => (self.tr("正在连接", "Connecting"), t.accent, t.soft),
             Connection::Offline => (self.tr("离线", "Offline"), t.muted, t.hover),
+        }
+    }
+
+    fn probe_issue(&self, r: &RouteInfo) -> (&'static str, &'static str) {
+        use phone_mcp_core::desktop::ProbeIssue::*;
+        match r.issue {
+            Some(Renewing) => (
+                self.tr("正在更新凭据", "Credentials busy"),
+                self.tr("续期完成后再刷新。", "Refresh after renewal finishes."),
+            ),
+            Some(Profile) => (
+                self.tr("无法加载配对配置", "Could not load the profile"),
+                self.tr(
+                    "检查配置文件、证书和本机访问权限。",
+                    "Check the profile, certificates and local permissions.",
+                ),
+            ),
+            Some(Adb) => (
+                self.tr("ADB 转发不可用", "ADB forwarding unavailable"),
+                self.tr(
+                    "重新连接配对时的设备，在手机上确认调试授权。",
+                    "Reconnect the original device and check debugging access.",
+                ),
+            ),
+            Some(Handshake) => (
+                self.tr("未完成安全连接", "Secure connection failed"),
+                self.tr(
+                    "请核对手机服务、配对身份和证书有效期。",
+                    "Check the phone service, paired identity and certificate expiry.",
+                ),
+            ),
+            Some(Session) => (
+                self.tr("未能建立 MCP 会话", "MCP session failed"),
+                self.tr(
+                    "请在 Manager 核对配对身份，并检查手机服务是否正常。",
+                    "Check the paired identity in Manager and the service on the phone.",
+                ),
+            ),
+            Some(Status) => (
+                self.tr("无法读取手机状态", "Phone status unavailable"),
+                self.tr(
+                    "已建立连接，请检查手机的服务状态后刷新。",
+                    "Connected. Check the service on the phone and refresh.",
+                ),
+            ),
+            Some(Timeout) => (
+                self.tr("连接超时", "Connection timed out"),
+                self.tr(
+                    "检查手机与网络，连接恢复后刷新。",
+                    "Check the phone and network, then refresh.",
+                ),
+            ),
+            _ => (
+                self.tr("未连接到配对的手机", "Paired phone unreachable"),
+                if r.has_lan_fallback {
+                    self.tr(
+                        "检查原连接、备用地址和手机局域网开关。",
+                        "Check the link, fallback address and LAN access in Manager.",
+                    )
+                } else if r.lan_discovery {
+                    self.tr(
+                        "检查原连接或在 Manager 开启局域网发现。",
+                        "Check the link or enable LAN discovery in Manager.",
+                    )
+                } else if r.adb {
+                    self.tr(
+                        "请检查 ADB 调试授权和手机服务。",
+                        "Check debugging access and the service on the phone.",
+                    )
+                } else {
+                    self.tr(
+                        "检查隧道或手机的局域网监听。",
+                        "Check the tunnel or LAN access on the phone.",
+                    )
+                },
+            ),
         }
     }
 
@@ -399,8 +485,8 @@ impl Panel {
             Resumed => self.tr("已允许客户端重新连接", "Client access resumed"),
             ViewerOpened => self.tr("已打开投屏", "Viewer opened"),
             ViewerClosed => self.tr("已关闭投屏", "Viewer closed"),
-            Online => self.tr("手机已连接", "Phone connected"),
-            Offline => self.tr("无法连接手机", "Phone unreachable"),
+            Online => self.tr("路由已上线", "Route online"),
+            Offline => self.tr("路由已离线", "Route offline"),
             ProgressRequested => self.tr("请求确认进度", "Progress confirmation requested"),
             InputRequested => self.tr("请求输入操作", "Input requested"),
             ReadRequested => self.tr("请求读取副屏", "Display read requested"),
@@ -563,10 +649,12 @@ impl Panel {
             .and_then(|p| p.battery_pct)
             .map(|p| format!("{p}%"))
             .unwrap_or_else(|| "—".into());
-        let transport = if r.using_lan {
+        let transport = if phone.is_none() {
+            "—"
+        } else if r.using_lan {
             self.tr("局域网", "LAN")
         } else if r.adb {
-            "ADB"
+            r.adb_link.map_or("ADB", |link| self.adb_label(link))
         } else {
             self.tr("直连", "Direct")
         };
@@ -752,31 +840,25 @@ impl Panel {
                     self.tr("正在检查手机", "Connecting to phone"),
                     self.tr("正在验证设备身份", "Verifying device identity"),
                 ),
-                Connection::Offline => (
-                    "panel/off.svg",
-                    self.tr("手机暂时不可用", "Phone unavailable"),
-                    if r.has_lan_fallback {
+                Connection::Offline => {
+                    let (title, sub) = self.probe_issue(r);
+                    ("panel/off.svg", title, sub)
+                }
+                Connection::Online(p)
+                    if p.display_access == Some(phone_mcp_core::config::DisplayAccess::Off)
+                        && p.shared_conversations == Some(false)
+                        && p.acknowledge == Some(false)
+                        && p.viewer_access == Some(phone_mcp_core::config::DisplayAccess::Off) =>
+                {
+                    (
+                        "panel/shield.svg",
+                        self.tr("仅配对 · 尚未开放工具", "Paired · No tools enabled"),
                         self.tr(
-                            "检查备用地址和手机的局域网开关",
-                            "Check the fallback address and LAN access in Manager",
-                        )
-                    } else if r.lan_discovery {
-                        self.tr(
-                            "请检查原连接或在 Manager 开启局域网发现",
-                            "Check the link or enable LAN discovery in Manager",
-                        )
-                    } else if r.adb {
-                        self.tr(
-                            "检查 ADB 连接和手机授权",
-                            "Check the ADB connection and device authorization",
-                        )
-                    } else {
-                        self.tr(
-                            "检查隧道或手机的局域网监听",
-                            "Check the tunnel or LAN access on the phone",
-                        )
-                    },
-                ),
+                            "在 Manager → 远程访问 → 配对身份中开放应用或消息。",
+                            "Grant apps or messages in Manager → Remote → Identities.",
+                        ),
+                    )
+                }
                 Connection::Online(_)
                     if caps.display == Some(phone_mcp_core::config::DisplayAccess::Off) =>
                 {
@@ -1165,7 +1247,7 @@ impl Render for Panel {
         if !self.manager.home() {
             body = body.child(self.setup_page(t, cx));
         } else {
-            if self.manager.restart
+            if self.manager.needs_restart()
                 || (self.data.is_none() && !self.loading && !self.manager.saved.is_empty())
             {
                 body = body.child(self.apply_banner(t, cx));

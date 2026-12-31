@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use http::{HeaderMap, HeaderValue, Method};
 use http_body_util::{BodyExt, Limited};
 use phone_mcp_core::{
-    desktop::{AppScope, Display, Phone, SubscriptionInfo, SubscriptionList},
+    desktop::{AdbLink, AppScope, Display, Phone, ProbeIssue, SubscriptionInfo, SubscriptionList},
     types::VirtualDisplayInfo,
 };
 use serde_json::{Value, json};
@@ -283,17 +283,59 @@ pub(super) async fn renewal_target(profile: &super::Profile) -> Result<std::net:
         .context("no verified transport")
 }
 
-pub(super) async fn probe(route: &Route) -> Result<Phone> {
-    let _lease = route.renewal.try_read()?;
+pub(super) struct Probe {
+    pub phone: Phone,
+    pub lan: bool,
+    pub adb_link: Option<AdbLink>,
+}
+
+fn connect_issue(error: anyhow::Error, connected: bool) -> ProbeIssue {
+    use crate::DialFailure;
+    if error.is::<tokio::time::error::Elapsed>() {
+        return ProbeIssue::Timeout;
+    }
+    match error.downcast_ref::<DialFailure>() {
+        Some(DialFailure::Adb) => ProbeIssue::Adb,
+        Some(DialFailure::Handshake) => ProbeIssue::Handshake,
+        // The peer can close a newly negotiated transport before MCP gets
+        // a session, e.g. after revocation. The disconnect alone cannot
+        // distinguish that decision from a transient service failure.
+        None if connected || error.is::<crate::TransportInterrupted>() => ProbeIssue::Session,
+        None => ProbeIssue::Unreachable,
+    }
+}
+
+pub(super) async fn probe(route: &Route) -> Result<Probe, ProbeIssue> {
+    let _lease = route.renewal.try_read().map_err(|_| ProbeIssue::Renewing)?;
     let profile = &route.profile;
-    let client = reader(profile)?;
+    let client = reader(profile).map_err(|_| ProbeIssue::Profile)?;
     let mut headers = HeaderMap::new();
     let response = async {
-        initialize(&client, &mut headers).await?;
-        let out=rpc(&client,&mut headers,json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"phone://status"}})).await?;
-        let text = out["contents"][0]["text"].as_str().context("status missing")?;
-        summary(serde_json::from_str(text)?)
-    }.await;
+        if let Err(error) = initialize(&client, &mut headers).await {
+            return Err(connect_issue(error, client.conn.lock().await.is_some()));
+        }
+        let request = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "resources/read",
+            "params": {"uri": "phone://status"}
+        });
+        let out = rpc(&client, &mut headers, request)
+            .await
+            .map_err(|_| ProbeIssue::Status)?;
+        let text = out["contents"][0]["text"]
+            .as_str()
+            .ok_or(ProbeIssue::Status)?;
+        let value = serde_json::from_str(text).map_err(|_| ProbeIssue::Status)?;
+        summary(value).map_err(|_| ProbeIssue::Status)
+    }
+    .await;
+    // Report the path used by the status request. Other clients can be on a
+    // different transport, or switch while this probe is still in progress.
+    let lan = client
+        .conn
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|c| !c.loopback);
     client.close_readonly_session(&headers).await;
     let mut status = response?;
     // Keep owner metadata out of MCP. Older phones can still supply display status.
@@ -311,20 +353,25 @@ pub(super) async fn probe(route: &Route) -> Result<Phone> {
     {
         attach_identity(&mut status, res.headers());
     }
-    if status.battery_pct.is_none()
-        && !profile
-            .discovery
-            .as_ref()
-            .and_then(|d| d.active())
-            .is_some_and(|a| !a.ip().is_loopback())
-        && let Some(forward) = &profile.forward
-        && let Ok(Some((level, charging))) =
-            tokio::time::timeout(Duration::from_secs(2), forward.battery()).await
-    {
-        status.battery_pct = Some(level);
-        status.charging = Some(charging);
+    let mut adb_link = None;
+    if !lan && let Some(forward) = &profile.forward {
+        adb_link = tokio::time::timeout(Duration::from_secs(1), forward.active_link())
+            .await
+            .ok()
+            .flatten();
+        if status.battery_pct.is_none()
+            && let Ok(Some((level, charging))) =
+                tokio::time::timeout(Duration::from_secs(2), forward.battery()).await
+        {
+            status.battery_pct = Some(level);
+            status.charging = Some(charging);
+        }
     }
-    Ok(status)
+    Ok(Probe {
+        phone: status,
+        lan,
+        adb_link,
+    })
 }
 
 #[cfg(test)]

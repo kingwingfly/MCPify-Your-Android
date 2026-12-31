@@ -127,6 +127,25 @@ def check_link_loss(root, binaries):
                             "connector lost after interrupted action")
         print("Interrupted discovery recovered on both roles. Lost Act result stayed uncertain.")
 
+        def probe_after_change():
+            panel(cfg, "refresh", route)
+            for _ in range(120):
+                row, = panel(cfg)["routes"]
+                if not row["checking"]:
+                    return row
+                time.sleep(.05)
+            raise RuntimeError("The status probe did not finish")
+
+        require("Online" in probe_after_change()["connection"], "new session not online")
+        leaves = tomllib.loads((root / "link/pki/allowed_clients.toml").read_text())["clients"]
+        pin, = [r["sha384"] for r in leaves if r["label"] == "wire" and r["role"] == "act"]
+        run(*phone[0], "authority", "decide", "--action", "revoke", "--name", "wire", "--sha384", pin)
+        row = probe_after_change()
+        require(row["connection"] == "Offline" and row.get("issue") in {"Handshake", "Session"}
+                and not row.get("adb_link") and not row["using_lan"],
+                "revoked pairing retained a live route or was misreported as a missing phone")
+        print("Revocation cleared the link and reported an authentication or session failure")
+
 
 def test(root, binaries=BIN):
     uid = os.geteuid()

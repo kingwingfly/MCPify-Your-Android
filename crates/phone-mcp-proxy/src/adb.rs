@@ -174,6 +174,25 @@ impl Forward {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) async fn active_link(&self) -> Option<phone_mcp_core::desktop::AdbLink> {
+        use phone_mcp_core::desktop::AdbLink;
+        let serial = self.state.lock().await.serial.clone()?;
+        let link = AdbLink::classify(&serial, false);
+        if link != AdbLink::Unknown {
+            return Some(link);
+        }
+        // A bare ADB serial alone does not prove a USB connection.
+        let list = adb(None, &["devices", "-l"]).await.ok()?;
+        let usb = list.lines().any(|row| {
+            let mut fields = row.split_ascii_whitespace();
+            fields.next() == Some(&serial)
+                && fields.next() == Some("device")
+                && fields.any(|f| f.starts_with("usb:"))
+        });
+        (usb && self.state.lock().await.serial.as_deref() == Some(&serial)).then_some(AdbLink::Usb)
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) async fn battery(&self) -> Option<(u8, bool)> {
         // Desktop-only telemetry after authenticating the selected phone.
         // Never delegate shell access or include the raw dump in a reply.

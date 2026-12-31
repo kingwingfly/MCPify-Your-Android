@@ -1,8 +1,9 @@
 use super::{Panel, input::Field};
+use crate::panel::devices::{Picker, State};
 use crate::panel::setup::{self, Job, Setup, Update};
 use gpui::{App, ClipboardItem, Context, Entity, RenderImage, Window};
 use phone_mcp_core::client_config::{ClientConfig, ClientFormat};
-use phone_mcp_core::desktop::SubscriptionList;
+use phone_mcp_core::desktop::{Connection, RouteInfo, SubscriptionList};
 use phone_mcp_core::desktop::{LanFallback, RouteDraft, SetupOutcome, SetupReply, SetupRequest};
 use phone_mcp_core::types::BindingId;
 use std::{collections::BTreeMap, net::Ipv4Addr, sync::Arc};
@@ -32,6 +33,8 @@ pub(super) struct Editor {
     pub paired: Option<String>,
     pub advanced: bool,
     pub method: Method,
+    pub picker: Picker,
+    pub paired_via_adb: bool,
     pub name: Entity<Field>,
     pub path: Entity<Field>,
     pub user: Entity<Field>,
@@ -50,6 +53,8 @@ impl Editor {
         Self {
             original: route.map(|r| r.name.clone()),
             paired: None,
+            paired_via_adb: false,
+            picker: Picker::default(),
             advanced: false,
             method: if route.is_some() {
                 Method::Existing
@@ -178,6 +183,33 @@ fn validated_config(route: &str, act: bool, raw: &str) -> Option<ClientConfig> {
     Some(cfg)
 }
 
+enum Activation {
+    Current,
+    FirstPairing(String),
+    NeedsRestart,
+}
+
+impl Activation {
+    // A manually started custom service has no Restarted reply. Only infer
+    // first activation for a newly paired route. Existing routes can look
+    // identical after a profile or fallback address edit.
+    fn observe(&mut self, saved: &[RouteDraft], live: &[RouteInfo]) {
+        if let (Self::FirstPairing(identity), [draft], [route]) = (&*self, saved, live)
+            && let Connection::Online(phone) = &route.connection
+            && phone.identity.as_ref() == Some(identity)
+            && draft.name == route.name
+            && draft.client_uid == route.client_uid
+            && draft.act == route.act
+            && draft.adb == route.adb
+            && draft.lan_discovery == route.lan_discovery
+            && draft.lan_fallback.is_some() == route.has_lan_fallback
+            && draft.auto_renew == route.auto_renew
+        {
+            *self = Self::Current;
+        }
+    }
+}
+
 pub(in crate::panel) struct Manager {
     pub(in crate::panel) saved: Vec<RouteDraft>,
     pub(in crate::panel) qr: Option<Arc<RenderImage>>,
@@ -187,7 +219,7 @@ pub(in crate::panel) struct Manager {
     pub approval: Option<oneshot::Receiver<setup::AdbStatus>>,
     pub endpoint: String,
     pub problem: Option<&'static str>,
-    pub restart: bool,
+    activation: Activation,
     pub busy: bool,
     pub copied: bool,
     pub client: ClientFormat,
@@ -208,7 +240,7 @@ impl Manager {
             endpoint: String::new(),
             busy: true,
             problem: None,
-            restart: false,
+            activation: Activation::Current,
             setup,
             copied: false,
             client: ClientFormat::Codex,
@@ -219,6 +251,14 @@ impl Manager {
 
     pub fn can_cancel(&self) -> bool {
         !self.busy || self.confirm.is_some()
+    }
+
+    pub fn needs_restart(&self) -> bool {
+        !matches!(self.activation, Activation::Current)
+    }
+
+    pub(in crate::panel) fn observe_routes(&mut self, routes: &[RouteInfo]) {
+        self.activation.observe(&self.saved, routes);
     }
 
     pub fn home(&self) -> bool {
@@ -237,6 +277,8 @@ pub(super) enum Action {
     Add,
     Edit,
     How(Method),
+    ScanDevices,
+    Device(usize),
     ToggleAdvanced,
     Access(bool),
     Adb(bool),
@@ -321,12 +363,21 @@ impl Panel {
                 } else {
                     Page::Home
                 };
-                self.manager.restart = true;
+                self.manager.activation = if original.is_none()
+                    && self.manager.saved.len() == 1
+                    && !self.manager.needs_restart()
+                    && self.data.is_none()
+                    && let Some(identity) = &self.manager.form.paired
+                {
+                    Activation::FirstPairing(identity.clone())
+                } else {
+                    Activation::NeedsRestart
+                };
             }
             Some(SetupRequest::RemoveRoute { .. }) => {
                 self.selected = self.manager.saved.first().map(|r| r.name.clone());
                 self.manager.page = Page::Home;
-                self.manager.restart = true;
+                self.manager.activation = Activation::NeedsRestart;
             }
             Some(SetupRequest::Export { route }) => {
                 let saved = self.manager.saved.iter().find(|r| r.name == route);
@@ -371,6 +422,8 @@ impl Panel {
         let name = self.manager.form.name.read(cx).value.clone();
         self.manager.form.path = Field::create(&setup::profile(&name), "proxy.toml", cx);
         self.manager.form.paired = Some(name);
+        self.manager.form.paired_via_adb = adb;
+        self.manager.form.picker = Picker::default();
         self.manager.form.method = Method::Existing;
         self.manager.form.adb = adb;
         self.manager.page = Page::Edit;
@@ -380,6 +433,9 @@ impl Panel {
     }
 
     pub(in crate::panel) fn poll_setup(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.manager.form.picker.poll() {
+            cx.notify();
+        }
         if let Page::Export(export) = &mut self.manager.page
             && let Some(loading) = export.loading.as_mut()
         {
@@ -430,7 +486,9 @@ impl Panel {
                 Update::Config(reply) => self.on_config(reply),
                 Update::Restarted(ok) => {
                     self.manager.busy = false;
-                    self.manager.restart = !ok;
+                    if ok {
+                        self.manager.activation = Activation::Current;
+                    }
                     self.manager.page =
                         if matches!(self.manager.page, Page::Restart { after_save: true }) {
                             Page::Saved
@@ -530,6 +588,13 @@ impl Panel {
         }
     }
 
+    fn scan_devices(&mut self) {
+        let (tx, rx) = oneshot::channel();
+        self.manager.form.picker.loading = Some(rx);
+        // Dropping the sender also resolves a busy worker as a failed scan.
+        let _ = self.manager.setup.jobs.try_send(Job::Devices(tx));
+    }
+
     fn continue_setup(&mut self, cx: &mut Context<Self>) {
         let form = &self.manager.form;
         let name = form.name.read(cx).value.clone();
@@ -547,7 +612,14 @@ impl Panel {
             return;
         }
         match form.method {
-            Method::Adb => self.submit(Job::SubmitAdb { name }),
+            Method::Adb => {
+                if let Some(target) = form.picker.target() {
+                    self.submit(Job::SubmitAdb {
+                        name,
+                        serial: target.to_owned(),
+                    });
+                }
+            }
             Method::Scan => {
                 let Some(ip) = form
                     .ip
@@ -638,12 +710,41 @@ impl Panel {
                 };
                 self.manager.form = Editor::new(config, cx);
                 self.manager.page = Page::Edit;
+                if self.manager.form.method == Method::Adb {
+                    self.scan_devices();
+                }
             }
             Reload => self.submit(Job::Configure(SetupRequest::List)),
-            How(m) => self.manager.form.method = m,
+            How(m) => {
+                if self.manager.form.method != m {
+                    self.manager.form.method = m;
+                    if m == Method::Adb {
+                        self.scan_devices();
+                    } else {
+                        self.manager.form.picker.loading = None;
+                    }
+                }
+            }
+            ScanDevices => self.scan_devices(),
+            Device(index) => {
+                let picker = &mut self.manager.form.picker;
+                if picker.loading.is_none()
+                    && picker
+                        .devices
+                        .get(index)
+                        .is_some_and(|d| d.state == State::Ready)
+                {
+                    picker.selected = Some(index);
+                }
+            }
             ToggleAdvanced => self.manager.form.advanced = !self.manager.form.advanced,
             Access(on) => self.manager.form.act = on,
-            Adb(on) => self.manager.form.adb = on,
+            Adb(on) => {
+                self.manager.form.adb = on;
+                if !on && self.manager.form.paired_via_adb {
+                    self.manager.form.advanced = true;
+                }
+            }
             Discovery(on) => self.manager.form.discovery = on,
             Renew(on) => self.manager.form.renew = on,
             Next => self.continue_setup(cx),
@@ -657,7 +758,13 @@ impl Panel {
                 } else {
                     let digest = matches!(self.manager.page, Page::Approve)
                         .then(|| self.manager.digest.clone());
-                    self.submit(Job::CollectAdb { name, digest });
+                    if let Some(target) = self.manager.form.picker.target() {
+                        self.submit(Job::CollectAdb {
+                            name,
+                            serial: target.to_owned(),
+                            digest,
+                        });
+                    }
                 }
             }
             Confirm => {
@@ -766,13 +873,17 @@ impl Panel {
             Back => {
                 self.manager.confirm.take();
                 self.manager.approval.take();
+                self.manager.form.picker.loading = None;
                 self.manager.clear_qr(w);
                 self.manager.page = match self.manager.page {
                     Page::Restart { after_save: true } => Page::Saved,
                     Page::Review(_) | Page::Remove | Page::Approve | Page::Fingerprint => {
                         Page::Edit
                     }
-                    _ => Page::Home,
+                    _ => {
+                        self.manager.form.picker = Picker::default();
+                        Page::Home
+                    }
                 };
             }
         }
@@ -783,6 +894,45 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_matching_online_first_pairing_clears_the_restart_prompt() {
+        let saved = [RouteDraft {
+            name: "work".into(),
+            profile: "proxy.toml".into(),
+            client_uid: 1002,
+            act: false,
+            adb: true,
+            lan_discovery: false,
+            lan_fallback: None,
+            auto_renew: false,
+        }];
+        let mut live: [RouteInfo; 1] = serde_json::from_value(serde_json::json!([{
+            "name":"work", "client_uid":1002, "act":false, "adb":true, "auto_renew":false,
+            "renewal_pending":false, "paused":false, "readers":0, "controllers":0,
+            "viewer":false, "checking":false, "events":[], "connection":"Offline"
+        }]))
+        .unwrap();
+        let mut activation = Activation::FirstPairing("office".into());
+        activation.observe(&saved, &live);
+        live[0].connection = serde_json::from_value(serde_json::json!({
+            "Online":{"identity":"work","act_paused":false,"displays":[]}
+        }))
+        .unwrap();
+        activation.observe(&saved, &live);
+        if let Connection::Online(phone) = &mut live[0].connection {
+            phone.identity = Some("office".into());
+        }
+        live[0].act = true;
+        activation.observe(&saved, &live);
+        assert!(matches!(activation, Activation::FirstPairing(_)));
+        live[0].act = false;
+        activation.observe(&saved, &live);
+        assert!(matches!(activation, Activation::Current));
+        let mut edit = Activation::NeedsRestart;
+        edit.observe(&saved, &live);
+        assert!(matches!(edit, Activation::NeedsRestart));
+    }
 
     #[test]
     fn a_rename_keeps_the_export_but_a_replacement_never_inherits_the_default() {

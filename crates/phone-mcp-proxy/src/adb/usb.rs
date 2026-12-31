@@ -4,6 +4,7 @@
 use super::{Mapping, State, adb, mapping};
 use crate::{ProxyConfig, gateway::verify_forward};
 use anyhow::{Context, Result, ensure};
+use phone_mcp_core::desktop::AdbLink;
 use std::{net::SocketAddr, time::Duration};
 
 pub(crate) struct Preference {
@@ -21,11 +22,6 @@ pub(crate) fn valid_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-fn wireless(s: &str) -> bool {
-    s.parse::<SocketAddr>().is_ok_and(|addr| addr.port() != 0)
-        || (s.starts_with("adb-") && s.trim_end_matches('.').ends_with("._adb-tls-connect._tcp"))
-}
-
 // Only use devices the local adb server already knows and has authorized.
 // Do not pair, enable wireless debugging or connect to an advertised address.
 fn candidates<'a>(list: &'a str, hardware: &str, hint: Option<&str>) -> Vec<&'a str> {
@@ -39,7 +35,7 @@ fn candidates<'a>(list: &'a str, hardware: &str, hint: Option<&str>) -> Vec<&'a 
             continue;
         }
         let usb = fields.any(|v| v.starts_with("usb:"));
-        if serial == hardware || (!usb && wireless(serial)) {
+        if serial == hardware || AdbLink::classify(serial, usb) == AdbLink::Wireless {
             found.push(serial);
         }
     }

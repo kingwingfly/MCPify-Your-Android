@@ -29,6 +29,10 @@ impl Panel {
         };
         let disabled = (self.manager.busy
             && (action != Action::Back || !self.manager.can_cancel()))
+            || (action == Action::ScanDevices && self.manager.form.picker.loading.is_some())
+            || (self.manager.form.method == Method::Adb
+                && matches!(action, Action::Next | Action::Collect)
+                && self.manager.form.picker.target().is_none())
             || (action == Action::Add && !self.manager.home())
             || (action == Action::Copy
                 && matches!(&self.manager.page, Page::Export(data) if data.unavailable(self.manager.client)));
@@ -235,6 +239,161 @@ impl Panel {
             })
     }
 
+    fn devices(&self, t: Palette, cx: &Context<Self>) -> Div {
+        use crate::panel::devices::{Problem, State};
+        let picker = &self.manager.form.picker;
+        let loading = picker.loading.is_some();
+        let mut list = col().gap(px(9.)).child(
+            row()
+                .justify_between()
+                .child(bold(
+                    self.tr("本机 ADB 设备", "Local ADB devices"),
+                    16.,
+                    t.text,
+                ))
+                .child(self.action(
+                    Action::ScanDevices,
+                    self.tr("刷新", "Refresh"),
+                    "icons/refresh.svg",
+                    Style::Plain,
+                    t,
+                    cx,
+                )),
+        );
+        let message = if loading {
+            Some(self.tr("正在读取 ADB 设备列表…", "Checking ADB devices…"))
+        } else {
+            match picker.problem {
+                Some(Problem::Missing) => Some(self.tr("未找到 adb。请安装 Android 平台工具。","Install Android platform tools to use ADB.")),
+                Some(Problem::Timeout) => Some(self.tr("ADB 响应超时。检查连接后刷新。","ADB timed out. Check the connection and refresh.")),
+                Some(Problem::Failed) => Some(self.tr("无法读取设备列表。请检查本机的 ADB 服务。","Could not list devices. Check the local ADB service.")),
+                None if picker.devices.is_empty() => Some(self.tr("请连接 USB 并打开调试，或连接已配对的无线调试设备，然后刷新。","Connect a phone over USB with debugging enabled or use paired wireless debugging, then refresh.")),
+                None => None,
+            }
+        };
+        if let Some(message) = message {
+            return list.child(
+                label(message, 15., t.muted)
+                    .bg(rgb(t.rail))
+                    .rounded(px(12.))
+                    .p(px(18.)),
+            );
+        }
+        for (i, device) in picker.devices.iter().enumerate() {
+            let selected = picker.selected == Some(i);
+            let ready = device.state == State::Ready;
+            let (status, fg) = match device.state {
+                State::Ready if selected => (self.tr("已选择", "Selected"), t.accent),
+                State::Ready => (self.tr("可配对", "Available"), t.green),
+                State::Unauthorized => (
+                    self.tr("请在手机上允许调试", "Allow debugging on the phone"),
+                    t.amber,
+                ),
+                State::NoAccess => (
+                    self.tr("请检查 USB 访问权限", "Check USB permissions"),
+                    t.amber,
+                ),
+                State::Offline => (self.tr("离线，请重新连接", "Offline · Reconnect"), t.muted),
+                State::Unavailable => (self.tr("暂不可用", "Unavailable"), t.muted),
+            };
+            let number = device
+                .transport_id
+                .map_or_else(|| (i + 1).to_string(), |id| id.to_string());
+            list = list.child(
+                row()
+                    .id(("adb-target", i))
+                    .gap(px(12.))
+                    .h(px(56.))
+                    .flex_shrink_0()
+                    .rounded(px(12.))
+                    .px(px(14.))
+                    .border_1()
+                    .border_color(rgb(if selected { t.accent } else { t.border }))
+                    .bg(rgb(if selected { t.soft } else { t.surface }))
+                    .when(ready, |s| {
+                        s.cursor_pointer()
+                            .when(!selected, |s| s.hover(move |s| s.bg(rgb(t.hover))))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.manage(Action::Device(i), w, cx)
+                            }))
+                    })
+                    .child(
+                        row()
+                            .size(px(18.))
+                            .rounded_full()
+                            .border_1()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .border_color(rgb(if selected { t.accent } else { t.border }))
+                            .when(selected, |s| s.child(dot(t.accent))),
+                    )
+                    .child(bold(device.model.clone(), 15., t.text).min_w_0().truncate())
+                    .child(
+                        label(
+                            format!("{}  ·  #{}", self.adb_label(device.link), number),
+                            14.,
+                            t.muted,
+                        )
+                        .flex_shrink_0(),
+                    )
+                    .child(div().flex_1())
+                    .child(bold(status, 14., fg).flex_shrink_0()),
+            );
+        }
+        list.child(label(self.tr(
+            "选择连接后，解锁手机，在 root 版 Prism Manager 核对申请指纹。",
+            "Choose a connection, then verify the fingerprint in the root version of Prism Manager on the unlocked phone."
+        ),14.,t.muted))
+    }
+
+    fn setup_steps(&self, current: usize, t: Palette) -> Div {
+        let labels = [
+            self.tr("设备", "Device"),
+            self.tr("手机批准", "Approval"),
+            self.tr("路由", "Route"),
+            self.tr("客户端", "MCP client"),
+        ];
+        let mut steps = row().gap(px(10.));
+        for (i, title) in labels.into_iter().enumerate() {
+            let active = i == current;
+            let done = i < current;
+            let color = if active {
+                t.accent
+            } else if done {
+                t.green
+            } else {
+                t.muted
+            };
+            if i > 0 {
+                steps = steps.child(div().flex_1().h(px(1.)).bg(rgb(t.border)));
+            }
+            steps = steps
+                .child(
+                    row()
+                        .size(px(24.))
+                        .rounded_full()
+                        .justify_center()
+                        .bg(rgb(if active {
+                            t.accent
+                        } else if done {
+                            t.mint
+                        } else {
+                            t.rail
+                        }))
+                        .when(done, |s| s.child(icon("panel/check.svg", 16., t.green)))
+                        .when(!done, |s| {
+                            s.child(bold(
+                                (i + 1).to_string(),
+                                14.,
+                                if active { 0xffffff } else { t.muted },
+                            ))
+                        }),
+                )
+                .child(bold(title, 14., color));
+        }
+        steps
+    }
+
     fn editor(&self, t: Palette, cx: &Context<Self>) -> Div {
         let f = &self.manager.form;
         let mut form = col().gap(px(16.));
@@ -327,8 +486,8 @@ impl Panel {
             let main = form.child(row().gap(px(16.)).child(name).child(field(self.tr("客户端 UID", "Client UID"), &f.user, t)))
                 .when(f.paired.is_some(), |s| s.child(label(
                     self.tr(
-                        "填入运行 MCP 客户端的 Linux 账号 UID。手机上的应用权限由 Manager 单独管理。",
-                        "Use the UID that runs the MCP client. Manage app permissions separately in Prism Manager.",
+                        "填入运行 MCP 客户端的账号 UID。该账号下的所有进程都可以连接。",
+                        "Use the UID running the MCP client. All processes under that account can connect.",
                     ), 14., t.muted,
                 )))
                 .when(f.paired.is_none(), |s| s.child(col().gap(px(6.)).child(field(self.tr("配对配置路径", "Profile path"), &f.path, t)).child(label(
@@ -346,6 +505,13 @@ impl Panel {
                         .child(col().flex_1().gap(px(7.)).child(bold(self.tr("MCP 端点", "MCP endpoints"), 14., t.text)).child(access)),
                 )
                 .when(f.paired.is_some(), |s| s.child(
+                    col().rounded(px(12.)).bg(rgb(t.rail)).p(px(14.)).gap(px(6.))
+                        .child(bold(self.tr("手机权限 · Manager → 远程访问 → 配对身份","Phone access · Manager → Remote → Identities"),15.,t.text))
+                        .child(label(self.tr("「仅配对」没有工具。请在手机开放所需的应用或消息。桌面选项只能收窄权限。","Pair only starts with no tools. Grant apps or messages on the phone. This route can only restrict access."),14.,t.muted))
+                ).when(!f.adb && f.paired_via_adb, |s| s.child(label(self.tr(
+                    "直连需提前建立本机隧道，或开启手机局域网后填写备用地址或启用发现。",
+                    "For direct access, set up a local tunnel or enable LAN on the phone and use a fallback address or discovery."
+                ),14.,t.amber))).child(
                     row()
                         .id("optional-route-settings")
                         .h(px(39.))
@@ -423,63 +589,23 @@ impl Panel {
                     .child(div().w(px(165.)).child(renewal)),
             )
         } else {
-            let adb = f.method == Method::Adb;
-            form.child(
-                row()
-                    .gap(px(16.))
-                    .child(name)
-                    .when(!adb, |s| s.child(field(self.tr("本机局域网 IPv4", "Local IPv4 address"), &f.ip, t))),
-            )
-            .child(
-                col()
-                    .gap(px(14.))
-                    .bg(rgb(t.rail))
-                    .p(px(21.))
-                    .rounded(px(14.))
-                    .child(
-                        row()
-                            .gap(px(10.))
-                            .child(icon(if adb { "panel/usb.svg" } else { "panel/qr.svg" }, 22., t.accent))
-                            .child(bold(
-                                if adb {
-                                    self.tr("通过 ADB 申请配对", "Pair with ADB")
-                                } else {
-                                    self.tr("在可信局域网上配对", "Pair on a trusted network")
-                                },
-                                18.,
-                                t.text,
-                            )),
-                    )
-                    .child(label(
-                        if adb {
-                            self.tr(
-                                "只连接一台已授权的手机，可使用 USB 或无线调试。解锁手机，打开 root 版 Prism Manager。",
-                                "Connect one authorized phone over USB or wireless debugging. Unlock it and open the root version of Prism Manager.",
-                            )
-                        } else {
-                            self.tr(
-                                "手机和电脑须连接同一个局域网。生成的二维码仅限本次配对，3 分钟内有效。",
-                                "Connect both devices to the same network. The one-time code is valid for 3 minutes.",
-                            )
-                        },
-                        15.,
-                        t.text,
-                    ))
-                    .child(bold(
-                        if adb {
-                            self.tr(
-                                "手机批准后自动取回授权，无需开启局域网监听。",
-                                "Approval is collected automatically. LAN access can stay off.",
-                            )
-                        } else {
-                            self.tr(
-                                "在手机上批准会开启局域网监听。请勿分享二维码。",
-                                "Approval turns on LAN access on the phone. Keep the code private.",
-                            )
-                        },
-                        14.,
-                        if adb { t.green } else { t.amber },
-                    )),
+            if f.method == Method::Adb {
+                return form.child(name.flex_none()).child(self.devices(t, cx));
+            }
+            form.child(row().gap(px(16.)).child(name).child(field(
+                self.tr("本机局域网 IPv4", "Local IPv4 address"), &f.ip, t
+            ))).child(
+                col().gap(px(14.)).bg(rgb(t.rail)).p(px(21.)).rounded(px(14.))
+                    .child(row().gap(px(10.)).child(icon("panel/qr.svg",22.,t.accent))
+                        .child(bold(self.tr("在可信局域网上配对","Pair on a trusted network"),18.,t.text)))
+                    .child(label(self.tr(
+                        "手机和电脑须连接同一个局域网。生成的二维码仅限本次配对，3 分钟内有效。",
+                        "Connect both devices to the same network. The one-time code is valid for 3 minutes.",
+                    ),15.,t.text))
+                    .child(bold(self.tr(
+                        "在手机上批准会开启局域网监听。请勿分享二维码。",
+                        "Approval turns on LAN access on the phone. Keep the code private.",
+                    ),14.,t.amber))
             )
         }
     }
@@ -922,7 +1048,7 @@ impl Panel {
                     )),
             );
         }
-        if m.restart {
+        if m.needs_restart() {
             summary = summary.child(label(
                 if m.setup.default_config {
                     self.tr(
@@ -998,7 +1124,7 @@ impl Panel {
                 )),
             ),
             Page::Saved => (
-                if m.restart { self.tr("路由已保存", "Route saved") } else { self.tr("连接客户端", "Connect a client") },
+                if m.needs_restart() { self.tr("路由已保存", "Route saved") } else { self.tr("连接客户端", "Connect a client") },
                 self.saved_route(t),
             ),
             Page::Restart { .. } => (
@@ -1056,7 +1182,7 @@ impl Panel {
                 self.tr("确认移除", "Remove route"),
                 "icons/end-display.svg",
             )),
-            Page::Saved if m.setup.default_config && m.restart => Some((
+            Page::Saved if m.setup.default_config && m.needs_restart() => Some((
                 Action::Restart,
                 if self.data.is_none() {
                     self.tr("启动网关", "Start Gateway")
@@ -1084,6 +1210,13 @@ impl Panel {
                 },
                 "panel/copy.svg",
             )),
+            _ => None,
+        };
+        let step = match m.page {
+            Page::Edit if m.form.method != Method::Existing => Some(0),
+            Page::Approve | Page::Fingerprint => Some(1),
+            Page::Edit | Page::Review(_) if m.form.paired.is_some() => Some(2),
+            Page::Saved | Page::Restart { after_save: true } if m.form.paired.is_some() => Some(3),
             _ => None,
         };
         let is_edit = matches!(m.page, Page::Edit);
@@ -1124,6 +1257,7 @@ impl Panel {
                         },
                     ),
             )
+            .when_some(step, |s, i| s.child(self.setup_steps(i, t)))
             .child(
                 div()
                     .id(scroll)
@@ -1141,7 +1275,9 @@ impl Panel {
                     .border_t_1()
                     .border_color(rgb(t.border))
                     .when(
-                        matches!(m.page, Page::Saved) && m.setup.default_config && m.restart,
+                        matches!(m.page, Page::Saved)
+                            && m.setup.default_config
+                            && m.needs_restart(),
                         |s| {
                             s.child(self.action(
                                 Action::Export,

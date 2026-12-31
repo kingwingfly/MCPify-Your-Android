@@ -8,6 +8,39 @@ use std::{
 pub const MAX_REPLY: usize = 1024 * 1024;
 pub const MAX_COMMAND: u64 = 1024;
 
+/// A local transport hint, never a phone identity or proof of authorization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AdbLink {
+    Usb,
+    Wireless,
+    Emulator,
+    Unknown,
+}
+
+impl AdbLink {
+    pub fn classify(target: &str, usb: bool) -> Self {
+        if usb {
+            Self::Usb
+        } else if target
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|addr| addr.port() != 0)
+            || (target.starts_with("adb-")
+                && target
+                    .trim_end_matches('.')
+                    .ends_with("._adb-tls-connect._tcp"))
+        {
+            Self::Wireless
+        } else if target
+            .strip_prefix("emulator-")
+            .is_some_and(|n| n.parse::<u16>().is_ok())
+        {
+            Self::Emulator
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
 /// Owner input for the alternate LAN path. A name is a key in /etc/hosts,
 /// never a DNS name to pass to a socket or the TLS server name verifier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,6 +252,19 @@ pub enum Outcome {
     Unavailable,
 }
 
+/// Bounded owner-facing stages. Do not forward ADB or TLS error strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProbeIssue {
+    Renewing,
+    Profile,
+    Adb,
+    Unreachable,
+    Handshake,
+    Session,
+    Timeout,
+    Status,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RouteInfo {
     pub name: String,
@@ -232,6 +278,10 @@ pub struct RouteInfo {
     pub auto_renew: bool,
     #[serde(default)]
     pub using_lan: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adb_link: Option<AdbLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<ProbeIssue>,
     pub expires_at: Option<i64>,
     pub renewal_pending: bool,
     pub paused: bool,

@@ -8,8 +8,8 @@ use parking_lot::Mutex;
 use phone_mcp_core::{client_config::ClientFormat, desktop::ConnectedClient, types::BindingId};
 use phone_mcp_core::{
     desktop::{
-        Activity, Connection, CurrentTask, Event, MAX_COMMAND, MAX_REPLY, Outcome, Request,
-        RouteInfo, SessionGrant, Snapshot, ToolAction,
+        Activity, AdbLink, Connection, CurrentTask, Event, MAX_COMMAND, MAX_REPLY, Outcome,
+        ProbeIssue, Request, RouteInfo, SessionGrant, Snapshot, ToolAction,
     },
     enrollment::certificate_expiry,
     pqc::write_secret_file,
@@ -181,6 +181,9 @@ struct Local {
     checked: Option<Instant>,
     checking: bool,
     connection: Connection,
+    issue: Option<ProbeIssue>,
+    adb_link: Option<AdbLink>,
+    using_lan: bool,
 }
 
 impl Local {
@@ -470,12 +473,9 @@ impl Route {
             adb: profile.forward.is_some(),
             lan_discovery: profile.discovery.as_ref().is_some_and(|d| d.automatic()),
             has_lan_fallback: profile.discovery.as_ref().is_some_and(|d| d.has_fallback()),
-            using_lan: matches!(local.connection, Connection::Online(_))
-                && profile
-                    .discovery
-                    .as_ref()
-                    .and_then(|d| d.active())
-                    .is_some_and(|a| !a.ip().is_loopback()),
+            using_lan: local.using_lan,
+            adb_link: local.adb_link,
+            issue: local.issue,
             auto_renew: profile.auto_renew,
             expires_at,
             renewal_pending: profile
@@ -558,14 +558,23 @@ impl Route {
             .is_some_and(|last| last.elapsed() > Duration::from_secs(30))
         {
             local.connection = Connection::Pending;
+            local.issue = None;
+            local.adb_link = None;
+            local.using_lan = false;
         }
         let route = self.clone();
         work.spawn(async move {
-            let connection = match timeout(Duration::from_secs(16), observe::probe(&route)).await {
-                Ok(Ok(phone)) => Connection::Online(phone),
-                _ => Connection::Offline,
-            };
+            let result = timeout(Duration::from_secs(16), observe::probe(&route))
+                .await
+                .unwrap_or(Err(ProbeIssue::Timeout));
             let mut local = route.control.0.lock();
+            local.issue = result.as_ref().err().copied();
+            local.using_lan = result.as_ref().is_ok_and(|probe| probe.lan);
+            local.adb_link = result.as_ref().ok().and_then(|probe| probe.adb_link);
+            let connection = match result {
+                Ok(probe) => Connection::Online(probe.phone),
+                Err(_) => Connection::Offline,
+            };
             if std::mem::discriminant(&local.connection) != std::mem::discriminant(&connection) {
                 local.record(if matches!(connection, Connection::Online(_)) {
                     Event::Online

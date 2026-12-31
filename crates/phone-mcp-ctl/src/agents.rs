@@ -274,6 +274,7 @@ fn pair_usb(
     ensure!(
         out.status.success()
             && !target.is_empty()
+            && serial.as_deref().is_none_or(|chosen| chosen == target)
             && target != "unknown"
             && !target.starts_with('-')
             && !target.contains(char::is_whitespace),

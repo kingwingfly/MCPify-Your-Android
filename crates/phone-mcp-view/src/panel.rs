@@ -1,6 +1,7 @@
 //! Local desktop management window. Monitoring is isolated from setup.
 //! Only the owner-side helpers handle phone profiles and keys.
 mod backend;
+mod devices;
 mod layout;
 mod setup;
 
@@ -126,6 +127,9 @@ impl Panel {
                     .map(|s| s.outcome)
                     .unwrap_or(Outcome::Unavailable);
                 self.notice = (result != Outcome::Ok).then_some((result, Instant::now()));
+            }
+            if let Some(snapshot) = &reply {
+                self.manager.observe_routes(&snapshot.routes);
             }
             if let Some(snapshot) = &reply
                 && !self

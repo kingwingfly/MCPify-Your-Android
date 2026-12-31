@@ -1,5 +1,5 @@
 //! Configuration and pairing run outside the live Gateway so the panel can
-//! set up a first device. The panel only talks to its installed siblings.
+//! set up a first device. Local ADB discovery lists existing transports only.
 use anyhow::{Context, Result, ensure};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use phone_mcp_core::desktop::{
@@ -23,6 +23,7 @@ use tokio::{
 use zeroize::Zeroizing;
 
 pub enum Job {
+    Devices(oneshot::Sender<super::devices::Inventory>),
     Configure(SetupRequest),
     Clients {
         route: String,
@@ -36,9 +37,11 @@ pub enum Job {
     },
     SubmitAdb {
         name: String,
+        serial: String,
     },
     CollectAdb {
         name: String,
+        serial: String,
         digest: Option<String>,
     },
     Pair {
@@ -113,6 +116,10 @@ impl Setup {
                     let work = async {
                         while let Some(job) = queue.recv().await {
                             let update = match job {
+                                Job::Devices(reply) => {
+                                    tokio::spawn(super::devices::scan(reply));
+                                    continue;
+                                }
                                 Job::Clients { route, client_uid, mut reply } => {
                                     let path = cfg.clone();
                                     tokio::spawn(async move {
@@ -156,12 +163,12 @@ impl Setup {
                                 Job::Restart => {
                                     Update::Restarted(default_config && restart().await)
                                 }
-                                Job::SubmitAdb { name } => Update::Submitted(
-                                    timeout(Duration::from_secs(40), submit_adb(&cfg, name))
+                                Job::SubmitAdb { name, serial } => Update::Submitted(
+                                    timeout(Duration::from_secs(40), submit_adb(&cfg, name, serial))
                                         .await.ok().and_then(Result::ok),
                                 ),
-                                Job::CollectAdb { name, digest } => Update::Collected(
-                                    timeout(Duration::from_secs(40), adb_command(&cfg, &name, AdbCommand::Collect(digest.as_deref())))
+                                Job::CollectAdb { name, serial, digest } => Update::Collected(
+                                    timeout(Duration::from_secs(40), adb_command(&cfg, &name, &serial, AdbCommand::Collect(digest.as_deref())))
                                         .await.ok().and_then(Result::ok).map(|_| name),
                                 ),
                                 Job::Pair {
@@ -279,11 +286,16 @@ enum AdbCommand<'a> {
     Collect(Option<&'a str>),
 }
 
-async fn adb_command(cfg: &Path, name: &str, command: AdbCommand<'_>) -> Result<String> {
+async fn adb_command(
+    cfg: &Path,
+    name: &str,
+    serial: &str,
+    command: AdbCommand<'_>,
+) -> Result<String> {
     let mut ctl = sibling("phone-mcp-ctl")?;
     ctl.arg("--pki-dir")
         .arg(pki(cfg, name)?)
-        .args(["agent", "pair-usb", "--name", name])
+        .args(["agent", "pair-usb", "--name", name, "--serial", serial])
         .stdin(Stdio::null());
     if matches!(command, AdbCommand::Collect(_)) {
         ctl.arg("--collect");
@@ -304,10 +316,10 @@ async fn adb_command(cfg: &Path, name: &str, command: AdbCommand<'_>) -> Result<
     Ok(line)
 }
 
-async fn wait_for_approval(cfg: &Path, name: &str, digest: &str) -> Result<()> {
+async fn wait_for_approval(cfg: &Path, name: &str, serial: &str, digest: &str) -> Result<()> {
     loop {
         tokio::time::sleep(Duration::from_secs(4)).await;
-        let line = adb_command(cfg, name, AdbCommand::Check(digest)).await?;
+        let line = adb_command(cfg, name, serial, AdbCommand::Check(digest)).await?;
         match line.trim_end() {
             "APPROVED" => return Ok(()),
             "UNAVAILABLE" => continue,
@@ -316,8 +328,8 @@ async fn wait_for_approval(cfg: &Path, name: &str, digest: &str) -> Result<()> {
     }
 }
 
-async fn submit_adb(cfg: &Path, name: String) -> Result<AdbRequest> {
-    let line = adb_command(cfg, &name, AdbCommand::Submit).await?;
+async fn submit_adb(cfg: &Path, name: String, serial: String) -> Result<AdbRequest> {
+    let line = adb_command(cfg, &name, &serial, AdbCommand::Submit).await?;
     let digest = line
         .trim_end()
         .strip_prefix("READY ")
@@ -337,7 +349,7 @@ async fn submit_adb(cfg: &Path, name: String) -> Result<AdbRequest> {
     let path = cfg.to_owned();
     let expected = digest.to_owned();
     tokio::spawn(async move {
-        let check = wait_for_approval(&path, &name, &expected);
+        let check = wait_for_approval(&path, &name, &serial, &expected);
         tokio::select! {
             _ = tx.closed() => {}
             result = timeout(Duration::from_secs(120), check) => {

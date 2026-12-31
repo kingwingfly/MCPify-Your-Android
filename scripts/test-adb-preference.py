@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from mcp_test import BIN, INIT, ROOT, Relay, call, process, require
+from mcp_test import BIN, INIT, ROOT, Relay, call, panel, process, require
 
 helpers = runpy.run_path(ROOT / "scripts/test-gateway.py")
 prepare, run, start = (helpers[key] for key in ("prepare", "run", "start"))
@@ -139,6 +139,18 @@ transport = "direct"
         require(active[port][0] == expected, "wrong transport selected")
         return port
 
+    def check_link(expected, issue=None):
+        panel(cfg, "refresh", name)
+        for _ in range(100):
+            row = next(r for r in panel(cfg)["routes"] if r["name"] == name)
+            if not row["checking"]:
+                break
+            time.sleep(.05)
+        require(not row["checking"] and row.get("adb_link") == expected
+                and not row["using_lan"] and row.get("issue") == issue,
+                "wrong ADB link on the authenticated status probe")
+        require(USB not in str(row) and "192.0.2." not in str(row), "ADB target leaked into panel status")
+
     with process(*gateway, "--headless") as service:
         for _ in range(100):
             require(service.poll() is None, "Gateway exited")
@@ -146,15 +158,22 @@ transport = "direct"
                 break
             time.sleep(.03)
         first = connect(USB, "readonly")
+        check_link("Usb")
         # Unplugging removes the USB mapping. A recycled address belongs to a different phone.
         new = "192.0.2.9:44002"
         select_devices({WIFI: "different", new: USB}, new)
         require(connect(new, "act") == first, "vacant local port was not reused")
+        check_link("Wireless")
         # Plug USB back in with the wireless forward still present.
         select_devices({new: USB, USB: USB}, USB, mappings=forwarded())
         second = connect(USB, "readonly")
         require(second != first, "live forward was rebound")
         require(connect(USB, "act") == second, "route did not share the verified mapping")
+        saved = forwarded()
+        select_devices({}, None, mappings=saved)
+        check_link(None, "Adb")
+        select_devices(both, USB, mappings=saved)
+        check_link("Usb")
     require(forwarded() == unrelated, "shutdown leaked a forward")
     print("USB priority, wireless fallback, changed address, pin rejection and cleanup passed")
 

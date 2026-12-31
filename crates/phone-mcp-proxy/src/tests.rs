@@ -369,6 +369,8 @@ async fn act_signed_h2_bidirectional_elicitation_and_progress_roundtrip() {
         #[cfg(target_os = "linux")]
         discovery: None,
         conn: Mutex::new(Some(ActiveUpstream {
+            #[cfg(target_os = "linux")]
+            loopback: true,
             sender: UpstreamSender::Http2(h2_sender.clone()),
             exporter_key: cli_exporter,
             alpn: "h2".into(),
@@ -667,6 +669,8 @@ async fn stdio_recovers_404_once_without_replaying_stale_actions() {
         #[cfg(target_os = "linux")]
         discovery: None,
         conn: Mutex::new(Some(ActiveUpstream {
+            #[cfg(target_os = "linux")]
+            loopback: true,
             sender: UpstreamSender::Http2(h2_sender),
             exporter_key: cli_exporter,
             alpn: "h2".into(),
@@ -924,6 +928,8 @@ async fn vd_state_sse_push_syncs_native_viewer_silently_without_stdout_and_recon
         #[cfg(target_os = "linux")]
         discovery: None,
         conn: Mutex::new(Some(ActiveUpstream {
+            #[cfg(target_os = "linux")]
+            loopback: true,
             sender: UpstreamSender::Http2(h2_sender),
             exporter_key: cli_exporter,
             alpn: "h2".into(),
