@@ -160,7 +160,7 @@ python3 scripts/test-gateway.py --soak-seconds 170 --rapid-reconnect
 python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-linux-$(uname -m).tar.gz
 # On Arch x86_64
 ./scripts/package-linux.sh --arch --with-view
-python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-31-x86_64.pkg.tar.zst
+python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-32-x86_64.pkg.tar.zst
 desktop-file-validate packaging/linux/io.local.phonemcp.{Gateway,Viewer}.desktop
 # Local temporary shell daemon with test certificates and the release CLI
 cargo test -p phone-mcp-daemon --locked --test renewal -- --ignored
@@ -181,7 +181,9 @@ node phone-bridge/tests/check-inbox.cjs phone-bridge/dist/phone-bridge-root.apk
 ./scripts/test-emulator.sh
 # Task-local top insets, scaled MCP frames and rotated Bubbles on a disposable guest. Requires Pillow.
 ./scripts/test-emulator.sh --touch
-# Isolated root handback and synthetic chat. No real clients by default.
+# Signed Manager pairing decisions, isolated root handback and synthetic chat.
+# Only the verified x86_64 musl guest test runner uses the sibling daemon for
+# authority decisions. The normal daemon must execute its own binary.
 ./scripts/test-emulator.sh --chat
 # Check one tap, independent editor observation and post-handback guidance.
 ./scripts/test-emulator.sh --chat --editor --skip-build
@@ -220,6 +222,7 @@ The [emulator test](README.md#模拟器测试) owns its AVD and selects it by se
 - Keep Wayland and X11 enabled on Linux. Start window moves from the initiating pointer press. Run the viewer as the signed-in desktop user. For a separate client account, use [Gateway routes](README.md#常驻-gateway). Keep Python out of the runtime. The optional systemd user service uses default.target and requires an owner-supplied config. Resolve GUI variables from the owner user manager on demand, never from the connecting client.
 - Keep the live task indicator limited to fixed tool categories, counts and elapsed time. Keep the route's aggregate approval flag separate. Only on the owner's selected route may the panel request client rows, including an allowlisted client family and default binding selector. Both are untrusted and convey no rights. Check waiting status on the very same live Act connection. Never infer it from a route, name, binding or sibling session. Never expose tool arguments, session or approval IDs, or another route's queue.
 - Limit app and conversation scope summaries to policy tags and configured counts. Resolve binding names only through the scoped on-demand lookup. For an expanded client row, query temporary approval on the existing authenticated Act HTTP/2 connection with its current MCP session. Discard results on a transport or session change. Never reconnect for this check, trigger an approval or include grants in route snapshots. Preserve unknown status when information is missing.
+- Limit the pairing picker to the desktop owner's local `adb devices -l` inventory. Bind submission, polling and collection to the selected authorized target. Verify the serial with ADB and never silently switch after a refresh. Keep serials out of labels, logs and exports. Use only fixed transport and failure categories in status replies. A successful probe describes its own connection.
 - ADB pairing checks in the panel may only collect the existing public grant for the displayed request and original ADB target. Never poll by submitting a request. Leaving the page must cancel checks. Install credentials only after matching approval. Saving the route and restarting the service require separate user actions.
 - Keep pairing and routing changes in the desktop owner's local subprocesses, separate from live control and client sockets. Identity, endpoint and transport changes require explicit restart. The owner panel may update only the presentation preference `auto_preview` live. Lock and revalidate the same profile and UID before saving it. Never include a profile, key, pairing link or token in Gateway exports.
 - Keep client formats in `phone-mcp-core/src/client_config.rs`. Choose authorized endpoints before formatting. Gateway CLI exports one UID, the panel validates one route and the direct `phone-mcp-ctl` mode references the local owner's profile. Keep generic `mcpServers` JSON as the CLI default. Test new formats with both read-only and Act routes in `scripts/test-panel-setup.py`.
@@ -256,6 +259,7 @@ The [emulator test](README.md#模拟器测试) owns its AVD and selects it by se
 - Preserve `.cache/*_release_key.pem` and matching certificate and public key files during cleanup. Deleting them changes APK signing identity. Never run a blanket `git clean -xdf` here.
 - Use `write_secret_file` for atomic private writes. Keep managed directories at `0700` and private files at `0600` on Unix. Leave caller-selected existing export directories unchanged.
 - Keep TLS exporters, key material, tokens, session IDs, response bodies and captured content out of debug output and logs. See [OWASP guidance on logging](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html#data-to-exclude).
+- Keep daemon `rmcp` events and spans filtered independently of `RUST_LOG`. Use `authority::PkiLock` for daemon PKI directory locks so a descriptor inherited during a concurrent fork cannot prolong a completed operation. Preserve the existing lock order and retry only acquisition where explicitly allowed.
 
 - Keep workspace, `phone-mcp-view`, and APK versions pinned at **`0.1.0`** (`versionCode = 1`) until the first tagged release.
 - Never commit private keys (`*.key`, `BEGIN PRIVATE KEY`), certificates, device serial numbers, personal home directory paths, real user chat names/messages, or build artifacts (`target/`, `dist/`).
