@@ -20,6 +20,11 @@ use phone_mcp_core::types::{UiElement, VdTouchAction};
 use crate::screen_tree::{PruneOptions, RawShellNode, parse_uiautomator_xml, prune_shell_nodes};
 use crate::sys_unix;
 
+// Only the verified Android test runner can opt in to the fixture's worker
+// pipes and the sibling administration binary. Production builds omit both.
+#[cfg(all(test, target_arch = "x86_64", target_env = "musl"))]
+pub(crate) static CHAT_GUEST_BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 pub const VDHOST_PACKAGE: &str = DEFAULT_VDHOST_PACKAGE;
 // Exact Android package names. Weixin draws two headers with a zero status
 // bar inset. Keep this task-local exception out of the IME and touch paths.
@@ -974,7 +979,7 @@ impl AndroidBridge {
         };
 
         #[cfg(all(test, target_arch = "x86_64", target_env = "musl"))]
-        if tests::GUEST_WORKER.get().is_some() {
+        if CHAT_GUEST_BIN.get().is_some() {
             // The disposable userdebug guest has no Magisk-style su. Its test
             // runner starts the worker as Android shell on two inherited pipes.
             cmd = Command::new("/system/bin/sh");
@@ -1992,9 +1997,6 @@ mod tests {
     use super::*;
 
     #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
-    pub(super) static GUEST_WORKER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-
-    #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
     #[tokio::test]
     #[ignore = "only the disposable Android chat guest provides the shell worker pipes"]
     async fn chat_guest() {
@@ -2018,7 +2020,8 @@ mod tests {
                     .starts_with("prism_")
         );
         let paths = ModePaths::for_mode(RuntimeMode::Root, Some(&dir));
-        GUEST_WORKER.set(()).unwrap();
+        assert_eq!(std::env::current_exe().unwrap(), paths.bin_dir.join("chat"));
+        CHAT_GUEST_BIN.set(paths.bin_dir.clone()).unwrap();
         crate::init_tracing();
         crate::cmd_serve(RuntimeMode::Root, paths).await.unwrap();
     }

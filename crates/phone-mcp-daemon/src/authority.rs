@@ -364,7 +364,15 @@ pub async fn local_command(
 ) -> Result<Vec<u8>> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
-    let mut child = tokio::process::Command::new(std::env::current_exe()?)
+    let executable = std::env::current_exe()?;
+    // The x86 Android test harness runs libtest, which cannot parse CLI
+    // subcommands. Use the actual daemon installed alongside that fixture.
+    #[cfg(all(test, target_arch = "x86_64", target_env = "musl"))]
+    let executable = match crate::android::CHAT_GUEST_BIN.get() {
+        Some(dir) if dir == &paths.bin_dir => dir.join("phone-mcpd"),
+        _ => executable,
+    };
+    let mut child = tokio::process::Command::new(executable)
         .args(["--mode", &mode.to_string(), "--data-dir"])
         .arg(&paths.data_dir)
         .arg("authority")

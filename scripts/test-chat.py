@@ -191,12 +191,13 @@ class ChatGuest:
             self.other = self.connect(stack, "act", actions)
             self.read = self.connect(stack, "readonly", {"get_screen_tree", "get_screen_image", "wait_for"})
             self.needs_approval = True
-            self.pairing_alert()
+            self.pairing_alert(approve=False)
+            self.pairing_alert(approve=True)
 
-    def pairing_alert(self):
+    def pairing_alert(self, *, approve):
         """Exercise the separate ADB submitter while the signed Manager is in the background."""
-        pki = self.home / "pending" / "pki"
-        name = "prism-candidate"
+        name = "prism-new" if approve else "prism-candidate"
+        pki = self.home / name / "pki"
         subprocess.run(
             [BIN / "phone-mcp-ctl", "--pki-dir", pki, "agent", "request", "--name", name],
             check=True, timeout=20, capture_output=True,
@@ -234,20 +235,53 @@ class ChatGuest:
             raise RuntimeError("Pairing alert did not open Manager")
         for _ in range(4):
             try:
-                labels = {k for k, pkg, _ in self.items() if pkg == "io.local.phonebridge"}
+                labels = {k: b for k, pkg, b in self.items() if pkg == "io.local.phonebridge"}
             except GuestCommandError:
                 # Opening a cold WebView can outlast the first XML dump.
                 time.sleep(1.5)
                 continue
-            if {"requests", name, "pair only", "approve"} <= labels:
+            if {"requests", name, "pair only", "approve"} <= labels.keys():
                 break
             time.sleep(1.5)
         else:
             raise RuntimeError("Pairing alert did not open the pending request")
-        self.root(f"{authority} decide {identity} --action reject")
+
+        def tap(bounds):
+            x, y, right, bottom = bounds
+            require(0 <= x < right <= 900 and 0 <= y < bottom <= 1860, "Invalid decision bounds")
+            self.guest.verify()
+            shell(f"input tap {(x + right) // 2} {(y + bottom) // 2}; sleep .7")
+
+        # Make the decision through the real signed Manager. Re-check the
+        # complete fingerprint in the confirmation sheet before tapping once.
+        tap(labels["approve" if approve else "decline"])
+        for _ in range(4):
+            review = [(k, b) for k, pkg, b in self.items() if pkg == "io.local.phonebridge"]
+            confirms = [bounds for key, bounds in review if key == "confirm"]
+            if (len(confirms) == 1 and any(name in key for key, _ in review)
+                    and any("".join(key.split()) == digest(data) for key, _ in review)):
+                break
+            time.sleep(.5)
+        else:
+            raise RuntimeError("Manager did not present the expected request")
+        tap(confirms[0])
         wait_for_alert(False)
-        print("PASS  ADB pairing alert opened Manager for review and cleared on rejection")
-        self.check_app_picker()
+        clients = tomllib.loads(self.root(f"cat {self.base}/pki/allowed_clients.toml").decode())["clients"]
+        leaves = [c for c in clients if c["label"] == name]
+        if approve:
+            grant = json.loads(self.root(f"{authority} collect {identity}"))
+            require(grant["name"] == name and grant["request_sha384"] == digest(data), "Wrong grant")
+            require(len(leaves) == 2 and all(
+                c["policy"]["packages"] == [] and c["policy"]["display_access"] == "off"
+                and not c["policy"]["acknowledge"] and not c["policy"].get("shared_threads")
+                for c in leaves), "Pair only opened access")
+            (pin,) = [c["sha384"] for c in leaves if c["role"] == "act"]
+            self.root(f"{authority} decide --action revoke --name {name} --sha384 {pin}")
+            print("PASS  Manager approved the exact pairing, both roles closed, grant collected and revoked")
+        else:
+            require(not leaves, "Declined pairing installed an identity")
+            print("PASS  ADB pairing alert opened Manager for review and cleared on rejection")
+            self.check_app_picker()
         shell("input keyevent KEYCODE_HOME")
 
     def check_app_picker(self):
