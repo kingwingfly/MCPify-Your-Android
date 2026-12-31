@@ -2,9 +2,7 @@
 """Linux LAN failover in a private network namespace. No real ADB or Wi-Fi."""
 import os
 import runpy
-import select
 import socket
-import socketserver
 import subprocess
 import sys
 import tempfile
@@ -13,46 +11,11 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from mcp_test import BIN, INIT, call, panel, process, require
+from mcp_test import BIN, INIT, Relay, call, panel, process, require
 
 gateway = runpy.run_path(str(Path(__file__).with_name("test-gateway.py")))
 run, prepare, start = (gateway[k] for k in ("run", "prepare", "start"))
 GROUP = ("239.255.84.77", 38765)
-
-
-class Relay(socketserver.ThreadingTCPServer):
-    """Forward opaque TLS streams without sharing certificates with the fixture."""
-    allow_reuse_address = True
-    daemon_threads = True
-
-    def __init__(self, stack, addr, port):
-        self.port = port
-        self.connections = 0
-        self.closed = threading.Event()
-        super().__init__(addr, Pipe)
-        threading.Thread(target=self.serve_forever, args=(0.05,), daemon=True).start()
-        stack.callback(self.close)
-
-    def close(self):
-        if not self.closed.is_set():
-            self.closed.set()
-            self.shutdown()
-            self.server_close()
-
-
-class Pipe(socketserver.BaseRequestHandler):
-    def handle(self):
-        self.server.connections += 1
-        try:
-            with socket.create_connection(("127.0.0.1", self.server.port), timeout=3) as upstream:
-                while not self.server.closed.is_set():
-                    for source in select.select([self.request, upstream], [], [], .05)[0]:
-                        data = source.recv(65536)
-                        if not data:
-                            return
-                        (self.request if source is upstream else upstream).sendall(data)
-        except OSError:
-            pass
 
 
 def announce(stack, relay, payload=b"Prism-MCP/1"):

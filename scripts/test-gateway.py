@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
-from mcp_test import BIN, INIT, ROOT, call, panel, process, require
+from mcp_test import BIN, INIT, ROOT, Relay, call, panel, process, require
 
 DAEMON = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug/phone-mcpd"
 TEST_THREAD = "r_" + "23" * 16
@@ -84,6 +84,48 @@ def check_limits(uid, name, sibling):
             require(not excess.recv(1), "per-route connection limit missing")
         require("result" in call(sibling, "tools/list", {}, 30), "busy route blocked another phone")
     print("Oversized input, per-route connection limit and sibling availability passed")
+
+
+def check_link_loss(root, binaries):
+    """Drop a reply on an existing TLS stream, leaving the phone and connector up."""
+    phone = prepare(root, "link", ["wire"], binaries)
+    proxy = binaries / "phone-mcp-proxy"
+    route = "wire-" + secrets.token_hex(5)
+    cfg = root / "link.toml"
+    cfg.touch(mode=0o600)
+    cfg.write_text(f'[[route]]\nname="{route}"\nprofile="wire/proxy.toml"\naccess="act"\ntransport="direct"\n')
+    with ExitStack() as stack:
+        start(stack, phone)
+        relay = Relay(stack, ("127.0.0.1", 0), phone[1])
+        profile = root / "wire/proxy.toml"
+        profile.write_text(profile.read_text().replace(f"127.0.0.1:{phone[1]}",
+                                                       f"127.0.0.1:{relay.server_address[1]}"))
+        server = stack.enter_context(process(proxy, "gateway", "--headless", "--config", cfg))
+        for _ in range(100):
+            if (root / "wire/desktop-client.uid").exists():
+                break
+            require(server.poll() is None, "link test Gateway exited")
+            time.sleep(.04)
+        for role in ("readonly", "act"):
+            with process(proxy, "connect", "--route", route, "--endpoint", role) as conn:
+                require("result" in call(conn, "initialize", INIT, 1), "link setup failed")
+                call(conn, "notifications/initialized", {})
+                expected = call(conn, "tools/list", {}, 2).get("result")
+                require(expected and expected["tools"], "missing initial catalog")
+                relay.drop_reply.set()
+                response = call(conn, "tools/list", {}, 3)
+                require(not relay.drop_reply.is_set(), "link fault did not fire")
+                require(response.get("result") == expected, f"{role} catalog lost with the transport")
+                if role == "act":
+                    relay.drop_reply.set()
+                    args = {"name": "manage_virtual_display", "arguments": {"action": "list"}}
+                    lost = call(conn, "tools/call", args, 4)
+                    data = lost.get("error", {}).get("data", {})
+                    require(not relay.drop_reply.is_set() and data.get("uncertain") is True
+                            and data.get("auto_retry") is False, "ambiguous action was retried or misreported")
+                    require(call(conn, "tools/list", {}, 5).get("result") == expected,
+                            "connector lost after interrupted action")
+        print("Interrupted discovery recovered on both roles. Lost Act result stayed uncertain.")
 
 
 def test(root, binaries=BIN):
@@ -202,8 +244,10 @@ transport = "direct"
         require("result" in call(beta, "tools/list", {}, 4), "phone failure crossed routes")
         start(stack, one)
         # The connector, Gateway and original MCP session remain in place.
-        for client_proc in (alpha, observer, act):
-            require("result" in call(client_proc, "tools/list", {}, 5), "MCP session not recovered")
+        for tag, client_proc in [("primary", alpha), ("observer", observer), ("act", act)]:
+            result = call(client_proc, "tools/list", {}, 5)
+            code = result.get("error", {}).get("code")
+            require("result" in result, f"{tag} MCP session not recovered (RPC code {code})")
         observer.stdin.close()
         require(observer.wait(timeout=5) == 0, "EOF stranded the connector")
         require("result" in call(beta, "tools/list", {}, 6), "sibling was closed")
@@ -781,6 +825,7 @@ if __name__ == "__main__":
         root = Path(tmp)
         binaries = check_package(args.package, root) if args.package else BIN
         test(root, binaries)
+        check_link_loss(root, binaries)
         check_headless(root, binaries, args.approval_timeout)
         if args.soak_seconds:
             check_resources(root, binaries, args.soak_seconds, args.rapid_reconnect)

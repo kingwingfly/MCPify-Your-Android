@@ -542,8 +542,7 @@ impl PqcMtlsClient {
                 }
                 Err(e) => {
                     self.forget_transport(&exporter_key).await;
-                    return Err(e)
-                        .context("request outcome unknown; check device state before retrying");
+                    return Err(e).context(TransportInterrupted);
                 }
             }
         }
@@ -659,6 +658,16 @@ fn extract_jsonrpc_messages(content_type: &str, body: &[u8]) -> Vec<String> {
     }
 }
 
+// A send on an authenticated stream failed before the response headers.
+// Dial, authentication, policy and HTTP failures never carry this marker.
+#[derive(Debug)]
+struct TransportInterrupted;
+impl std::fmt::Display for TransportInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("request outcome unknown; check device state before retrying")
+    }
+}
+
 // Only an explicit refusal from the pinned phone disables the catalog.
 #[derive(Debug)]
 struct ActDisabled;
@@ -747,6 +756,23 @@ fn allow_client_line(
         }
         _ => false,
     }
+}
+
+// Never infer replay safety from the endpoint or the tool name in params.
+// A typed envelope also rejects duplicate method/id fields and batches.
+fn catalog_query(line: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Query {
+        jsonrpc: String,
+        method: String,
+        id: serde_json::Value,
+        #[serde(rename = "params")]
+        _params: Option<serde_json::Map<String, serde_json::Value>>,
+    }
+    serde_json::from_str::<Query>(line).is_ok_and(|q| {
+        q.jsonrpc == "2.0" && q.method == "tools/list" && (q.id.is_number() || q.id.is_string())
+    })
 }
 
 fn is_session_not_found_404(status: StatusCode, body_text: &str) -> bool {
@@ -1191,19 +1217,21 @@ async fn recover_stdio_session<W: tokio::io::AsyncWrite + Unpin + Send + 'static
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json")
         .to_string();
-    let mut negotiated_pv = prev_pv;
-    if let Ok(collected) = init_resp.into_body().collect().await {
-        for msg in extract_jsonrpc_messages(&ct, &collected.to_bytes()) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg)
-                && let Some(pv) = v
-                    .get("result")
-                    .and_then(|r| r.get("protocolVersion"))
-                    .and_then(|s| s.as_str())
-            {
-                negotiated_pv = Some(pv.to_string());
-            }
-        }
-    }
+    let collected = init_resp
+        .into_body()
+        .collect()
+        .await
+        .context("incomplete recovery handshake")?;
+    let negotiated_pv = extract_jsonrpc_messages(&ct, &collected.to_bytes())
+        .into_iter()
+        .find_map(|msg| {
+            let v = serde_json::from_str::<serde_json::Value>(&msg).ok()?;
+            v.get("result")?
+                .get("protocolVersion")?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .context("missing protocol version in recovery handshake")?;
 
     // Replay `notifications/initialized` bound to the fresh `Mcp-Session-Id` & active `tls_exporter`.
     let mut notif_headers = HeaderMap::new();
@@ -1218,11 +1246,10 @@ async fn recover_stdio_session<W: tokio::io::AsyncWrite + Unpin + Send + 'static
     if let Ok(v) = HeaderValue::from_str(&new_sid) {
         notif_headers.insert("mcp-session-id", v);
     }
-    if let Some(ref pv) = negotiated_pv
-        && let Ok(v) = HeaderValue::from_str(pv)
-    {
-        notif_headers.insert("mcp-protocol-version", v);
-    }
+    notif_headers.insert(
+        "mcp-protocol-version",
+        HeaderValue::from_str(&negotiated_pv)?,
+    );
     let notif_resp = client
         .send_streaming(
             Method::POST,
@@ -1238,13 +1265,17 @@ async fn recover_stdio_session<W: tokio::io::AsyncWrite + Unpin + Send + 'static
             notif_resp.status().as_u16()
         );
     }
-    let _ = notif_resp.into_body().collect().await;
+    notif_resp
+        .into_body()
+        .collect()
+        .await
+        .context("incomplete recovery acknowledgement")?;
 
     let sse_restart_gen = {
         let mut st = session_state.lock().await;
         st.session_id = Some(new_sid.clone());
         st.catalog_disabled = false;
-        st.protocol_version = negotiated_pv.clone();
+        st.protocol_version = Some(negotiated_pv);
         st.forwarded_server_req_ids.clear();
         if st.get_sse_started && !st.stdio_closed {
             st.get_sse_generation = st.get_sse_generation.wrapping_add(1);
@@ -1299,7 +1330,7 @@ async fn dispatch_stdio_line<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
         }
         match v.get("method").and_then(|m| m.as_str()) {
             Some("tools/list") => {
-                discovery = true;
+                discovery = catalog_query(&line);
                 if session_state.lock().await.catalog_disabled {
                     if let Some(id) = pending.0 {
                         let empty =
@@ -1328,7 +1359,17 @@ async fn dispatch_stdio_line<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
         }
     }
 
-    for attempt in 0..2 {
+    // A dropped catalog response and an explicit missing session are distinct.
+    // After reconnecting, the old session may be gone too. Allow each once.
+    let mut can_recover_session = true;
+    let mut can_retry_catalog = discovery;
+    let result_role = if discovery {
+        ClientRole::Readonly
+    } else {
+        client.role
+    };
+    let body = Bytes::copy_from_slice(line.as_bytes());
+    loop {
         let (sid_opt, pv_opt) = {
             let st = session_state.lock().await;
             (st.session_id.clone(), st.protocol_version.clone())
@@ -1356,15 +1397,20 @@ async fn dispatch_stdio_line<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
         }
 
         let resp = match client
-            .send_streaming(
-                Method::POST,
-                endpoint,
-                &headers,
-                Bytes::from(line.as_bytes().to_vec()),
-            )
+            .send_streaming(Method::POST, endpoint, &headers, body.clone())
             .await
         {
             Ok(r) => r,
+            Err(e) if e.is::<TransportInterrupted>() => {
+                if can_retry_catalog && sid_opt.is_some() {
+                    can_retry_catalog = false;
+                    continue;
+                }
+                if let Some(error) = pending.interrupted(result_role) {
+                    let _ = emit_stdout_line(&stdout, &error).await;
+                }
+                return;
+            }
             Err(e) => {
                 warn!(error = %e, "upstream request error in stdio bridge");
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
@@ -1409,11 +1455,12 @@ async fn dispatch_stdio_line<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
                 .map(|c| String::from_utf8_lossy(&c.to_bytes()).into_owned())
                 .unwrap_or_default();
 
-            if attempt == 0
+            if can_recover_session
                 && !is_init_req
                 && is_session_not_found_404(status, &err_body)
                 && let Some(ref stale_sid) = sid_opt
             {
+                can_recover_session = false;
                 match recover_stdio_session(&client, &stdout, &session_state, &preview, stale_sid)
                     .await
                 {
@@ -1453,7 +1500,7 @@ async fn dispatch_stdio_line<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
                 resp.into_body(),
                 stdout.clone(),
                 session_state.clone(),
-                preview,
+                preview.clone(),
                 &mut pending,
             )
             .await
@@ -1477,7 +1524,12 @@ async fn dispatch_stdio_line<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
                 warn!(error = %e, "stdout write error in stdio bridge");
             }
         }
-        if let Some(error) = pending.interrupted(client.role) {
+        // SSE can terminate after the final event. Never emit a second result.
+        if can_retry_catalog && pending.0.is_some() && sid_opt.is_some() {
+            can_retry_catalog = false;
+            continue;
+        }
+        if let Some(error) = pending.interrupted(result_role) {
             let _ = emit_stdout_line(&stdout, &error).await;
         }
         return;

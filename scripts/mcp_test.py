@@ -5,7 +5,9 @@ import json
 import os
 import select
 import socket
+import socketserver
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -17,6 +19,49 @@ INIT = {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"nam
 def require(condition, error):
     if not condition:
         raise RuntimeError(error)
+
+
+class Relay(socketserver.ThreadingTCPServer):
+    """Forward opaque TLS streams without sharing certificates with the fixture."""
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, stack, addr, port):
+        self.port = port
+        self.connections = 0
+        self.closed = threading.Event()
+        self.drop_reply = threading.Event()
+        super().__init__(addr, Pipe)
+        threading.Thread(target=self.serve_forever, args=(0.05,), daemon=True).start()
+        stack.callback(self.close)
+
+    def close(self):
+        if not self.closed.is_set():
+            self.closed.set()
+            self.shutdown()
+            self.server_close()
+
+
+class Pipe(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.server.connections += 1
+        try:
+            with socket.create_connection(("127.0.0.1", self.server.port), timeout=3) as upstream:
+                armed = False
+                while not self.server.closed.is_set():
+                    for source in select.select([self.request, upstream], [], [], .05)[0]:
+                        data = source.recv(65536)
+                        if not data:
+                            return
+                        # Only fault an established stream after forwarding a request.
+                        if source is self.request and self.server.drop_reply.is_set():
+                            armed = True
+                        if source is upstream and armed:
+                            self.server.drop_reply.clear()
+                            return
+                        (self.request if source is upstream else upstream).sendall(data)
+        except OSError:
+            pass
 
 
 def panel(cfg, op="snapshot", route=None, **fields):

@@ -1188,6 +1188,26 @@ async fn review_post_lost_reply_is_not_retried() {
 }
 
 #[test]
+fn only_unambiguous_catalog_requests_can_repeat_after_transport_loss() {
+    assert!(catalog_query(
+        r#"{"jsonrpc":"2.0","method":"tools/list","id":2}"#
+    ));
+    assert!(catalog_query(
+        r#"{"jsonrpc":"2.0","method":"tools/list","id":"a","params":{"cursor":"p"}}"#
+    ));
+    for invalid in [
+        r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"tools/list"},"id":2}"#,
+        r#"{"jsonrpc":"2.0","method":"tools/call","method":"tools/list","id":2}"#,
+        r#"[{"jsonrpc":"2.0","method":"tools/list","id":2}]"#,
+        r#"{"jsonrpc":"2.0","method":"tools/list","id":null}"#,
+        r#"{"jsonrpc":"2.0","method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","method":"tools/list","result":{},"id":2}"#,
+    ] {
+        assert!(!catalog_query(invalid));
+    }
+}
+
+#[test]
 fn recovery_only_accepts_the_explicit_missing_session_response() {
     assert!(is_session_not_found_404(
         StatusCode::NOT_FOUND,

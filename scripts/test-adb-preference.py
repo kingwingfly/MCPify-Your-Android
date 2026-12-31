@@ -5,19 +5,15 @@ import json
 import os
 import runpy
 import secrets
-import select
-import socket
-import socketserver
 import sys
 import tempfile
-import threading
 import time
 import tomllib
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from mcp_test import BIN, INIT, ROOT, call, process, require
+from mcp_test import BIN, INIT, ROOT, Relay, call, process, require
 
 helpers = runpy.run_path(ROOT / "scripts/test-gateway.py")
 prepare, run, start = (helpers[key] for key in ("prepare", "run", "start"))
@@ -74,30 +70,13 @@ def fake_adb():
         sys.exit(1)
 
 
-class Relay(socketserver.BaseRequestHandler):
-    """A second local port for the same daemon while both transports are live."""
-    def handle(self):
-        with socket.create_connection(("127.0.0.1", self.server.target)) as upstream:
-            peers = {self.request: upstream, upstream: self.request}
-            while ready := select.select(list(peers), [], [], 15)[0]:
-                for source in ready:
-                    chunk = source.recv(65536)
-                    if not chunk:
-                        return
-                    peers[source].sendall(chunk)
-
-
 def test(root, stack):
     require(os.geteuid() != 0, "run as a desktop account")
     good = prepare(root, "phone", ["primary"], BIN)
     other = prepare(root, "other", ["sibling"], BIN)
     for daemon in (good, other):
         start(stack, daemon)
-    relay = stack.enter_context(socketserver.ThreadingTCPServer(("127.0.0.1", 0), Relay))
-    relay.daemon_threads = True
-    relay.target = good[1]
-    threading.Thread(target=relay.serve_forever, daemon=True).start()
-    stack.callback(relay.shutdown)
+    relay = Relay(stack, ("127.0.0.1", 0), good[1])
 
     adb = root / "adb"
     adb.write_text(f"#!{sys.executable}\n" + inspect.getsource(fake_adb) + "\nfake_adb()\n")
