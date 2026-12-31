@@ -456,7 +456,7 @@ impl WaitForParams {
             };
         Ok(Observation {
             matched,
-            editor_state: None,
+            editor: None,
             timed_out: !matched,
             display_id: snapshot.display_id,
             foreground_pkg: &snapshot.foreground_pkg,
@@ -472,7 +472,7 @@ impl WaitForParams {
         let matched = self.package.as_ref() == Some(&window.foreground_pkg);
         Observation {
             matched,
-            editor_state: None,
+            editor: None,
             timed_out: !matched,
             display_id: window.display_id,
             foreground_pkg: &window.foreground_pkg,
@@ -489,8 +489,8 @@ impl WaitForParams {
 struct Observation<'a> {
     matched: bool,
     timed_out: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    editor_state: Option<EditorState>,
+    #[serde(flatten)]
+    editor: Option<serde_json::Value>,
     display_id: u32,
     foreground_pkg: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -541,6 +541,36 @@ pub(crate) enum EditorState {
     TreeUnavailable,
     Busy,
     WrongForeground,
+}
+
+impl EditorState {
+    // A suggestion is never a grant or a continuation. Only an explicit
+    // observation or a single tap can lead to a request for typing help.
+    pub(crate) fn report(
+        self,
+        state: &DaemonState,
+        display: u32,
+        pkg: &str,
+        suggest: bool,
+    ) -> serde_json::Value {
+        use serde_json::json;
+        let mut report = json!({"editor_state": self});
+        if suggest && self == Self::TreeUnavailable {
+            report["auto_retry"] = false.into();
+            match state.input_help(
+                display,
+                Some(pkg),
+                crate::state::assistance::Reason::MainScreenInput,
+            ) {
+                Ok(arguments) => {
+                    report["next"] = "handoff_request_help".into();
+                    report["handoff"] = arguments;
+                }
+                Err(next) => report["next"] = next.into(),
+            }
+        }
+        report
+    }
 }
 
 pub(crate) async fn check_editor(
@@ -719,7 +749,8 @@ async fn poll<F: Future<Output = Result<CachedSnapshot, McpError>>>(
             }
         };
         let capture;
-        let observation = if let Some(tree) = &snapshot {
+        let mut editor = None;
+        let mut observation = if let Some(tree) = &snapshot {
             let mut result = params.evaluate(tree, baseline.as_ref(), start.elapsed())?;
             if !result.matched {
                 stable = None;
@@ -743,14 +774,14 @@ async fn poll<F: Future<Output = Result<CachedSnapshot, McpError>>>(
             capture = begin_capture(state, display_id).await?;
             let mut result = params.foreground(&capture.window, start.elapsed());
             if params.condition == Condition::Editor {
-                let editor = if result.matched {
+                let status = if result.matched {
                     check()?;
                     check_editor(state, &capture).await?
                 } else {
                     EditorState::WrongForeground
                 };
-                result.editor_state = Some(editor);
-                result.matched = editor == EditorState::Focused;
+                editor = Some(status);
+                result.matched = status == EditorState::Focused;
                 result.timed_out = !result.matched;
                 result.elapsed_ms = start.elapsed().as_millis();
             }
@@ -758,6 +789,8 @@ async fn poll<F: Future<Output = Result<CachedSnapshot, McpError>>>(
         };
         check()?;
         if observation.matched || Instant::now() >= deadline {
+            observation.editor = editor
+                .map(|status| status.report(state, display_id, observation.foreground_pkg, true));
             let json = serde_json::to_string(&observation)
                 .map_err(|_| McpError::internal_error("invalid observation", None))?;
             if let Some(snapshot) = snapshot {
@@ -1068,6 +1101,61 @@ mod tests {
             assert_eq!(data["elements"].as_array().unwrap().len(), 1);
             assert_eq!(data["matched"], false);
             assert_eq!(data["timed_out"], true);
+        }
+        state.store.shutdown();
+    }
+
+    #[test]
+    fn editor_assistance_respects_current_access_and_previous_handback() {
+        let (_dir, mut state, _) = setup();
+        let missing = editor_result(Err(anyhow::anyhow!("EDITOR_TREE_UNAVAILABLE"))).unwrap();
+        assert_eq!(
+            missing.report(&state, 7, "example.clock", true),
+            json!({
+                "editor_state": "tree_unavailable",
+                "next":"ask_user_to_enter_text", "auto_retry":false
+            })
+        );
+        state.mode = phone_mcp_core::types::RuntimeMode::Root;
+        let result = missing.report(&state, 7, "example.clock", true);
+        assert_eq!(result["next"], "handoff_request_help");
+        assert_eq!(
+            result["handoff"],
+            json!({"op":"request_help","display_id":7,"reason":"main_screen_input"})
+        );
+        for (id, pkg, suggest) in [
+            (0, "example.clock", true),
+            (7, "other.app", true),
+            (7, "example.clock", false),
+        ] {
+            assert!(
+                missing
+                    .report(&state, id, pkg, suggest)
+                    .get("handoff")
+                    .is_none()
+            );
+        }
+        for s in [
+            EditorState::Focused,
+            EditorState::Busy,
+            EditorState::Unverified,
+            EditorState::WrongForeground,
+        ] {
+            let result = s.report(&state, 7, "example.clock", true);
+            assert_eq!(result, json!({"editor_state":s}));
+        }
+        for (last, restored, next) in [
+            (Some("declined"), false, "stop"),
+            (Some("returned"), false, "verify_owner_result"),
+            (None, true, "verify_owner_result"),
+        ] {
+            let mut vd = state.active_vd(7).unwrap();
+            vd.input.help_result = last;
+            vd.input.after_handback = restored;
+            state.insert_vd_entry(vd).unwrap();
+            let result = missing.report(&state, 7, "example.clock", true);
+            assert!(result.get("handoff").is_none());
+            assert_eq!(result["next"], next);
         }
         state.store.shutdown();
     }

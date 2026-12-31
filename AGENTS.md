@@ -88,6 +88,7 @@ The stable workspace includes core, daemon, proxy and ctl. Keep both lockfiles c
    - A missing private-display tree is not evidence of absence. Use only that display's top active application root. Fail on ambiguous, stale or incomplete element matches. Keep screenshots, feedback and waits under the same scope and window gates. Never fall back to display 0. Update the standalone DEX with the daemon.
    - Keep `get_screen_tree` text-only unless `image_if_sparse` is explicitly enabled and the requested projection lacks usable controls or is incomplete. Verify the same display instance, layout, foreground and policy across both observations. If Android reports no root, a separately gated frame may be returned without a snapshot. Never treat pixels as editor proof, or an empty or partial tree as a successful transition.
    - Evaluate uniqueness and stability over all matches before response limits. Reset stability on missing samples or layout changes. For explicit transitions compare against the last pre-dispatch tree after approval. Keep dispatch and observation results separate. An editor probe may only report focus on the requested private display, never focus a node, return an editor token, borrow a pending edit or authorize later input.
+   - Keep input assistance hints scoped to the current live display, app and policy. A missing editor tree can justify one request for main-screen help. Stop after a refusal or expiry, and check the owner's result after handback. Never copy a grant, request ID or editor handle to a reopened display.
    - Keep each MCP edit on one transient UiAutomation connection. Bind the display, app, window and source node, consume each stage once, and expire abandoned edits. Refresh the focused non-password editor before ACTION_SET_TEXT and ACTION_IME_ENTER. Never substitute a display-wide key event or clipboard paste. Update both Prism Display and the standalone helper when changing ShellHelper.
    - Use the same password check for editor access and tree text. Revealing a password may clear Android's password flag while the field still declares a text, visible, web or numeric password type. Reject either signal and keep known passwords out of manual clipboard fallback. An IME connection or an autofill snapshot cannot authorize a write.
    - Retry sparse tree discovery only within the same display, package, window and root node on the original UiAutomation connection. A Bubble keyboard probe must leave any active editor session open. Never change service flags on a borrowed editor connection. An unavailable editor tree must stop the edit before any write.
@@ -182,9 +183,11 @@ node phone-bridge/tests/check-inbox.cjs phone-bridge/dist/phone-bridge-root.apk
 ./scripts/test-emulator.sh --touch
 # Isolated root handback and synthetic chat. No real clients by default.
 ./scripts/test-emulator.sh --chat
+# Check one tap, independent editor observation and post-handback guidance.
+./scripts/test-emulator.sh --chat --editor --skip-build
 # Only with permission to use the selected local login and model quota.
-./scripts/test-emulator.sh --chat --skip-build --client codex
-./scripts/test-emulator.sh --chat --skip-build --client agy
+./scripts/test-emulator.sh --chat --editor --skip-build --client codex
+./scripts/test-emulator.sh --chat --editor --skip-build --client agy
 
 # Isolated tests on an authorized Android device with ADB
 python3 scripts/test-adb-linux.py

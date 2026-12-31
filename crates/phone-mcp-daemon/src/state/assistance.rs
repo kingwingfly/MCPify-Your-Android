@@ -202,6 +202,37 @@ impl DaemonState {
         self.mode == RuntimeMode::Root && self.is_identity_scoped()
     }
 
+    /// Suggestions never reserve control. The actual handoff revalidates
+    /// the current window and permissions under the display's input lock.
+    pub(crate) fn input_help(
+        &self,
+        id: u32,
+        expected: Option<&str>,
+        reason: Reason,
+    ) -> Result<Value, &'static str> {
+        if id == 0 || !self.supports_help() {
+            return Err("ask_user_to_enter_text");
+        }
+        let policy = self.identity_policy().map_err(|_| "stop")?;
+        self.input_view(id, |vd| {
+            let pkg = vd.foreground_pkg.as_deref().ok_or("stop")?;
+            if vd.app_exited
+                || expected.is_some_and(|p| p != pkg)
+                || !policy.rules(self.mode, pkg).allows_help()
+            {
+                return Err("stop");
+            }
+            match vd.input.help_result {
+                Some("returned") => Err("verify_owner_result"),
+                Some(_) => Err("stop"),
+                None if vd.input.after_handback => Err("verify_owner_result"),
+                None => Ok(json!({"op":"request_help","display_id":id,"reason":reason})),
+            }
+        })
+        .map_err(|_| "stop")?
+        .ok_or("stop")?
+    }
+
     // Linearize the final check and the input gate change. Even a frame with
     // no snapshot must still belong to this app, worker and display instance.
     pub(crate) fn observed_screen(

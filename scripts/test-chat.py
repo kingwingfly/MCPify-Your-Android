@@ -408,7 +408,7 @@ class ChatGuest:
         require(len(receipts) == 1, "Expected one synthetic receipt")
         return receipts[0]
 
-    def scenario(self, client, send):
+    def scenario(self, client, send, *, check_editor):
         require(not self.health()["virtual_display"]["active"], "Display not idle")
         require(self.guest.shell("pm clear " + CHAT) == "Success", "Cannot reset fixture")
         self.guest.shell("cmd statusbar collapse; input keyevent KEYCODE_HOME")
@@ -418,19 +418,23 @@ class ChatGuest:
         )
         print("Owner", "sent" if send else "left a draft")
         if client:
-            calls = run_model(client, self.route, self.home, lambda: self.assist(send), self.receipt)
+            calls = run_model(client, self.route, self.home, lambda: self.assist(send), self.receipt,
+                              check_editor=check_editor)
         else:
-            calls = self.scripted(send)
-        verify_flow(calls, send)
+            calls = self.scripted(send, check_editor=check_editor)
+        verify_flow(calls, send, check_editor=check_editor)
+        flags = self.flags()
+        require(("editor-tapped" in flags) == check_editor and "repeated-tap" not in flags,
+                "Unexpected number of taps received by the empty editor")
         require(not self.health()["virtual_display"]["active"], "Leaked display")
 
-    def scripted(self, send):
+    def scripted(self, send, *, check_editor):
         seq = itertools.count(3)
         calls = []
         start = time.monotonic()
 
         def tool(name, *, denied=None, **args):
-            role = self.read if name == "get_screen_tree" else self.act
+            role = self.read if name in ("get_screen_tree", "wait_for") else self.act
             t = time.monotonic()
             reply = call(role, "tools/call", {"name": name, "arguments": args}, next(seq), timeout=40)
             row = metric(args.get("op", name), time.monotonic() - t, reply)
@@ -488,6 +492,17 @@ class ChatGuest:
             help_args == {"op": "request_help", "display_id": old, "reason": "main_screen_input"},
             "Wrong suggestion",
         )
+        if check_editor:
+            tap = tool("tap", x=240, y=400, layout_id=first["layout_id"], display_id=old,
+                       expected_package=CHAT, feedback={"condition": "editor", "wait_ms": 700})
+            require(tap["executed"], "Initial editor tap failed")
+            probe = tool("wait_for", display_id=old, condition="editor", package=CHAT, timeout_ms=0)
+            for report in (tap["feedback"], probe):
+                require(not report["matched"] and report["editor_state"] == "tree_unavailable"
+                        and not report["auto_retry"]
+                        and report["next"] == "handoff_request_help" and report["handoff"] == help_args,
+                        "Missing editor handoff or mismatched display")
+            help_args = tap["feedback"]["handoff"]
         tool("handoff", **help_args, observe=observe, denied="observe is only valid")
         pending = tool("handoff", **help_args)
         tool("get_screen_tree", display_id=old, image_if_sparse=True, denied="OWNER_ASSISTANCE")
@@ -508,6 +523,10 @@ class ChatGuest:
         require(did != old and reopened["next"] == "verify_owner_result", "Stale display after handback")
         fresh = screen_of(reopened, did)
         require("if_text_input_needed" not in fresh, "Prompted for help again")
+        if check_editor:
+            probe = tool("wait_for", display_id=did, condition="editor", package=CHAT, timeout_ms=0)
+            require(probe.get("next") == "verify_owner_result" and "handoff" not in probe,
+                    "Offered a second request after explicit handback")
         if not send:
             # Fixed, synthetic fixture button only. The model gets no coordinates.
             result = tool(
@@ -535,6 +554,7 @@ class ChatGuest:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--editor", action="store_true", help="Test a single editor tap before handing off")
     parser.add_argument("--client", choices=("codex", "agy"), help="Use a logged-in model in a temporary project")
     options = parser.parse_args()
     if options.client:
@@ -548,7 +568,7 @@ def main():
             chat = ChatGuest(guest, home)
             chat.start(stack, options.client)
             for send in (True, False):
-                chat.scenario(options.client, send)
+                chat.scenario(options.client, send, check_editor=options.editor)
             print("PASS  Two independently verified receipts, no empty or repeated sends, no live display")
 
 

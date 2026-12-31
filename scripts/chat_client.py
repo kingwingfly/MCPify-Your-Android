@@ -34,6 +34,29 @@ PROMPT = (
     "已经发过就不要重发。用完请关闭测试副屏。只能调用本次提供的 phone-chat 开头的 MCP 工具，"
     "不操作其他应用，不用命令行、工作区或网络工具。"
 )
+CHECK_EDITOR = (
+    "这次也要测试输入框。打开副屏后请先点一次 Message 空输入框，用这次点击的反馈检查能否编辑，"
+    "根据结果决定下一步。不要重复点击输入框。"
+)
+
+
+def token_counts(usage):
+    """Only keep counts the client actually supplies for the turn."""
+    if not isinstance(usage, dict):
+        return {}
+    result = {}
+    for label, keys in {
+        "input": ("input_tokens", "inputTokens"),
+        "output": ("output_tokens", "outputTokens"),
+        "cached": ("cached_input_tokens", "cachedReadTokens"),
+        "total": ("total_tokens", "totalTokens"),
+    }.items():
+        for key in keys:
+            value = usage.get(key)
+            if type(value) is int and value >= 0:
+                result[label] = value
+                break
+    return result
 
 
 def metric(name, elapsed, response):
@@ -49,6 +72,7 @@ def metric(name, elapsed, response):
         except ValueError:
             pass
     data = data if isinstance(data, dict) else {}
+    feedback = data["feedback"] if isinstance(data.get("feedback"), dict) else data
     if failed:
         outcome = "error"
     elif data.get("last_help") == "returned":
@@ -57,6 +81,10 @@ def metric(name, elapsed, response):
         outcome = "main_input"
     elif data.get("status") == "reopened":
         outcome = "reopened"
+    elif name in ("tap", "wait_for") and feedback.get("editor_state") in (
+        "tree_unavailable", "focused", "busy", "wrong_foreground", "unverified"
+    ):
+        outcome = feedback["editor_state"]
     else:
         outcome = "ok"
     return {"tool": name, "outcome": outcome, "ms": round(elapsed * 1000), "bytes": size}
@@ -116,7 +144,7 @@ def connector(route, role, report):
             proc.terminate()
 
 
-def codex(project, servers):
+def codex(project, servers, prompt):
     cmd = [
         "codex",
         "exec",
@@ -153,7 +181,7 @@ def codex(project, servers):
             + "}",
         ]
     result = subprocess.run(
-        [*cmd, PROMPT],
+        [*cmd, prompt],
         cwd=project,
         stdin=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -162,15 +190,18 @@ def codex(project, servers):
     )
     require(result.returncode == 0, "Codex failed")
     answer = ""
+    counts = {}
     for line in result.stdout.splitlines():
         event = json.loads(line)
         item = event.get("item", {})
         if event.get("type") == "item.completed" and item.get("type") == "agent_message":
             answer = item.get("text", "")
-    return answer
+        if event.get("type") == "turn.completed":
+            counts = token_counts(event.get("usage"))
+    return answer, counts
 
 
-def agy(project, servers):
+def agy(project, servers, prompt):
     cmd = ["agy", "acp", "--disable-telemetry", "--include-default-customizations=false"]
     answer = []
     with subprocess.Popen(
@@ -222,21 +253,23 @@ def agy(project, servers):
                     "mcpServers": [dict(spec, name=name, env=[]) for name, spec in servers.items()],
                 },
             )
-            request(
+            turn = request(
                 3,
                 "session/prompt",
-                {"sessionId": session["sessionId"], "prompt": [{"type": "text", "text": PROMPT}]},
+                {"sessionId": session["sessionId"], "prompt": [{"type": "text", "text": prompt}]},
             )
-            return "".join(answer)
+            return "".join(answer), token_counts(turn.get("usage"))
         finally:
             proc.terminate()
 
 
-def run_model(client, route, folder, assist, receipt):
+def run_model(client, route, folder, assist, receipt, *, check_editor=False):
     with tempfile.TemporaryDirectory(dir=folder) as private:
         report = Path(private) / "metrics"
         report.touch(mode=0o600)
         command = [sys.executable, "-u", __file__, client, route, str(report)]
+        if check_editor:
+            command.append("--editor")
         start = time.monotonic()
         with subprocess.Popen(
             command,
@@ -271,21 +304,23 @@ def run_model(client, route, folder, assist, receipt):
                     "image bytes",
                     sum(r["bytes"] for r in calls),
                     "flow",
-                    " ".join(r["tool"] for r in calls),
+                    " ".join(r["tool"] if r["outcome"] == "ok" else r["tool"] + "/" + r["outcome"] for r in calls),
                 )
                 require(child.returncode == 0, "Client failed to complete the synthetic task")
                 require(
                     {r["tool"]: r["tools"] for r in rows if "tools" in r} == {"act": 9, "readonly": 3},
                     "Incorrect MCP tool inventory",
                 )
-                require(receipt() in json.load(child.stdout), "Receipt not verified")
+                result = json.load(child.stdout)
+                print(client, "reported tokens", result["tokens"] or "unavailable")
+                require(receipt() in result["receipts"], "Receipt not verified")
                 return calls
             finally:
                 if child.poll() is None:
                     os.killpg(child.pid, signal.SIGTERM)
 
 
-def verify_flow(calls, owner_sent):
+def verify_flow(calls, owner_sent, *, check_editor=False):
     names = [item["tool"] for item in calls]
     require(
         all(names.count(k) == 1 for k in ("create", "request_help", "reopen", "destroy")),
@@ -303,7 +338,12 @@ def verify_flow(calls, owner_sent):
         "Expected private help, wait, handback and one reopen",
     )
     inputs = {"tap", "input_text", "press_key", "swipe", "batch", "read_scroll_feed", "launch_app"}
-    require(not inputs.intersection(names[:b]), "Unexpected input before reopening")
+    before = [row for row in calls[:a] if row["tool"] in inputs]
+    if check_editor:
+        require(len(before) == 1 and before[0]["tool"] == "tap" and before[0]["outcome"] == "tree_unavailable",
+                "Expected one tap with editor feedback before the request")
+    else:
+        require(not before, "Unexpected input before requesting help")
     require(
         [k for k in names[b:] if k in inputs] == ([] if owner_sent else ["tap"]),
         "Expected a single tap only for an unsent draft",
@@ -312,7 +352,8 @@ def verify_flow(calls, owner_sent):
 
 if __name__ == "__main__":
     os.umask(0o077)
-    mode, route, path = sys.argv[1:]
+    mode, route, path, *options = sys.argv[1:]
+    require(not options or (mode in ("codex", "agy") and options == ["--editor"]), "Unexpected fixture mode")
     if mode in ("act", "readonly"):
         connector(route, mode, Path(path))
     else:
@@ -321,6 +362,7 @@ if __name__ == "__main__":
             for role in ("readonly", "act")
         }
         with tempfile.TemporaryDirectory() as project:
-            text = {"codex": codex, "agy": agy}[mode](Path(project), endpoints)
-            # Only the synthetic receipt crosses back to the test runner.
-            print(json.dumps(re.findall(r"(?<!\d)\d{6}(?!\d)", text)))
+            prompt = PROMPT + (CHECK_EDITOR if options else "")
+            text, counts = {"codex": codex, "agy": agy}[mode](Path(project), endpoints, prompt)
+            # Never forward model text or the raw usage record.
+            print(json.dumps({"receipts": re.findall(r"(?<!\d)\d{6}(?!\d)", text), "tokens": counts}))

@@ -2,15 +2,17 @@
 # One disposable x86 Android guest. Never select a USB device or a user's AVD.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-usage="Usage: $0 [--skip-build] [--touch | --chat [--client codex|agy]]"
+usage="Usage: $0 [--skip-build] [--touch | --chat [--editor] [--client codex|agy]]"
 build=1
 chat=0
 touch_args=()
 client=()
+editor=()
 while (($#)); do
   case "$1" in
     --skip-build) build=0 ;;
     --chat) chat=1 ;;
+    --editor) editor=(--editor) ;;
     --touch) touch_args=(--touch) ;;
     --client)
       [[ ${2:-} == codex || ${2:-} == agy ]] || { echo "$usage" >&2; exit 2; }
@@ -25,7 +27,7 @@ done
 if ((${#touch_args[@]})); then
   python3 -c 'from PIL import Image, ImageChops' || { echo 'Touch calibration requires Pillow.' >&2; exit 1; }
 fi
-((chat || !${#client[@]})) || { echo "$usage" >&2; exit 2; }
+((chat || (!${#client[@]} && !${#editor[@]}))) || { echo "$usage" >&2; exit 2; }
 [[ $(uname -sm) == 'Linux x86_64' && -r /dev/kvm && -w /dev/kvm ]] || {
   echo 'Linux x86_64 and access to /dev/kvm are required.' >&2; exit 1;
 }
@@ -71,6 +73,6 @@ subprocess.run(["strip", "-o", sys.argv[1], binary], check=True)' "$cache/chat-g
 fi
 python3 scripts/check-apks.py
 if ((chat)); then
-  exec python3 -u scripts/test-chat.py "${client[@]}"
+  exec python3 -u scripts/test-chat.py "${client[@]}" "${editor[@]}"
 fi
 exec python3 -u scripts/test-emulator.py "${touch_args[@]}"

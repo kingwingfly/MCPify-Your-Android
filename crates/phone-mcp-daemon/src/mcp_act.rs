@@ -285,12 +285,18 @@ impl Launch {
                 screen["tree_status"].as_str(),
                 Some("empty" | "unavailable")
             )
-            && state.supports_help()
-            && state.identity_policy().is_ok_and(|p| p.can_control())
+            && let Some(id) = screen["display_id"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+            && let Some(pkg) = screen["foreground_pkg"].as_str()
+            && let Ok(arguments) = state.input_help(
+                id,
+                Some(pkg),
+                crate::state::assistance::Reason::MainScreenInput,
+            )
         {
-            screen["if_text_input_needed"] = serde_json::json!({
-                "tool":"handoff", "arguments":{"op":"request_help","reason":"main_screen_input","display_id":screen["display_id"]}
-            });
+            screen["if_text_input_needed"] =
+                serde_json::json!({"tool":"handoff", "arguments":arguments});
         }
         self.finish(result, |v| {
             CallToolResult::success(vec![ContentBlock::text(v.to_string())])
@@ -1098,7 +1104,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "tap",
-        description = "Tap a unique selector, (eid,snapshot_id) or a clear visual target using original display pixels and layout_id. Divide image coordinates by scale. Use feedback with condition=appeared, selector and wait_ms=1200 to verify a new control. Use condition=editor without a selector to check input focus, or feedback={image:true} for a frame. Check feedback.matched after dispatch. On editor_state=tree_unavailable stop tapping and request main_screen_input help if needed. Use count=2 for a double tap. Sensitive actions require approval. Never repeat an uncertain tap.",
+        description = "Tap a unique selector, (eid,snapshot_id) or a clear visual target using original display pixels and layout_id. Divide image coordinates by scale. Use feedback with condition=appeared, selector and wait_ms=1200 to verify a new control. When tapping an input, include feedback={condition:editor,wait_ms:700}. Only focused confirms an editable field. For tree_unavailable stop tapping. If typing is needed call handoff once with feedback.handoff when present. For visual results use feedback={image:true}. Use count=2 for a double tap. Sensitive actions require approval. Never repeat an uncertain tap.",
         annotations(
             title = "Tap Screen Element",
             read_only_hint = false,
@@ -1401,7 +1407,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "input_text",
-        description = "Edit a verified, enabled, non-password field via ACTION_SET_TEXT. After tapping, use Readonly wait_for condition=editor with package to check focus without typing. A unique live selector or eid uses ACTION_FOCUS. The active display, app and editor are checked again before writing and before optional submission. On NO_FOCUSED_EDITOR, only focus a verified field. If none is exposed, use handoff for manual input. On EDITOR_TREE_UNAVAILABLE stop tapping. Use the returned handoff arguments once to request private main-screen input when available. Otherwise ask the user. High-risk targets and outbound submissions require confirmation.",
+        description = "Edit a verified, enabled, non-password field via ACTION_SET_TEXT. Use focused from tap feedback directly. If you already tapped without feedback, use Readonly wait_for condition=editor with package. A unique live selector or eid uses ACTION_FOCUS. The active display, app and editor are checked again before writing and before optional submission. On NO_FOCUSED_EDITOR, only focus a verified field. If none is exposed, use handoff for manual input. On EDITOR_TREE_UNAVAILABLE stop tapping. Use the returned handoff arguments once to request private main-screen input when available. Otherwise ask the user. High-risk targets and outbound submissions require confirmation.",
         annotations(
             title = "Input Text",
             read_only_hint = false,
@@ -1946,13 +1952,20 @@ impl ServerHandler for ActMcpServer {
                 }
                 Ok(result)
             } => result,
-        }.map_err(|error| if display_tool { flow::with_recovery(error,multi_stage,target.filter(|_|self.state.supports_help())) } else { error })
+        }.map_err(|error| {
+            if display_tool {
+                let help = target.filter(|_| self.state.supports_help()).map(|id| (&self.state, id));
+                flow::with_recovery(error, multi_stage, help)
+            } else {
+                error
+            }
+        })
     }
 
     #[allow(deprecated)]
     fn get_info(&self) -> McpServerConfig {
         McpServerConfig::new(ServerCapabilities::builder().enable_tools().enable_logging().build())
-                .with_instructions("For chat summaries use the Readonly shared conversation tools. If unavailable, explain that the owner must share conversations in Prism Manager. Do not create displays, open apps or search local files as a fallback. For explicit screen tasks create your own display with package and observe=tree_or_image. Check launch.ready before acting. If false use wait_for. Otherwise inspect the returned screen when present. Pass display_id and the latest layout_id for coordinates when present. Use feedback for compact changes or feedback={image:true} for visual verification. Request owner help once. For EDITOR_TREE_UNAVAILABLE use the returned main_screen_input handoff. While help_requested or owner_assisting, stop input and follow the returned handoff wait arguments. After last_help=returned use the returned reopen arguments once if provided, adding observe=tree_or_image. Verify completed work on the new screen. Follow error.data.next. On review_access explain the missing permission and manager_path to the owner. For a missing tool check Readonly phone://status for this identity. Never repeat confirmed or uncertain writes. Stop on denied, unavailable or expired approval. Do not ask for help to bypass a denial. Phone-wide actions are reserved for the owner.")
+                .with_instructions("For chat summaries use the Readonly shared conversation tools. If unavailable, explain that the owner must share conversations in Prism Manager. Do not create displays, open apps or search local files as a fallback. For explicit screen tasks create your own display with package and observe=tree_or_image. Check launch.ready before acting. If false use wait_for. Otherwise inspect the returned screen when present. Pass display_id and the latest layout_id for coordinates when present. Use feedback for compact changes or feedback={image:true} for visual verification. Check editor focus with the same tap using feedback={condition:editor,wait_ms:700}. If typing is needed but the editor tree is unavailable, stop tapping. Use the returned main_screen_input handoff once. Do not ask again after handback. While help_requested or owner_assisting, stop input and follow the returned handoff wait arguments. After last_help=returned use the returned reopen arguments once if provided, adding observe=tree_or_image. Verify completed work on the new screen. Follow error.data.next. On review_access explain the missing permission and manager_path to the owner. For a missing tool check Readonly phone://status for this identity. Never repeat confirmed or uncertain writes. Stop on denied, unavailable or expired approval. Do not ask for help to bypass a denial. Phone-wide actions are reserved for the owner.")
     }
 
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
@@ -2092,7 +2105,8 @@ mod tests {
         assert!(error.message.contains("No text written"));
         let shell = flow::with_recovery(error.clone(), true, None);
         assert!(shell.data.unwrap().get("handoff").is_none());
-        let error = flow::with_recovery(error, true, Some(7));
+        let (_dir, _owner, agent, _client) = crate::state::assistance::tests::phone();
+        let error = flow::with_recovery(error, true, Some((&agent, 7)));
         let data = error.data.unwrap();
         assert_eq!(
             data["handoff"],

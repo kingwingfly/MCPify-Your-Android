@@ -138,6 +138,8 @@ pub(crate) struct InputState {
     pub help: Option<Arc<assistance::Help>>,
     pub help_result: Option<&'static str>,
     pub completed_help: Option<[u8; 48]>,
+    // Guidance only. A reopened display never inherits the old request or grant.
+    pub after_handback: bool,
     pub needs_observation: bool,
     desktop_until_ms: i64,
 }

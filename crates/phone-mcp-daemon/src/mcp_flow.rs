@@ -365,7 +365,8 @@ fn reason(message: &str) -> &'static str {
 
 // Advice is metadata only. Never return a continuation, user text, a
 // notification identifier or a suggested write that might already have run.
-fn suggest_help(data: &mut serde_json::Value, id: Option<u32>) {
+fn suggest_help(data: &mut serde_json::Value, id: Option<u32>, state: Option<&DaemonState>) {
+    use crate::state::assistance::Reason;
     let Some(display_id) = id.filter(|d| *d != 0) else {
         return;
     };
@@ -373,14 +374,26 @@ fn suggest_help(data: &mut serde_json::Value, id: Option<u32>) {
         return;
     }
     match data["reason"].as_str() {
-        Some("EDITOR_TREE_UNAVAILABLE") => {
-            data["next"] = "handoff_request_help".into();
-            data["handoff"] =
-                json!({"op":"request_help", "display_id":display_id, "reason":"main_screen_input"});
-        }
-        Some("NO_FOCUSED_EDITOR" | "EDITOR_FOCUS_FAILED") => {
-            data["handoff"] =
-                json!({"op":"request_help", "display_id":display_id, "reason":"manual_input"});
+        Some("EDITOR_TREE_UNAVAILABLE" | "NO_FOCUSED_EDITOR" | "EDITOR_FOCUS_FAILED") => {
+            let Some(state) = state else { return };
+            let missing = data["reason"] == "EDITOR_TREE_UNAVAILABLE";
+            let reason = if missing {
+                Reason::MainScreenInput
+            } else {
+                Reason::ManualInput
+            };
+            match state.input_help(display_id, None, reason) {
+                Ok(arguments) => {
+                    if missing {
+                        data["next"] = "handoff_request_help".into();
+                    }
+                    data["handoff"] = arguments;
+                }
+                Err(next) => {
+                    data["next"] = next.into();
+                    data["can_resume"] = false.into();
+                }
+            }
         }
         Some("OWNER_ASSISTANCE" | "VD_HANDED_OFF_TO_USER" | "HELP_ALREADY_REQUESTED") => {
             data["handoff"] = json!({"op":"status", "display_id":display_id});
@@ -391,15 +404,16 @@ fn suggest_help(data: &mut serde_json::Value, id: Option<u32>) {
 
 pub(crate) fn observation_error(error: McpError, display_id: Option<u32>) -> McpError {
     let stop = Stop::before(reason(&error.message));
-    stop.annotate(error, display_id)
+    stop.annotate(error, display_id, None)
 }
 
 pub(super) fn with_recovery(
     error: McpError,
     multi_stage: bool,
-    help_display: Option<u32>,
+    help: Option<(&DaemonState, u32)>,
 ) -> McpError {
-    Stop::action_error(error.clone(), multi_stage).annotate(error, help_display)
+    let (state, id) = help.unzip();
+    Stop::action_error(error.clone(), multi_stage).annotate(error, id, state)
 }
 
 struct Stop {
@@ -409,12 +423,17 @@ struct Stop {
 }
 
 impl Stop {
-    fn annotate(&self, mut error: McpError, display: Option<u32>) -> McpError {
+    fn annotate(
+        &self,
+        mut error: McpError,
+        display: Option<u32>,
+        state: Option<&DaemonState>,
+    ) -> McpError {
         if error.data.is_none() && self.reason != "STEP_FAILED" {
             let (resume, next) = self.guidance();
             let mut data = json!({"reason":self.reason, "uncertain":self.uncertain,
                 "next":next, "can_resume":resume, "auto_retry":false});
-            suggest_help(&mut data, display);
+            suggest_help(&mut data, display, state);
             error.data = Some(data);
         }
         error
@@ -509,11 +528,16 @@ impl Stop {
     }
 
     fn report(self, display_id: u32, completed: usize) -> CallToolResult {
-        self.report_for(display_id, completed, false)
+        self.report_for(display_id, completed, None)
     }
 
-    fn report_for(self, display_id: u32, completed: usize, can_help: bool) -> CallToolResult {
-        self.report_step(display_id, completed, completed + 1, can_help)
+    fn report_for(
+        self,
+        display_id: u32,
+        completed: usize,
+        state: Option<&DaemonState>,
+    ) -> CallToolResult {
+        self.report_step(display_id, completed, completed + 1, state)
     }
 
     fn report_step(
@@ -521,14 +545,15 @@ impl Stop {
         display_id: u32,
         completed: usize,
         stopped_at: usize,
-        can_help: bool,
+        state: Option<&DaemonState>,
     ) -> CallToolResult {
         let (can_resume, next) = self.guidance();
         let mut report = json!({
             "display_id": display_id, "completed": completed, "stopped_at": stopped_at, "auto_retry": false,
             "reason": self.reason, "can_resume": can_resume, "uncertain": self.uncertain, "next": next
         });
-        suggest_help(&mut report, can_help.then_some(display_id));
+        let can_help = state.is_some_and(DaemonState::supports_help);
+        suggest_help(&mut report, can_help.then_some(display_id), state);
         if let Some(setting) = self.permission {
             setting.batch(&mut report, can_help);
         }
@@ -608,7 +633,7 @@ pub(super) async fn batch(
             {
                 stop.permission = Some(Setting::denied(&client.policy, state.mode, target));
             }
-            return Ok(stop.report_step(id, 0, index + 1, state.supports_help()));
+            return Ok(stop.report_step(id, 0, index + 1, Some(state)));
         }
     }
     let progress = ctx
@@ -630,7 +655,7 @@ pub(super) async fn batch(
         // including the per-action sensitive confirmation where required.
         progress.record(id, i, true);
         if let Err(stop) = step.action.execute(server, ctx).await {
-            return Ok(stop.report_for(id, i, state.supports_help()));
+            return Ok(stop.report_for(id, i, Some(state)));
         }
         progress.record(id, i + 1, false);
         if i + 1 < n && step.settle_ms > 0 {
@@ -950,6 +975,7 @@ mod tests {
 
     #[test]
     fn observations_and_actions_agree_on_recovery_and_keep_existing_details() {
+        let (_dir, _owner, agent, _client) = crate::state::assistance::tests::phone();
         for (code, next) in [
             ("OWNER_ASSISTANCE", "handoff_status"),
             ("HELP_EXPIRED", "stop"),
@@ -960,7 +986,7 @@ mod tests {
         ] {
             let err = invalid(code);
             let read = observation_error(err.clone(), Some(7)).data.unwrap();
-            let act = with_recovery(err, false, Some(7)).data.unwrap();
+            let act = with_recovery(err, false, Some((&agent, 7))).data.unwrap();
             assert_eq!(read, act);
             assert_eq!(act["next"], next);
             assert_eq!(act["auto_retry"], false);
@@ -973,7 +999,7 @@ mod tests {
             observation_error(known, Some(7)).data.unwrap(),
             json!({"kept":true})
         );
-        for id in [None, Some(0)] {
+        for id in [None, Some((&agent, 0))] {
             assert!(
                 with_recovery(invalid("NO_FOCUSED_EDITOR"), true, id)
                     .data
@@ -982,29 +1008,41 @@ mod tests {
                     .is_none()
             );
         }
-        let manual = with_recovery(invalid("NO_FOCUSED_EDITOR"), true, Some(7))
+        let manual = with_recovery(invalid("NO_FOCUSED_EDITOR"), true, Some((&agent, 7)))
             .data
             .unwrap();
         assert_eq!(manual["handoff"]["reason"], "manual_input");
         let missing = || Stop::before("EDITOR_TREE_UNAVAILABLE");
-        let report = missing().report_for(7, 1, true).structured_content.unwrap();
+        let report = missing()
+            .report_for(7, 1, Some(&agent))
+            .structured_content
+            .unwrap();
         assert_eq!(report["handoff"]["reason"], "main_screen_input");
         assert_eq!(report["completed"], 1);
         assert_eq!(report["auto_retry"], false);
         assert!(
             missing()
-                .report_for(7, 1, false)
+                .report_for(7, 1, None)
                 .structured_content
                 .unwrap()
                 .get("handoff")
                 .is_none()
         );
         let batch = Stop::before("OWNER_ASSISTANCE")
-            .report_for(7, 1, true)
+            .report_for(7, 1, Some(&agent))
             .structured_content
             .unwrap();
         assert_eq!(batch["handoff"]["op"], "status");
         assert_eq!(batch["auto_retry"], false);
+        let mut vd = agent.active_vd(7).unwrap();
+        vd.input.after_handback = true;
+        agent.insert_vd_entry(vd).unwrap();
+        let report = missing()
+            .report_for(7, 1, Some(&agent))
+            .structured_content
+            .unwrap();
+        assert_eq!(report["next"], "verify_owner_result");
+        assert!(report.get("handoff").is_none());
     }
 
     #[test]

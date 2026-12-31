@@ -651,11 +651,18 @@ profile="$HOME/.config/phone-mcp/agents/workstation-a"
 
 - 若想确认点击后新出现了停止按钮，传 `"feedback":{"condition":"appeared","selector":{"desc":"Stop"},"wait_ms":1200}`。若按钮早已存在，`appeared` 不成立。`gone` 则要求之前有匹配项，之后全部消失。显式指定这些条件时，应用或副屏布局改变会中止比较。
 - 只看当前状态可以用 `present` 或 `unique`。给出选择器时默认用 `present`，省略选择器和条件时检查界面有没有变化。`wait_ms` 最长 2 秒，省略时只检查一次。JPEG 反馈也只采样一次。
-- 点输入框时可传 `"feedback":{"condition":"editor","wait_ms":700}`。已点过就直接调只读 `wait_for`，传 `{"display_id":2,"condition":"editor","package":"目标应用包名","timeout_ms":1000}`。这两种检查都不会点击、打字或切换键盘。它们只检查本屏当前应用是否公开了可核验的、已聚焦的非密码输入框。
+- 点输入框时给 `tap` 加上 `"feedback":{"condition":"editor","wait_ms":700}`，一次调用就能知道能否输入。如果已经点过但没有请求反馈，用只读 `wait_for`，传 `{"display_id":2,"condition":"editor","package":"目标应用包名","timeout_ms":1000}`。检查本身不会再次点击、打字或切换键盘。
 
 Prism 保留主屏的输入焦点。普通 Android 的[系统键盘会随顶层焦点切换](https://source.android.com/docs/core/display/multi_display/ime-support)，副屏里即使光标闪动，键盘也可能仍在服务主屏。Agent 能否写入取决于应用有没有公开可核验的编辑控件。
 
-`editor_state=focused` 表示刚才核验成功，写入时还会重新检查。`unverified` 表示找不到合格目标，`tree_unavailable` 表示 Android 没提供可用的编辑器树。`busy` 表示有编辑正在进行，`wrong_foreground` 表示目标应用尚未在前台。不要根据截图盲打或反复点按。若必须输入，可[请机主在主屏操作](#请机主接手)。
+| `editor_state` | 下一步 |
+| --- | --- |
+| `focused` | 当前应用公开了可核验、已聚焦的非密码输入框。调用 `input_text` 时会重新检查它。 |
+| `unverified` | 暂时找不到合格的输入框。先查看最新控件树，避免盲点。 |
+| `tree_unavailable` | 无法核验输入框。停止点按。确实需要输入且返回了 `handoff` 参数时，用它[请机主在主屏操作](#请机主接手)一次。 |
+| `busy` 或 `wrong_foreground` | 已有编辑正在进行，或应用尚未到前台。等状态稳定后重新观察。 |
+
+`tap` 的检查结果在 `feedback` 里，`wait_for` 直接返回检查结果。仅凭 `tree_unavailable` 无法判断触摸是否命中。机主交还后先核对画面，已完成的操作不要再做。若返回 `next=stop`，停止本次尝试。
 
 **输入文字**时，指定唯一的 `selector` 或 `eid`，也可以省略两者，使用该副屏上已有焦点的输入框。只允许可见、可用的非密码输入框。键盘弹出后输入框可以移动，工具仍会核对窗口、控件和输入类型。若收到 `EDITOR_CHANGED`，先重新观察。开启 `submit` 会请求输入框自身的输入法动作，应用可能只换行、移到下一项或不支持该动作。提交失败时文字可能已写入，先检查结果，避免重复输入或发送。
 
@@ -875,7 +882,9 @@ pin=$(openssl x509 -in "$profile/pki/client-act-cert.pem" -outform DER | sha384s
 
 **单独测主屏交还**可运行 `./scripts/test-emulator.sh --chat`。默认脚本在新模拟器里核对可用的 MCP 工具，通过 Manager 通知批准离线测试应用的 10 分钟会话。随后分别模拟机主已发送和只留草稿，检查交还后重开应用、回执、重复发送及副屏清理。此项只在终端显示统计，不输出画面、消息内容或回执。
 
-要观察真实客户端自己选择工具的过程，可在上面这条命令后加 `--client codex` 或 `--client agy`。这会使用本机登录和模型额度，把模拟任务和模拟画面交给所选模型。运行目录、配对和 Gateway 路由均为临时创建，应用范围只含离线测试应用。客户端的隐私和记录设置仍然适用。
+加 `--editor` 可多测一次输入框。应用会记录空输入框实际收到了几次点按，测试会检查 Agent 是否根据同一次点按的反馈决定下一步。省略它可测试直接请求接手的流程。
+
+要观察真实客户端自己选择工具的过程，可在上面这条命令后加 `--client codex` 或 `--client agy`。这会使用本机登录和模型额度，把模拟任务和模拟画面交给所选模型。运行目录、配对和 Gateway 路由均为临时创建，应用范围只含离线测试应用。终端只显示工具调用顺序、计时、图像大小及客户端上报的 Token 数量。客户端的隐私和记录设置仍然适用。
 
 测试脚本只在这次 `codex exec` 进程里为随机路由的 `tap` 设置[单工具审批](https://developers.openai.com/codex/config-reference/)。agy 测试只响应本次模拟路由中已列出的工具，每次只允许当前调用。两种测试均不写入现有客户端配置。
 

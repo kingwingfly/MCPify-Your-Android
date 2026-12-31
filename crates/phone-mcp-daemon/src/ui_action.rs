@@ -321,7 +321,14 @@ impl Feedback {
                 if !matched && wait_again(deadline).await {
                     continue;
                 }
-                (json!({"available":true,"editor_state":editor}), matched)
+                let mut report = editor.report(
+                    state,
+                    id,
+                    &response.foreground_pkg,
+                    response.action == "tap",
+                );
+                report["available"] = true.into();
+                (report, matched)
             } else {
                 let before = before?;
                 let after = ui_query::capture(state, id).await.ok()?;
@@ -346,7 +353,7 @@ impl Feedback {
                 (feedback, verification.matched)
             };
             feedback["matched"] = matched.into();
-            if !matched {
+            if !matched && feedback.get("next").is_none() {
                 feedback["next"] = "inspect_result_do_not_replay".into();
             }
             if self.wait_ms.unwrap_or(0) > 0 {

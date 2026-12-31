@@ -100,6 +100,7 @@ impl DaemonState {
                 created_seq: 0,
                 input: super::InputState {
                     needs_observation: entry.input.needs_observation,
+                    after_handback: entry.input.help_result == Some("returned"),
                     ..Default::default()
                 },
                 last_used_ms: now_epoch_ms(),

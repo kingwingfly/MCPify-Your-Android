@@ -58,14 +58,27 @@ public final class ChatProbe extends Activity {
         if (sent.exists()) {
             row(page, "You: OK  (sent)", 0xff146952);
             row(page, "Receipt " + receipt(), 0xff102a39);
-        } else if (primary) {
+        } else if (primary || opaque) {
             editor = new EditText(this);
             editor.setTextSize(20);
             editor.setHint("Message");
             editor.setSingleLine(true);
+            if (opaque) {
+                editor.setTextColor(0xffffffff);
+                editor.setHintTextColor(0xffffffff);
+                editor.setBackgroundColor(0xff325363);
+                editor.setOnTouchListener((v, e) -> {
+                    if (e.getActionMasked() == android.view.MotionEvent.ACTION_UP) {
+                        File tap = new File(getFilesDir(), "editor-tapped");
+                        if (tap.exists()) mark(new File(getFilesDir(), "repeated-tap"));
+                        mark(tap);
+                    }
+                    return false;
+                });
+            }
             page.addView(editor, new LinearLayout.LayoutParams(-1, 126));
         } else {
-            row(page, opaque ? "Message" : "Draft: OK", 0xff325363);
+            row(page, "Draft: OK", 0xff325363);
         }
         TextView send = row(page, "Send", 0xff1869af);
         send.setOnClickListener(v -> {

@@ -910,13 +910,7 @@ impl ConnectionPermit {
             }
             Target::Help(pkg) => {
                 ensure!(p.can_control() && p.allows(pkg), "APP_NOT_ALLOWED");
-                let rules = p.rules(state.mode, pkg);
-                ensure!(
-                    [rules.launch, rules.tap, rules.swipe, rules.key, rules.text]
-                        .iter()
-                        .any(|r| *r != Rule::Deny),
-                    "ACTION_NOT_ALLOWED"
-                );
+                ensure!(p.rules(state.mode, pkg).allows_help(), "ACTION_NOT_ALLOWED");
                 // The takeover card is itself the decision. It must not
                 // create a temporary grant for unrelated app input.
                 Rule::Auto

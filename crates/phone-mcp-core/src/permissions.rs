@@ -53,6 +53,13 @@ pub struct AppRules {
     pub destroy: Rule,
 }
 impl AppRules {
+    /// A help request must be about an app the identity can operate.
+    pub fn allows_help(self) -> bool {
+        [self.launch, self.tap, self.swipe, self.key, self.text]
+            .into_iter()
+            .any(|rule| rule != Rule::Deny)
+    }
+
     pub fn uniform(rule: Rule) -> Self {
         Self {
             launch: rule,
