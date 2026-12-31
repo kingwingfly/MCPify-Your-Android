@@ -5,8 +5,6 @@ import json
 import os
 from pathlib import Path
 import re
-import secrets
-import select
 import subprocess
 import sys
 import tarfile
@@ -63,12 +61,12 @@ def build_probe(*, touch=False):
 
     if touch:
         # Keep the calibration app independent of the IME, display and chat fixtures.
-        TOP_INSET_DEX.write_bytes(probe_dex(apk, ("FocusDisplayProbe", "TopInsetProbe"), ("TaskInset",)))
+        TOP_INSET_DEX.write_bytes(probe_dex(apk, ("TopInsetProbe",), ("TaskInset",)))
         dex = probe_dex(apk, ("TouchProbe",))
         outputs = ((TOUCH, TOUCH_APK),)
     else:
-        dex = probe_dex(apk, ("InputProbe", "KeyboardProbe", "DisplayImeProbe", "FocusDisplayProbe",
-                              "PasswordProbe", "ChatProbe"), ("EditorTarget", "MiniJson"))
+        dex = probe_dex(apk, ("InputProbe", "KeyboardProbe", "PasswordProbe", "ChatProbe"),
+                        ("EditorTarget", "MiniJson"))
         outputs = ((PACKAGE, APK), (PRIMARY, PRIMARY_APK), (CHAT, CHAT_APK), (IME, IME_APK))
     with tempfile.TemporaryDirectory() as temp:
         apk.SHARED_CACHE = Path(temp)
@@ -129,7 +127,7 @@ def probe_sections(apk, dex, package):
 
 
 @contextlib.contextmanager
-def keyboard_panel(guest, *, animate=True):
+def keyboard_panel(guest):
     """Select the blank test IME only inside our disposable guest."""
     guest.verify()
     panel = IME + "/" + PACKAGE + ".KeyboardProbe"
@@ -140,20 +138,18 @@ def keyboard_panel(guest, *, animate=True):
         guest.verify()
         require(panel in guest.shell("ime list -a -s").splitlines(), "Missing test keyboard")
         # The rest of this isolated guest runs with animations disabled.
-        if animate:
-            guest.shell("settings put global animator_duration_scale 1; "
-                        "settings put global transition_animation_scale 1; "
-                        "settings put global window_animation_scale 1")
+        guest.shell("settings put global animator_duration_scale 1; "
+                    "settings put global transition_animation_scale 1; "
+                    "settings put global window_animation_scale 1")
         guest.adb("shell", "ime", "enable", panel)
         guest.adb("shell", "ime", "set", panel)
         require(guest.shell("settings get secure default_input_method") == panel, "Test keyboard not selected")
         yield
     finally:
         guest.verify()
-        if animate:
-            guest.shell("settings put global animator_duration_scale 0; "
-                        "settings put global transition_animation_scale 0; "
-                        "settings put global window_animation_scale 0")
+        guest.shell("settings put global animator_duration_scale 0; "
+                    "settings put global transition_animation_scale 0; "
+                    "settings put global window_animation_scale 0")
         guest.adb("shell", "ime", "set", previous)
         require(b"Success" in guest.adb("uninstall", IME), "Keyboard fixture removal failed")
         require(previous == guest.shell("settings get secure default_input_method"), "Guest keyboard changed")
@@ -184,7 +180,7 @@ def ime_binding(guest):
     return owner, display, shown == "yes", connection
 
 
-def active_keyboard(guest, display, *, private=None):
+def primary_keyboard(guest, private=None):
     """Check system focus, per-display windows, keyboard placement and binding independently."""
     windows = guest.shell("dumpsys window displays | grep -E 'Display: mDisplayId=|mCurrentFocus='")
     focused = {}
@@ -196,132 +192,13 @@ def active_keyboard(guest, display, *, private=None):
         elif "mCurrentFocus=" in line:
             focused[current] = line
     top = guest.shell("dumpsys input | grep 'FocusedDisplayId:'")
-    expected = "control" if display else "primary"
-    require(top == f"FocusedDisplayId: {display}", f"System focus missing on {expected} display")
+    require(top == "FocusedDisplayId: 0", "Primary display lost system focus")
+    require(PRIMARY + "/" in focused.get(0, ""), "Primary editor window lost focus")
     if private is not None:
         require(PACKAGE + "/" in focused.get(private, ""), "Prism editor lost its own window focus")
-    if display:
-        require(PRIMARY + "/" not in focused.get(0, ""), "Control did not move focus off the primary")
-    package, owner = (PACKAGE, "probe") if display else (PRIMARY, "primary")
-    require(package + "/" in focused.get(display, ""), "Test editor window lost focus")
     served, token_display, shown, connection = ime_binding(guest)
-    require(served == owner and shown and token_display == str(display), "Keyboard did not follow system focus")
+    require(served == "primary" and shown and token_display == "0", "Keyboard left the primary editor")
     return connection
-
-
-def ime_policy(guest, did, *, overlay_policy=None):
-    require(type(did) is int and did > 0, "Cannot probe this display")
-    guest.verify()
-    args = str(did) if overlay_policy is None else f"{did} {overlay_policy}"
-    result = guest.shell(f"CLASSPATH=$(pm path {PACKAGE} | cut -d: -f2) "
-                         f"app_process64 /system/bin {PACKAGE}.DisplayImeProbe {args}")
-    require(result in ("policy=0", "policy=1"), "Unknown fixture display policy")
-    return int(result[-1])
-
-
-@contextlib.contextmanager
-def local_keyboard_control(guest):
-    # The guest starts without external displays. Only the stock Android
-    # simulated display gets a temporary policy change, never Prism's display.
-    guest.verify()
-    require(guest.shell("settings get global overlay_display_devices") == "null", "Existing guest overlay")
-    guest.shell("settings put global overlay_display_devices "
-                "'720x1280/300,own_content_only,should_show_system_decorations'")
-    try:
-        time.sleep(1)
-        displays = guest.shell("dumpsys window displays | grep 'Display: mDisplayId='")
-        ids = re.findall(r"Display: mDisplayId=([1-9]\d*) ", displays)
-        require(len(ids) == 1, "Expected one simulated display")
-        did = int(ids[0])
-        previous = ime_policy(guest, did)
-        try:
-            require(ime_policy(guest, did, overlay_policy=0) == 0, "Control requires local IME policy")
-            yield did
-        finally:
-            require(ime_policy(guest, did, overlay_policy=previous) == previous, "Control policy not restored")
-    finally:
-        guest.verify()
-        guest.shell(f"am force-stop {PACKAGE}; settings delete global overlay_display_devices")
-
-
-@contextlib.contextmanager
-def focus_display(guest, helper, *, allow_top):
-    """A separate shell process owns just this control. It cannot select an existing display."""
-    guest.verify()
-    mode = "allow-top" if allow_top else "keep-top"
-    cmd = (f"CLASSPATH=$(pm path {PACKAGE} | cut -d: -f2):{helper} "
-           f"app_process64 /system/bin {PACKAGE}.FocusDisplayProbe {mode}")
-    with process("adb", "-s", guest.serial, "shell", "-T", cmd) as worker:
-        require(select.select([worker.stdout], [], [], 12)[0], "Focus control startup timed out")
-        line = worker.stdout.readline(48).strip()
-        require(re.fullmatch(rb"ready=[1-9][0-9]*", line), "Focus display unavailable")
-        did = int(line[6:])
-        try:
-            require(ime_policy(guest, did) == 0, "Focus control did not use local IME policy")
-            yield did
-        finally:
-            if worker.poll() is None:
-                worker.stdin.write(b"\n")
-            require(worker.wait(timeout=8) == 0, "Focus display cleanup failed")
-
-
-def check_ime_delivery(guest, *, primary):
-    # Check receipts at the editors. A successful showSoftInput, an active
-    # client, or the IME returning true from performPrivateCommand is insufficient.
-    target, other = "editorPrimaryReceived", "editorReceived"
-    if not primary:
-        target, other = other, target
-    start = len(events(guest))
-    deadline = time.monotonic() + 4
-    while time.monotonic() < deadline:
-        time.sleep(.3)
-        sample = events(guest)[start:]
-        require(other not in sample, "IME traffic reached an editor outside the focused display")
-        if sample.count(target) >= 3:
-            return
-    raise RuntimeError("Focused editor did not receive repeated test IME signals")
-
-
-def check_private_focus(guest):
-    """Compare two identical private displays with just the top-focus flag changed."""
-    guest.verify()
-    helper = f"/data/local/tmp/prism_focus_{secrets.token_hex(8)}.dex"
-    guest.adb("push", ROOT / "phone-vd-host/dist/shell_helper.dex", helper)
-    try:
-        guest.shell(f"chmod 444 {helper}")
-        with keyboard_panel(guest, animate=False):
-            for allow_top in (False, True):
-                guest.verify()
-                guest.shell(f"am force-stop {PACKAGE}; am force-stop {PRIMARY}; "
-                            f"am start -W --display 0 -n {PRIMARY}/{PACKAGE}.InputProbe >/dev/null; "
-                            "sleep .6; input -d 0 tap 210 200; sleep 1")
-                original = active_keyboard(guest, 0)
-                check_ime_delivery(guest, primary=True)
-                with focus_display(guest, helper, allow_top=allow_top) as did:
-                    require(active_keyboard(guest, 0) == original, "Display creation interrupted the main IME")
-                    guest.shell(f"am start -W --display {did} -n {PACKAGE}/.InputProbe >/dev/null; sleep .7")
-                    if allow_top:
-                        require(guest.shell("dumpsys input | grep 'FocusedDisplayId:'") == f"FocusedDisplayId: {did}",
-                                "The control app did not acquire top focus at launch")
-                    else:
-                        require(active_keyboard(guest, 0, private=did) == original, "Launch moved the primary IME")
-                    start = len(events(guest))
-                    guest.shell(f"input -d {did} tap 210 200; sleep 1")
-                    markers = events(guest)[start:]
-                    require({"editorTapped", "editorCreated", "editorFocused", "editorAcceptedRequest",
-                             "editorActive"} <= set(markers), "Editor failed to acquire local focus")
-                    if allow_top:
-                        active_keyboard(guest, did)
-                    else:
-                        require(active_keyboard(guest, 0, private=did) == original, "Tap moved the primary IME")
-                    check_ime_delivery(guest, primary=not allow_top)
-                    guest.shell("input -d 0 tap 210 200; sleep 1")
-                    restored = active_keyboard(guest, 0, private=did)
-                    require((restored != original) == allow_top, "Unexpected primary connection lifetime")
-                    check_ime_delivery(guest, primary=True)
-    finally:
-        guest.verify()
-        guest.shell(f"am force-stop {PACKAGE}; rm -f {helper}")
 
 
 def check_concurrent_ime(guest, invoke):
@@ -332,45 +209,33 @@ def check_concurrent_ime(guest, invoke):
         guest.shell(f"am force-stop {PACKAGE}; am start -W --display 0 -n {PRIMARY}/{PACKAGE}.InputProbe >/dev/null; "
                     "sleep 1; input -d 0 tap 210 200; sleep 1")
         require("editorPasswordTypes" in events(guest), "A revealed password field escaped classification")
-        original = active_keyboard(guest, 0)
+        original = primary_keyboard(guest)
         created = invoke("manage_virtual_display", op="create", name="ime-test",
                          package=PACKAGE, width=720, height=1280, dpi=300)
         did = created["virtual_display"]["display_id"]
         require(did > 0 and created["launch"]["ready"], "IME display unavailable")
         try:
-            require(ime_policy(guest, did) == 0, "Prism display did not receive local IME policy")
-            require(active_keyboard(guest, 0, private=did) == original, "Display launch changed the keyboard")
+            require(primary_keyboard(guest, did) == original, "Display launch changed the keyboard")
             start = len(events(guest))
-            invoke("tap", display_id=did, expected_package=PACKAGE, x=210, y=200)
+            args = dict(display_id=did, expected_package=PACKAGE)
+            result = invoke("tap", **args, x=210, y=200, feedback={"condition": "editor", "wait_ms": 700})
             time.sleep(1)
             markers = events(guest)[start:]
             require({"editorTapped", "editorFocused", "editorCreated", "editorRequested"} <= set(markers),
                     "Private editor did not receive the tap, gain focus, create a connection and request the IME")
-            require(active_keyboard(guest, 0, private=did) == original, "MCP displaced the primary keyboard")
+            require(primary_keyboard(guest, did) == original, "MCP displaced the primary keyboard")
+            feedback = result["feedback"]
+            require(feedback["editor_state"] == "tree_unavailable"
+                    and not feedback["matched"] and not feedback["auto_retry"] and "handoff" not in feedback,
+                    "Unexpected private-display editor visibility on this pinned image")
+            invoke("input_text", **args, text="probe", expected="EDITOR_TREE_UNAVAILABLE")
+            require(not any(x.endswith("Changed") for x in events(guest)[start:]), "An unverified edit wrote text")
             start = len(events(guest))
             guest.shell("input -d 0 tap 290 195; sleep .6")
             require("editorPrimaryTapped" in events(guest)[start:], "Primary editor missed the return tap")
-            require(active_keyboard(guest, 0, private=did) == original, "Primary keyboard was rebound")
+            require(primary_keyboard(guest, did) == original, "Primary keyboard was rebound")
         finally:
             invoke("manage_virtual_display", op="destroy", display_id=did)
-
-        # Positive control with the same editor, local policy and geometry.
-        # The simulated display can take top focus. Only the guest driver taps it.
-        with local_keyboard_control(guest) as control:
-            # Android may focus the secondary launcher as soon as the display
-            # appears. Establish the primary baseline after that transition.
-            guest.shell(f"am force-stop {PACKAGE}; input -d 0 tap 800 190; sleep 1")
-            before_control = active_keyboard(guest, 0)
-            start = len(events(guest))
-            guest.shell(f"am start -W --display {control} -n {PACKAGE}/.InputProbe >/dev/null; "
-                        f"sleep 1; input -d {control} tap 210 200; sleep 1")
-            require({"editorFocused", "editorRequested"} <= set(events(guest)[start:]),
-                    "Control editor did not gain focus and request the keyboard")
-            active_keyboard(guest, control)
-            # The right edge of the primary editor is outside the simulated display.
-            guest.shell("input -d 0 tap 800 190; sleep 1")
-            require(active_keyboard(guest, 0) != before_control, "Expected a fresh connection after focus returned")
-        check_private_focus(guest)
     finally:
         guest.verify()
         require(b"Success" in guest.adb("uninstall", PRIMARY), "Primary editor removal failed")
@@ -507,7 +372,8 @@ def check_input(guest, home):
                         and feedback["timed_out"] != feedback["matched"]
                         and "snapshot_id" not in feedback, "Tap feedback disagreed with a fresh editor check")
                 if not feedback["matched"]:
-                    require(feedback["next"] == "inspect_result_do_not_replay", "Unsafe advice after a tap")
+                    expected = "ask_user_to_enter_text" if focus == "tree_unavailable" else "inspect_result_do_not_replay"
+                    require(feedback["next"] == expected and "handoff" not in feedback, "Unsafe advice after a tap")
                 require(events(guest).count("editorTapped") == tapped and (ime_binding(guest)[0] == "probe") == vd_ime,
                         "Focus check tapped or redirected the keyboard")
                 info, images = tree(image_if_sparse=True)

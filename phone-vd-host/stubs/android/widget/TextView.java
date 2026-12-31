@@ -5,6 +5,7 @@ public class TextView extends View {
     public TextView(Context context) { super(context); }
     public void setText(CharSequence text) {}
     public CharSequence getText() { return ""; }
+    protected void onTextChanged(CharSequence text, int start, int before, int count) {}
     public void setHint(CharSequence hint) {}
     public void setHintTextColor(int color) {}
     public void setTextColor(int color) {}

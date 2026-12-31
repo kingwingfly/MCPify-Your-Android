@@ -32,19 +32,15 @@ public final class InputProbe extends Activity {
         if (primary) io.local.vdhost.PasswordProbe.check(this);
         String marker = primary ? "PRISM_PROBE editorPrimary" : "PRISM_PROBE editor";
         EditText field = new EditText(this) {
-            @Override public InputConnection onCreateInputConnection(EditorInfo attrs) {
-                InputConnection connection = super.onCreateInputConnection(attrs);
-                if (connection != null) {
-                    attrs.privateImeOptions = KeyboardProbe.PING;
-                    System.out.println(marker + "Created");
-                }
-                return connection;
+            @Override protected void onTextChanged(CharSequence text, int start, int before, int count) {
+                super.onTextChanged(text, start, before, count);
+                if (count > 0) System.out.println(marker + "Changed");
             }
 
-            @Override public boolean onPrivateIMECommand(String action, Bundle data) {
-                if (!KeyboardProbe.PING.equals(action)) return super.onPrivateIMECommand(action, data);
-                System.out.println(marker + "Received");
-                return true;
+            @Override public InputConnection onCreateInputConnection(EditorInfo attrs) {
+                InputConnection connection = super.onCreateInputConnection(attrs);
+                if (connection != null) System.out.println(marker + "Created");
+                return connection;
             }
         };
         field.setOnTouchListener((v, e) -> {
@@ -56,14 +52,8 @@ public final class InputProbe extends Activity {
                     // App-local focus and IME binding can diverge on a private display.
                     if (v.isFocused()) System.out.println(marker + "Focused");
                     InputMethodManager ime = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-                    boolean requested = ime.showSoftInput(v, 0);
+                    ime.showSoftInput(v, 0);
                     System.out.println(marker + "Requested");
-                    if (requested) System.out.println(marker + "AcceptedRequest");
-                    new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                        if (v.getWindowToken() != null && v.isFocused()) {
-                            System.out.println(marker + (ime.isActive(v) ? "Active" : "Inactive"));
-                        }
-                    }, 350);
                 }, 150);
             }
             return false;

@@ -7,7 +7,6 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
 import android.view.inputmethod.EditorInfo;
-import android.view.inputmethod.InputConnection;
 import android.widget.FrameLayout;
 
 import static android.view.ViewGroup.LayoutParams.MATCH_PARENT;
@@ -17,32 +16,6 @@ public final class KeyboardProbe extends InputMethodService {
     private static final int MAX_HEIGHT = 880;
     private static final int NORMAL_HEIGHT = 720;
     private int height;
-
-    // A fixed, empty signal lets the synthetic editors prove which one actually
-    // receives IME traffic. Never keep an InputConnection across callbacks.
-    static final String PING = "io.local.prismimeprobe.PING";
-    private final Handler handler = new Handler(Looper.getMainLooper());
-    private int remainingSignals;
-
-    private static boolean optedIn(EditorInfo editor) {
-        return editor != null && PING.equals(editor.privateImeOptions)
-                && ("io.local.prisminputprobe".equals(editor.packageName)
-                    || "io.local.prismprimaryprobe".equals(editor.packageName));
-    }
-
-    private final Runnable signal = new Runnable() {
-        @Override public void run() {
-            if (!optedIn(getCurrentInputEditorInfo())) return;
-            InputConnection current = getCurrentInputConnection();
-            if (current != null) current.performPrivateCommand(PING, null);
-            if (--remainingSignals > 0) handler.postDelayed(this, 200);
-        }
-    };
-
-    @Override public void onFinishInput() {
-        handler.removeCallbacks(signal);
-        super.onFinishInput();
-    }
 
     private static boolean isDisplay(EditorInfo editor) {
         return editor != null && "io.local.vdhost".equals(editor.packageName);
@@ -64,11 +37,6 @@ public final class KeyboardProbe extends InputMethodService {
 
     @Override public void onStartInput(EditorInfo editor, boolean restarting) {
         super.onStartInput(editor, restarting);
-        handler.removeCallbacks(signal);
-        if (optedIn(editor)) {
-            remainingSignals = 150;
-            handler.post(signal);
-        }
         if (!isDisplay(editor) || restarting) return;
         // Request a real IME inset independently of whether this AOSP image
         // exposes an accessibility tree for the private display.

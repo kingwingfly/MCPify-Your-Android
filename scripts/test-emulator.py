@@ -680,9 +680,8 @@ def main():
                     summary["success"] = True
                     return
                 summary["input"] = check_input(guest, home)
-                passed("Continuous path, double tap, invalid batch, client disconnect and IME comparison")
-                passed("Same local IME policy, primary binding preserved on Prism and moved on control focus")
-                passed("Private display focus flag, IME signal delivery and primary connection lifetime")
+                passed("Continuous path, double tap, invalid batch and client disconnect")
+                passed("Private editor checks preserved the primary keyboard connection and both empty fields")
                 passed("Empty text, visible, web and numeric password fields remain protected after unmasking")
                 passed("Optional sparse image, no blind text entry and secure window rejection")
                 install(guest, home)

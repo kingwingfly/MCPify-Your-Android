@@ -169,7 +169,7 @@ def exercise_insets(guest, worker, primary):
     guest.shell(f"am start -W --display {did} -n {TOUCH}/.TouchProbe >/dev/null; sleep 1")
     baseline = None
     results = []
-    for top, bottom in ((0, 0), (1, 0), (1, 566), (1, 0), (45, 0), (90, 0), (135, 0), (0, 0)):
+    for top, bottom in ((0, 0), (1, 0), (1, 566), (1, 0), (0, 0)):
         require(probe_line(worker, b"n") == f"top={top} bottom={bottom}".encode(), "Inset transaction failed")
         # Wait for the application to report what Android actually dispatched.
         deadline = time.monotonic() + 4

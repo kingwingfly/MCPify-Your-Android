@@ -94,7 +94,49 @@ Gateway 可在[导出客户端配置](README.md#客户端配置)时为单条路�
 - Linux GPUI 的字体和桌面集成依赖引入 [ttf-parser](https://rustsec.org/advisories/RUSTSEC-2026-0192.html)、[zbus_names](https://rustsec.org/advisories/RUSTSEC-2026-0371.html)、[zvariant](https://rustsec.org/advisories/RUSTSEC-2026-0370.html) 和 [zvariant_derive](https://rustsec.org/advisories/RUSTSEC-2026-0372.html)。
 - [paste](https://rustsec.org/advisories/RUSTSEC-2024-0436.html) 出现在查看器锁文件中，未进入这次 Linux 或 Android 的常规和构建依赖树。以上均为间接依赖，暂未强制替换。
 
+## 微信文本输入实验归档
+
+2026-12-31 暂停微信副屏自动输入的专项适配。保留微信首页的 1 像素顶栏修复、通用输入安全检查和机主接手。微信的通知捕获、会话授权和订阅不受影响。
+
+**当前用法**　首次点按时请求 `feedback.condition=editor`。已经点过时，用 `wait_for(condition="editor")` 检查。若返回 `tree_unavailable`，停止点按和试写。确需输入且返回了 `handoff` 参数时，按提示请机主在主屏完成。明确交还后按返回的参数重开一次，先核对结果，避免重发。真机「文件传输助手」已验证接手、交还及气泡恢复，未代发消息。
+
+| 排查方向 | 对照与结果 | 结论范围 |
+| --- | --- | --- |
+| 微信与 QQ | 同一台 Android 17 手机，副屏初始尺寸 992 × 1748、420 dpi。压缩、完整和刷新后三种读取中，微信主屏和副屏各只有一个不可见根节点，QQ 两端各能核验一个编辑器。微信主屏能手动输入，气泡内点聊天框时光标和键盘都没出现，点搜索框时只有光标。 | 键盘、应用焦点和可核验控件需要分别判断。未确定微信缺少节点的原因。 |
+| 触摸与双顶栏 | 真机测试应用四个点均命中。微信同一任务顶部预留按 0 → 1 → 0 → 1 → 0 像素切换，双排图标随之消失和复现。输入框在点按和切换前后均返回 `tree_unavailable`。 | 顶栏修复只作用于 `com.tencent.mm`。没有依据平移全局触点，也无法证明微信内部的实际命中区域。 |
+| 输入连接与窗口 | Android 16 AOSP 隔离模拟器上，私有副屏的普通输入框能收到触摸、获得焦点和创建输入连接。允许它抢占顶层焦点会移走主屏键盘，仍没有可访问的应用窗口。系统模拟显示器仅在无系统栏且占用顶层焦点时通过校验。 | 未找到既保留主屏焦点又能核验目标的方案。模拟器与厂商系统表现不同。 |
+| 其他写入依据 | 测试应用自行设置文字能成功。自动填充对非顶层任务的请求被拒绝，还可能错过文本框变成密码框的变化。 | 应用内写入、光标、截图或过期的输入类型都不能授权远程输入。 |
+
+**清理范围**　已删除切换副屏顶层焦点与输入法策略、发送键盘测试信号、统计窗口和让测试应用自行写入的实验代码。实验中的 `editor_reason` 已从 MCP 接口移除，通用 `editor_state` 仍然可用。下文保留当时的测量记录。早期焦点对照代码可在提交 `89b04f6` 中查阅。
+
+若以后重启研究，先用零权限测试应用证明主屏连接不变、目标可核验，且密码框和失焦窗口均被拒绝。
+
 ## 验证记录
+
+2026-12-31 **微信输入实验归档后**
+
+删除专门改变顶层焦点的对照后，Android 16 常规回归从 18 项变为 17 项，全部通过。保留了主屏键盘连接不变、未核验时两端均未写入、密码框保护及气泡键盘重排检查。首次模拟器等待 ADB 超时，临时内存盘上的实例也未启动。磁盘负载下降后用原命令和原 SDK 复跑通过，未更改超时或设备校验。
+
+只保留正式布局使用的顶部 0、1 像素和底部键盘占位组合。`--touch` 的 5 轮共 20 个测试点偏差均为 0 像素，MCP、竖屏气泡、重排后的 MCP 和横屏气泡最大单轴误差依次为 0、0、1、1 像素。`--chat --editor` 离线脚本验证交还后已发送和仅有草稿两种情况，均有一张回执，无空发、重发或遗留副屏。未连接正式手机，未调用模型。
+
+工作区 293 项通过，7 项默认忽略。格式、Clippy、Java 回归、六个 APK 签名与权限、ARM64 daemon 及独立 DEX 构建均通过。
+
+2026-12-31 **副屏编辑器与主屏接手（归档前）**
+
+Android 16 AOSP 隔离模拟器上，主屏键盘保持原连接。副屏的普通输入框收到触摸，在应用内获得焦点并创建了输入连接，`tap` 却报告 `tree_unavailable / window_unavailable`。强制尝试一次 `input_text` 的负例返回 `EDITOR_TREE_UNAVAILABLE`，两边文字都未改变。随后只让当时的模拟应用对自己的空输入框执行 `ACTION_SET_TEXT`，仅副屏发生一次变化，主屏连接仍保持原样。
+
+对照两块私有副屏时，允许副屏取得顶层焦点会把键盘从主屏移走，两组都没有可访问的应用窗口。Android 16 分别检查[输入法目标和顶层焦点](https://android.googlesource.com/platform/frameworks/base/+/android-16.0.0_r2/services/core/java/com/android/server/wm/WindowManagerService.java#8246)与[私有虚拟显示器的归属](https://github.com/aosp-mirror/platform_frameworks_base/blob/android-16.0.0_r2/services/accessibility/java/com/android/server/accessibility/AccessibilityManagerService.java#L5241-L5255)。不能据此推断 Android 17 厂商系统上的微信为什么只公开不可见根节点。保留原有私有显示标志、主屏焦点保护和写入前校验。此次未使用正式手机。
+
+另外用 Android 的系统模拟显示器做对照。两组都使用同一个测试输入框、720 × 1280、300 dpi 和本地输入法策略。当时的只读探针只统计目标副屏的应用窗口数量，并调用正式版的窗口选择和编辑器校验，不执行写入。
+
+| 系统模拟显示器 | 顶层焦点 | 可见应用窗口数 | 编辑器校验 |
+| --- | --- | ---: | --- |
+| 无系统栏 | 副屏 | 1 | 通过 |
+| 无系统栏 | 切回主屏 | 1 | 拒绝 |
+| 有系统栏 | 副屏 | 1 | 拒绝 |
+| 有系统栏 | 切回主屏 | 1 | 拒绝 |
+
+唯一通过的组合占用了主屏原来的键盘焦点。系统模拟显示器与 Prism 私有副屏的窗口可见性不同，无法据此建议隐藏微信的系统栏或改变副屏类型。
 
 2026-12-31 **通用编辑反馈和机主交还**
 
@@ -230,14 +272,14 @@ Android 17 真机。独立 shell daemon 和临时身份只允许微信，在同�
 
 2026-12-30 **两块私有显示器的输入法对照**
 
-在一次性 Android 16 AOSP 模拟器上，主屏和副屏使用相同的空输入框、不同的应用进程。先让主屏连上测试键盘，再分别创建两块 720 × 1280、300 dpi 的私有副屏。两组都保留独立窗口焦点和本地输入法策略。[测试进程](phone-vd-host/tests/FocusDisplayProbe.java)复用正式助手的显示参数和离屏表面，只在第二组创建时去掉 `STEAL_TOP_FOCUS_DISABLED`。两组都观察到副屏输入框有焦点、创建了 `InputConnection`，且 `showSoftInput` 和 `isActive(view)` 均返回真。
+在一次性 Android 16 AOSP 模拟器上，主屏和副屏使用相同的空输入框、不同的应用进程。先让主屏连上测试键盘，再分别创建两块 720 × 1280、300 dpi 的私有副屏。两组都保留独立窗口焦点和本地输入法策略。当时的测试进程复用正式助手的显示参数和离屏表面，只在第二组创建时去掉 `STEAL_TOP_FOCUS_DISABLED`。两组都观察到副屏输入框有焦点、创建了 `InputConnection`，且 `showSoftInput` 和 `isActive(view)` 均返回真。
 
 | 单个变量 | 启动副屏应用 | 点副屏空输入框后的信号接收者 | 再点主屏输入框 |
 | --- | --- | --- | --- |
 | 保留主屏焦点保护 | 主屏继续持有顶层焦点 | 仅主屏 | 主屏连接保持原样 |
 | 允许副屏取得顶层焦点 | 主屏窗口失焦 | 仅副屏 | 主屏建立新连接，副屏仍有本屏窗口焦点，但收不到信号 |
 
-[测试键盘](phone-vd-host/tests/KeyboardProbe.java)单独安装，只向两个明确参与的空输入框发固定的[无正文信号](https://developer.android.com/reference/android/view/inputmethod/InputConnection#performPrivateCommand(java.lang.String,%20android.os.Bundle))。以接收端回调为准，每个稳定阶段至少收到三次，另一端应为零。另核对系统焦点、输入法所在屏幕和当前连接，报告不保留连接标识。恢复原键盘后卸载测试组件。六个正式 APK 和独立 DEX 都检查测试类是否混入。
+实验版测试键盘单独安装，只向两个明确参与的空输入框发固定的[无正文信号](https://developer.android.com/reference/android/view/inputmethod/InputConnection#performPrivateCommand(java.lang.String,%20android.os.Bundle))。以接收端回调为准，每个稳定阶段至少收到三次，另一端应为零。另核对系统焦点、输入法所在屏幕和当前连接，报告不保留连接标识。恢复原键盘后卸载测试组件。六个正式 APK 和独立 DEX 都检查测试类是否混入。
 
 Android 16 的[窗口管理服务](https://android.googlesource.com/platform/frameworks/base/+/android-16.0.0_r2/services/core/java/com/android/server/wm/WindowManagerService.java#8227)会比较客户端所在屏幕和顶层焦点屏幕。系统在[受理输入请求](https://raw.githubusercontent.com/aosp-mirror/platform_frameworks_base/android-16.0.0_r2/services/core/java/com/android/server/inputmethod/InputMethodManagerService.java#L3559-L3580)时先执行该检查，随后才可能[为虚拟设备切换输入法](https://raw.githubusercontent.com/aosp-mirror/platform_frameworks_base/android-16.0.0_r2/services/core/java/com/android/server/inputmethod/InputMethodManagerService.java#L1941-L1953)。这个同用户实验没有获得并行的两条系统键盘连接。保留正式版的焦点保护、可核验编辑器和机主接手路径。未操作正式手机，也未验证 Android 17 厂商定制行为或微信的内部实现。
 
@@ -386,7 +428,7 @@ Android 16 的[窗口管理服务](https://android.googlesource.com/platform/fra
 
 2026-12-28 **主屏与副屏同时请求系统键盘**
 
-在全新的 Android 16 AOSP 模拟器上使用两个独立包，均运行同一份普通输入框代码。先让主屏输入框连上系统键盘，再点副屏输入框。副屏尺寸均为 720 × 1280、300 dpi。[测试探针](phone-vd-host/tests/DisplayImeProbe.java)回读了两块副屏的本地输入法策略。它只能在模拟器里修改 Android 自带的模拟显示器，不能修改 Prism 副屏或主屏。
+在全新的 Android 16 AOSP 模拟器上使用两个独立包，均运行同一份普通输入框代码。先让主屏输入框连上系统键盘，再点副屏输入框。副屏尺寸均为 720 × 1280、300 dpi。当时的测试探针回读了两块副屏的本地输入法策略。它只能在模拟器里修改 Android 自带的模拟显示器，不能修改 Prism 副屏或主屏。
 
 | 场景 | 系统顶层焦点 | 系统键盘和正在服务的编辑器 |
 | --- | --- | --- |
@@ -394,7 +436,7 @@ Android 16 的[窗口管理服务](https://android.googlesource.com/platform/fra
 | 在 Android 自带的模拟显示器点相同输入框 | 模拟显示器，主屏窗口失焦 | 键盘和输入连接一起切到模拟显示器 |
 | 点回主屏输入框 | 主屏 | 主屏重新建立输入连接 |
 
-私有副屏上的应用收到触摸，`onCreateInputConnection` 返回了非空对象，随后显式调用了 `showSoftInput`。这些回调不足以证明系统输入法已绑定这个编辑器。[回归测试](scripts/emulator_input.py)同时检查每屏的焦点窗口、顶层输入焦点、键盘所在屏幕和输入法的当前连接。报告不保存连接标识。
+私有副屏上的应用收到触摸，`onCreateInputConnection` 返回了非空对象，随后显式调用了 `showSoftInput`。这些回调不足以证明系统输入法已绑定这个编辑器。此次实验同时检查每屏的焦点窗口、顶层输入焦点、键盘所在屏幕和输入法的当前连接。报告不保存连接标识。
 
 这符合 [Android 多屏输入法说明](https://source.android.com/docs/core/display/multi_display/ime-support)和 [AOSP 的输入法焦点检查](https://raw.githubusercontent.com/aosp-mirror/platform_frameworks_base/master/services/core/java/com/android/server/wm/WindowManagerService.java#L7699-L7741)。AOSP 给虚拟设备[选择自定义输入法](https://raw.githubusercontent.com/aosp-mirror/platform_frameworks_base/master/services/core/java/com/android/server/inputmethod/InputMethodManagerService.java#L2023-L2031)时也会切换当前输入法，启动输入前仍会[校验窗口和屏幕焦点](https://raw.githubusercontent.com/aosp-mirror/platform_frameworks_base/master/services/core/java/com/android/server/inputmethod/InputMethodManagerService.java#L3547-L3569)。
 
@@ -793,7 +835,7 @@ Android 17 真机覆盖安装 root Manager 后，配对、授权和开关状态�
 
 已验证真实 agy 初始化。若要复测模型主动发起订阅查询，继续用独立的只读测试路由和模拟通知，核对单次授权、订阅列表和会话选择，只记录固定的成功或失败分类。
 
-1. **输入框与接手。** 用模拟应用比较能核验编辑器和控件树不可用的两条路径。让客户端根据 `tap` 的 `feedback.condition=editor` 结果选择输入或请求机主接手。记录重复点按次数，核对交还后的草稿和已发送状态。真机多连接单条撤权已经通过，后续 Codex 更新时复测原会话的工具发现。
+1. **工具发现与重连。** 真机多连接单条撤权已经通过，后续 Codex 更新时复测原会话的工具发现。关注 daemon 重启后首次 `tools/list` 的恢复情况。
 2. **局域网地址变化。** 经机主许可，在可信 Wi-Fi 实测地址变化后手机停止监听、机主重新选择地址、更新本机别名和原 MCP 客户端恢复。已在隔离网络覆盖这些状态，真机验证过固定地址和别名冷启动。
 3. **新设备接入。** 用独立测试身份在 GNOME Wayland 面板走完 USB 申请、手机批准、取回和打开投屏。已用原配对实测拔线、直连投屏、重新授权和关闭监听。经机主同意后，可另在允许组播的可信 Wi-Fi 下验证新设备扫码、核对指纹、无 USB 冷启动发现和地址变化。
 4. **非 root 真机。** 在独立的无 root ARM64 手机上复测首次安装、无线调试启动 Shizuku、重启恢复和厂商后台限制。保留现用 root 设备的服务与配对。

@@ -1,7 +1,11 @@
 package io.local.vdhost;
 
+import android.content.Context;
 import android.graphics.Bitmap;
-import io.local.prisminputprobe.FocusDisplayProbe;
+import android.hardware.display.DisplayManager;
+import android.hardware.display.VirtualDisplay;
+import android.media.ImageReader;
+import android.os.Looper;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Collections;
@@ -9,11 +13,37 @@ import java.util.Collections;
 /** One shell-owned control display in the disposable API 36 guest. No target argument. */
 public final class TopInsetProbe {
     private static final int WIDTH = 992, HEIGHT = 1748;
+    private static final int OWN_FOCUS = 0x4000, STEAL_TOP_FOCUS_DISABLED = 0x10000;
     private static final String PACKAGE = "io.local.prismtouchprobe";
 
     public static void main(String[] args) throws Exception {
         if (args.length != 0) throw new IllegalArgumentException();
-        FocusDisplayProbe.withDisplay(WIDTH, HEIGHT, 420, false, TopInsetProbe::run);
+        Method get = Class.forName("android.os.SystemProperties").getMethod("get", String.class);
+        if (!"1".equals(get.invoke(null, "ro.boot.qemu")) || android.os.Process.myUid() != 2000
+                || !"36".equals(get.invoke(null, "ro.build.version.sdk"))) throw new IllegalArgumentException();
+        Looper.prepareMainLooper();
+        Class<?> helper = Class.forName("io.local.vdhost.ShellHelper");
+        Field defaults = helper.getDeclaredField("VD_FLAGS_LOCKSCREEN_OFF");
+        defaults.setAccessible(true);
+        int flags = defaults.getInt(null);
+        if ((flags & (OWN_FOCUS | STEAL_TOP_FOCUS_DISABLED)) != (OWN_FOCUS | STEAL_TOP_FOCUS_DISABLED)
+                || (flags & (0x1 | 0x4 | 0x1000)) != 0) throw new IllegalStateException();
+        Method context = helper.getDeclaredMethod("getOrCreateFakeShellContextLocked");
+        Method reader = helper.getDeclaredMethod("createOffscreenReaderLocked", int.class, int.class);
+        context.setAccessible(true);
+        reader.setAccessible(true);
+        DisplayManager manager = new DisplayManager((Context) context.invoke(null));
+        try (ImageReader sink = (ImageReader) reader.invoke(null, WIDTH, HEIGHT)) {
+            VirtualDisplay vd = manager.createVirtualDisplay("prism_inset_test", WIDTH, HEIGHT, 420, sink.getSurface(), flags);
+            if (vd == null) throw new IllegalStateException("Inset test display unavailable");
+            try {
+                int id = vd.getDisplay().getDisplayId();
+                if (id <= 0) throw new IllegalStateException();
+                run(id, helper);
+            } finally {
+                vd.release();
+            }
+        }
         System.exit(0);
     }
 
@@ -32,7 +62,7 @@ public final class TopInsetProbe {
             // Change one source at a time. The lower source uses the same
             // TaskInset implementation as the Bubble's keyboard occlusion.
             for (int[] pair : new int[][] {
-                    {0, 0}, {1, 0}, {1, 566}, {1, 0}, {45, 0}, {90, 0}, {135, 0}, {0, 0}
+                    {0, 0}, {1, 0}, {1, 566}, {1, 0}, {0, 0}
             }) {
                 int top = pair[0], bottom = pair[1];
                 if (System.in.read() != 'n') return;

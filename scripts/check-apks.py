@@ -213,7 +213,7 @@ def check_signers(apk):
 
 
 def check_no_test_probes(dex):
-    for marker in (b"FocusDisplayProbe", b"KeyboardProbe", b"io.local.prismimeprobe.PING",
+    for marker in (b"ChatProbe", b"PasswordProbe", b"KeyboardProbe",
                    b"Lio/local/prisminputprobe/", b"PRISM_PROBE ", b"TouchProbe", b"PRISM_TOUCH ",
                    b"TopInsetProbe", b"PRISM_TOP "):
         assert marker not in dex, "Emulator fixture in production DEX"
