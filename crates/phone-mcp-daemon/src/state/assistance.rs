@@ -640,7 +640,7 @@ impl DaemonState {
         }
         self.check_help_unlocked().await?;
         let dir = std::fs::File::open(&self.paths.pki_dir)?;
-        dir.try_lock().context("PKI_BUSY")?;
+        let _lock = crate::authority::PkiLock::acquire(&dir).context("PKI_BUSY")?;
         super::approval::current(&self.paths, client)?;
         let current = self.active_vd(id).context("HELP_EXPIRED")?;
         ensure!(
@@ -752,7 +752,7 @@ impl DaemonState {
         self.check_help_unlocked().await?;
         {
             let dir = std::fs::File::open(&self.paths.pki_dir)?;
-            dir.try_lock().context("PKI_BUSY")?;
+            let _lock = crate::authority::PkiLock::acquire(&dir).context("PKI_BUSY")?;
             super::approval::current(&self.paths, client)?;
             ensure!(
                 client.policy.can_control() && client.policy.allows(&h.package),

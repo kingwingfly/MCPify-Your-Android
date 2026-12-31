@@ -157,12 +157,29 @@ pub async fn apply_local_decision(paths: &ModePaths, choice: LocalDecision) -> R
     Ok(())
 }
 
+/// Release the directory lock at the end of the critical section. A concurrent
+/// fork can retain the open file description until exec, delaying close-based
+/// release even after this process has dropped its copy of the descriptor.
+pub(crate) struct PkiLock<'a>(&'a fs::File);
+
+impl<'a> PkiLock<'a> {
+    pub(crate) fn acquire(dir: &'a fs::File) -> std::result::Result<Self, fs::TryLockError> {
+        dir.try_lock()?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for PkiLock<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub fn run(paths: &ModePaths, operation: Operation) -> Result<()> {
     crate::sys_unix::disable_core_dumps()?;
     paths.ensure_dirs()?;
-    let lock = fs::File::open(&paths.pki_dir)?;
-    lock.try_lock()
-        .context("another local PKI update is running")?;
+    let dir = fs::File::open(&paths.pki_dir)?;
+    let _lock = PkiLock::acquire(&dir).context("another local PKI update is running")?;
     if !matches!(operation, Operation::Init) {
         ensure!(
             paths.pki_dir.join("authority.json").is_file(),
@@ -725,6 +742,31 @@ fn revoke(paths: &ModePaths, name: &str) -> Result<()> {
 mod tests {
     use super::*;
     use phone_mcp_core::{pqc::generate_client_csr, types::RuntimeMode};
+
+    #[test]
+    fn pki_lock_ends_with_the_guard_even_if_a_descriptor_survives() {
+        let root = tempfile::tempdir().unwrap();
+        let open = || fs::File::open(root.path()).unwrap();
+        let first = open();
+        let second = open();
+        let lock = PkiLock::acquire(&first).unwrap();
+        // A clone keeps the same open file description as a forked child.
+        let inherited = first.try_clone().unwrap();
+        assert!(matches!(
+            PkiLock::acquire(&second),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(lock);
+        drop(first);
+        let next = PkiLock::acquire(&second).unwrap();
+        drop(inherited);
+        assert!(matches!(
+            open().try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(next);
+        open().try_lock().unwrap();
+    }
 
     #[test]
     fn phone_issues_distinct_scoped_pairs_and_revokes_by_name() {

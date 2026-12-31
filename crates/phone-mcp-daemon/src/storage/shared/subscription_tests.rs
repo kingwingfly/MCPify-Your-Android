@@ -1031,8 +1031,8 @@ fn manager_policy_changes_are_versioned_per_pair_and_never_rebased() {
     lab.create(0, "work", "history");
     let batch = lab.pull(1, "work", 1).unwrap();
     let remove = json!({"chats":{"add":[],"remove":[second]}});
-    let lock = File::open(&lab.paths.pki_dir).unwrap();
-    lock.try_lock().unwrap();
+    let dir = File::open(&lab.paths.pki_dir).unwrap();
+    let lock = crate::authority::PkiLock::acquire(&dir).unwrap();
     assert_eq!(
         lab.edit(0, "0", remove.clone()).unwrap_err().to_string(),
         "PKI_BUSY"

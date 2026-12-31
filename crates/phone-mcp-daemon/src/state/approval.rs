@@ -441,7 +441,7 @@ impl DaemonState {
             "IPC_CMD_FORBIDDEN"
         );
         let dir = fs::File::open(&self.paths.pki_dir)?;
-        dir.try_lock().context("PKI_BUSY")?;
+        let _lock = crate::authority::PkiLock::acquire(&dir).context("PKI_BUSY")?;
         let clients = AllowedClients::load(&self.paths.allowed_clients_path)?;
         let client = clients
             .find_by_sha384(&parse_sha384_hex(pin)?)
@@ -538,12 +538,8 @@ impl DaemonState {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
                 ensure!(!locked().await, "PHONE_LOCKED");
             }
-            match dir.try_lock() {
-                Ok(()) => {
-                    let result = self.approvals.resolve_locked(&self.paths, answer);
-                    let _ = dir.unlock();
-                    return result;
-                }
+            match crate::authority::PkiLock::acquire(&dir) {
+                Ok(_lock) => return self.approvals.resolve_locked(&self.paths, answer),
                 Err(fs::TryLockError::WouldBlock) => continue,
                 Err(fs::TryLockError::Error(err)) => return Err(err.into()),
             }

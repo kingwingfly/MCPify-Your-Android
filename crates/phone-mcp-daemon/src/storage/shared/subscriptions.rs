@@ -404,10 +404,11 @@ impl StorageActor {
             "MANAGED_AGENT_REQUIRED"
         );
         let reader = matches!(req.action, Action::Status | Action::Pull(_));
-        let lock = File::open(&paths.pki_dir)?;
-        if !reader {
-            lock.try_lock().context("PKI_BUSY")?;
-        }
+        let dir = File::open(&paths.pki_dir)?;
+        let lock = (!reader)
+            .then(|| crate::authority::PkiLock::acquire(&dir))
+            .transpose()
+            .context("PKI_BUSY")?;
         let mut clients =
             AllowedClients::load(&paths.allowed_clients_path).context("AGENT_UNAVAILABLE")?;
         if let Action::Policy(edit) = req.action {
