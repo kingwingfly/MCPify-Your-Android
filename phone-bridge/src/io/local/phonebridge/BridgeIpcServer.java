@@ -7,11 +7,21 @@ import java.util.*;
 /** Management UI only. No notification listener, share receiver or offline event storage. */
 public final class BridgeIpcServer extends PeerIpc {
     final ApprovalNotifications approvals;
+    private final byte[] processKey = new byte[32];
     private volatile Runnable mStatusListener;
 
     public BridgeIpcServer(Context context) {
         super(context, "bridge", 18765);
+        if (!BuildFlavor.IS_ROOT) new java.security.SecureRandom().nextBytes(processKey);
         approvals = new ApprovalNotifications(context);
+    }
+
+    // Only the shell-only Binder call can read this process-local factor.
+    // Neither the WebView nor the pairing clipboard ever receives it.
+    String processKeyHex() { return toHex(processKey); }
+
+    @Override protected byte[] bindShellKey(byte[] pairing) throws Exception {
+        return io.local.phonemcp.ShellSession.managerKey(pairing, processKey);
     }
 
     public void setStatusListener(Runnable listener) { mStatusListener = listener; }

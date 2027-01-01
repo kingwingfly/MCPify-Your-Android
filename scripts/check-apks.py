@@ -233,7 +233,7 @@ def check(package, flavor):
         launcher = any(a.get("name") == "android.intent.category.LAUNCHER" for _, a in manifest)
         assert launcher == (package == "phone-bridge")
         permissions = [a["name"] for tag, a in manifest if tag.startswith("uses-permission")]
-        approvals = package == "phone-bridge" and flavor == "root"
+        approvals = package == "phone-bridge"
         expected = ["android.permission.POST_NOTIFICATIONS"] if package == "phone-vd-host" or approvals else []
         if flavor == "noroot":
             expected.append("android.permission.INTERNET")
@@ -248,6 +248,7 @@ def check(package, flavor):
                        for tag, attrs in manifest), apk.name
         assert b"LauncherCatalog" not in dex
         assert b"WifiWatch" not in dex
+        assert (b"prism_session" in dex) == (package == "phone-bridge" and flavor == "noroot")
         receivers = [a for tag, a in manifest if tag == "receiver" and a.get("name") == ".ApprovalReceiver"]
         assert len(receivers) == int(approvals)
         assert all(a.get("exported") is False for a in receivers)
@@ -256,7 +257,7 @@ def check(package, flavor):
             assert b"setAuthenticationRequired" in dex and b"getBroadcast" in dex
             assert b"setPublicVersion" in dex
         links = [a for tag,a in manifest if tag=="data" and a.get("scheme")=="prism-mcp"]
-        if package == "phone-bridge" and flavor == "root":
+        if approvals:
             assert len(links)==1 and links[0].get("host")=="pair"
         else:
             assert not links

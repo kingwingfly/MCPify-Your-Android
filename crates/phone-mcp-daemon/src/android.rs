@@ -979,7 +979,7 @@ impl AndroidBridge {
         };
 
         #[cfg(all(test, target_arch = "x86_64", target_env = "musl"))]
-        if CHAT_GUEST_BIN.get().is_some() {
+        if self.is_root && CHAT_GUEST_BIN.get().is_some() {
             // The disposable userdebug guest has no Magisk-style su. Its test
             // runner starts the worker as Android shell on two inherited pipes.
             cmd = Command::new("/system/bin/sh");
@@ -2001,7 +2001,7 @@ mod tests {
 
     #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
     pub(crate) fn guest_paths() -> phone_mcp_core::config::ModePaths {
-        use phone_mcp_core::{config::ModePaths, types::RuntimeMode};
+        use phone_mcp_core::config::ModePaths;
         assert_eq!(
             std::process::Command::new("/system/bin/getprop")
                 .arg("ro.boot.qemu")
@@ -2019,20 +2019,30 @@ mod tests {
                     .to_string_lossy()
                     .starts_with("prism_")
         );
-        let paths = ModePaths::for_mode(RuntimeMode::Root, Some(&dir));
+        let paths = ModePaths::for_mode(guest_mode(), Some(&dir));
         assert_eq!(std::env::current_exe().unwrap(), paths.bin_dir.join("chat"));
         paths
     }
 
     #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
-    #[tokio::test]
-    #[ignore = "only the disposable Android chat guest provides the shell worker pipes"]
-    async fn chat_guest() {
+    fn guest_mode() -> phone_mcp_core::types::RuntimeMode {
         use phone_mcp_core::types::RuntimeMode;
+        // SAFETY: geteuid takes no arguments and is always available on Linux.
+        match unsafe { libc::geteuid() } {
+            0 => RuntimeMode::Root,
+            2000 => RuntimeMode::Shell,
+            _ => panic!("unexpected Android test UID"),
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+    #[tokio::test]
+    #[ignore = "only the disposable Android guest runs the synthetic chat package"]
+    async fn chat_guest() {
         let paths = guest_paths();
         CHAT_GUEST_BIN.set(paths.bin_dir.clone()).unwrap();
         crate::init_tracing();
-        crate::cmd_serve(RuntimeMode::Root, paths).await.unwrap();
+        crate::cmd_serve(guest_mode(), paths).await.unwrap();
     }
 
     #[test]

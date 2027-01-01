@@ -11,6 +11,14 @@ public class ShellSessionTest {
         byte[] key = new byte[32], client = new byte[32], server = new byte[32];
         Arrays.fill(key, (byte) 85);
         Arrays.fill(server, (byte) 1);
+        byte[] bound = ShellSession.managerKey(key, server);
+        StringBuilder vector = new StringBuilder();
+        for (byte b : bound) vector.append(String.format("%02x", b));
+        if (!"f2f132b6e7c39b7ea60030041332645234f5d22102797c396aeb6576d4053ea9".equals(vector.toString())
+                || Arrays.equals(bound, ShellSession.managerKey(key, client))
+                || Arrays.equals(bound, ShellSession.managerKey(client, server))) {
+            throw new AssertionError("Manager process binding");
+        }
         for (String role : new String[]{"bridge", "vdhost"}) {
             byte[] derived = ShellSession.derive(key, role, client, server).getEncoded();
             StringBuilder hex = new StringBuilder();

@@ -1,7 +1,7 @@
 //! Phone policy. The desktop can describe these decisions but cannot issue them.
 use crate::{
     config::{AgentApproval, DisplayAccess, IdentityPolicy},
-    types::{BindingId, RuntimeMode},
+    types::BindingId,
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -223,7 +223,7 @@ impl IdentityPolicy {
             |p| p.viewer,
         )
     }
-    pub fn rules(&self, mode: RuntimeMode, pkg: &str) -> AppRules {
+    pub fn rules(&self, has_manager: bool, pkg: &str) -> AppRules {
         if !self.can_control() || !self.allows(pkg) || crate::safety::is_capture_denied_package(pkg)
         {
             return AppRules::uniform(Rule::Deny);
@@ -237,17 +237,17 @@ impl IdentityPolicy {
                 return AppRules::uniform(Rule::Deny);
             }
         }
-        AppRules::uniform(match self.approval.managed(mode) {
+        AppRules::uniform(match self.approval.managed(has_manager) {
             AgentApproval::AllowedApps | AgentApproval::Client => Rule::Auto,
             AgentApproval::Phone => Rule::Session,
             _ => Rule::Deny,
         })
     }
-    pub fn may_use(&self, mode: RuntimeMode, action: Action) -> bool {
+    pub fn may_use(&self, has_manager: bool, action: Action) -> bool {
         self.can_control()
             && self.packages.as_ref().is_none_or(|list| {
                 list.iter()
-                    .any(|pkg| self.rules(mode, pkg).rule(action) != Rule::Deny)
+                    .any(|pkg| self.rules(has_manager, pkg).rule(action) != Rule::Deny)
             })
     }
 }
@@ -321,20 +321,17 @@ mod tests {
         p.validate().unwrap();
         assert!(p.message_allows(CHAT) && !p.message_allows(CLOCK));
         assert!(p.allows(CLOCK) && !p.allows(CHAT));
-        assert_eq!(p.rules(RuntimeMode::Root, CHAT).tap, Rule::Deny);
-        let clock = p.rules(RuntimeMode::Root, CLOCK);
+        assert_eq!(p.rules(true, CHAT).tap, Rule::Deny);
+        let clock = p.rules(true, CLOCK);
         assert_eq!(clock.tap, Rule::Auto);
         assert_eq!(clock.text.intersect(clock.submit), Rule::Deny);
         assert_eq!(clock.destroy, Rule::Once);
-        assert!(!p.may_use(RuntimeMode::Root, Action::Submit));
+        assert!(!p.may_use(true, Action::Submit));
         p.packages = None;
-        assert_eq!(p.rules(RuntimeMode::Root, CHAT).tap, Rule::Session);
-        assert_eq!(
-            p.rules(RuntimeMode::Root, "io.local.phonebridge").launch,
-            Rule::Deny
-        );
+        assert_eq!(p.rules(true, CHAT).tap, Rule::Session);
+        assert_eq!(p.rules(true, "io.local.phonebridge").launch, Rule::Deny);
         p.display_access = Some(DisplayAccess::View);
-        assert_eq!(p.rules(RuntimeMode::Root, CLOCK).tap, Rule::Deny);
+        assert_eq!(p.rules(true, CLOCK).tap, Rule::Deny);
     }
     #[test]
     fn malformed_and_incomplete_scopes_are_rejected() {

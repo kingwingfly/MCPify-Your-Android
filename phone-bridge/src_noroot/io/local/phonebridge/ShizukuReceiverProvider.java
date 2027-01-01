@@ -40,6 +40,15 @@ public final class ShizukuReceiverProvider extends ContentProvider {
 
     @Override
     public Bundle call(String method, String arg, Bundle extras) {
+        // The private approval receiver stays unexported. These calls can
+        // start or thaw Manager, but never carry a request or a decision.
+        if ("prism_session".equals(method) || "prism_wake".equals(method)) {
+            if (android.os.Binder.getCallingUid() != 2000) throw new SecurityException("shell required");
+            BridgeIpcServer ipc = BridgeApp.ensureIpc(getContext());
+            Bundle result = new Bundle();
+            if ("prism_session".equals(method)) result.putString("secret", ipc.processKeyHex());
+            return result;
+        }
         if (extras == null || method == null) return null;
         extras.setClassLoader(BinderContainer.class.getClassLoader());
         Bundle reply = new Bundle();

@@ -35,16 +35,26 @@ def fake_adb():
     if args in (["get-serialno"], ["-s", serial, "get-serialno"]):
         print(os.environ.get("MOCK_RESOLVED", serial))
         return
+    shell = os.environ.get("MOCK_FLAVOR") == "shell"
+    if args == ["-s", serial, "shell", "dumpsys", "package", "io.local.phonebridge"]:
+        print("Package [io.local.phonebridge]")
+        if shell:
+            print("android.permission.INTERNET")
+        return
+    if shell and args == ["-s", serial, "shell", "id", "-u"]:
+        print(os.environ.get("MOCK_UID", "2000"))
+        return
     with Path(os.environ["MOCK_CALLS"]).open("a") as log:
         log.write("shell\n")
     if len(args) != 5 or args[:4] != ["-s", serial, "shell", "-T"]:
         sys.exit(1)
     outer = shlex.split(args[4])
-    if len(outer) != 3 or outer[:2] != ["su", "-c"]:
+    if not shell and (len(outer) != 3 or outer[:2] != ["su", "-c"]):
         sys.exit(1)
-    cmd = shlex.split(outer[2])
-    home = "/data/adb/phone_mcpd"
-    if cmd[:6] != [home + "/bin/phone-mcpd", "--mode", "root", "--data-dir", home, "authority"]:
+    cmd = outer if shell else shlex.split(outer[2])
+    home = "/data/local/tmp/phone_mcpd" if shell else "/data/adb/phone_mcpd"
+    mode = "shell" if shell else "root"
+    if cmd[:6] != [home + "/bin/phone-mcpd", "--mode", mode, "--data-dir", home, "authority"]:
         sys.exit(1)
     if len(cmd) != 11 or cmd[6] not in ("submit", "collect") or cmd[7:10] != ["--name", "usb", "--sha384"]:
         sys.exit(1)
@@ -81,6 +91,14 @@ def test_usb(root, daemon):
     require(calls.read_bytes() == before and not pending.exists(), "check bypassed request binding")
     pending.write_bytes(binding)
     pending.chmod(0o600)
+    shell = os.environ.get("MOCK_FLAVOR") == "shell"
+    with patch.dict(os.environ, MOCK_FLAVOR="root" if shell else "shell"):
+        run(*check, expect=False)
+        run(*pair, "--collect", expect=False)
+    if shell:
+        with patch.dict(os.environ, MOCK_UID="0"):
+            run(*pair, expect=False)
+    require(calls.read_bytes() == before, "authority changed during pairing")
     require(run(*check).strip() == b"UNAVAILABLE", "pending request was accepted")
     run(*pair, "--collect", expect=False)
     require(not profile.exists() and pending.is_file(), "unapproved pairing was installed or lost")
@@ -280,4 +298,9 @@ if __name__ == "__main__":
         with patch.dict(os.environ, PATH=str(mock), HOME=str(root)):
             daemon, _ = prepare(root, "phone", ["observer"], BIN)
             test_usb(root, daemon)
+            noroot = root / "noroot"
+            noroot.mkdir(mode=0o700)
+            with patch.dict(os.environ, MOCK_FLAVOR="shell"):
+                second, _ = prepare(noroot, "phone", ["observer"], BIN)
+                test_usb(noroot, second)
             test_configure(root)

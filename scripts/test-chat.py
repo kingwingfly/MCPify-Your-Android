@@ -20,10 +20,10 @@ from xml.etree import ElementTree
 
 from chat_client import metric, run_model, verify_flow
 from emulator_input import CHAT, CHAT_APK
+from emulator_manager import navigate
 from emulator_sdk import CACHE, GuestCommandError, emulator, prepare
 from mcp_test import BIN, INIT, ROOT, call, panel, process, require
 
-MANAGER = ROOT / "phone-bridge/dist/phone-bridge-root.apk"
 PROXY = BIN / "phone-mcp-proxy"
 
 
@@ -32,16 +32,19 @@ def digest(data):
 
 
 class ChatGuest:
-    def __init__(self, guest, home):
+    def __init__(self, guest, home, *, shell_owner=False):
+        self.mode = "shell" if shell_owner else "root"
+        self.sh = "sh -c " if shell_owner else "su 0 sh -c "
+        self.service = "phone-mcpd" if shell_owner else "chat"
         self.guest = guest
         self.home = home
         self.route = "chat" + secrets.token_hex(6)
         self.base = "/data/local/tmp/prism_" + self.route
 
-    def root(self, command, data=b""):
+    def admin(self, command, data=b""):
         self.guest.verify()
         result = subprocess.run(
-            ["adb", "-s", self.guest.serial, "shell", "-T", "su 0 sh -c " + shlex.quote(command)],
+            ["adb", "-s", self.guest.serial, "shell", "-T", self.sh + shlex.quote(command)],
             timeout=20,
             input=data,
             check=False,
@@ -53,17 +56,20 @@ class ChatGuest:
     def install_service(self, *, with_chat=True):
         g = self.guest
         g.verify()
-        require(g.shell("getprop ro.build.type; su 0 id -u").splitlines() == ["userdebug", "0"], "Unexpected AVD")
+        uid = "2000" if self.mode == "shell" else "0"
+        require(self.admin("getprop ro.build.type; id -u").decode().splitlines() == ["userdebug", uid], "Unexpected AVD")
+        flavor = "noroot" if self.mode == "shell" else "root"
+        manager = ROOT / f"phone-bridge/dist/phone-bridge-{flavor}.apk"
         g.shell(
             "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; input keyevent KEYCODE_HOME; "
             "settings put system screen_off_timeout 1800000; settings put global animator_duration_scale 0; "
             "settings put global transition_animation_scale 0; settings put global window_animation_scale 0"
         )
-        require(b"Success" in g.adb("install", "-g", MANAGER), "Manager install failed")
+        require(b"Success" in g.adb("install", "-g", manager), "Manager install failed")
         if with_chat:
             require(b"Success" in g.adb("install", CHAT_APK), "Chat fixture install failed")
         base = self.base
-        self.root(f"""umask 077; mkdir -p {base}/bin; echo 'vdhost_package = ""' >{base}/config.toml""")
+        self.admin(f"""umask 077; mkdir -p {base}/bin; echo 'vdhost_package = ""' >{base}/config.toml""")
         for name, src in (
             ("phone-mcpd", CACHE / "phone-mcpd"),
             ("chat", CACHE / "chat-guest"),
@@ -73,10 +79,17 @@ class ChatGuest:
             g.adb("push", src, f"{base}-{name}")
             dest = f"{base}/bin/{name}"
             mode = "444" if name.endswith(".dex") else "700"
-            self.root(f"mv {base}-{name} {dest} && chown 0:0 {dest} && chmod {mode} {dest}")
-        daemon = f"{base}/bin/phone-mcpd --mode root --data-dir {base} "
-        self.root(daemon + "authority init")
-        self.root(daemon + "peer-cert --peer bridge --apk-sha384 " + digest(MANAGER.read_bytes()))
+            owner = f"chown 0:0 {dest} && " if self.mode == "root" else ""
+            self.admin(f"mv {base}-{name} {dest} && {owner}chmod {mode} {dest}")
+        daemon = f"{base}/bin/phone-mcpd --mode {self.mode} --data-dir {base} "
+        self.admin(daemon + "authority init")
+        self.admin(daemon + "peer-cert --peer bridge --apk-sha384 " + digest(manager.read_bytes()))
+        if self.mode == "shell":
+            g.shell("am start -W -n io.local.phonebridge/.MainActivity >/dev/null")
+            navigate(g, 780)
+            g.shell("input tap 249 1448; sleep .5")
+            self.admin(daemon + "import-noroot-key --peer bridge --from-clipboard")
+            g.shell("input keyevent KEYCODE_HOME")
         return daemon
 
     def enroll(self, daemon, name, profile):
@@ -84,7 +97,7 @@ class ChatGuest:
         ctl = [BIN / "phone-mcp-ctl", "--pki-dir", profile / "pki", "agent"]
         subprocess.run([*ctl, "request", "--name", name], check=True, timeout=20, capture_output=True)
         req = (profile / "pki/request.json").read_bytes()
-        grant = self.root(daemon + "authority approve --name " + shlex.quote(name) + " --sha384 " + digest(req), req)
+        grant = self.admin(daemon + "authority approve --name " + shlex.quote(name) + " --sha384 " + digest(req), req)
         bundle = profile / "grant.json"
         bundle.write_bytes(grant)
         subprocess.run(
@@ -97,7 +110,7 @@ class ChatGuest:
     def install(self, scripted, viewer):
         daemon = self.install_service()
         self.enroll(daemon, "prism-test", self.home / "chat")
-        clients = tomllib.loads(self.root(f"cat {self.base}/pki/allowed_clients.toml").decode())["clients"]
+        clients = tomllib.loads(self.admin(f"cat {self.base}/pki/allowed_clients.toml").decode())["clients"]
         (pin,) = [c["sha384"] for c in clients if c["role"] == "act"]
         # Exercise the app session on the scripted route. Only the owner types
         # in this fixture. The opt-in model workflow keeps its nine Act tools.
@@ -125,13 +138,20 @@ class ChatGuest:
                 "viewer_destroy": False,
             },
         }
-        self.root(
+        self.admin(
             daemon + "authority policy --set-approval --name prism-test --sha384 " + pin,
             json.dumps(policy).encode(),
         )
 
+    def service_pid(self):
+        # A non-dumpable daemon hides /proc/PID/exe from shell. Verify the
+        # absolute executable in argv[0] against this guest's random directory.
+        return (f'pid=$(cat {self.base}/test.pid) && '
+                f'test "$(tr \'\\000\' \'\\n\' </proc/$pid/cmdline | head -1)" = '
+                f'"{self.base}/bin/{self.service}" || exit 1')
+
     def health(self):
-        return json.loads(self.root(f"cat {self.base}/run/health.json"))
+        return json.loads(self.admin(f"cat {self.base}/run/health.json"))
 
     def start_phone(self, stack, client, *, viewer=False, forward=True):
         self.install(scripted=not client, viewer=viewer)
@@ -140,30 +160,39 @@ class ChatGuest:
     def serve_phone(self, stack, *, forward=True):
         g = self.guest
         g.verify()
-        # AOSP userdebug lacks Magisk's shell context switch. Keep the worker under
-        # real adbd shell UID 2000. Only the ignored x86 test accepts these pipes.
-        cmd = (
-            f"cd {self.base} && echo $$ >test.pid && exec ./bin/chat --exact android::tests::chat_guest --ignored "
-            "--nocapture 3<&0 4>&1 </dev/null >test.log 2>&1"
-        )
         cli = ["adb", "-s", g.serial, "shell", "-T"]
-        daemon = stack.enter_context(process(*cli, "su 0 sh -c " + shlex.quote(cmd)))
-        dex = "/data/local/tmp/phone_mcpd_ro/shell_helper.dex"
-        worker_cmd = (
-            f"while ! test -r {dex}; do sleep .1; done; "
-            f"CLASSPATH={dex} exec app_process64 /system/bin io.local.vdhost.ShellHelper worker"
-        )
-        worker = stack.enter_context(
-            subprocess.Popen(
-                [*cli, worker_cmd], stdin=daemon.stdout, stdout=daemon.stdin, stderr=subprocess.DEVNULL
+        if self.mode == "shell":
+            # Only --chat needs the test-only protected package list. Both
+            # binaries use the real shell UID, SELinux domain and app_process.
+            args = ("--exact android::tests::chat_guest --ignored --nocapture"
+                    if self.service == "chat" else f"--mode shell --data-dir {self.base} serve")
+            cmd = f"cd {self.base} && echo $$ >test.pid && exec {self.base}/bin/{self.service} {args} >test.log 2>&1"
+            daemon = stack.enter_context(process(*cli, cmd))
+            worker = None
+        else:
+            # AOSP userdebug lacks Magisk's shell context switch. Keep the worker under
+            # real adbd shell UID 2000. Only the ignored x86 test accepts these pipes.
+            cmd = (
+                f"cd {self.base} && echo $$ >test.pid && exec {self.base}/bin/chat --exact android::tests::chat_guest --ignored "
+                "--nocapture 3<&0 4>&1 </dev/null >test.log 2>&1"
             )
-        )
-        stack.callback(worker.terminate)
-        daemon.stdin.close()
-        daemon.stdout.close()
+            daemon = stack.enter_context(process(*cli, self.sh + shlex.quote(cmd)))
+            dex = "/data/local/tmp/phone_mcpd_ro/shell_helper.dex"
+            worker_cmd = (
+                f"while ! test -r {dex}; do sleep .1; done; "
+                f"CLASSPATH={dex} exec app_process64 /system/bin io.local.vdhost.ShellHelper worker"
+            )
+            worker = stack.enter_context(
+                subprocess.Popen(
+                    [*cli, worker_cmd], stdin=daemon.stdout, stdout=daemon.stdin, stderr=subprocess.DEVNULL
+                )
+            )
+            stack.callback(worker.terminate)
+            daemon.stdin.close()
+            daemon.stdout.close()
         for _ in range(50):
-            require(daemon.poll() is None and worker.poll() is None, "Guest service exited")
-            if self.root(f"grep -c 'phone-mcpd listening' {self.base}/test.log || true").strip() == b"1":
+            require(daemon.poll() is None and (worker is None or worker.poll() is None), "Guest service exited")
+            if self.admin(f"grep -c 'phone-mcpd listening' {self.base}/test.log || true").strip() == b"1":
                 break
             time.sleep(0.2)
         else:
@@ -209,6 +238,7 @@ class ChatGuest:
         return gateway, config
 
     def start(self, stack, client):
+        self.service = "chat"
         self.gateway(stack, self.start_phone(stack, client))
         if not client:
             actions = {"manage_virtual_display", "launch_app", "handoff", "tap", "batch"}
@@ -231,7 +261,7 @@ class ChatGuest:
         self.decide_pairing(name, data, approve=approve)
 
     def decide_pairing(self, name, data, *, approve, keep=False):
-        authority = f"{self.base}/bin/phone-mcpd --mode root --data-dir {self.base} authority"
+        authority = f"{self.base}/bin/phone-mcpd --mode {self.mode} --data-dir {self.base} authority"
         identity = f"--name {name} --sha384 {digest(data)}"
         shell = self.guest.shell
 
@@ -243,7 +273,7 @@ class ChatGuest:
             raise RuntimeError("Pairing alert did not follow the pending list")
 
         wait_for_alert(False)
-        self.root(f"{authority} submit {identity}", data)
+        self.admin(f"{authority} submit {identity}", data)
         wait_for_alert(True)
         shell("cmd statusbar expand-notifications; sleep .7")
         rows = [(k, b) for k, pkg, b in self.items() if pkg == "com.android.systemui"]
@@ -261,6 +291,7 @@ class ChatGuest:
             time.sleep(.3)
         else:
             raise RuntimeError("Pairing alert did not open Manager")
+        labels = {}
         for _ in range(4):
             try:
                 labels = {k: b for k, pkg, b in self.items() if pkg == "io.local.phonebridge"}
@@ -273,7 +304,9 @@ class ChatGuest:
                 break
             time.sleep(1.5)
         else:
-            raise RuntimeError("Pairing alert did not open the pending request")
+            raise RuntimeError("Pairing alert did not open the pending request. Visible controls " + str(
+                sorted({"requests", "agents", "identities", "settings", "remote", "approve", "pair only",
+                        "overview", "decline", "phone service"} & labels.keys())))
 
         def tap(bounds):
             x, y, right, bottom = bounds
@@ -295,10 +328,10 @@ class ChatGuest:
             raise RuntimeError("Manager did not present the expected request")
         tap(confirms[0])
         wait_for_alert(False)
-        clients = tomllib.loads(self.root(f"cat {self.base}/pki/allowed_clients.toml").decode())["clients"]
+        clients = tomllib.loads(self.admin(f"cat {self.base}/pki/allowed_clients.toml").decode())["clients"]
         leaves = [c for c in clients if c["label"] == name]
         if approve:
-            raw = self.root(f"{authority} collect {identity}")
+            raw = self.admin(f"{authority} collect {identity}")
             grant = json.loads(raw)
             require(grant["name"] == name and grant["request_sha384"] == digest(data), "Wrong grant")
             require(len(leaves) == 2 and all(
@@ -310,8 +343,8 @@ class ChatGuest:
                 shell("input keyevent KEYCODE_HOME")
                 return raw, pin
             self.check_app_picker(new_identity=name)
-            self.root(f"{authority} decide --action revoke --name {name} --sha384 {pin}")
-            remaining = tomllib.loads(self.root(f"cat {self.base}/pki/allowed_clients.toml").decode())
+            self.admin(f"{authority} decide --action revoke --name {name} --sha384 {pin}")
+            remaining = tomllib.loads(self.admin(f"cat {self.base}/pki/allowed_clients.toml").decode())
             require(len(remaining["app_catalog"]["assignments"]) == 1, "Revoked assignment persisted")
             print("PASS  Manager confirmed a shared app policy. Revocation preserved the original assignment")
         else:
@@ -368,7 +401,7 @@ class ChatGuest:
             rows("confirm")
             tap("confirm")
             rows("new policy")
-            record = tomllib.loads(self.root(f"cat {self.base}/pki/allowed_clients.toml").decode())
+            record = tomllib.loads(self.admin(f"cat {self.base}/pki/allowed_clients.toml").decode())
             linked = record["app_catalog"]["assignments"]
             require(len(linked) == 2 and len({tuple(v["policies"]) for v in linked.values()}) == 1,
                     "Identities did not reference the same policy")
@@ -513,7 +546,8 @@ class ChatGuest:
         raise RuntimeError("Expected synthetic Manager notification missing")
 
     def flags(self):
-        return set(self.root(f"ls /data/user/0/{CHAT}/files 2>/dev/null || true").decode().split())
+        self.guest.verify()
+        return set(self.guest.shell(f"run-as {CHAT} ls files 2>/dev/null || true").split())
 
     def approve_unidentified(self, display_id, change_frame=False):
         # The launch grant is already live. A canvas tap still needs a
@@ -747,6 +781,7 @@ class ChatGuest:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--shell-owner", action="store_true", help="Use the signed non-root Manager under UID 2000")
     parser.add_argument("--editor", action="store_true", help="Test a single editor tap before handing off")
     parser.add_argument("--client", choices=("codex", "agy"), help="Use a logged-in model in a temporary project")
     parser.add_argument("--viewer", action="store_true", help="Isolated GNOME viewer reconnect instead of handback")
@@ -771,7 +806,8 @@ def main():
         home.chmod(0o700)
         radio = ("PrismTest", secrets.token_hex(10)) if options.wifi else None
         with emulator(prepare(), home, "chat" + secrets.token_hex(7), wifi=radio) as guest, ExitStack() as stack:
-            chat = ChatGuest(guest, home)
+            chat = ChatGuest(guest, home, shell_owner=options.shell_owner)
+            print("Testing Manager with daemon mode", chat.mode)
             if options.delivery:
                 from emulator_delivery import exercise
                 exercise(chat, stack, options.client)

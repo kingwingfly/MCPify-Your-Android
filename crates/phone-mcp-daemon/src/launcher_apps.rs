@@ -125,9 +125,14 @@ impl Helper {
 }
 
 impl Launcher {
-    pub(crate) async fn list(&self, dex: &Path, payload: &Value) -> Result<Value> {
+    pub(crate) async fn list(
+        &self,
+        dex: &Path,
+        mode: phone_mcp_core::types::RuntimeMode,
+        payload: &Value,
+    ) -> Result<Value> {
         let requested = icon_request(payload)?;
-        crate::sys_unix::validate_readonly_dex_file(dex, Some(0))?;
+        crate::sys_unix::validate_readonly_dex_file(dex, Some(crate::peer_cert::owner_uid(mode)))?;
         let mut slot = self.0.lock().await;
         // Take ownership until a complete reply arrives. Cancellation, timeout
         // or an invalid frame must tear down the pipe, never desynchronize it.

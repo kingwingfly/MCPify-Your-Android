@@ -84,7 +84,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Inspect an installed root peer. Pin only the signer of an explicitly approved APK file.
+    /// Inspect an installed peer. Pin only the signer of an explicitly approved APK file.
     PeerCert {
         #[arg(long)]
         peer: PeerRole,
@@ -221,6 +221,15 @@ async fn cmd_import_noroot_key(
         "Only Manager pairs by clipboard. Use --from-provider for Display and Capture."
     );
     paths.ensure_dirs()?;
+
+    if peer == PeerRole::Bridge {
+        anyhow::ensure!(
+            peer_cert::shell_manager(&paths.shell_helper_dex_path)
+                .await?
+                .is_some(),
+            "deploy a verified non-root Manager before pairing"
+        );
+    }
 
     let raw_input = if from_provider {
         let uri = match peer {
@@ -473,7 +482,8 @@ async fn dispatch_authed_http(
                 .map_or_else(|| "global".to_owned(), |apps| apps.len().to_string());
             reply = reply.header("x-prism-app-scope", scope);
             if let Some(perms) = &leaf.policy.permissions {
-                let enabled = mcp_access::enabled_actions(&leaf.policy, state.mode).join(",");
+                let enabled =
+                    mcp_access::enabled_actions(&leaf.policy, state.has_manager()).join(",");
                 reply = reply
                     .header(
                         "x-prism-actions",
@@ -492,7 +502,7 @@ async fn dispatch_authed_http(
                         if perms.viewer_destroy { "1" } else { "0" },
                     );
             }
-            if state.mode == RuntimeMode::Root {
+            if state.has_manager() {
                 reply = reply.header("x-prism-chat-grants", leaf.policy.shared_threads.len());
             }
             if let Some(model) = model {
@@ -727,24 +737,45 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
     let tls_cfg = build_server_tls_config(&ca_pem, &srv_cert_pem, &srv_key_pem)?;
     let mut acceptor = TlsAcceptor::from(tls_cfg);
 
+    let shell_manager_uid = if mode == RuntimeMode::Shell {
+        let uid = peer_cert::shell_manager(&paths.shell_helper_dex_path).await?;
+        // Only a deployment with neither artefact is a headless CLI deployment.
+        anyhow::ensure!(
+            uid.is_some() == paths.noroot_secret_path.try_exists()?,
+            "incomplete Manager provisioning, check deploy --mode shell and shell-pair"
+        );
+        if uid.is_some() {
+            bridge_ipc::load_hex_secret(&paths.noroot_secret_path)?;
+            anyhow::ensure!(
+                config.bridge_package == PeerRole::Bridge.default_package()
+                    && config.noroot_bridge_addr == PeerRole::Bridge.default_noroot_addr(),
+                "unexpected shell Manager endpoint"
+            );
+        }
+        uid
+    } else {
+        None
+    };
+    let has_manager = mode == RuntimeMode::Root || shell_manager_uid.is_some();
+
     // Revoke retired chat grants before even the first connection can see a
     // policy snapshot. No actor or listener is running during the reset.
-    let reset_queue =
-        mode == RuntimeMode::Root && storage::shared::subscriptions::discard_legacy_grants(&paths)?;
-    if mode == RuntimeMode::Root {
+    let reset_queue = has_manager && storage::shared::subscriptions::discard_legacy_grants(&paths)?;
+    if has_manager {
         app_policies::initialize(&paths)?;
     }
     // Ensure allowed_clients.toml exists and parses cleanly at startup
     let initial_clients = AllowedClients::load(&paths.allowed_clients_path)
         .with_context(|| format!("load allowlist {}", paths.allowed_clients_path.display()))?;
 
-    let state = DaemonState::new(
+    let mut state = DaemonState::new(
         mode,
         paths.clone(),
         config.clone(),
         master_key,
         rules_file.rules,
     )?;
+    state.shell_manager_uid = shell_manager_uid;
     state.write_health_file().await?;
 
     let cancel = CancellationToken::new();

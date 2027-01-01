@@ -992,6 +992,17 @@ fn cmd_deploy(
             adb.install_device_file(mode, &artifacts.daemon_bin, &remote_bin, "700")?;
             adb.install_device_file(mode, &artifacts.shell_helper_dex, &remote_dex, "444")?;
 
+            if let Some(apk) = &artifacts.bridge_apk {
+                let digest = phone_mcp_core::pqc::sha384_hex(&std::fs::read(apk)?);
+                let command = format!(
+                    "{} --mode shell --data-dir {} peer-cert --peer bridge --apk-sha384 {digest}",
+                    sh_single_quote(&remote_bin),
+                    sh_single_quote(&paths.data_dir.to_string_lossy()),
+                );
+                adb.shell_capture(&[&command])
+                    .context("verify installed shell Manager signer with peer-cert")?;
+            }
+
             println!("[4/4] Non-root shell deploy complete!");
             println!("Next steps for --mode shell (UID 2000 / ADB / Shizuku):");
             println!(
@@ -1012,6 +1023,11 @@ fn cmd_deploy(
             println!(
                 "  3. Start daemon via ADB or Shizuku launcher in Prism Manager:\n     adb shell {remote_bin} --mode shell serve"
             );
+            if !skip_bridge {
+                println!(
+                    "  4. Allow notifications for Prism Manager in Android settings for pairing and approval alerts."
+                );
+            }
         }
     }
 

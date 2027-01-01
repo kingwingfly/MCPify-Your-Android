@@ -24,7 +24,7 @@ pub struct Listener {
 /// A USB-forwarded, authenticated peer can learn the address that the
 /// owner is advertising. A LAN peer can only confirm its own endpoint.
 pub fn hint(state: &DaemonState, local: std::net::SocketAddr) -> Option<SocketAddrV4> {
-    if state.mode != phone_mcp_core::types::RuntimeMode::Root {
+    if !state.has_manager() {
         return None;
     }
     let active = state.lan.borrow();

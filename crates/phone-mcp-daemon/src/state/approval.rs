@@ -1,5 +1,5 @@
-//! Root Manager decisions. Every request lives only as long as its waiting
-//! operation. A decision cannot be carried to another connection or operation.
+// Verified Manager decisions. Every request lives only as long as its waiting
+// operation. A decision cannot be carried to another connection or operation.
 use super::{ActCommit, DaemonState, now_epoch_ms};
 use crate::actuation::VdTarget;
 use crate::storage::approval_history::{Action, Entry, GrantDuration, Lifetime, Outcome, Source};
@@ -434,7 +434,7 @@ impl DaemonState {
 
     pub(crate) fn list_temporary_grants(&self) -> Result<serde_json::Value> {
         ensure!(
-            self.mode == RuntimeMode::Root && !self.is_identity_scoped(),
+            self.has_manager() && !self.is_identity_scoped(),
             "IPC_CMD_FORBIDDEN"
         );
         let clients = AllowedClients::load(&self.paths.allowed_clients_path)?;
@@ -487,7 +487,7 @@ impl DaemonState {
     /// Pairing, reads, persistent policy and any phone-held display survive.
     fn end_access(&self, pin: &str, handle: Option<&str>) -> Result<()> {
         ensure!(
-            self.mode == RuntimeMode::Root && !self.is_identity_scoped(),
+            self.has_manager() && !self.is_identity_scoped(),
             "IPC_CMD_FORBIDDEN"
         );
         let dir = fs::File::open(&self.paths.pki_dir)?;
@@ -499,7 +499,11 @@ impl DaemonState {
         ensure!(
             client.role == ClientRole::Act
                 && client.sha384 == pin
-                && client.policy.approval.managed(self.mode).uses_phone(),
+                && client
+                    .policy
+                    .approval
+                    .managed(self.has_manager())
+                    .uses_phone(),
             "APPROVAL_MISMATCH"
         );
         // Serialize with action commits and new grant publication. A stale
@@ -580,7 +584,7 @@ impl DaemonState {
         locked: impl AsyncFn() -> bool,
     ) -> Result<()> {
         ensure!(
-            self.mode == RuntimeMode::Root && !self.is_identity_scoped(),
+            self.has_manager() && !self.is_identity_scoped(),
             "IPC_CMD_FORBIDDEN"
         );
         let dir = fs::File::open(&self.paths.pki_dir)?;
@@ -610,7 +614,7 @@ impl DaemonState {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn set_pairing_pending(&self, pending: bool) {
-        if self.mode == RuntimeMode::Root
+        if self.has_manager()
             && self
                 .approvals
                 .pairing_pending
@@ -640,6 +644,23 @@ impl DaemonState {
         if self.config.bridge_package != "io.local.phonebridge"
             || !std::path::Path::new("/system/bin/am").is_file()
         {
+            return;
+        }
+        if !self.has_manager() {
+            return;
+        }
+        if self.mode == RuntimeMode::Shell {
+            // Shell cannot send the private root broadcast. The verified
+            // provider can wake the app, but cannot accept a decision.
+            tokio::spawn(async {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    crate::bridge_ipc::shell_manager_call("prism_wake")
+                        .stdout(std::process::Stdio::null())
+                        .status(),
+                )
+                .await;
+            });
             return;
         }
         tokio::spawn(async {
@@ -673,9 +694,13 @@ impl DaemonState {
         operation: Operation,
     ) -> Result<Verdict> {
         ensure!(
-            self.mode == RuntimeMode::Root
+            self.has_manager()
                 && Some(client.scope()) == self.identity_scope.as_deref()
-                && client.policy.approval.managed(self.mode).uses_phone(),
+                && client
+                    .policy
+                    .approval
+                    .managed(self.has_manager())
+                    .uses_phone(),
             "PHONE_APPROVAL_UNAVAILABLE"
         );
         current(&self.paths, client)?;
@@ -924,7 +949,7 @@ impl ConnectionPermit {
     pub fn approval(&self, state: &DaemonState) -> AgentApproval {
         self.client
             .as_ref()
-            .map(|c| c.policy.approval.managed(state.mode))
+            .map(|c| c.policy.approval.managed(state.has_manager()))
             .unwrap_or_default()
     }
 
@@ -937,12 +962,11 @@ impl ConnectionPermit {
             );
             current(&state.paths, client)?;
             ensure!(
-                client.policy.can_control()
-                    || state.mode == RuntimeMode::Root && client.policy.can_ack(),
+                client.policy.can_control() || state.has_manager() && client.policy.can_ack(),
                 "AGENT_READ_ONLY"
             );
             ensure!(
-                !self.approval(state).uses_phone() || state.mode == RuntimeMode::Root,
+                !self.approval(state).uses_phone() || state.has_manager(),
                 "PHONE_APPROVAL_UNAVAILABLE"
             );
         } else {
@@ -986,24 +1010,21 @@ impl ConnectionPermit {
             Target::UnidentifiedTap(pkg, ..) => {
                 ensure!(p.can_control(), "DISPLAY_CONTROL_DISABLED");
                 ensure!(p.allows(pkg), "APP_NOT_ALLOWED");
-                let rules = p.rules(state.mode, pkg);
-                if state.mode == RuntimeMode::Root && self.approval(state).uses_phone() {
+                let rules = p.rules(state.has_manager(), pkg);
+                if state.has_manager() && self.approval(state).uses_phone() {
                     rules.unidentified_tap_rule()
                 } else {
                     rules.tap.intersect(Rule::Once)
                 }
             }
             Target::Progress(id) => {
-                ensure!(
-                    state.mode == RuntimeMode::Root && p.can_ack(),
-                    "ACK_NOT_ALLOWED"
-                );
+                ensure!(state.has_manager() && p.can_ack(), "ACK_NOT_ALLOWED");
                 p.progress_rule(id)
             }
             Target::App(pkg, action, submit) => {
                 ensure!(p.can_control(), "DISPLAY_CONTROL_DISABLED");
                 ensure!(p.allows(pkg), "APP_NOT_ALLOWED");
-                let rules = p.rules(state.mode, pkg);
+                let rules = p.rules(state.has_manager(), pkg);
                 let rule = rules.rule(action);
                 if submit {
                     rule.intersect(rules.submit)
@@ -1012,10 +1033,10 @@ impl ConnectionPermit {
                 }
             }
             Target::Drag(pkg) => {
-                let rules = p.rules(state.mode, pkg);
+                let rules = p.rules(state.has_manager(), pkg);
                 // A short drag can activate the control on UP. It still
                 // requires one-off review in protected apps, even on Auto.
-                let tap = if state.mode == RuntimeMode::Root
+                let tap = if state.has_manager()
                     && crate::actuation::SENSITIVE_RAW_TAP_PACKAGES.contains(&pkg)
                 {
                     rules.unidentified_tap_rule()
@@ -1026,7 +1047,10 @@ impl ConnectionPermit {
             }
             Target::Help(pkg) => {
                 ensure!(p.can_control() && p.allows(pkg), "APP_NOT_ALLOWED");
-                ensure!(p.rules(state.mode, pkg).allows_help(), "ACTION_NOT_ALLOWED");
+                ensure!(
+                    p.rules(state.has_manager(), pkg).allows_help(),
+                    "ACTION_NOT_ALLOWED"
+                );
                 // The takeover card is itself the decision. It must not
                 // create a temporary grant for unrelated app input.
                 Rule::Auto
@@ -1163,7 +1187,7 @@ impl ConnectionPermit {
         if let Some(pkg) = pkg {
             ensure!(policy.allows(pkg), "APP_NOT_ALLOWED");
         }
-        if actions == [Capability::Destroy] && state.mode == RuntimeMode::Root {
+        if actions == [Capability::Destroy] && state.has_manager() {
             ensure!(
                 policy.permissions.as_ref().is_none_or(|p| p.viewer_destroy),
                 "VIEWER_DESTROY_DISABLED"
@@ -1183,7 +1207,7 @@ impl ConnectionPermit {
             let pkg = pkg.context("DISPLAY_CHANGED")?;
             // A desktop pointer can either tap or drag. Never let raw input
             // bypass a blocked or per-operation-only capability.
-            let rules = policy.rules(state.mode, pkg);
+            let rules = policy.rules(state.has_manager(), pkg);
             ensure!(
                 !actions.is_empty()
                     && actions
@@ -2653,6 +2677,18 @@ pub(super) mod tests {
             .unwrap();
         tokio::time::advance(Duration::from_secs(601)).await;
         assert_eq!(owner.temporary_grants(&"67".repeat(48))["mcp"], 0);
+        owner.store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn provisioning_selects_phone_approval_even_before_manager_reconnects() {
+        let (_tmp, owner, mut agent, link) = setup(AgentApproval::Client);
+        agent.mode = RuntimeMode::Shell;
+        assert_eq!(link.approval(&agent), AgentApproval::Client);
+        assert!(!agent.supports_help());
+        agent.shell_manager_uid = Some(10041);
+        assert_eq!(link.approval(&agent), AgentApproval::Phone);
+        assert!(agent.supports_help());
         owner.store.shutdown();
     }
 

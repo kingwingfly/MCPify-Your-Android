@@ -341,8 +341,8 @@ impl Panel {
             );
         }
         list.child(label(self.tr(
-            "选择连接后，解锁手机，在 root 版 Prism Manager 核对申请指纹。",
-            "Choose a connection, then verify the fingerprint in the root version of Prism Manager on the unlocked phone."
+            "选择连接后，解锁手机，在 Prism Manager 核对申请指纹。",
+            "Choose a connection, then verify the fingerprint in Prism Manager on the unlocked phone."
         ),14.,t.muted))
     }
 

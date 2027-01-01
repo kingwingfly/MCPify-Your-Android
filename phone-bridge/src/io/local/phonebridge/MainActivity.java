@@ -69,7 +69,7 @@ public final class MainActivity extends Activity {
     private boolean pageReady;
 
     private void receiveInvitation(Intent intent) {
-        if (!BuildFlavor.IS_ROOT || intent == null) return;
+        if (intent == null) return;
         // The exported Activity handles navigation only.
         if ("android.intent.action.MAIN".equals(intent.getAction())) {
             pendingReview = intent.getBooleanExtra("io.local.phonebridge.REVIEW", false);
@@ -432,7 +432,8 @@ public final class MainActivity extends Activity {
             Map<String, Object> m = new LinkedHashMap<String, Object>();
             m.put("flavor", BuildFlavor.NAME);
             m.put("local_uds", Boolean.valueOf(BuildFlavor.IS_ROOT));
-            if (BuildFlavor.IS_ROOT) m.put("approval_alerts", ipc.approvals.enabled());
+            m.put("owner_controls", BuildFlavor.IS_ROOT || (ipc.isConnected() && "shell".equals(ipc.getLastDaemonMode())));
+            m.put("approval_alerts", ipc.approvals.enabled());
             m.put("app_ver", BridgeIpcServer.APP_VERSION);
             m.put("uid", Integer.valueOf(Process.myUid()));
             m.put("listener_granted", Boolean.valueOf(isListenerGrantedInSettings()));
@@ -570,7 +571,7 @@ public final class MainActivity extends Activity {
 
         @JavascriptInterface
         public void openApprovalSettings() {
-            if (BuildFlavor.IS_ROOT) openNotificationSettings(getPackageName());
+            openNotificationSettings(getPackageName());
         }
 
         @JavascriptInterface

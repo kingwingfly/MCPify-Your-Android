@@ -1,4 +1,5 @@
 use super::*;
+use phone_mcp_core::types::RuntimeMode;
 use tempfile::TempDir;
 
 const APP: &str = "org.example.calculator";
@@ -103,18 +104,9 @@ fn share_revise_and_fork_keep_live_grants_separate() {
     lab.apply(edit(&id, Rule::Auto));
     let updated = lab.load();
     assert_eq!(updated.clients[1], forked.clients[1]);
-    assert_eq!(
-        updated.clients[3].policy.rules(RuntimeMode::Root, APP).tap,
-        Rule::Auto
-    );
+    assert_eq!(updated.clients[3].policy.rules(true, APP).tap, Rule::Auto);
     assert_ne!(updated.clients[1].scope(), updated.clients[3].scope());
-    assert_eq!(
-        updated.clients[3]
-            .policy
-            .rules(RuntimeMode::Root, CLOCK)
-            .tap,
-        Rule::Deny
-    );
+    assert_eq!(updated.clients[3].policy.rules(true, CLOCK).tap, Rule::Deny);
 }
 
 #[test]

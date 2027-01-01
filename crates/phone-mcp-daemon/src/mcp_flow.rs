@@ -219,7 +219,8 @@ impl Action {
                 && super::tap_requires_elicitation(Some(&element), package)
                     .is_some_and(|r| r.outbound)
                 && state.identity_policy().is_ok_and(|p| {
-                    p.rules(state.mode, package).submit == phone_mcp_core::permissions::Rule::Deny
+                    p.rules(state.has_manager(), package).submit
+                        == phone_mcp_core::permissions::Rule::Deny
                 })
             {
                 return Err(Setting::Submit.error(state, Some(package)));
@@ -642,7 +643,8 @@ pub(super) async fn batch(
             if stop.reason == "ACTION_NOT_ALLOWED"
                 && let Some(client) = access.subscription_client()
             {
-                stop.permission = Some(Setting::denied(&client.policy, state.mode, target));
+                stop.permission =
+                    Some(Setting::denied(&client.policy, state.has_manager(), target));
             }
             return Ok(stop.report_step(id, 0, index + 1, Some(state)));
         }

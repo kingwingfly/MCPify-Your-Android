@@ -91,7 +91,7 @@ pub fn normalize_notif_conv_key(
 /// Independent IPC supervisors for each peer.
 pub fn spawn_peer_supervisors(state: DaemonState, cancel: CancellationToken) {
     #[cfg(target_os = "linux")]
-    if state.mode == RuntimeMode::Root && state.paths.pki_dir.join("authority.json").is_file() {
+    if state.has_manager() && state.paths.pki_dir.join("authority.json").is_file() {
         let owner = state.clone();
         let stop = cancel.clone();
         tokio::spawn(async move {
@@ -99,7 +99,9 @@ pub fn spawn_peer_supervisors(state: DaemonState, cancel: CancellationToken) {
                 .await;
         });
     }
-    spawn_peer_supervisor(state.clone(), PeerRole::Bridge, cancel.clone());
+    if state.has_manager() {
+        spawn_peer_supervisor(state.clone(), PeerRole::Bridge, cancel.clone());
+    }
     spawn_peer_supervisor(state.clone(), PeerRole::Capture, cancel.clone());
     spawn_peer_supervisor(state, PeerRole::VdHost, cancel);
 }
@@ -328,7 +330,14 @@ async fn connect_shell_loopback(
     role: PeerRole,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let secret = load_hex_secret(state.paths.noroot_secret_for(role))?;
+    let paired = load_hex_secret(state.paths.noroot_secret_for(role))?;
+    if role == PeerRole::Bridge
+        && (state.shell_manager_uid.is_none()
+            || state.config.bridge_package != role.default_package()
+            || state.config.noroot_bridge_addr != role.default_noroot_addr())
+    {
+        bail!("unprovisioned shell Manager");
+    }
     // A cached Display process can be frozen after the pairing provider exits.
     // TCP still accepts connections in that state but cannot answer PMS1.
     if role == PeerRole::VdHost
@@ -364,6 +373,27 @@ async fn connect_shell_loopback(
         Err(_) => bail!("loopback {role} TCP connect timeout"),
     };
     let _ = stream.set_nodelay(true);
+    let secret = if role == PeerRole::Bridge {
+        // Having the pairing clipboard alone must not allow an unrelated
+        // loopback listener to become the owner. Fetch a second factor over
+        // Binder and verify its provider before sending any encrypted data.
+        let output = tokio::time::timeout(
+            Duration::from_secs(4),
+            shell_manager_call("prism_session").output(),
+        )
+        .await??;
+        let raw = Zeroizing::new(output.stdout);
+        if !output.status.success()
+            || crate::peer_cert::shell_manager(&state.paths.shell_helper_dex_path).await?
+                != state.shell_manager_uid
+        {
+            bail!("untrusted shell Manager");
+        }
+        let factor = crate::decode_noroot_secret_bytes(&crate::provider_secret(&raw)?)?;
+        manager_pairing_key(&paired, &factor)
+    } else {
+        paired
+    };
     let session_key = tokio::time::timeout(
         Duration::from_secs(5),
         shell_session_key(&mut stream, &secret, role),
@@ -371,6 +401,31 @@ async fn connect_shell_loopback(
     .await
     .context("shell IPC preface timeout")??;
     run_peer_ipc_session(stream, *session_key, role, state, cancel).await
+}
+
+pub(super) fn shell_manager_call(method: &'static str) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("/system/bin/content");
+    cmd.args([
+        "call",
+        "--user",
+        "0",
+        "--uri",
+        "content://io.local.phonebridge.shizuku",
+        "--method",
+        method,
+    ])
+    .stdin(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .kill_on_drop(true);
+    cmd
+}
+
+fn manager_pairing_key(paired: &[u8; 32], factor: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let material = Zeroizing::new(phone_mcp_core::pqc::hmac_sha384(
+        paired,
+        &[b"phone-mcp/shell/manager/v1", factor],
+    ));
+    Zeroizing::new(material[..32].try_into().unwrap())
 }
 
 // A fresh contribution from each endpoint prevents either side from accepting a
@@ -487,6 +542,13 @@ where
             flavor,
             bridge_uid,
         } => {
+            if role == PeerRole::Bridge
+                && state.mode == RuntimeMode::Shell
+                && let Some(expected) = state.shell_manager_uid
+                && (bridge_uid != expected || flavor != "noroot")
+            {
+                bail!("unexpected Manager identity");
+            }
             tracing::info!(peer = %role, %app_ver, %flavor, peer_uid = bridge_uid, "peer IPC handshake complete");
             state.set_peer_connected(
                 role,
@@ -519,7 +581,7 @@ where
     // Immediately push initial VdStateEvent tailored to this peer (with full icons for VdHost, none for Bridge)
     if role != PeerRole::Capture {
         state.send_vd_state_to_peer(role).await;
-        if role == PeerRole::Bridge && state.mode == RuntimeMode::Root {
+        if role == PeerRole::Bridge && state.has_manager() {
             state.approvals_changed();
         }
     }
@@ -870,7 +932,7 @@ async fn handle_ui_rpc(
                     status["capture_battery_exempt"] = queued.map(|_| exempt).into();
                     status["queued_shares"] = queued.into();
                     status["retention"]=state.retention_status();
-                    if state.mode == RuntimeMode::Root {
+                    if state.has_manager() && !state.is_identity_scoped() {
                         status["pending_operations"]=serde_json::Value::Array(state.approval_list());
                     }
                 }
@@ -880,8 +942,8 @@ async fn handle_ui_rpc(
             UiRpcCmd::ListApprovalHistory | UiRpcCmd::ClearApprovalHistory | UiRpcCmd::ListLauncherApps | UiRpcCmd::ManageAppPolicies |
             UiRpcCmd::ManageSubscriptions | UiRpcCmd::ListAgents | UiRpcCmd::DecideOperation | UiRpcCmd::ListTemporaryGrants | UiRpcCmd::EndTemporaryConnection | UiRpcCmd::EndTemporaryGrants | UiRpcCmd::DecideAgent | UiRpcCmd::SetAgentPolicy |
             UiRpcCmd::PreviewTap | UiRpcCmd::InspectWifi | UiRpcCmd::PairAgent | UiRpcCmd::StartLan | UiRpcCmd::StopLan | UiRpcCmd::RotateServer => {
-                if role != PeerRole::Bridge || state.mode != RuntimeMode::Root || state.is_identity_scoped() {
-                    bail!("IPC_CMD_FORBIDDEN: signed root Manager required");
+                if role != PeerRole::Bridge || !state.has_manager() || state.is_identity_scoped() {
+                    bail!("IPC_CMD_FORBIDDEN: verified Manager required");
                 }
                 if cmd != UiRpcCmd::ListAgents && crate::gate::probe_keyguard_locked().await {
                     bail!("PHONE_LOCKED");
@@ -897,7 +959,7 @@ async fn handle_ui_rpc(
                         return Ok(result);
                     }
                     UiRpcCmd::ListLauncherApps => {
-                        let result = state.launcher.list(&state.paths.shell_helper_dex_path, &payload).await
+                        let result = state.launcher.list(&state.paths.shell_helper_dex_path, state.mode, &payload).await
                             .map_err(|_| anyhow!("APP_LIST_UNAVAILABLE"))?;
                         if crate::gate::probe_keyguard_locked().await {
                             bail!("PHONE_LOCKED");
@@ -937,7 +999,7 @@ async fn handle_ui_rpc(
                         let req = crate::storage::shared::subscriptions::Request::policy(&state.paths, payload)?;
                         state.store.subscriptions(req).await?;
                     }
-                    UiRpcCmd::DecideAgent=>crate::authority::apply_local_decision(&state.paths,serde_json::from_value(payload)?).await?,
+                    UiRpcCmd::DecideAgent=>crate::authority::apply_local_decision(&state.paths,state.mode,serde_json::from_value(payload)?).await?,
                     UiRpcCmd::RotateServer=>{
                         let pin=payload["sha384"].as_str().context("missing fingerprint")?;
                         phone_mcp_core::pqc::parse_sha384_hex(pin)?;
@@ -2951,6 +3013,26 @@ mod regressions {
     use crate::storage::EventQuery;
     use phone_mcp_core::config::{DaemonConfig, ModePaths};
 
+    #[test]
+    fn manager_requires_both_the_paired_key_and_the_current_binder_process() {
+        let paired = [0x55u8; 32];
+        let bound = manager_pairing_key(&paired, &[1; 32]);
+        assert_eq!(
+            hex_encode(bound.as_ref()),
+            "f2f132b6e7c39b7ea60030041332645234f5d22102797c396aeb6576d4053ea9"
+        );
+        let session = |key: &[u8; 32]| derive_shell_key(key, PeerRole::Bridge, &[1; 32], &[2; 32]);
+        assert_ne!(session(&bound), session(&paired));
+        assert_ne!(
+            session(&bound),
+            session(&manager_pairing_key(&paired, &[2; 32]))
+        );
+        assert_ne!(
+            session(&bound),
+            session(&manager_pairing_key(&[0; 32], &[1; 32]))
+        );
+    }
+
     #[tokio::test]
     async fn shell_connections_have_independent_traffic_keys() {
         let secret = [0x55u8; 32];
@@ -3045,7 +3127,7 @@ mod regressions {
     }
 
     #[tokio::test]
-    async fn private_inventory_and_decisions_require_unlocked_root_manager() {
+    async fn private_inventory_and_decisions_require_verified_manager() {
         let (_dir, mut state) = fixture();
         for cmd in [
             UiRpcCmd::ListLauncherApps,

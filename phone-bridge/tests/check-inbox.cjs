@@ -147,6 +147,9 @@ async function exercise(width, theme) {
     window.__bridgeRpcCallback(requestId, JSON.stringify({ok:false,error:'manager_pairing_missing'}))
     check($('#shizukuDesc').textContent.includes('Pair') && !$('#startStarter').disabled, 'pairing hint on failure')
     $('#startStarter').click()
+    window.__bridgeRpcCallback(requestId, JSON.stringify({ok:false,error:'manager_verification_missing'}))
+    check($('#shizukuDesc').textContent.includes('deploy --mode shell') && !$('#startStarter').disabled, 'missing Manager signer hint')
+    $('#startStarter').click()
     window.__bridgeRpcCallback(requestId, JSON.stringify({ok:true}))
     check($('#startStarter').disabled && $('#shizukuBadge').textContent === 'Starting', 'wait for authenticated IPC')
     regenSecret()
@@ -182,14 +185,20 @@ async function exercise(width, theme) {
   $('.drawer-item[data-view=remote]').click()
   await refreshAll()
   check($('#view-displays.active #swLockVd') && $('#view-displays.active #swVdBubble') &&
-    !$('#heroAgents').offsetWidth && !$('#agentNav').offsetWidth, 'shell mode offers only displays')
+    !$('#heroAgents').offsetWidth && !$('#agentNav').offsetWidth, 'unverified shell offers only displays')
   drag($('#swVdBubble'), 138)
   check($('#navDrawer.open') && currentView === 'displays', 'shell display is the first and only remote page')
   drag($('#drawerScrim'), -140)
   window.__reviewOperations()
   await loadAgents()
   check(!requests.includes('list_agents') && !requests.includes('list_inbox') && !$('.sheet-scrim.open'),
-    'shell navigation issues no owner RPCs or inbox reads')
+    'unverified shell navigation issues no owner RPCs or inbox reads')
+  meta.owner_controls = true
+  await refreshAll()
+  check($('#view-agents.active') && $('#requestsScrim.open') && !pendingNavigation,
+    'authenticated shell opens the deferred pairing review')
+  window.__bridgeHandleBack()
+  meta.owner_controls = false
   selectView('overview')
   await refreshAll()
   openDrawer()
@@ -484,6 +493,14 @@ async function exercise(width, theme) {
   closeConfirm()
   const invite = 'prism-mcp://pair/192.168.1.12:32100/laptop/' + 'ab'.repeat(48) + '/' +
     (Math.floor(Date.now()/1000)+60) + '/' + 'ce'.repeat(32)
+  window.__bridgeInvite(invite)
+  check(!$('#confirmSheetScrim.open') && pendingNavigation, 'deep link waits for a verified Manager')
+  meta.owner_controls = true
+  await refreshAll()
+  check($('#confirmSheetScrim.open') && $('#confirmSheetScrim').textContent.includes('Pair only') &&
+    !requests.includes('pair_agent'), 'cold shell invite requires a separate pair-only decision')
+  closeConfirm()
+  meta.owner_controls = false
   meta.local_uds = true
   await refreshAll()
   window.__bridgeInvite(invite)

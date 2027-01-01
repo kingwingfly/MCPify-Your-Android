@@ -11,7 +11,7 @@ Build Prism and the independent phone-mcpd Android capture adapter (root and nor
   v2 + v3 (APK Sig Block 42) in pure Python + local openssl.
 - Outputs (all versionCode=1, versionName="0.1.0"):
     phone-bridge/dist/phone-bridge-root.apk   (POST_NOTIFICATIONS for owner approvals only)
-    phone-bridge/dist/phone-bridge-noroot.apk (INTERNET + moe.shizuku.manager.permission.API_V23 + ShizukuReceiverProvider)
+    phone-bridge/dist/phone-bridge-noroot.apk (POST_NOTIFICATIONS + INTERNET + moe.shizuku.manager.permission.API_V23 + ShizukuReceiverProvider)
 """
 from __future__ import annotations
 
@@ -281,12 +281,11 @@ def build_manifest(include_internet: bool) -> bytes:
     ])
     ax.end_tag("uses-sdk")
 
-    if not include_internet:
-        ax.start_tag("uses-permission", [
-            (ANDROID_NS, "name", TYPE_STRING, "android.permission.POST_NOTIFICATIONS"),
-        ])
-        ax.end_tag("uses-permission")
-    else:
+    ax.start_tag("uses-permission", [
+        (ANDROID_NS, "name", TYPE_STRING, "android.permission.POST_NOTIFICATIONS"),
+    ])
+    ax.end_tag("uses-permission")
+    if include_internet:
         ax.start_tag("uses-permission", [
             (ANDROID_NS, "name", TYPE_STRING, "android.permission.INTERNET"),
         ])
@@ -321,25 +320,23 @@ def build_manifest(include_internet: bool) -> bytes:
     ax.start_tag("category", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.category.LAUNCHER")])
     ax.end_tag("category")
     ax.end_tag("intent-filter")
-    if not include_internet:
-        # System scanner hands over an untrusted invitation, never automatic approval.
-        ax.start_tag("intent-filter", [])
-        ax.start_tag("action", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.action.VIEW")])
-        ax.end_tag("action")
-        for category in ("DEFAULT", "BROWSABLE"):
-            ax.start_tag("category", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.category." + category)])
-            ax.end_tag("category")
-        ax.start_tag("data", [(ANDROID_NS,"scheme",TYPE_STRING,"prism-mcp"),(ANDROID_NS,"host",TYPE_STRING,"pair")])
-        ax.end_tag("data")
-        ax.end_tag("intent-filter")
+    # System scanner hands over an untrusted invitation, never automatic approval.
+    ax.start_tag("intent-filter", [])
+    ax.start_tag("action", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.action.VIEW")])
+    ax.end_tag("action")
+    for category in ("DEFAULT", "BROWSABLE"):
+        ax.start_tag("category", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.category." + category)])
+        ax.end_tag("category")
+    ax.start_tag("data", [(ANDROID_NS,"scheme",TYPE_STRING,"prism-mcp"),(ANDROID_NS,"host",TYPE_STRING,"pair")])
+    ax.end_tag("data")
+    ax.end_tag("intent-filter")
     ax.end_tag("activity")
 
-    if not include_internet:
-        ax.start_tag("receiver", [
-            (ANDROID_NS, "name", TYPE_STRING, ".ApprovalReceiver"),
-            (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, False),
-        ])
-        ax.end_tag("receiver")
+    ax.start_tag("receiver", [
+        (ANDROID_NS, "name", TYPE_STRING, ".ApprovalReceiver"),
+        (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, False),
+    ])
+    ax.end_tag("receiver")
 
     # 4. NoRoot flavor ONLY: Shizuku v13 binder receiver ContentProvider
     if include_internet:

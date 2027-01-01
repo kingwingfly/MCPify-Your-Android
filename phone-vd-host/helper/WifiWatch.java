@@ -1,6 +1,8 @@
 package io.local.phonemcp;
 
+import android.content.AttributionSource;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.net.ConnectivityManager;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
@@ -20,7 +22,7 @@ import java.security.MessageDigest;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
-/** Root-only DEX entry point. No Wi-Fi permissions or network calls in the APKs. */
+/** Standalone DEX entry point for the daemon. No Wi-Fi permissions in the APKs. */
 public final class WifiWatch {
     private final WifiManager wifi;
     private final ConnectivityManager connectivity;
@@ -29,6 +31,26 @@ public final class WifiWatch {
     private WifiWatch(Context system) {
         wifi = (WifiManager) system.getSystemService("wifi");
         connectivity = (ConnectivityManager) system.getSystemService("connectivity");
+    }
+
+    private static Context shellContext(Context system) throws Exception {
+        // app_process has a system Context whose attribution is "android".
+        // The network services must see the actual caller, UID 2000 and its
+        // own package. Only wrap this helper's private, code-free Context.
+        Context base = system.createPackageContext("com.android.shell", 0);
+        Context shell = new ContextWrapper(base) {
+            @Override public String getPackageName() { return "com.android.shell"; }
+            @Override public String getOpPackageName() { return getPackageName(); }
+            @Override public Context getApplicationContext() { return this; }
+            @Override public AttributionSource getAttributionSource() {
+                return new AttributionSource.Builder(android.os.Process.myUid())
+                        .setPackageName(getPackageName()).build();
+            }
+        };
+        java.lang.reflect.Method outer = base.getClass().getDeclaredMethod("setOuterContext", Context.class);
+        outer.setAccessible(true);
+        outer.invoke(base, shell);
+        return shell;
     }
 
     // The fingerprint is compared only inside this daemon. Network IDs can be
@@ -103,13 +125,15 @@ public final class WifiWatch {
     }
 
     public static void main(String[] args) {
-        if (android.os.Process.myUid() != 0 || args.length != 1
+        int uid = android.os.Process.myUid();
+        if ((uid != 0 && uid != 2000) || args.length != 1
                 || !("check".equals(args[0]) || "watch".equals(args[0]))) System.exit(1);
         try {
             Looper.prepareMainLooper();
             Class<?> type = Class.forName("android.app.ActivityThread");
             Object thread = type.getMethod("systemMain").invoke(null);
             Context system = (Context) type.getMethod("getSystemContext").invoke(thread);
+            if (uid == 2000) system = shellContext(system);
             new WifiWatch(system).run("watch".equals(args[0]));
             System.exit(0);
         } catch (Exception | LinkageError unavailable) {

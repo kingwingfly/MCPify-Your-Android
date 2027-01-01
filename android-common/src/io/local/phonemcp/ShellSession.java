@@ -31,12 +31,23 @@ public final class ShellSession {
     }
 
     static SecretKeySpec derive(byte[] key, String role, byte[] client, byte[] server) throws Exception {
+        return derive(key, new byte[][] {
+                "phone-mcp/shell/PMS1/".getBytes(StandardCharsets.US_ASCII),
+                role.getBytes(StandardCharsets.US_ASCII), client, server });
+    }
+
+    /** Bind Manager's clipboard pairing to the process reached through Binder. */
+    public static byte[] managerKey(byte[] pairing, byte[] processKey) throws Exception {
+        if (pairing.length != 32 || processKey.length != 32) throw new IOException("Invalid key size");
+        return derive(pairing, new byte[][] {
+                "phone-mcp/shell/manager/v1".getBytes(StandardCharsets.US_ASCII), processKey }).getEncoded();
+    }
+
+    private static SecretKeySpec derive(byte[] key, byte[][] parts) throws Exception {
         Mac mac = Mac.getInstance("HmacSHA384");
         mac.init(new SecretKeySpec(key, "HmacSHA384"));
         // Match phone_mcp_core::pqc::hmac_sha384's big-endian length prefixes.
-        for (byte[] part : new byte[][] {
-                "phone-mcp/shell/PMS1/".getBytes(StandardCharsets.US_ASCII),
-                role.getBytes(StandardCharsets.US_ASCII), client, server }) {
+        for (byte[] part : parts) {
             mac.update(ByteBuffer.allocate(8).putLong(part.length).array());
             mac.update(part);
         }

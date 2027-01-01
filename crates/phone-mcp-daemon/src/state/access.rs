@@ -72,9 +72,7 @@ impl DaemonState {
     /// session survives a policy edit or renewal on the same display scope.
     pub(crate) fn shared_policy(&self, pin: &[u8; 48]) -> Option<IdentityPolicy> {
         let id = self.identity_scope.as_deref()?;
-        if self.mode != phone_mcp_core::types::RuntimeMode::Root
-            || !self.paths.pki_dir.join("authority.json").is_file()
-        {
+        if !self.has_manager() || !self.paths.pki_dir.join("authority.json").is_file() {
             return None;
         }
         let clients = AllowedClients::load(&self.paths.allowed_clients_path).ok()?;
@@ -146,17 +144,15 @@ impl DaemonState {
         report["app_policies"] = true.into();
         report["unidentified_tap_apps"] =
             serde_json::json!(crate::actuation::SENSITIVE_RAW_TAP_PACKAGES);
-        report["message_subscriptions"] =
-            (self.mode == phone_mcp_core::types::RuntimeMode::Root).into();
+        report["message_subscriptions"] = self.has_manager().into();
         report["consumer_groups"] = report["message_subscriptions"].clone();
         report["subscription_catalog"] = report["message_subscriptions"].clone();
         report["chat_access"] = report["message_subscriptions"].clone();
         report["binding_counts"] = report["message_subscriptions"].clone();
-        report["conversation_sharing"] =
-            (self.mode == phone_mcp_core::types::RuntimeMode::Root).into();
-        report["resolved_groups"] = (self.mode == phone_mcp_core::types::RuntimeMode::Root).into();
+        report["conversation_sharing"] = self.has_manager().into();
+        report["resolved_groups"] = self.has_manager().into();
         report["grant_management"] = report["message_subscriptions"].clone();
-        report["approval_history"] = (self.mode == phone_mcp_core::types::RuntimeMode::Root).into();
+        report["approval_history"] = self.has_manager().into();
         let displays = self.active_vds();
         if let Some(rows) = report["agents"].as_array_mut() {
             let activity = self.activity.lock();
@@ -185,7 +181,8 @@ impl DaemonState {
                 if let Some(policy) = row["policy"].as_object_mut() {
                     policy.remove("revision");
                 }
-                row["policy"]["approval"] = serde_json::json!(c.policy.approval.managed(self.mode));
+                row["policy"]["approval"] =
+                    serde_json::json!(c.policy.approval.managed(self.has_manager()));
                 row["policy"]["display_access"] = serde_json::json!(c.policy.display());
                 row["policy"]["acknowledge"] = c.policy.can_ack().into();
                 if let Some(pin) = row["sha384"].as_str() {

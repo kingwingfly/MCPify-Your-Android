@@ -41,6 +41,12 @@ fn installed_flavor(package: &str, info: &str) -> Result<Option<RuntimeMode>> {
     ))
 }
 
+pub(super) fn manager_mode(adb: &Adb) -> Result<RuntimeMode> {
+    let info = adb.shell_capture(&["dumpsys", "package", DEFAULT_BRIDGE_PACKAGE])?;
+    installed_flavor(DEFAULT_BRIDGE_PACKAGE, &info)?
+        .ok_or_else(|| anyhow::anyhow!("Install Prism Manager before requesting phone approval"))
+}
+
 pub(super) fn check_flavor(adb: &Adb, package: &str, wanted: RuntimeMode) -> Result<()> {
     let info = adb.shell_capture(&["dumpsys", "package", package])?;
     if let Some(installed) = installed_flavor(package, &info)?
@@ -76,6 +82,12 @@ pub(super) fn pair(adb: &Adb, paths: &ModePaths, selected: Option<PeerRole>) -> 
         present(adb, &bin)?,
         "Run phone-mcp-ctl deploy --mode shell first"
     );
+    if selected.is_none_or(|role| role == PeerRole::Bridge) {
+        ensure!(
+            present(adb, &paths.data_dir.join("peers/bridge.sha384"))?,
+            "Deploy the non-root Manager with phone-mcp-ctl deploy --mode shell before pairing"
+        );
+    }
     let peers = PEERS
         .into_iter()
         .filter(|(role, _)| selected.is_none_or(|s| s == *role));
@@ -136,6 +148,11 @@ pub(super) fn diagnose(adb: &Adb, paths: &ModePaths) -> Result<bool> {
     if !present(adb, &paths.ca_cert_path)? {
         println!(
             "Device (shell): no local CA. Use agent init --mode shell on a fresh installation."
+        );
+    }
+    if !present(adb, &paths.data_dir.join("peers/bridge.sha384"))? {
+        println!(
+            "Manager signer missing. Run phone-mcp-ctl deploy --mode shell to enable Manager."
         );
     }
     for (role, _) in PEERS {

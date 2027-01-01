@@ -4,7 +4,6 @@ use crate::state::{DaemonState, approval::Target};
 use phone_mcp_core::{
     config::IdentityPolicy,
     permissions::{Action, Rule},
-    types::RuntimeMode,
 };
 use rmcp::ErrorData;
 use serde::{Deserialize, Serialize};
@@ -29,7 +28,7 @@ pub(crate) enum Setting {
     Binding,
 }
 
-pub fn enabled_actions(policy: &IdentityPolicy, mode: RuntimeMode) -> Vec<&'static str> {
+pub fn enabled_actions(policy: &IdentityPolicy, has_manager: bool) -> Vec<&'static str> {
     use Action::*;
     [
         (Launch, "launch"),
@@ -41,7 +40,7 @@ pub fn enabled_actions(policy: &IdentityPolicy, mode: RuntimeMode) -> Vec<&'stat
         (Destroy, "destroy"),
     ]
     .into_iter()
-    .filter_map(|(a, name)| policy.may_use(mode, a).then_some(name))
+    .filter_map(|(a, name)| policy.may_use(has_manager, a).then_some(name))
     .collect()
 }
 
@@ -82,10 +81,10 @@ impl Setting {
         })
     }
 
-    pub fn denied(policy: &IdentityPolicy, mode: RuntimeMode, target: Target<'_>) -> Self {
+    pub fn denied(policy: &IdentityPolicy, has_manager: bool, target: Target<'_>) -> Self {
         match target {
             Target::UnidentifiedTap(pkg, ..) => {
-                if policy.rules(mode, pkg).tap == Rule::Deny {
+                if policy.rules(has_manager, pkg).tap == Rule::Deny {
                     Self::Tap
                 } else {
                     Self::UnidentifiedTap
@@ -93,7 +92,7 @@ impl Setting {
             }
             Target::App(pkg, action, submit) => {
                 // An explicit submit needs both the underlying action and submit.
-                if submit && policy.rules(mode, pkg).rule(action) != Rule::Deny {
+                if submit && policy.rules(has_manager, pkg).rule(action) != Rule::Deny {
                     return Self::Submit;
                 }
                 match action {
@@ -107,7 +106,7 @@ impl Setting {
                 }
             }
             Target::Drag(pkg) => {
-                let rules = policy.rules(mode, pkg);
+                let rules = policy.rules(has_manager, pkg);
                 if rules.swipe == Rule::Deny {
                     Self::Swipe
                 } else if rules.tap == Rule::Deny {
@@ -165,10 +164,10 @@ impl Setting {
 
     pub fn error(self, state: &DaemonState, package: Option<&str>) -> ErrorData {
         let code = self.reason();
-        if state.mode != RuntimeMode::Root {
+        if !state.has_manager() {
             return ErrorData::invalid_request(
                 format!(
-                    "{code}: check the paired profile on the shell deployment. Phone approval is unavailable in shell mode."
+                    "{code}: check the paired profile on the shell deployment. Phone approval is unavailable without a provisioned Manager."
                 ),
                 Some(json!({
                     "reason":code, "permission":self, "next":"stop", "auto_retry":false, "can_resume":false, "uncertain":false
@@ -236,7 +235,7 @@ mod tests {
             ..Default::default()
         };
         p.validate().unwrap();
-        let missing = |target| Setting::denied(&p, RuntimeMode::Root, target);
+        let missing = |target| Setting::denied(&p, true, target);
         assert_eq!(missing(Target::App(pkg, Action::Tap, true)), Setting::Tap);
         assert_eq!(
             missing(Target::App(pkg, Action::Text, true)),
@@ -251,6 +250,6 @@ mod tests {
                 .contains("App policies > Choose apps")
         );
         assert!(Setting::Apps.path("office", pkg).ends_with("App policies"));
-        assert!(!enabled_actions(&p, RuntimeMode::Root).contains(&"tap"));
+        assert!(!enabled_actions(&p, true).contains(&"tap"));
     }
 }

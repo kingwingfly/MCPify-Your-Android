@@ -1,4 +1,4 @@
-//! Only called by an unlocked, authenticated root Manager, after local review.
+//! Only called by an unlocked, authenticated Manager, after local review.
 //! The phone dials out. Never add a public enrollment route to the MCP listener.
 use crate::{authority, state::DaemonState};
 use anyhow::{Context, Result, ensure};

@@ -1,4 +1,4 @@
-//! Signed root Manager only. A catalog and both effective certificate leaves
+//! Verified Manager only. A catalog and both effective certificate leaves
 //! are published with a single rename under the same lock as renewal/revocation.
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -11,7 +11,7 @@ use phone_mcp_core::{
     },
     permissions::{AppRules, Permissions, Rule},
     pqc::{hex_encode, parse_sha384_hex, random_bytes, sha384_hex},
-    types::{ClientRole, RuntimeMode},
+    types::ClientRole,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -152,7 +152,7 @@ pub(crate) fn initialize(paths: &ModePaths) -> Result<()> {
                             .copied()
                             .unwrap_or(AppRules::uniform(Rule::Deny))
                     } else {
-                        p.rules(RuntimeMode::Root, pkg)
+                        p.rules(true, pkg)
                     },
                 )
             })
@@ -216,7 +216,7 @@ fn effective(p: &IdentityPolicy) -> Apps {
     p.packages
         .iter()
         .flatten()
-        .map(|pkg| (pkg.clone(), p.rules(RuntimeMode::Root, pkg)))
+        .map(|pkg| (pkg.clone(), p.rules(true, pkg)))
         .collect()
 }
 

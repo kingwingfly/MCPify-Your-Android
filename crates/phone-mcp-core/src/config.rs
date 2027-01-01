@@ -154,7 +154,7 @@ pub struct AllowedClientEntry {
     pub role: ClientRole,
 }
 
-/// Managed root peers always resolve legacy policies to phone confirmation.
+/// Every provisioned Manager resolves legacy client approval to phone confirmation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentApproval {
@@ -169,9 +169,9 @@ pub enum AgentApproval {
 }
 
 impl AgentApproval {
-    /// Only shell deployments can use client elicitation.
-    pub fn managed(self, mode: RuntimeMode) -> Self {
-        if self == Self::Client && mode == RuntimeMode::Root {
+    /// Only headless shell deployments use client elicitation.
+    pub fn managed(self, has_manager: bool) -> Self {
+        if self == Self::Client && has_manager {
             Self::Phone
         } else {
             self
@@ -644,14 +644,8 @@ mod tests {
             assert_eq!(legacy.can_ack(), mode != "read_only");
             assert_eq!(legacy.can_control(), mode != "read_only");
             if mode == "desktop" {
-                assert_eq!(
-                    legacy.approval.managed(RuntimeMode::Root),
-                    AgentApproval::Phone
-                );
-                assert_eq!(
-                    legacy.approval.managed(RuntimeMode::Shell),
-                    AgentApproval::Client
-                );
+                assert_eq!(legacy.approval.managed(true), AgentApproval::Phone);
+                assert_eq!(legacy.approval.managed(false), AgentApproval::Client);
             }
             let split = IdentityPolicy {
                 display_access: Some(DisplayAccess::View),

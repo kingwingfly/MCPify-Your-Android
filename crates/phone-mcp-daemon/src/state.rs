@@ -334,6 +334,9 @@ pub struct DaemonState {
     vd_lifecycle: Arc<AsyncMutex<()>>,
     pub launch_lock: Arc<AsyncMutex<()>>,
     pub mode: RuntimeMode,
+    // Provisioned at boot from the local APK pin. The Bridge connection
+    // independently verifies the live package and both credentials.
+    pub(crate) shell_manager_uid: Option<u32>,
     pub paths: ModePaths,
     pub config: DaemonConfig,
     retention: Arc<RwLock<retention::Limits>>,
@@ -411,6 +414,12 @@ impl DaemonState {
 
     pub fn identity_scope(&self) -> Option<&str> {
         self.identity_scope.as_deref()
+    }
+
+    /// A deployment property, independent of whether the Manager process is
+    /// currently running. A disconnect must never downgrade phone approval.
+    pub(crate) fn has_manager(&self) -> bool {
+        self.mode == RuntimeMode::Root || self.shell_manager_uid.is_some()
     }
 
     pub fn is_identity_scoped(&self) -> bool {
@@ -491,6 +500,7 @@ impl DaemonState {
             wifi: Default::default(),
             vd_lifecycle: Arc::new(AsyncMutex::new(())),
             launch_lock: Arc::new(AsyncMutex::new(())),
+            shell_manager_uid: None,
             mode,
             paths,
             config,

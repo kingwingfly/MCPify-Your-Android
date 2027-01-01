@@ -86,17 +86,21 @@ impl Policy {
 // reach the listener on a multi-homed phone. Fail closed if pinning fails.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) fn pin_interface(socket: &impl AsRawFd, index: u32) -> Result<()> {
-    let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
-    // SAFETY: if_indextoname takes the IF_NAMESIZE buffer above. setsockopt
-    // copies that bounded name while the socket and the buffer are alive.
+    ensure!(index > 0 && index <= i32::MAX as u32, "WIFI_UNAVAILABLE");
+    // Query on the actual IPv4 socket. Shell cannot use musl's AF_UNIX
+    // if_indextoname on Android. SAFETY: The kernel fills the name in the
+    // live ifreq buffer and setsockopt copies it before the socket is bound.
     let success = unsafe {
-        !libc::if_indextoname(index, name.as_mut_ptr()).is_null()
+        let mut req: libc::ifreq = std::mem::zeroed();
+        req.ifr_ifru.ifru_ifindex = index as i32;
+        libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFNAME as _, &mut req) == 0
+            && req.ifr_name[0] != 0
             && libc::setsockopt(
                 socket.as_raw_fd(),
                 libc::SOL_SOCKET,
                 libc::SO_BINDTODEVICE,
-                name.as_ptr().cast(),
-                name.len() as libc::socklen_t,
+                req.ifr_name.as_ptr().cast(),
+                req.ifr_name.len() as libc::socklen_t,
             ) == 0
     };
     ensure!(success, "WIFI_UNAVAILABLE");
@@ -117,7 +121,10 @@ struct Watcher {
 impl Watcher {
     fn spawn(state: &DaemonState, mode: &'static str) -> Result<Self> {
         let dex = &state.paths.shell_helper_dex_path;
-        crate::sys_unix::validate_readonly_dex_file(dex, Some(0))?;
+        crate::sys_unix::validate_readonly_dex_file(
+            dex,
+            Some(crate::peer_cert::owner_uid(state.mode)),
+        )?;
         let mut child = Command::new("/system/bin/app_process64")
             .env("CLASSPATH", dex)
             .args(["/system/bin", "io.local.phonemcp.WifiWatch", mode])

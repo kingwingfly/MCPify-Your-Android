@@ -78,7 +78,7 @@ def build_probe(*, touch=False):
 def probe_sections(apk, dex, package):
     from apk_resources import single_xml_table
 
-    manifest = apk.AxmlBuilder(sorted([*apk.MANIFEST_ATTR_RES_IDS, ("resource", 0x01010025)],
+    manifest = apk.AxmlBuilder(sorted([*apk.MANIFEST_ATTR_RES_IDS, ("resource", 0x01010025), ("debuggable", 0x0101000f)],
                                       key=lambda attr: attr[1]))
     ns = apk.ANDROID_NS
     string, number, flag = apk.TYPE_STRING, apk.TYPE_INT_DEC, apk.TYPE_INT_BOOLEAN
@@ -87,7 +87,11 @@ def probe_sections(apk, dex, package):
                                     (ns, "versionCode", number, 1), (ns, "versionName", string, "0.1.0")])
     manifest.start_tag("uses-sdk", [(ns, "minSdkVersion", number, 31), (ns, "targetSdkVersion", number, 37)])
     manifest.end_tag("uses-sdk")
-    manifest.start_tag("application", [(ns, "allowBackup", flag, False)])
+    attrs = [(ns, "allowBackup", flag, False)]
+    if package == CHAT:
+        # Read only this synthetic app's marker files via run-as, even on a non-root guest.
+        attrs.append((ns, "debuggable", flag, True))
+    manifest.start_tag("application", attrs)
     if package != IME:
         activity = {CHAT: CHAT + ".ChatProbe", TOUCH: TOUCH + ".TouchProbe"}.get(package, PACKAGE + ".InputProbe")
         manifest.start_tag("activity", [(ns, "name", string, activity),

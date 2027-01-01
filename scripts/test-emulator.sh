@@ -2,7 +2,7 @@
 # One disposable x86 Android guest. Never select a USB device or a user's AVD.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-usage="Usage: $0 [--skip-build] [--queues | --delivery [--client codex|agy] | --touch | --viewer | --on-device | --wifi [--soak-seconds N] | --chat [--editor] [--client codex|agy]]"
+usage="Usage: $0 [--skip-build] [--shell-owner] [--queues | --delivery [--client codex|agy] | --touch | --viewer | --on-device | --wifi [--soak-seconds N] | --chat [--editor] [--client codex|agy]]"
 build=1
 chat=0
 queues=0
@@ -14,10 +14,12 @@ client=()
 editor=()
 viewer=()
 local_client=()
+owner=()
 while (($#)); do
   case "$1" in
     --skip-build) build=0 ;;
     --chat) chat=1 ;;
+    --shell-owner) owner=(--shell-owner) ;;
     --queues) queues=1 ;;
     --delivery) delivery=(--delivery) ;;
     --wifi) wifi=(--wifi) ;;
@@ -54,6 +56,7 @@ if ((${#viewer[@]})); then
     echo 'Viewer test needs GNOME Shell, D-Bus and a working Vulkan driver.' >&2; exit 1;
   }
 fi
+((${#owner[@]} == 0 || chat)) || { echo "$usage" >&2; exit 2; }
 for tool in adb curl unzip python3 flock; do
   command -v "$tool" >/dev/null || { echo "Missing tool: $tool" >&2; exit 1; }
 done
@@ -105,6 +108,6 @@ if ((queues)); then
 fi
 python3 scripts/check-apks.py
 if ((chat)); then
-  exec python3 -u scripts/test-chat.py "${wifi[@]}" "${soak[@]}" "${viewer[@]}" "${local_client[@]}" "${delivery[@]}" "${client[@]}" "${editor[@]}"
+  exec python3 -u scripts/test-chat.py "${owner[@]}" "${wifi[@]}" "${soak[@]}" "${viewer[@]}" "${local_client[@]}" "${delivery[@]}" "${client[@]}" "${editor[@]}"
 fi
 exec python3 -u scripts/test-emulator.py "${touch_args[@]}"

@@ -282,7 +282,6 @@ impl StorageActor {
         use phone_mcp_core::{
             config::DisplayAccess,
             permissions::{Permissions, Rule},
-            types::RuntimeMode,
         };
         ledger.prune_members(clients);
         let mut updated = clients.clone();
@@ -305,7 +304,7 @@ impl StorageActor {
                 r.viewer = p.viewer_access();
                 r.viewer_destroy = p.can_control();
                 for pkg in p.packages.iter().flatten() {
-                    r.apps.insert(pkg.clone(), p.rules(RuntimeMode::Root, pkg));
+                    r.apps.insert(pkg.clone(), p.rules(true, pkg));
                 }
                 r
             });

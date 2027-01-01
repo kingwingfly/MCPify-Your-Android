@@ -66,10 +66,24 @@ def exercise(chat, stack):
         return result.stdout
 
     require(int(run("id -u")) >= 10000, "Expected a guest app UID")
+    if chat.mode == "shell":
+        # Consume the provider response entirely inside the test app.
+        # No key or Android exception may escape the guest.
+        denial = run("content call --user 0 --uri content://io.local.phonebridge.shizuku "
+                     "--method prism_session 2>&1 | grep -Ec 'Permission Denial|SecurityException' || true")
+        require(int(denial) > 0, "An ordinary app reached Manager's shell-only Binder provider")
+        print("PASS  App UID cannot request the Manager process key")
     run("mkdir tools transfer project; cd tools; tar -xzf -", data)
     run("sh tools/setup.sh request prism-local")
     require(run("ls transfer").splitlines() == [b"prism-request.json"], "Non-public export")
     req = run("cat transfer/prism-request.json")
+    if chat.mode == "shell":
+        # Evict the background process without disabling the application.
+        # The pairing alert must wake the verified provider and authenticate
+        # a new process before it can open the pending request.
+        g.verify()
+        g.shell("cmd activity stop-app --user 0 io.local.phonebridge")
+        require(not g.shell("pidof io.local.phonebridge || true"), "Manager still running")
     grant, pin = chat.decide_pairing("prism-local", req, approve=True, keep=True)
     run("cat >transfer/prism-grant.json", grant)
     run("sh tools/setup.sh install " + "0" * 96, success=False)
@@ -100,8 +114,8 @@ def exercise(chat, stack):
 
     require(not tools(agy["phone-readonly"]), "Pair only granted read-only tools")
     tools(agy["phone-act"], expect_disabled=True)
-    authority = f"{chat.base}/bin/phone-mcpd --mode root --data-dir {chat.base} authority"
-    chat.root(f"{authority} decide --action revoke --name prism-local --sha384 {pin}")
+    authority = f"{chat.base}/bin/phone-mcpd --mode {chat.mode} --data-dir {chat.base} authority"
+    chat.admin(f"{authority} decide --action revoke --name prism-local --sha384 {pin}")
     print("PASS  Pair only had an empty Readonly catalog and explicitly refused Act initialization")
 
     # A Manager-scoped identity cannot be widened by a command-line policy
@@ -110,13 +124,13 @@ def exercise(chat, stack):
     b = 'export PRISM_TRANSFER="$(pwd)/extra/transfer"; '
     run(b + "sh extra/setup.sh request prism-tools")
     req = run("cat extra/transfer/prism-request.json")
-    grant = chat.root(f"{authority} approve --name prism-tools --sha384 {hashlib.sha384(req).hexdigest()}", req)
+    grant = chat.admin(f"{authority} approve --name prism-tools --sha384 {hashlib.sha384(req).hexdigest()}", req)
     run("cat >extra/transfer/prism-grant.json", grant)
     run(b + "sh extra/setup.sh install " + hashlib.sha384(grant).hexdigest())
-    clients = tomllib.loads(chat.root(f"cat {chat.base}/pki/allowed_clients.toml").decode())["clients"]
+    clients = tomllib.loads(chat.admin(f"cat {chat.base}/pki/allowed_clients.toml").decode())["clients"]
     policy = next(row["policy"] for row in clients if row["label"] == "prism-test")
     pin = next(row["sha384"] for row in clients if row["label"] == "prism-tools" and row["role"] == "act")
-    chat.root(f"{authority} policy --set-approval --name prism-tools --sha384 {pin}", json.dumps(policy).encode())
+    chat.admin(f"{authority} policy --set-approval --name prism-tools --sha384 {pin}", json.dumps(policy).encode())
     agy = json.loads(run("sh extra/setup.sh config agy"))["mcpServers"]
     codex = tomllib.loads(run("sh extra/setup.sh config codex").decode())["mcp_servers"]
     require("get_screen_tree" in tools(agy["phone-readonly"]), "Missing local read-only tools")
@@ -137,10 +151,10 @@ def exercise(chat, stack):
     require(pin.encode() in receipt and digest.encode() in receipt, "Missing rename fingerprints")
     run(f"{ctl} rename-request --name another", success=False)
     run(f"{ctl} sync", success=False)
-    chat.root(f"{authority} rename --name prism-tools --new-name prism-renamed "
+    chat.admin(f"{authority} rename --name prism-tools --new-name prism-renamed "
               f"--sha384 {pin} --request-sha384 {digest}", rename)
     # Emulate a lost response. Only the public result may be fetched again.
-    grant = chat.root(f"{authority} collect --name prism-renamed --sha384 {digest}")
+    grant = chat.admin(f"{authority} collect --name prism-renamed --sha384 {digest}")
     run("cat >extra/transfer/prism-grant.json", grant)
     install = f"{ctl} install --grant extra/transfer/prism-grant.json --sha384 "
     checksum = hashlib.sha384(grant).hexdigest()
@@ -149,10 +163,10 @@ def exercise(chat, stack):
     run(install + checksum + " --rename")
     run(install + checksum + " --rename", success=False)
     require(unchanged == run(stable) and run(f"cat {pki}/request.json") == rename, "Profile changed on rename")
-    clients = tomllib.loads(chat.root(f"cat {chat.base}/pki/allowed_clients.toml").decode())["clients"]
+    clients = tomllib.loads(chat.admin(f"cat {chat.base}/pki/allowed_clients.toml").decode())["clients"]
     current = next(row for row in clients if row["label"] == "prism-renamed" and row["role"] == "act")
     require(current["sha384"] != pin and current["enrollment_id"] == pin, "Wrong identity after rename")
     require("get_screen_tree" in tools(agy["phone-readonly"]) and "tap" in tools(codex["phone-act"]),
             "Reconnecting the original clients after rename failed")
-    chat.root(f"{authority} decide --action revoke --name prism-renamed --sha384 {current['sha384']}")
+    chat.admin(f"{authority} decide --action revoke --name prism-renamed --sha384 {current['sha384']}")
     print("PASS  Same keys, owner rename, lost response, both original clients and stable identity")

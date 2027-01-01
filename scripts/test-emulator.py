@@ -5,30 +5,22 @@ import os
 import re
 import secrets
 import signal
-import struct
 import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from pathlib import Path
 
-from emulator_input import check_input, keyboard_panel
-from emulator_sdk import CACHE, SHIZUKU, emulator, prepare
 from emulator_agent import CLOCK
+from emulator_input import TOUCH, check_input, keyboard_panel
+from emulator_manager import navigate, screen, snapshot, wait
+from emulator_sdk import CACHE, SHIZUKU, emulator, prepare
 from mcp_test import BIN, INIT, ROOT, call, process, require
 
 DATA = "/data/local/tmp/phone_mcpd"
-
-
-def wait(check, reason, timeout=25):
-    until = time.monotonic() + timeout
-    while time.monotonic() < until:
-        if check():
-            return
-        time.sleep(.5)
-    raise RuntimeError(reason)
 
 
 class Agent:
@@ -88,61 +80,6 @@ def ctl(guest, *args, profile=None, shell=True, expect=True):
     return (result.stdout + result.stderr).decode()
 
 
-def captures(guest, *options):
-    # A surface change can cause a short frame or a failed exec-out.
-    # Only repeat the read, after verifying the guest again.
-    for delay in (0, .15, .35):
-        if delay:
-            time.sleep(delay)
-            guest.verify()
-        try:
-            frame = guest.adb("exec-out", "screencap", *options)
-        except RuntimeError:
-            if delay == .35:
-                raise
-            continue
-        yield frame
-
-
-def snapshot(guest, report, name):
-    guest.verify()
-    for image in captures(guest, "-p"):
-        if image.startswith(b"\x89PNG") and image.endswith(b"IEND\xaeB\x60\x82"):
-            (report / f"{name}.png").write_bytes(image)
-            return
-    raise RuntimeError("Screenshot failed")
-
-
-def screen(guest, width=900):
-    # The pinned AOSP image emits a 16-byte header followed by RGBA8888.
-    height = 900 if width == 1860 else 1860
-    for raw in captures(guest):
-        if (len(raw) == 16 + width * height * 4
-                and struct.unpack_from("<III", raw) == (width, height, 1)):
-            break
-    else:
-        raise RuntimeError(f"Expected {width}x{height} RGBA8888 screenshot, received {len(raw)} bytes")
-
-    def pixel(x, y):
-        offset = 16 + 4 * (y * width + x)
-        return raw[offset:offset + 3]
-    return pixel
-
-
-def navigate(guest, row):
-    # am start -W finishes before the WebView has drawn the navigation icon.
-    def ready():
-        pixel = screen(guest)
-        return (all(max(pixel(67, y)) < 130 for y in (136, 148, 160))
-                and min(pixel(67, 142)) > 210)
-
-    wait(ready, "Manager did not render its navigation button")
-    guest.shell("input tap 67 152")
-    wait(lambda: 135 < screen(guest)(820, 1015)[0] < 200, "Navigation drawer did not open")
-    guest.shell(f"sleep .4; input tap 190 {row}; sleep .7")
-    wait(ready, "Navigation drawer did not close")
-
-
 def connected(guest, events):
     # Exact values avoid matching e.g. events=20 instead of events=2.
     status = ctl(guest, "status").split()
@@ -163,9 +100,48 @@ def install(guest, home):
     guest.verify()
     guest.adb("install", CACHE / SHIZUKU, timeout=90)
     ctl(guest, "deploy", "--daemon-bin", CACHE / "phone-mcpd", "--enable-notifications")
+    # A clipboard code must not authorize an unverified APK. Fail before
+    # consuming that code or changing any of the three existing secrets.
+    pin = f"{DATA}/peers/bridge.sha384"
+    guest.shell(f"test -s {pin} && mv {pin} {pin}.hold")
+    try:
+        require("Deploy the non-root Manager" in ctl(guest, "shell-pair", shell=False, expect=False),
+                "Unpinned Manager accepted for pairing")
+    finally:
+        guest.shell(f"mv {pin}.hold {pin}")
+    rejected = guest.shell(
+        f"cd {DATA} && if bin/phone-mcpd --mode shell peer-cert --peer bridge "
+        f"--apk-sha384 {'0' * 96} >/dev/null 2>&1; then echo bad; else echo refused; fi"
+    )
+    require(rejected == "refused", "Wrong Manager APK digest accepted")
     ctl(guest, "agent", "init")
+    # Exercise the same ADB entry point as the Gateway panel. Detect the
+    # installed flavor, then make sure a pending request cannot switch modes.
+    pairing = ("agent", "pair-usb", "--name", "panel-check")
+    ready = ctl(guest, *pairing, profile=home / "panel", shell=False)
+    fingerprint = re.search(r"^READY ([0-9a-f]{96})$", ready, re.MULTILINE)
+    require(fingerprint, "Gateway could not submit a non-root pairing request")
+    check = (*pairing, "--check", fingerprint[1])
+    require("UNAVAILABLE" in ctl(guest, *check, profile=home / "panel", shell=False),
+            "Pending request reported as approved")
+    require("Manager flavor changed" in ctl(guest, *check, "--mode", "root",
+            profile=home / "panel", shell=False, expect=False), "Pairing crossed Manager flavors")
+    guest.shell(f"{DATA}/bin/phone-mcpd --mode shell authority decide --action reject "
+                f"--name panel-check --sha384 {fingerprint[1]}")
     for name in ("alpha", "beta"):
         ctl(guest, "agent", "enroll", "--name", name, profile=home / name)
+    # The two legacy fixture profiles used to rely on client elicitation.
+    # Preauthorize only the fixtures needed by this scenario.
+    packages = [CLOCK, TOUCH] if sys.argv[1:] == ["--touch"] else [CLOCK]
+    clients = tomllib.loads(guest.shell(f"cat {DATA}/pki/allowed_clients.toml"))["clients"]
+    for leaf in clients:
+        if leaf["role"] != "act":
+            continue
+        name, pin = leaf["label"], leaf["sha384"]
+        require(name in ("alpha", "beta") and re.fullmatch("[0-9a-f]{96}", pin), "Unexpected fixture")
+        policy = json.dumps({"approval": "allowed_apps", "packages": packages})
+        guest.shell(f"echo '{policy}' | {DATA}/bin/phone-mcpd --mode shell authority policy "
+                    f"--set-approval --name {name} --sha384 {pin}")
     rule = home / "synthetic.toml"
     rule.write_text('[[rules]]\nid="isolated"\npackage="com.android.shell"\n'
                     'title_regex="^Prism test"\naction="capture_only"\n')
@@ -577,10 +553,11 @@ def sessions(guest, home, report, passed):
         created = alpha.display("create", package=CLOCK, **args)
         did = created["virtual_display"]["display_id"]
         check_clock_launch(reader, created, did)
-        for reason in ("manual_input", "main_screen_input"):
-            alpha.tool("handoff", op="request_help", reason=reason, display_id=did,
-                       expected_error="PHONE_HELP_UNAVAILABLE")
-        passed("Shell mode declines phone assistance without changing the display")
+        info = reader.send("resources/read", {"uri": "phone://status"})
+        status = json.loads(info["result"]["contents"][0]["text"])
+        require(status.get("manager_path") and status["approval"] == "allowed_apps"
+                and not status["shared_conversations"], "Unexpected shell permissions")
+        passed("Manager-backed shell policy, preapproved Clock and no message sharing")
         check_image(reader, "get_screen_image", display_id=did, max_long_edge=480)
         tree = reader.send("tools/call", {"name": "get_screen_tree", "arguments": {"display_id": did}})
         if "SCREEN_TREE_UNAVAILABLE" in json.dumps(tree):
@@ -688,6 +665,12 @@ def main():
                 passed("Deploy, local CA and two enrolled agents")
                 manager(guest, report, first_boot=True)
                 passed("Three peer pairings and Shizuku launch from Manager")
+                guest.verify()
+                guest.shell("am force-stop io.local.phonebridge")
+                wait(lambda: "bridge_connected=false" in ctl(guest, "status"), "Stale Manager connection")
+                guest.shell("am start -W -n io.local.phonebridge/.MainActivity >/dev/null")
+                wait(lambda: connected(guest, 0), "Manager failed to authenticate after process replacement")
+                passed("Manager signer pin, process restart and fresh Binder-bound session")
                 notifications(guest, report)
                 passed("Two included and one excluded synthetic notification")
                 sessions(guest, home, report, passed)

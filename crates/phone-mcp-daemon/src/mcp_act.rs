@@ -403,7 +403,7 @@ impl ActMcpServer {
         let control =
             state.is_identity_scoped() && policy.as_ref().is_some_and(|p| p.can_control());
         let ack_allowed = state.is_identity_scoped()
-            && state.mode == phone_mcp_core::types::RuntimeMode::Root
+            && state.has_manager()
             && policy.as_ref().is_some_and(|p| p.can_ack());
         if !ack_allowed {
             tool_router.remove_route("ack_shared_messages");
@@ -413,7 +413,7 @@ impl ActMcpServer {
             let can = |action| {
                 policy
                     .as_ref()
-                    .is_some_and(|p| p.may_use(state.mode, action))
+                    .is_some_and(|p| p.may_use(state.has_manager(), action))
             };
             let enabled = match tool.name.as_ref() {
                 "tap" => can(Cap::Tap),
@@ -498,7 +498,7 @@ impl ActMcpServer {
                     | Target::UnidentifiedTap(pkg, ..) => Some(pkg),
                     _ => None,
                 };
-                return Setting::denied(&client.policy, self.state.mode, target)
+                return Setting::denied(&client.policy, self.state.has_manager(), target)
                     .error(&self.state, pkg);
             }
             input_error(e)
@@ -545,7 +545,8 @@ impl ActMcpServer {
         let p = self.state.identity_policy().map_err(input_error)?;
         self.check_access(ctx)?;
         if p.permissions.is_some()
-            && p.rules(self.state.mode, old).launch != phone_mcp_core::permissions::Rule::Auto
+            && p.rules(self.state.has_manager(), old).launch
+                != phone_mcp_core::permissions::Rule::Auto
         {
             return Err(McpError::invalid_request(
                 "APP_SWITCH_REQUIRES_NEW_DISPLAY",
@@ -1268,8 +1269,7 @@ impl ActMcpServer {
 
         let pkg = win_state.foreground_pkg.as_str();
         let protected = p.x.zip(p.y).filter(|_| {
-            self.state.mode == phone_mcp_core::types::RuntimeMode::Root
-                && actuation::SENSITIVE_RAW_TAP_PACKAGES.contains(&pkg)
+            self.state.has_manager() && actuation::SENSITIVE_RAW_TAP_PACKAGES.contains(&pkg)
         });
         let mut observation = if let Some((x, y)) = protected {
             ActionScreen::coordinate(&self.state, &win_state, x, y, p.feedback.as_ref()).await?
@@ -1335,7 +1335,7 @@ impl ActMcpServer {
         // The request owns its extensions, including each step of a batch.
         // Never install tap details on the long-lived connection or a grant.
         let mut ctx = ctx;
-        if self.state.mode == phone_mcp_core::types::RuntimeMode::Root
+        if self.state.has_manager()
             && let Some(permit) = ctx.extensions.get_mut::<ConnectionPermit>()
         {
             permit.describe_tap(&intent, &win_state, [rx, ry], target, risk.is_some());
@@ -1987,7 +1987,7 @@ impl ActMcpServer {
 
     #[tool(
         name = "handoff",
-        description = "Request owner help once on a paired root phone. Use main_screen_input when the editor tree is unavailable. The owner opens the app on the phone, finishes input, goes Home and hands back. Use manual_input, login or verification for Bubble help. Never supply text or recipients. Call handoff with the returned wait arguments while help_requested or owner_assisting, including after wait_timed_out. No chat reply is needed. Use status for an immediate check. Only cancel pending requests with cancel_help and the original request_id. Stop on decline, expiry or cancellation. After last_help=returned follow the exact reopen arguments once if provided. Add observe=tree_or_image to reopen to check the new screen in that reply. If launch.ready is false, use wait_for foreground on the new display without relaunching. Inspect the returned screen or read the new display. Verify what the owner completed before continuing. Never repeat an uncertain write.",
+        description = "Request owner help once on a phone with a paired Manager. Use main_screen_input when the editor tree is unavailable. The owner opens the app on the phone, finishes input, goes Home and hands back. Use manual_input, login or verification for Bubble help. Never supply text or recipients. Call handoff with the returned wait arguments while help_requested or owner_assisting, including after wait_timed_out. No chat reply is needed. Use status for an immediate check. Only cancel pending requests with cancel_help and the original request_id. Stop on decline, expiry or cancellation. After last_help=returned follow the exact reopen arguments once if provided. Add observe=tree_or_image to reopen to check the new screen in that reply. If launch.ready is false, use wait_for foreground on the new display without relaunching. Inspect the returned screen or read the new display. Verify what the owner completed before continuing. Never repeat an uncertain write.",
         annotations(
             title = "Ask the Phone Owner for Help or Reopen a Display",
             read_only_hint = false,

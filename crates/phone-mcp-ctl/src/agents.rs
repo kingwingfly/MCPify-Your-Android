@@ -50,9 +50,12 @@ pub enum Operation {
         #[arg(long, requires = "svg", hide = true)]
         panel: bool,
     },
-    /// Submit an ADB pairing request for approval by the unlocked root Manager.
+    /// Submit an ADB pairing request for approval by the unlocked Manager.
     /// Repeat with --collect after comparing the digest and approving on the phone.
     PairUsb {
+        /// Require this Manager flavor. Auto-detect when omitted.
+        #[arg(long)]
+        mode: Option<RuntimeMode>,
         #[arg(long)]
         name: String,
         #[arg(long)]
@@ -208,20 +211,24 @@ impl Phone {
             self.mode,
             sh_single_quote(&paths.data_dir.to_string_lossy()),
         );
+        let adb = Adb {
+            serial: self.serial.as_deref(),
+        };
         let script = match self.mode {
             RuntimeMode::Root => format!("su -c {}", sh_single_quote(&cmd)),
-            RuntimeMode::Shell => cmd,
+            RuntimeMode::Shell => {
+                super::shell::require_shell(&adb)?;
+                cmd
+            }
         };
-        let mut child = Adb {
-            serial: self.serial.as_deref(),
-        }
-        .base()
-        .args(["shell", "-T", &script])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("start adb shell")?;
+        let mut child = adb
+            .base()
+            .args(["shell", "-T", &script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("start adb shell")?;
         let write = child.stdin.take().unwrap().write_all(input);
         let result = child.wait_with_output()?;
         ensure!(
@@ -264,6 +271,7 @@ fn pair_usb(
     pki: &Path,
     name: &str,
     serial: Option<String>,
+    required_mode: Option<RuntimeMode>,
     collect: bool,
     check: Option<&str>,
 ) -> Result<()> {
@@ -289,11 +297,6 @@ fn pair_usb(
             && !target.contains(char::is_whitespace),
         "select one authorized device with --serial"
     );
-    let phone = Phone {
-        mode: RuntimeMode::Root,
-        serial: Some(target.to_owned()),
-        data_dir: None,
-    };
     let file = pki.join("request.json");
     let raw = if submit && !file.try_exists()? {
         request(pki, name)?
@@ -311,13 +314,39 @@ fn pair_usb(
     if let Some(expected) = check {
         ensure!(digest == expected, "the displayed request has changed");
     }
-    if !submit || pending.try_exists()? {
-        ensure!(
-            fs::read_to_string(&pending)? == binding,
-            "different device or request"
-        );
-    }
+    let existing = if !submit || pending.try_exists()? {
+        let saved = fs::read_to_string(&pending)?;
+        Some(if saved == binding {
+            RuntimeMode::Root
+        } else {
+            ensure!(
+                saved == format!("shell\n{binding}"),
+                "different device or request"
+            );
+            RuntimeMode::Shell
+        })
+    } else {
+        None
+    };
+    // Pick one authority from the installed Manager. Never retry a failed
+    // submission through the other privilege level, even on the same phone.
+    let mode = super::shell::manager_mode(&Adb {
+        serial: Some(target),
+    })?;
+    ensure!(
+        required_mode.is_none_or(|m| mode == m) && existing.is_none_or(|m| mode == m),
+        "Manager flavor changed"
+    );
+    let phone = Phone {
+        mode,
+        serial: Some(target.to_owned()),
+        data_dir: None,
+    };
     if submit {
+        let binding = match mode {
+            RuntimeMode::Root => binding,
+            RuntimeMode::Shell => format!("shell\n{binding}"),
+        };
         write_secret_file(&pending, binding.as_bytes())?;
         phone.invoke(&format!("submit --name {name} --sha384 {digest}"), &raw)?;
         println!("READY {digest}");
@@ -683,11 +712,12 @@ fn renew_remote(
 pub fn run(pki: &Path, operation: Operation) -> Result<()> {
     match operation {
         Operation::PairUsb {
+            mode,
             name,
             serial,
             collect,
             check,
-        } => pair_usb(pki, &name, serial, collect, check.as_deref())?,
+        } => pair_usb(pki, &name, serial, mode, collect, check.as_deref())?,
         Operation::Pair {
             name,
             listen,

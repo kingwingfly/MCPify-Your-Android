@@ -139,7 +139,11 @@ pub(crate) fn approval_arg(mode: AgentApproval) -> &'static str {
 
 /// Keep signing in the short-lived local administration process. Never accept
 /// shell arguments, paths, or a CSR from the WebView.
-pub async fn apply_local_decision(paths: &ModePaths, choice: LocalDecision) -> Result<()> {
+pub async fn apply_local_decision(
+    paths: &ModePaths,
+    mode: phone_mcp_core::types::RuntimeMode,
+    choice: LocalDecision,
+) -> Result<()> {
     validate_name(&choice.name)?;
     parse_sha384_hex(&choice.sha384)?;
     ensure!(choice.approval == AgentApproval::Disabled, "PAIR_ONLY");
@@ -150,7 +154,7 @@ pub async fn apply_local_decision(paths: &ModePaths, choice: LocalDecision) -> R
     };
     local_command(
         paths,
-        phone_mcp_core::types::RuntimeMode::Root,
+        mode,
         &[
             "decide",
             "--approval",

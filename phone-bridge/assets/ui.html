@@ -2946,6 +2946,22 @@
   let langMode = 'system';  // system | zh | en
   let resolvedDark = systemDark;
   let resolvedLang = 'zh';
+  // Owner controls depend on the authenticated Manager connection.
+  // Keep the transport flag for the setup cards and connection details.
+  const hasOwnerControls = (meta = lastMeta) => !!meta.local_uds || meta.owner_controls === true;
+  // An Android intent can arrive before the authenticated IPC connection.
+  // Keep only the latest navigation request in memory, never an approval.
+  let pendingNavigation = null, navigationTimeout;
+  function cancelNavigation() {
+    clearTimeout(navigationTimeout);
+    pendingNavigation = null;
+  }
+  function afterOwnerConnect(open) {
+    cancelNavigation();
+    if (hasOwnerControls() && lastMeta.ipc_connected) return open();
+    pendingNavigation = open;
+    navigationTimeout = setTimeout(cancelNavigation, 10000);
+  }
   let lastMeta = { ipc_connected: false, local_uds: true, app_ver: '0.1.0', queued_shares: 0 };
   let currentKill = { capture_paused: false, act_paused: false, allow_lockscreen_vd: false, vd_bubble_enabled: true };
   let cachedRules = [];
@@ -3022,7 +3038,7 @@
     document.documentElement.setAttribute('data-theme', resolvedDark ? 'dark' : 'light');
     document.documentElement.lang = resolvedLang === 'zh' ? 'zh-CN' : 'en';
 
-    document.documentElement.classList.toggle('owner', !!lastMeta.local_uds);
+    document.documentElement.classList.toggle('owner', hasOwnerControls());
 
     if (syncNativeBars && window.LocalBridge && window.LocalBridge.setSystemBarStyle) {
       const isLight = !resolvedDark;
@@ -3102,7 +3118,7 @@
       window.LocalBridge.saveUiPrefs(themeMode, langMode);
     }
     applyThemeAndLocale(false);
-    if (lastMeta.local_uds && lastMeta.ipc_connected) loadAgents();
+    if (hasOwnerControls() && lastMeta.ipc_connected) loadAgents();
     if (currentView === 'rules') renderRules(cachedRules);
     if (currentView === 'subscriptions') renderCatalog();
     if (currentView === 'messages') renderMessagesView(false);
@@ -3194,7 +3210,7 @@
 
   let durationRequest = '';
   function showRequests(request = '') {
-    if (!lastMeta.local_uds || pendingConfirmFn) return;
+    if (!hasOwnerControls() || pendingConfirmFn) return;
     durationRequest = request;
     updateRequestCount();
     const scrim=document.getElementById('requestsScrim');
@@ -3614,8 +3630,8 @@
 
   function selectView(view) {
     finishPaging?.();
-    if (view === 'remote' || (view === 'agents' && !lastMeta.local_uds)) {
-      view = lastMeta.local_uds ? 'agents' : 'displays';
+    if (view === 'remote' || (view === 'agents' && !hasOwnerControls())) {
+      view = hasOwnerControls() ? 'agents' : 'displays';
     }
     if (view === 'subscriptions' && !supportsCatalog) view = 'messages';
     if (currentView === 'subscriptions' && view !== currentView) ++catalogGeneration;
@@ -4480,7 +4496,10 @@
     fallbackHeroToDom();
   }
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) hideHistory();
+    if (document.hidden) {
+      cancelNavigation();
+      hideHistory();
+    }
     lastHeroFrame = null;
     ensureHeroLoop();
   });
@@ -5450,7 +5469,7 @@
   }
 
   let supportsChatAccess=false, chatPage=null;
-  const canInspectChat = th => supportsChatAccess && lastMeta.local_uds && shareId.test(th?.sourceId);
+  const canInspectChat = th => supportsChatAccess && hasOwnerControls() && shareId.test(th?.sourceId);
   const chatRows = () => document.getElementById('chatRows');
   const chatSheet = () => document.getElementById('chatScrim');
 
@@ -5482,7 +5501,7 @@
     const res=await callRpc('manage_subscriptions',{op:'chat_access',thread_id:page.key});
     if (page!==chatPage) return;
     const data=res.data;
-    page.data=res.ok && lastMeta.local_uds && Number.isSafeInteger(data?.through_id) && data.through_id>0 ? data : null;
+    page.data=res.ok && hasOwnerControls() && Number.isSafeInteger(data?.through_id) && data.through_id>0 ? data : null;
     document.getElementById('chatSummary').textContent=page.data ? tr('thread_sub')(page.app,data.count) : page.app;
     if (page.data) box.innerHTML=chatDetailsMarkup(data);
     else box.textContent=res.error==='SOURCE_UNAVAILABLE' ? localText('此会话已没有保留的消息。','No messages remain in this chat.') : accessFailure(res.error);
@@ -5524,10 +5543,10 @@
 
   function confirmChatChange(action,index) {
     const page=chatPage;
-    if (!page?.data || page.busy || pendingConfirmFn || !lastMeta.local_uds) return;
+    if (!page?.data || page.busy || pendingConfirmFn || !hasOwnerControls()) return;
     const data=page.data;
     const run=fn=>async()=>{
-      if (page!==chatPage || data!==page.data || page.busy || !lastMeta.local_uds) return;
+      if (page!==chatPage || data!==page.data || page.busy || !hasOwnerControls()) return;
       chatBusy(true);
       await fn();
       if (chatPage!==page) return;
@@ -5569,7 +5588,7 @@
     const th=conversationRows().find(t=>t.key===key);
     if (!th) return;
     if (canInspectChat(th)) return openChatDetails(key);
-    if (lastMeta.local_uds && shareId.test(th.sourceId)) {
+    if (hasOwnerControls() && shareId.test(th.sourceId)) {
       return showToast(localText('会话详情还未就绪，请刷新后重试。','Chat details unavailable. Refresh and try again.'));
     }
     openConfirm(tr('confirm_del_group_t')(th.title),tr('confirm_del_group_d'),()=>deleteThreadHistory(key));
@@ -6296,7 +6315,7 @@
       queueMicrotask(()=>{scheduled=false;fetchBatch();});
     }
     async function fetchBatch() {
-      if(closed||busy||document.hidden||!lastMeta.local_uds)return;
+      if(closed||busy||document.hidden||!hasOwnerControls())return;
       const candidates=[];
       const bounds=box.getBoundingClientRect();
       for(const slot of visible) {
@@ -6360,7 +6379,7 @@
 
   async function openAppPicker(button) {
     const card=button.closest('.agent-policy'), agent=editingAgent;
-    if(!card?.scope || appPicker || (!agent && !card.library) || agentSaving || !lastMeta.local_uds)return;
+    if(!card?.scope || appPicker || (!agent && !card.library) || agentSaving || !hasOwnerControls())return;
     const apps=new Map(Object.keys(card.scope.apps).map(pkg=>[pkg,appLabelFor(pkg,card.appLabels?.get(pkg))]));
     const state=appPicker={card,apps,selected:new Set(),loading:true};
     const search=document.getElementById('scopeSearch');
@@ -6653,7 +6672,7 @@
     return localText(n+' 个应用',n===1?'1 app':n+' apps');
   }
   async function openAppLibrary(button) {
-    if(!hasAppPolicies || appLibrary || agentSaving || !lastMeta.local_uds)return;
+    if(!hasAppPolicies || appLibrary || agentSaving || !hasOwnerControls())return;
     const actor=button?editingAgent:null;
     if(button && (!actor || JSON.stringify(policyDraft(button.closest('.agent-policy')))!==initialAccess))
       return showToast(localText('请先保存当前身份的更改。','Save the identity changes first.'));
@@ -7009,7 +7028,7 @@
   ].filter(Boolean).join(' · ');
 
   async function getCatalog() {
-    if (!lastMeta.local_uds || !supportsCatalog) return null;
+    if (!hasOwnerControls() || !supportsCatalog) return null;
     const res = await callRpc('manage_subscriptions',{op:'catalog'});
     return res.ok && Array.isArray(res.data?.definitions) && Array.isArray(res.data.bindings) ? res.data : null;
   }
@@ -7182,7 +7201,7 @@
 
   function manageQueue(index,action) {
     const data=catalogData, group=data?.groups?.[index];
-    if (!consumerGroups || !group || pendingConfirmFn || !lastMeta.local_uds) return;
+    if (!consumerGroups || !group || pendingConfirmFn || !hasOwnerControls()) return;
     if(definitionDraft?.group && (definitionDraft.group!==group || definitionDraft.data!==data))return;
     if(action==='copy')return groupForm(data.definitions.findIndex(d=>d.id===group.definition_id),group);
     const members=data.bindings.filter(b=>b.group_id===group.group_id);
@@ -7203,7 +7222,7 @@
   }
 
   function beginDefinition(title,editable) {
-    if (!supportsCatalog || !lastMeta.local_uds || pendingConfirmFn) return;
+    if (!supportsCatalog || !hasOwnerControls() || pendingConfirmFn) return;
     if (!definitionSheet().classList.contains('open')) openUtility('definitionScrim');
     if (!definitionSheet().classList.contains('open')) return;
     document.getElementById('definitionTitle').textContent = title;
@@ -7248,7 +7267,7 @@
   }
 
   function catalogAgent(pin,{name='',def=null,group=null,pick=false}={}) {
-    if (!lastMeta.local_uds || !supportsCatalog || agentSaving) return;
+    if (!hasOwnerControls() || !supportsCatalog || agentSaving) return;
     const i=registeredAgents.findIndex(a=>a.sha384===pin);
     if (i<0) return showToast(tr('agent_unavailable'));
     if (definitionSheet().classList.contains('open')) closeUtility(definitionSheet());
@@ -7289,7 +7308,7 @@
     const draft=beginDefinition(def ? localText('编辑订阅','Edit subscription') : localText('新建订阅','New subscription'),true);
     if (!draft) return;
     Object.assign(draft,{data,def,groupPrefix:'r_',entries:new Map(),selected:new Set(def?.threads || (source?[source]:[]))});
-    const current=()=>draft===definitionDraft && lastMeta.local_uds;
+    const current=()=>draft===definitionDraft && hasOwnerControls();
     const box=definitionBox();
     const affected=def ? linked(data,def) : [];
     box.innerHTML=`<label class="field-label"><span class="source-label">${accessIcon('sources')}${localText('订阅名称','Subscription name')}</span>
@@ -7347,7 +7366,7 @@
   }
 
   async function applyDefinition(draft,action) {
-    if (!draft || draft!==definitionDraft || draft.busy || !lastMeta.local_uds || !supportsCatalog) return;
+    if (!draft || draft!==definitionDraft || draft.busy || !hasOwnerControls() || !supportsCatalog) return;
     draft.busy=true;
     definitionBox().inert=true;
     document.getElementById('definitionSave').disabled=true;
@@ -7542,7 +7561,7 @@
     const label=[def.title,groupTitle(page.data,g),g.paused&&localText('已暂停','Paused')].filter(Boolean).join(' · ');
     const alias=name===g.title?'':localText('客户端别名 · ','Client alias · ')+name;
     openConfirm(localText('确认加入','Confirm membership'),'',()=>{
-      if (page!==subscriptionPage || form!==page.form || page.pin!==editingAgent?.sha384 || !lastMeta.local_uds)return;
+      if (page!==subscriptionPage || form!==page.form || page.pin!==editingAgent?.sha384 || !hasOwnerControls())return;
       return subscriptionRequest({op:'bind',name,start,definition_id:def.id,revision:def.revision,membership});
     },groupedFingerprint(page.pin),true);
     document.getElementById('confirmDesc').innerHTML=`<span class="join-review">
@@ -7595,7 +7614,7 @@
     const note=localText('此身份下的所有客户端都可随时读取以下会话的历史和新消息。现有授权不变，绑定需另行确认。',
       'All clients using this identity can read past and new messages in these chats without prompts. Existing access stays unchanged. Binding is a separate step.');
     const sameDraft=()=>subscriptionPage===page && editingAgent===agent && page.form?.additions===additions;
-    const current=()=>sameDraft() && !sharePicker && lastMeta.local_uds;
+    const current=()=>sameDraft() && !sharePicker && hasOwnerControls();
     openConfirm(localText('共享给 ','Share with ')+name,note,async()=>{
       if (!current() || page.busy || agentSaving) return;
       page.busy=page.panel.inert=true;
@@ -7631,7 +7650,7 @@
   const subscriptionsTitle = () => supportsCatalog ? localText('订阅绑定','Bindings') : tr('subscriptions');
   let subscriptionGeneration = 0;
   function showSubscriptionOverview(scroll = 0) {
-    if (!lastMeta.local_uds || !supportsSubscriptions || document.querySelector('.sheet-scrim.open')) return;
+    if (!hasOwnerControls() || !supportsSubscriptions || document.querySelector('.sheet-scrim.open')) return;
     openUtility('subscriptionScrim');
     return loadSubscriptionOverview(scroll);
   }
@@ -7650,10 +7669,10 @@
   }
   async function loadSubscriptionOverview(scroll = document.getElementById('subscriptionRows').scrollTop) {
     const scrim = document.querySelector('#subscriptionScrim.open');
-    if (!scrim || !lastMeta.local_uds || !supportsSubscriptions) return;
+    if (!scrim || !hasOwnerControls() || !supportsSubscriptions) return;
     const generation = ++subscriptionGeneration;
     const rows = document.getElementById('subscriptionRows');
-    const current = () => generation === subscriptionGeneration && scrim.classList.contains('open') && lastMeta.local_uds;
+    const current = () => generation === subscriptionGeneration && scrim.classList.contains('open') && hasOwnerControls();
     if (!rows.children.length) rows.textContent = tr('msg_loading');
     const section = document.createDocumentFragment();
     // Fetch only on demand. Keep names, counts and timestamps in the overview,
@@ -7711,13 +7730,13 @@
 
   async function loadMemberships(card,agent) {
     const caption=card.querySelector('.membership-caption');
-    if(!caption || !lastMeta.local_uds)return;
+    if(!caption || !hasOwnerControls())return;
     const pending=card.reading=callRpc('manage_subscriptions',{sha384:agent.sha384,op:'list'});
     let res;
     try { res=await pending; } catch {}
     if(card.reading!==pending)return;
     card.reading=null;
-    if(editingAgent!==agent || !card.isConnected || !lastMeta.local_uds)return;
+    if(editingAgent!==agent || !card.isConnected || !hasOwnerControls())return;
     if(!res?.ok || !Array.isArray(res.data?.subscriptions) || res.data.policy_revision!==agent.policy_revision){
       caption.textContent=localText('点此刷新','Tap to refresh');
       return;
@@ -7733,7 +7752,7 @@
       ${accessIcon('next')}</button>`;
   }
   function openSubscriptions(button,origin={}) {
-    if (!editingAgent || agentSaving || !lastMeta.local_uds || subscriptionPage || sharePicker ||
+    if (!editingAgent || agentSaving || !hasOwnerControls() || subscriptionPage || sharePicker ||
         !button?.isConnected || !button.closest('#accessScrim.open')) return;
     const card = button.closest('.agent-policy');
     if (JSON.stringify(policyDraft(card)) !== initialAccess) return saveAgentPolicy(true);
@@ -7885,7 +7904,7 @@
 
   function skipBacklog(index) {
     const page = subscriptionPage;
-    if (!page?.data || page.busy || page.form || !lastMeta.local_uds || page.pin !== editingAgent?.sha384) return;
+    if (!page?.data || page.busy || page.form || !hasOwnerControls() || page.pin !== editingAgent?.sha384) return;
     const item = page.data.subscriptions[index];
     const threads = backlogThreads(item, page.data.available);
     if (!threads.length) return;
@@ -7895,7 +7914,7 @@
       `${editingAgent.name} · ${n} 个会话，当前 ${count} 条待处理。使用此绑定的客户端都会跳过确认生效前的消息。已保存的消息、手机未读状态和其他绑定不变。`,
       `${editingAgent.name} · ${n === 1 ? '1 chat' : n+' chats'}, ${count} pending now. All clients sharing this binding will skip messages up to confirmation. Saved messages, phone unread status and other bindings stay unchanged.`);
     openConfirm(title, desc, () => {
-      if (subscriptionPage !== page || page.form || page.data?.subscriptions[index] !== item || !lastMeta.local_uds) return;
+      if (subscriptionPage !== page || page.form || page.data?.subscriptions[index] !== item || !hasOwnerControls()) return;
       return subscriptionRequest({op:'reset', name:item.subscription, revision:item.revision, start:'now', threads});
     });
   }
@@ -7957,7 +7976,7 @@
 
   function renameBinding(index) {
     const page=subscriptionPage;
-    if (!page?.data?.can_rename || page.busy || page.form || !lastMeta.local_uds || page.pin!==editingAgent?.sha384) return;
+    if (!page?.data?.can_rename || page.busy || page.form || !hasOwnerControls() || page.pin!==editingAgent?.sha384) return;
     const item=page.data.subscriptions[index];
     if (!item?.revision) return;
     page.form={rename:item};
@@ -8063,7 +8082,7 @@
 
   function saveSubscription() {
     const page=subscriptionPage;
-    if (!page || page.busy || !lastMeta.local_uds || page.pin!==editingAgent?.sha384) return;
+    if (!page || page.busy || !hasOwnerControls() || page.pin!==editingAgent?.sha384) return;
     if (!page.data) return subscriptionRequest({op:'list'});
     if (!page.form) return leaveSubscriptions();
     if (page.form.picking || page.save.disabled) return;
@@ -8116,7 +8135,7 @@
 
   function finishSharePicker(apply) {
     const state=sharePicker;
-    if (!state || (apply && (state.loading || state.failed || !lastMeta.local_uds))) return;
+    if (!state || (apply && (state.loading || state.failed || !hasOwnerControls()))) return;
     const {button,selected,scroll,binding}=state;
     sharePicker=null;
     const panel=document.getElementById('sharePicker');
@@ -8293,7 +8312,7 @@
   }
 
   async function openSharePicker(button,binding=null) {
-    if (!editingAgent || agentSaving || sharePicker || !lastMeta.local_uds || !hasConversationSharing) return;
+    if (!editingAgent || agentSaving || sharePicker || !hasOwnerControls() || !hasConversationSharing) return;
     const card=button.closest('.agent-policy');
     const body=binding?.panel || button.closest('.access-body');
     const inline=consumerGroups && !!binding?.form?.group;
@@ -8332,7 +8351,7 @@
     if(!inline)showSheet(document.getElementById('shareScrim'));
     panel.scrollTop=0;
     renderShareOptions();
-    const current=()=>activeChatPicker()===state && lastMeta.local_uds;
+    const current=()=>activeChatPicker()===state && hasOwnerControls();
     try {
       await loadSourceEntries(state,current);
       if (current()) prepareChatChoices(state);
@@ -8471,7 +8490,7 @@
   }
 
   function openAccessSheet(index) {
-    if (!lastMeta.local_uds || agentSaving || pendingConfirmFn) return;
+    if (!hasOwnerControls() || agentSaving || pendingConfirmFn) return;
     const pairing = index === 'pair';
     editingAgent = pairing ? null : registeredAgents[index];
     if (!pairing && !editingAgent) return;
@@ -8545,7 +8564,7 @@
 
   let historyRequest = 0;
   function showHistory() {
-    if (!lastMeta.local_uds || document.getElementById('historyLink').classList.contains('hidden')) return;
+    if (!hasOwnerControls() || document.getElementById('historyLink').classList.contains('hidden')) return;
     openUtility('historyScrim');
     return loadApprovalHistory(false);
   }
@@ -8677,7 +8696,7 @@
   async function previewTap(button) {
     const close=shownTap?.button===button;
     hideTapPreview();
-    if (close || agentSaving || !lastMeta.local_uds || document.hidden) return;
+    if (close || agentSaving || !hasOwnerControls() || document.hidden) return;
     const card=button.closest('.approval-request'), box=card.querySelector('.tap-screen');
     const allow=card.querySelector('.btn-primary');
     if (!card.closest('#requestsScrim.open') || card.classList.contains('hidden')) return;
@@ -8690,7 +8709,7 @@
     allow.disabled=true;
     const reply=await callRpc('preview_tap',{request,sha384:pin});
     if (view!==shownTap || !card.closest('#requestsScrim.open') || card.classList.contains('hidden') ||
-        document.hidden || !lastMeta.local_uds || card.dataset.request!==request || card.dataset.pin!==pin) {
+        document.hidden || !hasOwnerControls() || card.dataset.request!==request || card.dataset.pin!==pin) {
       if(view===shownTap)hideTapPreview();
       releaseTap(reply.localPreviewId);
       return;
@@ -8733,7 +8752,7 @@
   }
   function tapExplanation(item) {
     const tap=item.tap_review;
-    if(!tap || !lastMeta.local_uds || tap.package!==item.operation.package ||
+    if(!tap || !hasOwnerControls() || tap.package!==item.operation.package ||
        ![tap.display_id,tap.x,tap.y].every(Number.isSafeInteger) || tap.display_id<=0 || tap.x<0 || tap.y<0) return '';
     const agent=registeredAgents.find(a=>a.sha384===item.sha384);
     const why={
@@ -8851,7 +8870,7 @@
     const count = document.getElementById('operationList').childElementCount +
       document.getElementById('enrollmentList').childElementCount;
     const banner = document.getElementById('operationBanner');
-    banner.classList.toggle('hidden', !count || !lastMeta.local_uds);
+    banner.classList.toggle('hidden', !count || !hasOwnerControls());
     banner.setAttribute('aria-label', tr('requests') + ' · ' + count);
     document.getElementById('requestBadge').textContent = count > 99 ? '99+' : count;
     document.getElementById('requestCount').textContent = count;
@@ -8971,7 +8990,7 @@
   }
 
   async function showAppsAudit() {
-    if(!lastMeta.local_uds||auditPage||document.querySelector('.sheet-scrim.open'))return;
+    if(!hasOwnerControls()||auditPage||document.querySelector('.sheet-scrim.open'))return;
     const page=auditPage={catalog:new Map(),loading:true,pkg:null,items:[]};
     const search=document.getElementById('auditSearch');
     search.value='';
@@ -8997,7 +9016,7 @@
   function renderAppsAudit(reset=false) {
     const page=auditPage;
     if(!page)return;
-    if(!inventoryAvailable||!lastMeta.local_uds) {
+    if(!inventoryAvailable||!hasOwnerControls()) {
       if(page.pkg)closeUtility(document.getElementById('auditDetailScrim'));
       closeUtility(document.getElementById('auditScrim'));
       return;
@@ -9097,7 +9116,7 @@
   }
 
   function showLiveAccess() {
-    if(!lastMeta.local_uds||livePage||document.querySelector('.sheet-scrim.open'))return;
+    if(!hasOwnerControls()||livePage||document.querySelector('.sheet-scrim.open'))return;
     openUtility('grantsScrim');
     const page=livePage={rows:[],generation:0};
     page.timer=setInterval(()=>{
@@ -9470,31 +9489,37 @@
   }
 
   window.__bridgeInvite = function(raw) {
+    cancelNavigation();
     const box = document.getElementById('inviteCode');
     box.value = '';
+    if (!hasOwnerControls() || !lastMeta.ipc_connected) {
+      afterOwnerConnect(() => window.__bridgeInvite(raw));
+      refreshAll();
+      return;
+    }
     const invite = String(raw).trim();
     const match = /^prism-mcp:\/\/pair\/([0-9.:]+)\/([a-z][a-z0-9-]{0,31})\/([0-9a-f]{96})\/([0-9]{10})\/[0-9a-f]{64}$/.exec(invite);
     if (!match || Number(match[4])*1000 < Date.now()) {
       showToast(localText('无效或过期的配对码','Invalid or expired invitation'));
       return;
     }
-    if (!lastMeta.local_uds || agentSaving || pendingConfirmFn || editingAgent) return;
+    if (agentSaving || pendingConfirmFn || editingAgent) return;
     const scrim = document.querySelector('.sheet-scrim.open');
     if (scrim && scrim.id !== 'accessScrim') window.__bridgeHandleBack();
     if (currentView !== 'agents') selectView('agents');
     const [,addr,name,pin] = match;
     const approval = document.querySelector('#accessScrim.open #pairApproval .approval-mode:checked')?.value
-      || (hasPhoneApproval ? (scopedAccess?'disabled':'phone') : undefined);
+      || 'disabled';
     openConfirm(localText('配对并授权','Pair and approve') + ' · ' + name,
-      localText('请核对申请指纹。配对后将开启当前局域网访问。','Compare the request fingerprint. Pairing enables LAN access.') + ' ' + addr + ' · ' + approvalLabel(approval || 'phone'),
+      localText('请核对申请指纹。配对后将开启当前局域网访问。','Compare the request fingerprint. Pairing enables LAN access.') + ' ' + addr + ' · ' + approvalLabel(approval),
       () => saveAccess('pair_agent',{invite,approval}), groupedFingerprint(pin), true);
   };
 
 
   function renderAgents(data) {
-    document.getElementById('historyLink').classList.toggle('hidden', !lastMeta.local_uds || data?.approval_history !== true);
-    const tools = !!lastMeta.local_uds && data?.managed && data?.grant_management===true;
-    hasAppPolicies=!!lastMeta.local_uds && data?.app_policies===true;
+    document.getElementById('historyLink').classList.toggle('hidden', !hasOwnerControls() || data?.approval_history !== true);
+    const tools = hasOwnerControls() && data?.managed && data?.grant_management===true;
+    hasAppPolicies=hasOwnerControls() && data?.app_policies===true;
     protectedTapApps=new Set(hasAppPolicies&&Array.isArray(data.unidentified_tap_apps)?data.unidentified_tap_apps:[]);
     const policyLink=document.getElementById('appPolicyLink');
     policyLink.classList.toggle('hidden',!hasAppPolicies);
@@ -9511,7 +9536,7 @@
       if(auditPage.key!==key||!inventoryAvailable)renderAppsAudit();
       if(auditPage)auditPage.key=key;
     }
-    supportsSubscriptions = inventoryAvailable && lastMeta.local_uds && data.message_subscriptions === true;
+    supportsSubscriptions = inventoryAvailable && hasOwnerControls() && data.message_subscriptions === true;
     supportsCatalog = supportsSubscriptions && data.subscription_catalog === true;
     consumerGroups = supportsCatalog && data.consumer_groups===true;
     supportsChatAccess = supportsCatalog && data.chat_access === true;
@@ -9583,7 +9608,7 @@
   }
 
   async function loadAgents(quiet = false) {
-    if (!lastMeta.local_uds || !lastMeta.ipc_connected || agentSaving ||
+    if (!hasOwnerControls() || !lastMeta.ipc_connected || agentSaving ||
         (quiet && (agentLoading || postponeAgentRefresh()))) return;
     const generation = ++agentGeneration;
     agentLoading = true;
@@ -9785,6 +9810,7 @@
         daemon_binary_missing: localText('请在电脑上运行 phone-mcp-ctl deploy --mode shell。','Run phone-mcp-ctl deploy --mode shell on your computer.'),
         phone_authority_missing: localText('请先在电脑上完成手机证书初始化和身份配对。','Initialize the phone authority and pair an identity on your computer.'),
         manager_pairing_missing: localText('请先完成上方的管理端配对。','Pair this Manager first.'),
+        manager_verification_missing: localText('尚未核验管理端签名。请在电脑上运行 phone-mcp-ctl deploy --mode shell。','Manager signature not registered. Run phone-mcp-ctl deploy --mode shell on your computer.'),
         daemon_already_running: localText('手机服务已运行。请检查管理端配对。','Service already running. Check Manager pairing.')
       };
       return status(localText('未连接','Disconnected'), hints[starterError] ||
@@ -9881,7 +9907,7 @@
     document.getElementById('serviceState').textContent = tr(meta.ipc_connected ? 'online' : 'offline');
     permissionStatus('approvalState', meta.approval_alerts, localText('已开启','On'), localText('已关闭','Off'));
     const alerts = document.getElementById('enableApprovals');
-    alerts.classList.toggle('hidden', !meta.local_uds || meta.approval_alerts !== false);
+    alerts.classList.toggle('hidden', !hasOwnerControls(meta) || meta.approval_alerts !== false);
     alerts.textContent = localText('开启授权通知', 'Enable approval alerts');
   }
 
@@ -9957,6 +9983,11 @@
     renderSelfCheck(meta, status, !status);
     renderOperations(status?.pending_operations);
     if (status) hasPhoneApproval = Array.isArray(status.pending_operations);
+    if (hasOwnerControls(meta) && meta.ipc_connected && status && pendingNavigation) {
+      const open = pendingNavigation;
+      cancelNavigation();
+      open();
+    }
     if (!status) return clearSnapshot();
     const ks = status.kill_switch || status;
     if (ks.capture_paused != null) currentKill.capture_paused = !!ks.capture_paused;
@@ -9975,7 +10006,7 @@
     updateUnreadBadges();
     updateHeroCopy();
 
-    if (localUds && !['messages','rules','subscriptions'].includes(currentView)) loadAgents(true);
+    if (hasOwnerControls(meta) && !['messages','rules','subscriptions'].includes(currentView)) loadAgents(true);
     if (currentView === 'rules') {
       const rl = await callRpc('list_rules', {});
       if (generation !== refreshGeneration) return;
@@ -9985,14 +10016,19 @@
   }
 
   window.__bridgeConfigChanged = refreshAll;
-  window.__reviewOperations = (request = '') => {
-    if (!lastMeta.local_uds || pendingConfirmFn) return;
+  function openPendingReview(request) {
+    if (pendingConfirmFn) return;
     // A notification may interrupt a local draft several sheets deep.
     if (!document.querySelector('.sheet-scrim.open')) {
       selectView('agents');
       window.scrollTo(0, 0);
     }
     showRequests(request);
+  }
+  window.__reviewOperations = (request = '') => {
+    // A background Activity receives onNewIntent before onResume refreshes
+    // its cached connection state. Defer navigation only, never a decision.
+    afterOwnerConnect(() => openPendingReview(request));
     refreshAll();
   };
   window.__bridgeRefresh = () => {

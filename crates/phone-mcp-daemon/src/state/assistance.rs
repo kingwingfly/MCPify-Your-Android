@@ -6,10 +6,7 @@ use super::{
 };
 use crate::ui_query::DisplayInstance;
 use anyhow::{Context, Result, ensure};
-use phone_mcp_core::{
-    pqc::{hex_encode, random_bytes, sha384},
-    types::RuntimeMode,
-};
+use phone_mcp_core::pqc::{hex_encode, random_bytes, sha384};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -199,7 +196,7 @@ impl ManagedVdEntry {
 
 impl DaemonState {
     pub(crate) fn supports_help(&self) -> bool {
-        self.mode == RuntimeMode::Root && self.is_identity_scoped()
+        self.has_manager() && self.is_identity_scoped()
     }
 
     /// Suggestions never reserve control. The actual handoff revalidates
@@ -218,7 +215,7 @@ impl DaemonState {
             let pkg = vd.foreground_pkg.as_deref().ok_or("stop")?;
             if vd.app_exited
                 || expected.is_some_and(|p| p != pkg)
-                || !policy.rules(self.mode, pkg).allows_help()
+                || !policy.rules(self.has_manager(), pkg).allows_help()
             {
                 return Err("stop");
             }
@@ -595,7 +592,7 @@ impl DaemonState {
 
     pub(crate) async fn decide_help(&self, d: Decision) -> Result<()> {
         ensure!(
-            self.mode == RuntimeMode::Root && !self.is_identity_scoped(),
+            self.has_manager() && !self.is_identity_scoped(),
             "IPC_CMD_FORBIDDEN"
         );
         let _guard = self.vd_lifecycle.lock().await;

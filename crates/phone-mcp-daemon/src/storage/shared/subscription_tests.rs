@@ -1154,8 +1154,8 @@ fn reset_drops_only_retired_queue_and_grants() {
         assert_eq!(c.policy.auto_renew, old.policy.auto_renew);
         assert_eq!(c.policy.viewer_access(), old.policy.viewer_access());
         assert_eq!(
-            c.policy.rules(RuntimeMode::Root, &calculator),
-            old.policy.rules(RuntimeMode::Root, &calculator)
+            c.policy.rules(true, &calculator),
+            old.policy.rules(true, &calculator)
         );
         assert!(c.policy.shared_threads.is_empty() && !c.policy.can_ack());
         if let Some(rules) = &c.policy.permissions {

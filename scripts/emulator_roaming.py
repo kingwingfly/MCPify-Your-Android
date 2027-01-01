@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from emulator_input import CHAT
+from emulator_manager import navigate
 from emulator_viewer import wait_for
 from mcp_test import Relay, call, panel, require
 
@@ -33,7 +34,7 @@ class Roaming:
         return match[1] if match else None
 
     def listeners(self):
-        table = self.chat.root("cat /proc/net/tcp").decode().splitlines()[1:]
+        table = self.chat.admin("cat /proc/net/tcp").decode().splitlines()[1:]
         sockets = [r.split()[1].split(":")[0] for r in table if r.split()[3] == "0A" and r.split()[1].endswith(":223D")]
         require(LOCAL in sockets and len(set(sockets)) == len(sockets), "Missing or duplicate phone listener")
         return set(sockets) - {LOCAL}
@@ -84,25 +85,28 @@ class Roaming:
             if all(k in result for k in keys):
                 return result
             time.sleep(1)
-        raise RuntimeError("Missing LAN settings in the signed Manager")
+        state = {"local network", "enable", "no local address available", "settings",
+                 "phone service", "resume on this wi-fi", "wi-fi", "confirm", "off", "stop"}
+        raise RuntimeError(f"Missing LAN controls. Visible indicators: {sorted(state.intersection(result))}")
 
     def tap(self, bounds):
         x, y, r, b = bounds
         require(0 <= x < r <= 900 and 0 <= y < b <= 1860, "Unexpected Manager geometry")
         self.shell(f"input tap {(x + r) // 2} {(y + b) // 2}; sleep .5")
 
-    def enable(self):
+    def enable(self, *, resume=True):
         address = self.address() + ":8765"
         self.tap(self.controls("local network", "enable")["enable"])
-        choices = self.controls(address, "wi-fi", "resume on this wi-fi", "confirm")
+        choices = self.controls(address, "confirm", "wi-fi", "resume on this wi-fi") if resume else self.controls(address, "confirm")
         self.tap(choices[address])
-        self.tap(choices["resume on this wi-fi"])
+        if resume:
+            self.tap(choices["resume on this wi-fi"])
         self.tap(choices["confirm"])
         wait_for(self.online, "Manager did not bind to selected Wi-Fi")
-        self.controls(address + " · auto-resume", "stop", "local network")
+        return self.controls(address + (" · auto-resume" if resume else ""), "stop", "local network")
 
     def watcher(self):
-        count = self.chat.root(
+        count = self.chat.admin(
             "ps -A -o ARGS | grep -Fxc 'app_process64 /system/bin io.local.phonemcp.WifiWatch watch' || true"
         ).strip()
         require(count in (b"0", b"1"), "Duplicate Wi-Fi monitors")
@@ -112,8 +116,8 @@ class Roaming:
         # Stop only the exact watcher owned by this disposable test binary.
         # Its heartbeat must expire even with a perfectly healthy interface.
         self.enable()
-        self.chat.root(f"""parent=$(pidof chat)
-            test "$(readlink /proc/$parent/exe)" = "{self.chat.base}/bin/chat" || exit 1
+        self.chat.admin(f"""{self.chat.service_pid()}
+            parent=$pid
             set -- $(ps -A -o PID,PPID,ARGS | awk -v p="$parent" '
                 $2==p && $3=="app_process64" && $5=="io.local.phonemcp.WifiWatch" && $6=="watch" {{print $1}}')
             test "$#" = 1 && kill -STOP "$1" """)
@@ -124,11 +128,14 @@ class Roaming:
 
     def verify(self):
         require(not self.listeners() and not self.watcher(), "LAN active on boot")
-        self.shell(
-            "am start -W -n io.local.phonebridge/.MainActivity; sleep 1; input swipe 10 902 770 902 350; sleep .6"
-        )
-        # This emulator's WebView does not export the drawer's offscreen nodes.
-        self.shell("input tap 217 784; sleep 1")
+        self.shell("am start -W -n io.local.phonebridge/.MainActivity")
+        navigate(self.guest, 780)
+        manual = self.enable(resume=False)
+        require(not self.watcher(), "Manual LAN started a persistent monitor")
+        self.tap(manual["stop"])
+        self.tap(self.controls("stop lan access?", "confirm")["confirm"])
+        wait_for(lambda: not self.listeners(), "Manual LAN survived Stop")
+        print("PASS  Manual LAN started and stopped without a persistent Wi-Fi monitor")
         self.enable()
         require(self.watcher(), "Missing network monitor")
         self.locked_cycle()
@@ -188,8 +195,8 @@ def soak(chat, stack, port, phone, seconds):
         require(gateway.poll() is None, "Gateway exited")
         proc = Path("/proc") / str(gateway.pid)
         status = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines())
-        row = chat.root(f"""p=$(pidof chat)
-            test "$(readlink /proc/$p/exe)" = "{chat.base}/bin/chat" || exit 1
+        row = chat.admin(f"""{chat.service_pid()}
+            p=$pid
             grep VmRSS /proc/$p/status; ls -1 /proc/$p/fd | wc -l""").split()
         rss, fds = int(row[1]), int(row[3])
         require(fds > 0 and phone.watcher() and phone.online(), "Unexpected guest state")

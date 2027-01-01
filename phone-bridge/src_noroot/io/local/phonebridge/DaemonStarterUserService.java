@@ -23,6 +23,7 @@ public final class DaemonStarterUserService extends Binder {
             + "bin=$PWD/bin/phone-mcpd\n"
             + "[ -x \"$bin\" ] && [ -s bin/shell_helper.dex ] || exit 21\n"
             + "[ -s pki/ca-cert.pem ] && [ -s pki/server-cert.pem ] && [ -s pki/allowed_clients.toml ] || exit 22\n"
+            + "[ -s peers/bridge.sha384 ] || exit 26\n"
             + "[ -s noroot_ipc.secret ] || exit 23\n"
             + "for p in $(pidof phone-mcpd); do [ \"$(tr '\\000' '\\n' 2>/dev/null </proc/$p/cmdline | head -n 1)\" != \"$bin\" ] || exit 24; done\n"
             + "mkdir -p run || exit 25\n"
@@ -37,6 +38,7 @@ public final class DaemonStarterUserService extends Binder {
             case 22: return "phone_authority_missing";
             case 23: return "manager_pairing_missing";
             case 24: return "daemon_already_running";
+            case 26: return "manager_verification_missing";
             default: return "daemon_start_failed";
         }
     }

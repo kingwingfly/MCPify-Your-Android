@@ -102,6 +102,7 @@ public abstract class PeerIpc {
 
     protected void connected() {}
     protected void disconnected() {}
+    protected byte[] bindShellKey(byte[] pairing) throws Exception { return pairing; }
     protected abstract void receive(String type, Map<String, Object> message);
 
     public boolean isConnected() {
@@ -429,7 +430,12 @@ public abstract class PeerIpc {
                 if (!BuildFlavor.IS_ROOT) {
                     byte[] pairingKey = mKeySpec.getEncoded();
                     try {
-                        mKeySpec = io.local.phonemcp.ShellSession.accept(mIn, mOut, pairingKey, role);
+                        byte[] bound = bindShellKey(pairingKey);
+                        try {
+                            mKeySpec = io.local.phonemcp.ShellSession.accept(mIn, mOut, bound, role);
+                        } finally {
+                            java.util.Arrays.fill(bound, (byte) 0);
+                        }
                     } finally {
                         java.util.Arrays.fill(pairingKey, (byte) 0);
                     }
@@ -629,7 +635,7 @@ public abstract class PeerIpc {
         return out;
     }
 
-    private static String toHex(byte[] b) {
+    protected static String toHex(byte[] b) {
         char[] hex = "0123456789abcdef".toCharArray();
         char[] out = new char[b.length * 2];
         for (int i = 0; i < b.length; i++) {

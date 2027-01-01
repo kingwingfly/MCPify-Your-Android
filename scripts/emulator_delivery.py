@@ -104,7 +104,7 @@ def race(a, b):
 def exercise(chat, stack, client):
     daemon = chat.install_service(with_chat=False)
     a, b = [Member(chat, stack, "queue-" + suffix, daemon) for suffix in ("a", "b")]
-    seed = chat.root(
+    seed = chat.admin(
         f"cd {chat.base} && ./bin/chat --ignored --exact storage::shared::subscriptions::tests::seed_delivery_guest"
     )
     require(b"1 passed" in seed, "Missing guest fixture")
@@ -138,10 +138,7 @@ def exercise(chat, stack, client):
 
     old = b.collect("After restart")
     # Kill only the test binary belonging to this verified ephemeral guest.
-    chat.root(
-        f'cd {chat.base} && pid=$(cat test.pid) && test "$(readlink /proc/$pid/exe)" = "{chat.base}/bin/chat" '
-        '&& kill -9 "$pid" && rm -f test.log'
-    )
+    chat.admin(f'{chat.service_pid()}; kill -9 "$pid" && rm -f {chat.base}/test.log')
     chat.serve_phone(stack, forward=False)
     pending(4, a, b)
     b.tool(ACK, denied="ACK_UNAVAILABLE", **old)
@@ -150,7 +147,7 @@ def exercise(chat, stack, client):
     print("PASS  Daemon crash preserved commits, fenced the lease and reconnected both original MCP clients")
 
     old = a.collect("After revocation")
-    chat.root(daemon + "authority revoke --name " + a.name)
+    chat.admin(daemon + "authority revoke --name " + a.name)
     try:
         a.tool(ACK, denied="HTTP 403", **old)
     except (BrokenPipeError, RuntimeError) as error:

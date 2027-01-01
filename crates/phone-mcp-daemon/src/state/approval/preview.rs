@@ -64,7 +64,7 @@ impl Tap {
 
     pub(super) fn details(&self, client: &AllowedClientEntry, op: &Operation) -> Value {
         let pkg = &self.window.foreground_pkg;
-        let rules = client.policy.rules(RuntimeMode::Root, pkg);
+        let rules = client.policy.rules(true, pkg);
         let gesture = matches!(
             op,
             Operation::DoubleTap { .. }
@@ -160,7 +160,7 @@ impl Pending {
 impl DaemonState {
     pub(crate) async fn preview_tap(&self, payload: Value) -> Result<Value> {
         ensure!(
-            self.mode == RuntimeMode::Root && !self.is_identity_scoped(),
+            self.has_manager() && !self.is_identity_scoped(),
             "IPC_CMD_FORBIDDEN"
         );
         let selection: Selection = serde_json::from_value(payload)?;

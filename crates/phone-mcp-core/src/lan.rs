@@ -36,6 +36,11 @@ impl Interface {
 #[cfg(unix)]
 pub fn interfaces() -> io::Result<Vec<Interface>> {
     use std::ptr;
+    // On Android, musl's if_nametoindex issues SIOCGIFINDEX on an AF_UNIX
+    // socket. Shell can enumerate links but SELinux denies that ioctl there.
+    // An IPv4 control socket supports the same query without elevated rights.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let control = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
     fn ipv4(addr: *const libc::sockaddr) -> Option<Ipv4Addr> {
         // SAFETY: callers pass addresses from the live getifaddrs list.
         unsafe {
@@ -73,6 +78,22 @@ pub fn interfaces() -> io::Result<Vec<Interface>> {
                 continue;
             };
             let mask = mask.to_bits();
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let index = {
+                use std::os::fd::AsRawFd;
+                let name = std::ffi::CStr::from_ptr(iface.ifa_name).to_bytes_with_nul();
+                let mut req: libc::ifreq = std::mem::zeroed();
+                if name.len() > req.ifr_name.len() {
+                    continue;
+                }
+                ptr::copy_nonoverlapping(iface.ifa_name, req.ifr_name.as_mut_ptr(), name.len());
+                // SIOCGIFINDEX fills the union's index field on success.
+                if libc::ioctl(control.as_raw_fd(), libc::SIOCGIFINDEX as _, &mut req) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                u32::try_from(req.ifr_ifru.ifru_ifindex).unwrap_or_default()
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             let index = libc::if_nametoindex(iface.ifa_name);
             if address.is_private()
                 && index != 0
