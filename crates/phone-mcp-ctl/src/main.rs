@@ -98,6 +98,9 @@ enum Commands {
         /// Path to proxy.toml (defaults to ~/.config/phone-mcp/proxy.toml)
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Export a phone-local stdio client for Termux. No ADB or desktop viewer.
+        #[arg(long, conflicts_with = "auto_adb_forward")]
+        on_device: bool,
         /// Include --auto-adb-forward in generated args
         #[arg(
             long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true,
@@ -532,7 +535,17 @@ fn cmd_status(
     Ok(())
 }
 
-fn build_mcp_config(proxy_bin: &Path, proxy_config: &Path, auto_adb_forward: bool) -> ClientConfig {
+enum StdioTransport {
+    Adb,
+    Direct,
+    OnDevice,
+}
+
+fn build_mcp_config(
+    proxy_bin: &Path,
+    proxy_config: &Path,
+    transport: StdioTransport,
+) -> ClientConfig {
     let bin = proxy_bin.to_string_lossy().into_owned();
     let cfg = proxy_config.to_string_lossy().into_owned();
     let make_args = |endpoint: &str| {
@@ -543,8 +556,10 @@ fn build_mcp_config(proxy_bin: &Path, proxy_config: &Path, auto_adb_forward: boo
             "--config".to_string(),
             cfg.clone(),
         ];
-        if auto_adb_forward {
-            args.push("--auto-adb-forward".to_string());
+        match transport {
+            StdioTransport::Adb => args.push("--auto-adb-forward".to_string()),
+            StdioTransport::OnDevice => args.push("--on-device".to_string()),
+            StdioTransport::Direct => {}
         }
         args
     };
@@ -1022,6 +1037,7 @@ fn cmd_print_mcp_config(
     proxy_bin: Option<&Path>,
     config: Option<&Path>,
     auto_adb_forward: bool,
+    on_device: bool,
 ) -> Result<()> {
     let resolved_bin = match proxy_bin {
         Some(p) => p.to_path_buf(),
@@ -1032,10 +1048,19 @@ fn cmd_print_mcp_config(
             .unwrap_or_else(|| PathBuf::from("phone-mcp-proxy")),
     };
     let resolved_cfg = resolve_proxy_config_path(pki_dir, config);
-    let local = ProxyConfig::load(&resolved_cfg)
-        .map(|c| c.target_addr.starts_with("127.0.0.1:"))
-        .unwrap_or(true);
-    let doc = build_mcp_config(&resolved_bin, &resolved_cfg, auto_adb_forward && local);
+    let transport = if on_device {
+        ProxyConfig::load_on_device(&resolved_cfg)?;
+        StdioTransport::OnDevice
+    } else if auto_adb_forward
+        && ProxyConfig::load(&resolved_cfg)
+            .map(|c| c.target_addr.starts_with("127.0.0.1:"))
+            .unwrap_or(true)
+    {
+        StdioTransport::Adb
+    } else {
+        StdioTransport::Direct
+    };
+    let doc = build_mcp_config(&resolved_bin, &resolved_cfg, transport);
     println!("{}", doc.render(client)?.trim_end());
     Ok(())
 }
@@ -1083,12 +1108,14 @@ fn main() -> Result<()> {
             proxy_bin,
             config,
             auto_adb_forward,
+            on_device,
         } => cmd_print_mcp_config(
             client,
             &pki_dir,
             proxy_bin.as_deref(),
             config.as_deref(),
             auto_adb_forward,
+            on_device,
         ),
         Commands::Deploy {
             mode,
@@ -1214,11 +1241,28 @@ mod tests {
     }
 
     #[test]
+    fn on_device_export_keeps_both_clients_headless() {
+        let flags = ["phone-mcp-ctl", "print-mcp-config", "--on-device"];
+        assert!(Cli::try_parse_from(flags).is_ok());
+        assert!(Cli::try_parse_from(flags.into_iter().chain(["--auto-adb-forward"])).is_err());
+        let doc = build_mcp_config(
+            Path::new("/bin/proxy"),
+            Path::new("/private/proxy.toml"),
+            StdioTransport::OnDevice,
+        );
+        for format in [ClientFormat::Agy, ClientFormat::Codex] {
+            let cfg = doc.render(format).unwrap();
+            assert_eq!(cfg.matches("--on-device").count(), 2);
+            assert!(!cfg.contains("adb") && !cfg.contains("gateway"));
+        }
+    }
+
+    #[test]
     fn generates_mcp_client_config_for_readonly_and_act() {
         let doc = build_mcp_config(
             Path::new("/usr/local/bin/phone-mcp-proxy"),
             Path::new("/Users/test/.config/phone-mcp/proxy.toml"),
-            true,
+            StdioTransport::Adb,
         );
         let doc = serde_json::to_value(doc).unwrap();
         let ro = &doc["mcpServers"]["phone-readonly"];
