@@ -32,3 +32,6 @@ renewal.pending
 rename.pending
 .cache/
 __pycache__/
+node_modules/
+docs/.vitepress/cache/
+docs/.vitepress/.temp/

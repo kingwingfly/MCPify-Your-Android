@@ -1,4 +1,4 @@
-# AGENTS.md — Contributor & AI Agent Guide for `MCPify-Your-Phone`
+# AGENTS.md — Contributor & AI Agent Guide for `MCPify-Your-Android`
 
 See [README.md](README.md) for setup and [HANDOFF.md](HANDOFF.md) for verified behavior and open work. Keep test counts and migration history in HANDOFF.
 
@@ -17,6 +17,7 @@ See [README.md](README.md) for setup and [HANDOFF.md](HANDOFF.md) for verified b
 | `artwork` | Prism Manager, Capture and Display SVGs. Android adaptive layers, themed icons and notification masks are built by `android-common/apk_icons.py`. GPUI reuses the Display SVG and the Gateway SVG from `packaging/linux` |
 | `android-common` | Localized APK resources, shell session protocol, tests and shared compile-only stubs. Keep project-specific stubs local |
 | `scripts` | Linux, Android and macOS builds, APK verification, tests, Linux packaging, root service startup |
+| `docs` | Bilingual guides, reference, decisions, developer notes and the GitHub Pages source |
 | `packaging` | Linux desktop launcher and icon, systemd user service, example Gateway config, local Arch PKGBUILD and private Termux setup |
 
 The stable workspace includes core, daemon, proxy and ctl. Keep both lockfiles current when changing shared dependencies. The APK builders use Python, OpenSSL, D8 and an ephemeral JDK container. No host Android SDK, NDK, Gradle or JDK is needed.
@@ -132,117 +133,15 @@ The stable workspace includes core, daemon, proxy and ctl. Keep both lockfiles c
 
 ## 3. Build and verification
 
-Run commands from the repository root. Require zero compiler warnings. With cached dependencies use `--offline` for Cargo or set `CARGO_NET_OFFLINE=true` for build scripts.
+See the [build](docs/development/building.md) and [verification](docs/development/testing.md) guides. Require zero compiler warnings. Keep [Chinese](docs/guide/zh/start.md) and [English](docs/guide/en/start.md) pages in sync. Check [site and offline documentation](docs/development/website.md) after changing guides or packaging.
 
-```bash
-cargo fmt --all --check
-cargo clippy --workspace --locked --all-targets -- -D warnings
-cargo +nightly fmt --manifest-path crates/phone-mcp-view/Cargo.toml --check
-cargo +nightly clippy --locked --manifest-path crates/phone-mcp-view/Cargo.toml --target-dir crates/phone-mcp-view/target --all-targets -- -D warnings
-# Review both lockfiles. cargo-audit and cargo-machete are development tools.
-cargo machete crates
-cargo audit --file Cargo.lock
-cargo audit --file crates/phone-mcp-view/Cargo.lock
+Use `--viewer` from the signed-in desktop to test viewer startup. `--live-preview` opens Calculator on a temporary shell daemon. For the real Bubble and lockscreen workflow use [the managed desktop session](docs/guide/zh/gateway.md). Keep APK installation, production restarts and enrollment separate from isolated tests. Follow [the deployment instructions](docs/guide/zh/root.md) for a fresh device.
 
-cargo test --workspace --locked
-# Private loopback only, requires rsvg-convert and zbarimg
-cargo test -p phone-mcp-ctl --locked --test qr -- --ignored
-cargo +nightly test --locked --manifest-path crates/phone-mcp-view/Cargo.toml --target-dir crates/phone-mcp-view/target
-
-# Linux desktop and static ARM64 daemon
-./scripts/build-linux.sh --with-view
-# Isolated Linux daemons, UID checks, recovery and a real 55-second approval timeout
-cargo build --locked -p phone-mcp-daemon
-python3 scripts/test-gateway.py --approval-timeout
-# Offline panel edits and ADB approval with a fake ADB transport and a real local authority
-python3 scripts/test-panel-setup.py
-# Static Termux archives, owner pairing via mock ADB and both local roles
-./scripts/package-termux.sh x86_64
-./scripts/package-termux.sh aarch64
-python3 scripts/test-termux.py x86_64
-python3 scripts/test-termux.py aarch64   # requires qemu-aarch64
-python3 scripts/test-termux.py --proot  # optional Linux PRoot mount check
-# Requires private Linux user, network and mount namespaces, util-linux, iproute2 and the binaries above.
-# Synthetic phones, fixed IP and isolated /etc/hosts, USB fallback, multicast, address loss and renewal.
-python3 scripts/test-lan.py
-# USB preference and wireless fallback with synthetic ADB and independent TLS peers
-python3 scripts/test-adb-preference.py
-# Optional Linux resource sampling with local synthetic traffic and repeated reconnects
-python3 scripts/test-gateway.py --soak-seconds 600
-python3 scripts/test-gateway.py --soak-seconds 170 --rapid-reconnect
-# Local Linux archives, staged systemd validation and tests using packaged binaries
-./scripts/package-linux.sh
-python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-linux-$(uname -m).tar.gz
-# On Arch x86_64
-./scripts/package-linux.sh --arch --with-view
-python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-36-x86_64.pkg.tar.zst
-# With all three Linux packages, both Termux archives, the daemon, six APKs and DEX built
-python3 scripts/test-release.py
-desktop-file-validate packaging/linux/io.local.phonemcp.{Gateway,Viewer}.desktop
-# Local temporary shell daemon with test certificates and the release CLI
-cargo test -p phone-mcp-daemon --locked --test renewal -- --ignored
-./scripts/build-android.sh
-
-# All APKs, standalone DEX, JVM and WebView logic
-python3 phone-vd-host/build.py
-python3 phone-bridge/build.py
-python3 scripts/check-apks.py
-./scripts/test-java.sh
-node phone-bridge/tests/check-agents.cjs phone-bridge/dist/phone-bridge-root.apk
-node phone-bridge/tests/check-environment.cjs
-node phone-bridge/tests/check-toggle.cjs
-# Set CHROME to the local Chromium executable if it isn't google-chrome-stable.
-node phone-bridge/tests/check-inbox.cjs phone-bridge/dist/phone-bridge-root.apk
-
-# Disposable x86_64 Android 16 guest. Requires Linux KVM. No physical device needed.
-./scripts/test-emulator.sh
-# Storage actor, membership, claim fencing and rmcp tests on synthetic captures
-./scripts/test-emulator.sh --queues
-# Two fresh identities, two Gateways, real MCP claims, disconnect, abrupt daemon restart and revocation
-./scripts/test-emulator.sh --delivery
-# Optional single model turn in a fresh project and AVD per invocation. Uses the local login and quota.
-./scripts/test-emulator.sh --delivery --skip-build --client codex
-./scripts/test-emulator.sh --delivery --skip-build --client agy
-# Task-local top insets, scaled MCP frames and rotated Bubbles on a disposable guest. Requires Pillow.
-./scripts/test-emulator.sh --touch
-# Disposable protected Wi-Fi, signed Manager, address loss, locked resume and Stop
-./scripts/test-emulator.sh --wifi
-# Terminal app UID, Manager approval, signed loopback MCP without forwarding
-./scripts/test-emulator.sh --on-device
-# Optional two-hour soak of three MCP clients on a separate guest tunnel
-./scripts/test-emulator.sh --wifi --skip-build --soak-seconds 7200
-# GPUI on private headless GNOME Wayland, with a real guest and two simulated ADB paths.
-./scripts/test-emulator.sh --viewer
-# Signed Manager pairing decisions, isolated root handback and synthetic chat.
-# Only the verified x86_64 musl guest test runner uses the sibling daemon for
-# authority decisions. The normal daemon must execute its own binary.
-./scripts/test-emulator.sh --chat
-# Check one tap, independent editor observation and post-handback guidance.
-./scripts/test-emulator.sh --chat --editor --skip-build
-# Only with permission to use the selected local login and model quota.
-./scripts/test-emulator.sh --chat --editor --skip-build --client codex
-./scripts/test-emulator.sh --chat --editor --skip-build --client agy
-
-# Isolated tests on an authorized Android device with ADB
-python3 scripts/test-adb-linux.py
-# Two Gateway routes and ADB recovery without creating virtual displays
-python3 scripts/test-adb-linux.py --gateway-only
-# Keep the phone unlocked for display ownership checks
-python3 scripts/test-adb-linux.py --agents
-
-# macOS build and framework check
-./scripts/build-mac.sh
-./scripts/build-view.sh
-otool -L target/release/phone-mcp-proxy
-```
-
-Use `--viewer` from the signed-in desktop to test viewer startup. `--live-preview` opens Calculator on a temporary shell daemon. For the real Bubble and lockscreen workflow use [the managed desktop session](README.md#连接客户端). Keep APK installation, production restarts and enrollment separate from isolated tests. Follow [the deployment instructions](README.md#首次安装) for a fresh device.
-
-Run the [full non-root setup](README.md#非-root-安装) on a separate device or emulator. Both flavors use the same package IDs. Test starting Shizuku with Manager already open, the three authenticated connections after reboot, a synthetic Capture allow/deny pair and an interactive Bubble. The isolated ADB smoke test does not install the APKs.
+Run the [full non-root setup](docs/guide/zh/shell.md) on a separate device or emulator. Both flavors use the same package IDs. Test starting Shizuku with Manager already open, the three authenticated connections after reboot, a synthetic Capture allow/deny pair and an interactive Bubble. The isolated ADB smoke test does not install the APKs.
 
 Prefer disposable guests and isolated Linux networks for routine verification. Reserve physical devices for behavior that needs actual hardware or the owner’s system and obtain permission first.
 
-The [emulator test](README.md#模拟器测试) owns its AVD and selects it by serial after checking its random console name, API level, shell UID and SELinux mode. Never fall back to the default ADB device. Keep the fixed test geometry and DeskClock checks in sync with the pinned image. Keep guest state and test credentials out of reports. Verify that input on a Prism display leaves the primary keyboard connection intact. Only enable the blank keyboard in the guest for Bubble layout tests and restore the previous IME. Keep the production display's top-focus protection. Weixin text input experiments are [archived](HANDOFF.md#微信文本输入实验归档).
+The [emulator test](docs/development/emulator.md) owns its AVD and selects it by serial after checking its random console name, API level, shell UID and SELinux mode. Never fall back to the default ADB device. Keep the fixed test geometry and DeskClock checks in sync with the pinned image. Keep guest state and test credentials out of reports. Verify that input on a Prism display leaves the primary keyboard connection intact. Only enable the blank keyboard in the guest for Bubble layout tests and restore the previous IME. Keep the production display's top-focus protection. Weixin text input experiments are [archived](HANDOFF.md#微信文本输入实验归档).
 
 ---
 
@@ -253,7 +152,7 @@ The [emulator test](README.md#模拟器测试) owns its AVD and selects it by se
 - Only the Gateway's authenticated Readonly probe may use `HEAD /internal/identity` for the panel. Check the current pin and scope again before returning the paired label and optional bounded hardware model. Omit serial numbers, user-assigned device names and addresses. Keep the metadata out of MCP tools, resources, exports and logs. Leave absent fields unknown. Never infer identity from a route alias or profile path.
 - The Gateway is an MCP server to clients and a pinned mTLS client to the phone. Linux Gateway honors per-route `auto_preview` (off by default). Keep both `--headless` and `--preview` overrides out of the systemd unit. Desktop discovery must never delay MCP replies. The desktop owner can open `phone-mcp-view --panel` and start a viewer explicitly on an Act route in either mode. Closing either window must leave the Gateway running. The single-profile stdio command uses `--preview silent` to suppress GPUI. Preview settings never change approval policy.
 - The stdio transports use session-based MCP. Handle a client's initial `server/discover` probe locally with a correlated MethodNotFound reply so it can fall back to `initialize`. Exercise both the probe and direct initialization in regression tests.
-- Keep Wayland and X11 enabled on Linux. Start window moves from the initiating pointer press. Run the viewer as the signed-in desktop user. For a separate client account, use [Gateway routes](README.md#常驻-gateway). Keep Python out of the runtime. The optional systemd user service uses default.target and requires an owner-supplied config. Resolve GUI variables from the owner user manager on demand, never from the connecting client.
+- Keep Wayland and X11 enabled on Linux. Start window moves from the initiating pointer press. Run the viewer as the signed-in desktop user. For a separate client account, use [Gateway routes](docs/guide/zh/gateway.md). Keep Python out of the runtime. The optional systemd user service uses default.target and requires an owner-supplied config. Resolve GUI variables from the owner user manager on demand, never from the connecting client.
 - Bind link diagnostics to the current authenticated transport. Keep the last probe and next dial order separate from live MCP and viewer paths. Return only bounded categories and setup times. Use a private per-child pipe for Gateway viewer reports. A report can prompt an independent pinned Readonly check while disconnected, never select an endpoint, restore a grant or replay input. Clear video and control on stream loss.
 - Keep the live task indicator limited to fixed tool categories, counts and elapsed time. Keep the route's aggregate approval flag separate. Only on the owner's selected route may the panel request client rows, including an allowlisted client family and default binding selector. Both are untrusted and convey no rights. Check waiting status on the very same live Act connection. Never infer it from a route, name, binding or sibling session. Never expose tool arguments, session or approval IDs, or another route's queue.
 - Limit app and conversation scope summaries to policy tags and configured counts. Resolve binding names only through the scoped on-demand lookup. For an expanded client row, query temporary approval on the existing authenticated Act HTTP/2 connection with its current MCP session. Discard results on a transport or session change. Never reconnect for this check, trigger an approval or include grants in route snapshots. Preserve unknown status when information is missing.

@@ -22,6 +22,10 @@ DAEMON = Path("target/aarch64-unknown-linux-musl/release/phone-mcpd")
 DEX = Path("phone-vd-host/dist/shell_helper.dex")
 SIGNERS = {"phone-bridge": "bridge", "phone-capture": "capture", "phone-vd-host": "vdhost"}
 ANDROID = f"prism-android-{VERSION}-aarch64.tar.gz"
+INSTALL_NOTES = ("INSTALL.md", "INSTALL.en.md")
+# Keep the Android bundle independent of site build output and local files.
+GUIDES = ("start", "build", "root", "shell", "gateway", "network", "clients", "termux",
+          "manager", "permissions", "displays", "inbox", "delivery", "faq")
 
 
 def require(ok, error):
@@ -66,11 +70,20 @@ def packages():
     return names
 
 
+def offline_docs():
+    return [
+        Path("README.md"), Path("README.en.md"),
+        *(Path("artwork") / f"{name}.svg" for name in ("manager", "capture", "display", "meadow")),
+        *(Path("docs/guide") / lang / f"{page}.md" for lang in ("zh", "en") for page in GUIDES),
+    ]
+
+
 def android_files():
-    return [DAEMON, DEX, Path("scripts/90-phone-mcpd.sh"), Path("scripts/pair-termux.sh"),
-            Path("packaging/termux/README.md"), Path("README.md"), *(
-                Path(app) / "dist" / f"{app}-{flavor}.apk"
-                for app in SIGNERS for flavor in ("root", "noroot"))]
+    return [
+        DAEMON, DEX, Path("scripts/90-phone-mcpd.sh"), Path("scripts/pair-termux.sh"),
+        *offline_docs(),
+        *(Path(app) / "dist" / f"{app}-{flavor}.apk" for app in SIGNERS for flavor in ("root", "noroot")),
+    ]
 
 
 def local_signers():
@@ -140,7 +153,7 @@ def check_packages(directory):
 
 
 def inputs():
-    return [*packages(), ANDROID, "INSTALL.md"]
+    return [*packages(), ANDROID, *INSTALL_NOTES]
 
 
 def metadata(directory, commit, pins):
@@ -201,7 +214,8 @@ def assemble(directory, commit, pins):
         shutil.copyfile(src, directory / name)
     check_packages(directory)
     android_archive(directory / ANDROID)
-    shutil.copyfile(ROOT / "packaging/release/INSTALL.md", directory / "INSTALL.md")
+    for name in INSTALL_NOTES:
+        shutil.copyfile(ROOT / "packaging/release" / name, directory / name)
     (directory / "manifest.json").write_text(json.dumps(metadata(directory, commit, pins),
                                                        indent=2, sort_keys=True) + "\n")
     (directory / "SHA256SUMS").write_text(checksums(directory))

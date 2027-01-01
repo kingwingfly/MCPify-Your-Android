@@ -1,0 +1,106 @@
+:root {
+  --vp-c-brand-1: #006d60;
+  --vp-c-brand-2: #007c6d;
+  --vp-c-brand-3: #00806e;
+  --vp-c-brand-soft: #10b89918;
+  --vp-c-text-1: #112e40;
+  --vp-c-text-2: #465d70;
+  --vp-c-bg-alt: #f6f9fa;
+  --vp-button-brand-bg: #007465;
+  --vp-font-family-base: Inter, system-ui, "PingFang SC", "Noto Sans CJK SC", sans-serif;
+}
+.dark {
+  --vp-c-brand-1: #67e2c5;
+  --vp-c-brand-2: #8aefd1;
+  --vp-c-brand-3: #5cccc1;
+  --vp-c-text-1: #e4f2fb;
+  --vp-c-text-2: #b0c4d5;
+  --vp-c-bg: #101d2a;
+  --vp-c-bg-alt: #0c1722;
+  --vp-c-bg-soft: #172939;
+  --vp-c-bg-elv: #192d3f;
+  --vp-c-divider: #334450;
+  --vp-c-gutter: #233648;
+}
+.VPNavBarTitle .title { font-weight: 750; font-size: 1.16rem }
+.VPNavBarTitle .logo { width: 30px; height: 30px }
+.vp-doc :where(p, li) { line-height: 1.85 }
+.vp-doc h1 { text-wrap: balance }
+.vp-doc h2 { border-top-color: var(--vp-c-divider) }
+.vp-doc blockquote { background: var(--vp-c-brand-soft); padding: 1em 1.2em; border-color: var(--vp-c-brand-1); border-radius: 0 12px 12px 0 }
+.vp-doc blockquote > p { color: var(--vp-c-text-1); font-size: 1rem }
+.vp-doc th { white-space: nowrap }
+.VPHome { background: radial-gradient(ellipse 50% 500px at 72% 160px, #57ceba17, transparent) }
+.prism { width: min(1152px, 100% - 8rem); margin: auto; color: var(--vp-c-text-1) }
+.prism h1, .prism h2, .prism p { margin: 0; text-wrap: pretty }
+.prism h1, .prism h2 { font-weight: 750; letter-spacing: -.035em; line-height: 1.22 }
+.prism a:focus-visible { outline: 3px solid var(--vp-c-brand-1); outline-offset: 4px }
+.intro { display: grid; grid-template-columns: 1fr 1.05fr; align-items: center; padding: 60px 0 58px }
+.kicker { font-size: .91rem; letter-spacing: .015em; font-weight: 600; display: flex; gap: 12px; align-items: center; color: var(--vp-c-text-2) }
+.spectrum { height: 12px; width: 35px; border-radius: 3px; transform: skew(-30deg); margin-left: 3px; background: linear-gradient(90deg,#1f87de 25%,#1ec796 25% 50%,#ffc553 50% 75%,#ff8786 75%) }
+.sep { opacity: .5 }
+.intro h1 { margin-top: 21px; font-size: clamp(2.25rem, 4.25vw, 3.72rem); line-height: 1.21 }
+.intro em { font-style: normal; color: var(--vp-c-brand-1) }
+:lang(en) .intro h1 { letter-spacing: -.055em; line-height: 1.09 }
+.prism p, .paths li span { color: var(--vp-c-text-2); line-height: 1.76 }
+.intro p { max-width: 27em; margin-top: 21px; font-size: clamp(1rem, 1.5vw, 1.2rem); padding-right: 28px }
+.scene { position: relative; pointer-events: none }
+.scene img { width: 100%; height: auto }
+.scene i { position: absolute; border-radius: 100%; width: 5px; height: 5px; background: #fff; box-shadow: 0 0 10px #fffd8e; animation: drift 6s ease-in-out infinite }
+.scene.season-0 i { background: #ffdfeb; width: 9px; border-radius: 90% 10% }
+.scene.season-1 i { background: #fffe95; box-shadow: 0 0 9px 4px #fffdb5 }
+.scene.season-2 i { background: #ffb449; width: 11px; border-radius: 90% 10% }
+@keyframes drift { 0%,100% { opacity: 0; transform: translate(0,-17px) } 45% { opacity: .88 } 94% { opacity: 0; transform: translate(10px,25px) rotate(160deg) } }
+.actions { display: flex; gap: 14px; margin-top: 30px }
+.prism .actions a { border-radius: 100px; font-size: 1rem; font-weight: 600; padding: 13px 24px; display: inline-flex; gap: 15px; align-items: center; line-height: 1.3 }
+.try { background: #006e60; color: #fff; box-shadow: 0 4px 12px #0086711c }
+.try:hover { background: #00574b }
+.try span { font-size: 1.25rem; line-height: 1 }
+.get { border: 1px solid var(--vp-c-divider); color: var(--vp-c-text-1); background: var(--vp-c-bg) }
+.get:hover { border-color: var(--vp-c-brand-1) }
+.choices { display: grid; grid-template-columns: repeat(3, 1fr); gap: 19px }
+.choices a { border: 1px solid var(--vp-c-divider); padding: 27px; border-radius: 21px; background: var(--vp-c-bg); transition: border-color .2s, box-shadow .2s }
+.choices a:hover { border-color: var(--vp-c-brand-1); box-shadow: 0 10px 24px #0072770c }
+.choices h2 { margin: 20px 0 9px; font-size: 1.32rem; display: flex; justify-content: space-between; gap: 8px }
+.choices h2 span { font-weight: 400; color: var(--vp-c-brand-1) }
+.choices p { font-size: .98rem }
+.paths { display: grid; grid-template-columns: 4fr 6fr; gap: 6%; margin: 86px 0 0 }
+.paths h2 { font-size: 1.93rem; margin-bottom: 14px }
+.paths p { max-width: 22em; margin-bottom: 20px }
+.paths div a, .paths b, .paths a:hover { color: var(--vp-c-brand-1); font-weight: 600 }
+.paths li { border-bottom: 1px solid var(--vp-c-divider) }
+.paths li:first-child { border-top: 1px solid var(--vp-c-divider) }
+.paths li a { display: grid; grid-template-columns: 1fr 1.2fr auto; align-items: center; padding: 17px 0; gap: 12px }
+.paths li span { font-size: .92rem }
+@media (max-width: 1000px) {
+  .prism { width: calc(100% - 4rem) }
+  .intro { padding-block: 46px }
+  .choices a { padding: 21px }
+  .choices h2 { font-size: 1.15rem }
+  .paths { grid-template-columns: 1fr; gap: 24px; margin-top: 52px }
+  .paths p { max-width: none; margin-bottom: 10px }
+}
+@media (max-width: 760px) {
+  .prism { width: min(100% - 2.75rem, 520px) }
+  .intro { display: flex; flex-direction: column; text-align: center; padding-block: 34px 20px }
+  .kicker, .actions { justify-content: center }
+  .kicker { font-size: .8rem }
+  .intro h1 { font-size: clamp(1.85rem, 8.6vw, 2.7rem); margin-top: 14px }
+  :lang(en) .intro h1 { font-size: clamp(1.8rem, 8.65vw, 2.68rem) }
+  .intro p { padding: 0; margin: 15px auto 0; line-height: 1.66 }
+  .actions { margin-top: 20px; gap: 9px; flex-wrap: wrap }
+  .prism .actions a { font-size: .91rem; padding: 12px 16px; gap: 8px }
+  .scene { max-width: 390px; margin-top: 17px }
+  .choices { grid-template-columns: 1fr; gap: 12px }
+  .choices a { display: grid; grid-template-columns: 42px auto; column-gap: 14px; align-items: center; padding: 18px }
+  .choices img { width: 42px; height: auto }
+  .choices h2 { margin: 0 }
+  .choices p { margin-top: 8px; grid-column: 1 / -1; font-size: .95rem }
+  .paths h2 { font-size: 1.55rem }
+  .paths li a { grid-template-columns: 1fr auto; gap: 3px }
+  .paths b { grid-column: 2; grid-row: 1 / 3 }
+}
+@media (prefers-reduced-motion: reduce) {
+  .scene i { animation: none }
+  .choices a { transition: none }
+}

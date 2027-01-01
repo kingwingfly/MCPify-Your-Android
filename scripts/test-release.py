@@ -2,6 +2,7 @@
 """Exercise the exact owner-built artifacts offline. No tags, signing or uploads."""
 from pathlib import Path
 import subprocess
+import tarfile
 import tempfile
 from unittest.mock import patch
 
@@ -22,6 +23,17 @@ def exercise(root):
     pins = release.local_signers()
     commit = "a" * 40
     release.assemble(root, commit, pins)
+    with tarfile.open(root / release.ANDROID) as bundle:
+        names = set(bundle.getnames())
+        for locale in ("zh", "en"):
+            for page in ("start", "termux", "root", "shell"):
+                if f"docs/guide/{locale}/{page}.md" not in names:
+                    raise RuntimeError("Missing offline installation instructions")
+        if any("node_modules/" in name or ".vitepress/" in name for name in names):
+            raise RuntimeError("Unexpected website files")
+    for name in ("INSTALL.md", "INSTALL.en.md"):
+        if (root / name).read_bytes() != (release.ROOT / "packaging/release" / name).read_bytes():
+            raise RuntimeError("Unexpected installation notes")
     subprocess.run(["sha256sum", "--check", "--strict", "SHA256SUMS"], cwd=root, check=True)
     rejected(lambda: release.verify(root, "b" * 40, pins), "metadata mismatch")
     rejected(lambda: release.check_android(root / release.ANDROID, {**pins, "phone-bridge": "0" * 64}),

@@ -1,5 +1,7 @@
 # 安装 Prism
 
+[English installation guide](https://github.com/kingwingfly/MCPify-Your-Android/blob/main/packaging/release/INSTALL.en.md)
+
 先核对版本和发布签名。在同一目录下载 `SHA256SUMS`、`SHA256SUMS.asc` 和所需的文件。用自己信任的维护者公钥核对签名和指纹，再检查下载的每个文件都显示 `OK`。清单里的 `manifest.json` 记录了构建提交、文件长度和三款 Android 应用的签名证书摘要。
 
 ```bash
@@ -30,7 +32,7 @@ cd prism-phone
 adb devices
 ```
 
-全新 root 设备确认可以运行 `su` 后执行以下命令。已有配对请跳过此段，按包内 README 的更新流程操作。
+全新 root 设备确认可以运行 `su` 后执行以下命令。已有配对请跳过此段，按包内 `docs/guide/zh/root.md` 更新。
 
 ```bash
 phone-mcp-ctl deploy --repo-dir . --mode root --no-restart
@@ -39,8 +41,8 @@ adb shell "su -c '/data/adb/service.d/90-phone-mcpd.sh'"
 phone-mcp-ctl status --mode root
 ```
 
-非 root 设备先核对 `adb shell id -u` 返回 `2000`，按包内 README 的「非 root 安装」操作，部署使用 `phone-mcp-ctl deploy --repo-dir . --mode shell`。安装包里的命令行程序在 `PATH` 中时，去掉 README 命令的 `./target/release/` 前缀。
+非 root 设备先核对 `adb shell id -u` 返回 `2000`，按包内 `docs/guide/zh/shell.md` 操作，部署使用 `phone-mcp-ctl deploy --repo-dir . --mode shell`。离线指南入口在 `README.md`，也可以在线[试用计算器](https://kingwingfly.github.io/MCPify-Your-Android/start.html)。
 
 ## 手机本地的 agy 和 Codex
 
-手机已经运行 root 服务时，下载 `prism-termux-*-aarch64.tar.gz` 和对应的 `.sha256`，按 Android 包里的 `packaging/termux/README.md` 在 Termux 或独立 chroot 内安装。x86_64 版本供模拟器使用。本机接入无需桌面 Gateway、投屏和局域网监听。私钥留在客户端自己的私有目录。
+手机已经运行 root 服务时，下载 `prism-termux-*-aarch64.tar.gz` 和对应的 `.sha256`，按 Android 包里的 `docs/guide/zh/termux.md` 在 Termux 或独立 chroot 内安装。x86_64 版本供模拟器使用。本机接入无需桌面 Gateway、投屏和局域网监听。私钥留在客户端自己的私有目录。
