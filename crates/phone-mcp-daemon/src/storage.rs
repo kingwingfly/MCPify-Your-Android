@@ -186,6 +186,7 @@ enum DbCmd {
         end_ms: i64,
         reply: oneshot::Sender<Result<u64>>,
     },
+    #[cfg(test)]
     Shared {
         pin: [u8; 48],
         policy: phone_mcp_core::config::IdentityPolicy,
@@ -456,6 +457,7 @@ impl EventStore {
 }
 
 struct StorageActor {
+    claims: subscriptions::Claims,
     arrivals: broadcast::Sender<String>,
     approval_file: PathBuf,
     approval_markers: std::collections::VecDeque<Option<std::sync::Arc<()>>>,
@@ -475,13 +477,21 @@ impl StorageActor {
     ) -> Result<Self> {
         let disk = Connection::open(db_path)
             .with_context(|| format!("open disk sqlite {}", db_path.display()))?;
+        // Dropping the retired consumer ledger is independent of retention.
+        // Never run a catch-up purge in the same open as this reset.
+        let initial_cutoff_ms = if disk.table_exists(None, "subscription_state")? {
+            0
+        } else {
+            initial_cutoff_ms
+        };
         disk.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA temp_store = MEMORY;
              PRAGMA secure_delete = ON;
              PRAGMA busy_timeout = 5000;
-             CREATE TABLE IF NOT EXISTS subscription_state (
+             DROP TABLE IF EXISTS subscription_state;
+             CREATE TABLE IF NOT EXISTS consumer_state (
                  id INTEGER PRIMARY KEY CHECK(id=1),
                  sealed BLOB NOT NULL
              );
@@ -593,9 +603,7 @@ impl StorageActor {
 
         // Keep the pre-purge thread projection available when an offline
         // subscription may have lost unread messages during the shutdown.
-        let track = disk
-            .prepare("SELECT 1 FROM subscription_state")?
-            .exists([])?;
+        let track = disk.prepare("SELECT 1 FROM consumer_state")?.exists([])?;
         if initial_cutoff_ms > 0 && !track {
             disk.execute(
                 "DELETE FROM events WHERE captured_at_ms < ?1",
@@ -617,6 +625,7 @@ impl StorageActor {
         let next_id = max_id.max(seq_id) + 1;
 
         let mut actor = Self {
+            claims: Default::default(),
             arrivals: broadcast::channel(128).0,
             approval_file: db_path.with_file_name("approval-history.bin"),
             approval_markers: Default::default(),
@@ -736,6 +745,7 @@ impl StorageActor {
                 DbCmd::Query { query, reply } => {
                     let _ = reply.send(self.handle_query(query));
                 }
+                #[cfg(test)]
                 DbCmd::Shared {
                     pin,
                     policy,

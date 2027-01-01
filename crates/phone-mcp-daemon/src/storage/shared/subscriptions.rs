@@ -3,10 +3,15 @@
 //! progress, and only the phone owner can create, rename, reset or remove a binding.
 mod catalog;
 mod policy;
-use super::{Cursors, DbCmd, EventStore, Position, ReadMessages, SHARED_ROWS, StorageActor};
+pub(crate) use policy::discard_legacy_grants;
+mod claims;
+use super::{
+    Cursors, DbCmd, EventStore, Position, ReadFloor, ReadMessages, SHARED_ROWS, StorageActor,
+};
 use crate::state::ActCommit;
 use anyhow::{Context, Result, bail, ensure};
 use catalog::Ledger;
+pub(crate) use claims::{Claim, Claims, Consumer};
 use phone_mcp_core::{
     config::{AllowedClientEntry, AllowedClients, IdentityPolicy, ModePaths},
     pqc::{
@@ -28,7 +33,7 @@ use zeroize::Zeroizing;
 #[path = "subscription_tests.rs"]
 mod tests;
 
-const CONTEXT: &[u8] = b"phone-mcp:v1:subscription-state";
+const CONTEXT: &[u8] = b"phone-mcp:v1:consumer-state";
 const MAX_SUBSCRIPTIONS: usize = 8;
 const MAX_STATE: usize = 16 * 1024 * 1024;
 
@@ -56,6 +61,19 @@ enum Change {
         title: String,
         threads: Vec<String>,
     },
+    CreateGroup {
+        definition_id: String,
+        revision: String,
+        title: String,
+        start: Start,
+    },
+    CopyGroup {
+        definition_id: String,
+        revision: String,
+        group_id: String,
+        group_revision: String,
+        title: String,
+    },
     EditDefinition {
         definition_id: String,
         revision: String,
@@ -67,17 +85,18 @@ enum Change {
         revision: String,
     },
     Bind {
+        membership: BindOptions,
         definition_id: String,
         revision: String,
         name: String,
         start: Start,
     },
-    List,
-    Create {
-        name: String,
-        start: Start,
-        threads: Vec<String>,
+    ManageGroup {
+        group_id: String,
+        revision: String,
+        action: GroupAction,
     },
+    List,
     Pause {
         name: String,
         revision: String,
@@ -103,16 +122,40 @@ enum Change {
     },
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BindOptions {
+    group_id: Option<String>,
+    group_revision: Option<String>,
+    policy_revision: String,
+    threads: Vec<String>,
+    rule: phone_mcp_core::permissions::Rule,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GroupAction {
+    Pause,
+    Resume,
+    Delete,
+    Skip,
+}
+
 #[derive(Deserialize, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 enum Start {
     Now,
     History,
+    Checkpoint,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Pull {
+    /// For a work batch, copy the opaque lease from claim_shared_messages. Do not change the selection.
+    #[serde(default, deserialize_with = "explicit_value")]
+    #[schemars(with = "String", skip_serializing_if = "Option::is_none")]
+    pub lease: Option<String>,
     /// Use the exact binding_id (b:…) or the current binding name from list_message_subscriptions.
     pub subscription: String,
     /// Omit for a named subscription. If prompted, copy a returned conversation_id exactly.
@@ -134,7 +177,7 @@ pub(crate) struct Pull {
 
 // Only omission requests selection by name. A supplied null must not change
 // an explicitly targeted read into an implicit read.
-fn explicit_value<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+pub(super) fn explicit_value<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     value: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(value).map(Some)
@@ -143,6 +186,8 @@ fn explicit_value<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Ack {
+    /// Opaque lease returned by claim_shared_messages on this Act session.
+    pub lease: String,
     /// Prefer the exact binding_id from the pull. A current binding name is also accepted.
     pub subscription: String,
     /// One completed chat. Use this with receipt or pass batches instead.
@@ -176,8 +221,10 @@ enum Action {
     Policy(Box<policy::Edit>),
     Status,
     Pull(Pull),
+    History(Option<ReadMessages>),
+    Claim(Box<(Consumer, ActCommit, Claim)>),
     ResolveAck(String),
-    Ack(ActCommit, Ack),
+    Ack(Box<(Consumer, ActCommit, Ack)>),
 }
 
 pub(crate) struct Request {
@@ -195,10 +242,13 @@ impl Request {
             expected: None,
             action: match m.action {
                 Change::Catalog
+                | Change::ManageGroup { .. }
                 | Change::BindingCounts
                 | Change::ChatAccess { .. }
                 | Change::RemoveSource { .. }
                 | Change::Define { .. }
+                | Change::CreateGroup { .. }
+                | Change::CopyGroup { .. }
                 | Change::EditDefinition { .. }
                 | Change::DeleteDefinition { .. } => Action::Catalog(m.action),
                 _ => Action::Manage(m.action),
@@ -217,6 +267,29 @@ impl Request {
             expected: Some(policy),
             action: pull.map_or(Action::Status, Action::Pull),
         }
+    }
+    pub(crate) fn history(
+        paths: &ModePaths,
+        pin: [u8; 48],
+        policy: IdentityPolicy,
+        read: Option<ReadMessages>,
+    ) -> Self {
+        Self {
+            action: Action::History(read),
+            ..Self::reader(paths, pin, policy, None)
+        }
+    }
+    pub(crate) fn claim(
+        paths: &ModePaths,
+        client: &AllowedClientEntry,
+        owner: Consumer,
+        permit: ActCommit,
+        claim: Claim,
+    ) -> Result<Self> {
+        Ok(Self {
+            action: Action::Claim(Box::new((owner, permit, claim))),
+            ..Self::resolve_ack(paths, client, String::new())?
+        })
     }
     pub(crate) fn resolve_ack(
         paths: &ModePaths,
@@ -237,6 +310,7 @@ impl Request {
     pub(crate) fn ack(
         paths: &ModePaths,
         client: &AllowedClientEntry,
+        owner: Consumer,
         permit: ActCommit,
         ack: Ack,
     ) -> Result<Self> {
@@ -245,7 +319,7 @@ impl Request {
             paths: paths.clone(),
             pin: Some(parse_sha384_hex(&client.sha384)?),
             expected: Some(client.policy.clone()),
-            action: Action::Ack(permit, ack),
+            action: Action::Ack(Box::new((owner, permit, ack))),
         })
     }
 }
@@ -267,15 +341,28 @@ impl EventStore {
 struct Progress {
     package: String,
     position: Position,
+    #[serde(default)]
+    inserted_after: i64,
     gap: bool,
     last_receipt: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, Clone)]
+struct Member {
+    epoch: String,
+    binding_id: String,
+    group_id: String,
+    paused: bool,
+    // Per-member access never follows a reset or another member's grant.
+    floors: BTreeMap<String, ReadFloor>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Subscription {
-    #[serde(default)]
-    binding_id: String,
-    #[serde(default)]
+    // The revision protects owner forms. Only an edit to shared work
+    // changes this epoch; other members can rename or leave independently.
+    epoch: String,
+    title: String,
     definition_id: String,
     revision: String,
     paused: bool,
@@ -290,9 +377,10 @@ struct ConversationStatus<'a> {
     conversation_id: &'a str,
     pending: i64,
     gap: bool,
+    busy: bool,
 }
 
-type Entries = BTreeMap<String, Subscription>;
+type Entries = BTreeMap<String, Member>;
 
 struct Identity<'a> {
     scope: &'a str,
@@ -325,10 +413,23 @@ fn resolve(entries: &Entries, selector: &mut String) -> Result<()> {
     Ok(())
 }
 
-fn active<'a>(entries: &'a Entries, name: &str) -> Result<&'a Subscription> {
-    entries
-        .get(name)
-        .filter(|s| !s.paused)
+fn active<'a>(
+    ledger: &'a Ledger,
+    scope: &str,
+    name: &str,
+) -> Result<(&'a Member, &'a Subscription)> {
+    ledger
+        .bindings
+        .get(scope)
+        .and_then(|e| e.get(name))
+        .filter(|m| !m.paused)
+        .and_then(|m| {
+            ledger
+                .groups
+                .get(&m.group_id)
+                .filter(|g| !g.paused)
+                .map(|g| (m, g))
+        })
         .context("SUBSCRIPTION_UNAVAILABLE")
 }
 
@@ -343,18 +444,18 @@ fn progress<'a>(sub: &'a Subscription, id: &str, who: &Identity<'_>) -> Result<&
 // changes the start position and invalidates every overlapping receipt.
 fn binding(
     id: &Identity<'_>,
-    name: &str,
+    lease: &str,
     thread: &str,
     sub: &Subscription,
     progress: &Progress,
 ) -> Result<String> {
     Ok(serde_json::to_string(&(
-        "subscription-v1",
+        "consumer-v1",
         id.scope,
         id.policy,
-        name,
+        lease,
         thread,
-        &sub.revision,
+        &sub.epoch,
         progress.position,
         progress.gap,
     ))?)
@@ -364,11 +465,9 @@ impl StorageActor {
     fn ledger(&self) -> Result<Ledger> {
         let bytes: Option<Vec<u8>> = self
             .disk
-            .query_row(
-                "SELECT sealed FROM subscription_state WHERE id=1",
-                [],
-                |row| row.get(0),
-            )
+            .query_row("SELECT sealed FROM consumer_state WHERE id=1", [], |row| {
+                row.get(0)
+            })
             .optional()?;
         let Some(bytes) = bytes else {
             return Ok(Ledger::default());
@@ -403,7 +502,10 @@ impl StorageActor {
             paths.pki_dir.join("authority.json").is_file(),
             "MANAGED_AGENT_REQUIRED"
         );
-        let reader = matches!(req.action, Action::Status | Action::Pull(_));
+        let reader = matches!(
+            req.action,
+            Action::Status | Action::Pull(_) | Action::History(_)
+        );
         let dir = File::open(&paths.pki_dir)?;
         let lock = (!reader)
             .then(|| crate::authority::PkiLock::acquire(&dir))
@@ -416,6 +518,10 @@ impl StorageActor {
             return Ok(Value::Null);
         }
         let mut ledger = self.ledger()?;
+        // Revocation is published by the authority independently of SQLite.
+        // Remove absent enrollments from the live view even before the next edit.
+        ledger.prune_members(&clients);
+        self.claims.sweep(&ledger, &clients);
         if let Action::Catalog(change) = req.action {
             ensure!(req.pin.is_none(), "INVALID_CATALOG_TARGET");
             if let Change::ChatAccess { thread_id } = &change {
@@ -434,7 +540,7 @@ impl StorageActor {
             }
             if !matches!(change, Change::Catalog) {
                 self.change_catalog(&mut ledger, change)?;
-                self.save_subscriptions(&mut ledger, &clients)?;
+                clients = self.publish_membership(&mut ledger, paths, &clients, None)?;
             }
             drop(lock);
             return self.catalog(&ledger, &clients);
@@ -468,53 +574,61 @@ impl StorageActor {
             policy: &leaf.policy,
             reader: parse_sha384_hex(&pair.sha384)?,
         };
-        let entries = ledger.bindings.entry(scope.to_owned()).or_default();
+        let entries = ledger.bindings.get(scope);
+        let resolve_name =
+            |s: &mut String| resolve(entries.context("SUBSCRIPTION_UNAVAILABLE")?, s);
         match req.action {
             Action::Catalog(_) | Action::Policy(_) => unreachable!(),
-            Action::Status => self.subscription_status(entries, &identity, false),
+            Action::Status => self.subscription_status(&ledger, &identity, None),
+            Action::History(read) => self.member_history(&ledger, &identity, read),
             Action::Pull(mut p) => {
-                resolve(entries, &mut p.subscription)?;
-                self.pull(entries, &identity, p)
+                resolve_name(&mut p.subscription)?;
+                self.pull(&ledger, &identity, p)
             }
             Action::Manage(change) => {
                 if !matches!(change, Change::List) {
-                    self.change_binding(&mut ledger, &identity, change)?;
-                    self.save_subscriptions(&mut ledger, &clients)?;
+                    let grant = self.change_binding(&mut ledger, &identity, change)?;
+                    let updated = self.publish_membership(
+                        &mut ledger,
+                        paths,
+                        &clients,
+                        grant.map(|(id, options)| (leaf.scope(), id, options)),
+                    )?;
+                    let latest = updated
+                        .find_by_sha384(&req.pin.context("AGENT_REQUIRED")?)
+                        .context("AGENT_INACTIVE")?;
+                    drop(lock);
+                    return self.subscription_status(
+                        &ledger,
+                        &Identity {
+                            policy: &latest.policy,
+                            ..identity
+                        },
+                        Some(&updated),
+                    );
                 }
                 drop(lock);
-                let mut result = self.subscription_status(
-                    ledger.bindings.get(scope).unwrap_or(&Entries::new()),
-                    &identity,
-                    true,
-                )?;
-                result["definitions"] = json!(ledger.summaries());
-                Ok(result)
+                self.subscription_status(&ledger, &identity, Some(&clients))
             }
             Action::ResolveAck(mut selector) => {
-                resolve(entries, &mut selector)?;
-                let sub = active(entries, &selector)?;
+                resolve_name(&mut selector)?;
+                let (m, g) = active(&ledger, scope, &selector)?;
                 ensure!(
-                    leaf.policy.progress_rule(&sub.binding_id)
+                    leaf.policy.progress_rule(&m.binding_id)
                         != phone_mcp_core::permissions::Rule::Deny,
                     "ACK_NOT_ALLOWED"
                 );
-                Ok(json!(sub.binding_id))
+                Ok(json!({"binding_id":m.binding_id,"revision":g.revision}))
             }
-            Action::Ack(permit, mut ack) => {
-                ensure!(leaf.policy.can_ack(), "AGENT_READ_ONLY");
-                resolve(entries, &mut ack.subscription)?;
-                ensure!(
-                    leaf.policy
-                        .progress_rule(&active(entries, &ack.subscription)?.binding_id)
-                        != phone_mcp_core::permissions::Rule::Deny,
-                    "ACK_NOT_ALLOWED"
-                );
-                let advanced = self.acknowledge(entries, &identity, ack)?;
-                if advanced {
-                    let sealed = self.seal_ledger(&ledger)?;
-                    permit.run(|| save(&self.disk, &sealed))?;
-                }
-                Ok(json!({"acknowledged":true,"already_acknowledged":!advanced}))
+            Action::Claim(args) => {
+                let (owner, permit, mut p) = *args;
+                resolve_name(&mut p.subscription)?;
+                self.claim_batch(&ledger, &identity, owner, permit, p)
+            }
+            Action::Ack(args) => {
+                let (owner, permit, mut ack) = *args;
+                resolve_name(&mut ack.subscription)?;
+                self.commit_batch(&mut ledger, &identity, owner, permit, ack)
             }
         }
     }
@@ -541,17 +655,14 @@ impl StorageActor {
             .filter(|(p, _, _)| policy.message_allows(p) && !safety::is_capture_denied_package(p)))
     }
 
-    fn save_subscriptions(&self, ledger: &mut Ledger, clients: &AllowedClients) -> Result<()> {
-        ledger.bindings.retain(|scope, entries| {
-            !entries.is_empty() && clients.clients.iter().any(|c| c.scope() == scope)
-        });
-        save(&self.disk, &self.seal_ledger(ledger)?)
-    }
-
     fn pending_count(&self, id: &str, p: &Progress, now: i64) -> Result<i64> {
+        self.pending_since(id, p, now, ReadFloor::Inserted(0))
+    }
+    fn pending_since(&self, id: &str, p: &Progress, now: i64, floor: ReadFloor) -> Result<i64> {
+        let start = p.position.max(floor.after());
         let (kind, thread) = id.split_at(2);
         let mut count=self.mem.prepare_cached(&format!(
-            "SELECT COUNT(*) {SHARED_ROWS} AND m.package=?4 AND (max(m.id,coalesce(witness.id,m.id)),m.id)>(?5,?6)"
+            "SELECT COUNT(*) {SHARED_ROWS} AND m.package=?4 AND (max(m.id,coalesce(witness.id,m.id)),m.id)>(?5,?6) AND m.id>?7"
         ))?;
         Ok(count.query_row(
             params![
@@ -559,8 +670,9 @@ impl StorageActor {
                 kind,
                 now,
                 p.package,
-                p.position.visible,
-                p.position.row
+                start.visible,
+                start.row,
+                floor.inserted().max(p.inserted_after)
             ],
             |r| r.get(0),
         )?)
@@ -569,19 +681,24 @@ impl StorageActor {
     fn conversation_status<'a>(
         &self,
         sub: &'a Subscription,
+        member: &Member,
         policy: &IdentityPolicy,
     ) -> Result<Vec<ConversationStatus<'a>>> {
         let now = crate::state::now_epoch_ms();
         let mut threads = Vec::new();
         for (id, p) in &sub.threads {
+            let Some(floor) = member.floors.get(id) else {
+                continue;
+            };
             if !p.readable(id, policy) {
                 continue;
             }
-            let pending = self.pending_count(id, p, now)?;
+            let pending = self.pending_since(id, p, now, *floor)?;
             threads.push(ConversationStatus {
                 conversation_id: id,
                 pending,
                 gap: p.gap,
+                busy: pending > 0 && self.claims.busy(&member.group_id, &sub.epoch, id),
             });
         }
         Ok(threads)
@@ -589,19 +706,39 @@ impl StorageActor {
 
     fn subscription_status(
         &self,
-        entries: &Entries,
+        ledger: &Ledger,
         who: &Identity<'_>,
-        manager: bool,
+        manager: Option<&AllowedClients>,
     ) -> Result<Value> {
         let mut list = Vec::new();
-        for (name, sub) in entries {
-            let threads = self.conversation_status(sub, who.policy)?;
-            if !manager && threads.is_empty() {
+        for (name, m) in ledger.bindings.get(who.scope).into_iter().flatten() {
+            let sub = &ledger.groups[&m.group_id];
+            let threads = self.conversation_status(sub, m, who.policy)?;
+            if manager.is_none() && threads.is_empty() {
                 continue;
             }
             let pending: i64 = threads.iter().map(|t| t.pending).sum();
-            let mut item = json!({"binding_id":sub.binding_id,"subscription":name,"paused":sub.paused,"pending":pending,"last_ack_ms":sub.last_ack_ms,"conversations":threads});
-            if manager {
+            let report_all = manager.is_some()
+                || threads.len() == sub.threads.len()
+                    && m.floors
+                        .values()
+                        .all(|f| f.inserted() == 0 && f.after() == Position::default());
+            let last_ack_ms = sub.last_ack_ms.filter(|_| report_all);
+            let mut item = json!({"binding_id":m.binding_id,"subscription":name,"paused":sub.paused||m.paused,"pending":pending,
+                "can_claim":who.policy.progress_rule(&m.binding_id)!=phone_mcp_core::permissions::Rule::Deny,
+                "last_ack_ms":last_ack_ms,"conversations":threads});
+            if manager.is_some() {
+                item["group_id"] = json!(m.group_id);
+                item["group_paused"] = json!(sub.paused);
+                item["member_paused"] = json!(m.paused);
+                item["members"] = json!(
+                    ledger
+                        .bindings
+                        .values()
+                        .flatten()
+                        .filter(|(_, item)| item.group_id == m.group_id)
+                        .count()
+                );
                 item["confirmed_batches"] = json!(sub.confirmed_batches);
                 item["definition_id"] = json!(&sub.definition_id);
                 item["revision"] = json!(&sub.revision);
@@ -610,7 +747,7 @@ impl StorageActor {
             list.push(item);
         }
         let mut out = json!({"subscriptions":list});
-        if manager {
+        if let Some(clients) = manager {
             let mut available = Vec::new();
             for id in &who.policy.shared_threads {
                 if let Some((package, app, title)) = self.available_thread(id, who.policy)? {
@@ -619,6 +756,9 @@ impl StorageActor {
                     );
                 }
             }
+            out["definitions"] = json!(ledger.summaries());
+            out["groups"] = json!(self.owner_groups(ledger, clients)?);
+            out["policy_revision"] = json!(who.policy.revision().to_string());
             out["available"] = json!(available);
             out["limit"] = json!(MAX_SUBSCRIPTIONS);
             out["can_rename"] = json!(true);
@@ -626,152 +766,54 @@ impl StorageActor {
         Ok(out)
     }
 
-    fn pull(&self, entries: &Entries, who: &Identity<'_>, req: Pull) -> Result<Value> {
-        ensure!(
-            (1..=100).contains(&req.limit.unwrap_or(50)),
-            "invalid limit"
-        );
-        let sub = active(entries, &req.subscription)?;
-        if let Some(ids) = req.conversation_ids {
-            let total = req.limit.unwrap_or(50) as usize;
-            ensure!(
-                req.conversation_id.is_none() && (1..=8).contains(&ids.len()) && total >= ids.len(),
-                "INVALID_BATCH"
-            );
-            let mut batches = Vec::with_capacity(ids.len());
-            for (i, id) in ids.iter().enumerate() {
-                ensure!(!ids[..i].contains(id), "DUPLICATE_CONVERSATION");
-                let quota = total / ids.len() + usize::from(i < total % ids.len());
-                batches.push(self.pull_one(sub, who, &req.subscription, id, Some(quota as u32))?);
-            }
-            return Ok(
-                json!({"binding_id":sub.binding_id,"subscription":req.subscription,"batches":batches}),
-            );
-        }
-        let id = match req.conversation_id.as_deref() {
-            Some(id) => id,
-            None => {
-                // Resolve on the storage actor under the same policy as the
-                // batch. Never pick the first of several visible conversations.
-                let threads = self.conversation_status(sub, who.policy)?;
-                match threads.as_slice() {
-                    [] => bail!("SUBSCRIPTION_UNAVAILABLE"),
-                    [only] => only.conversation_id,
-                    _ => {
-                        return Ok(json!({
-                            "status":"choose_conversation","binding_id":sub.binding_id,"subscription":req.subscription,
-                            "conversations":threads,
-                            "next":"Call pull_shared_messages with this subscription and up to 8 requested pending IDs in conversation_ids. Report any gaps."
-                        }));
-                    }
-                }
-            }
-        };
-        self.pull_one(sub, who, &req.subscription, id, req.limit)
-    }
-
-    fn pull_one(
+    fn member_history(
         &self,
-        sub: &Subscription,
+        ledger: &Ledger,
         who: &Identity<'_>,
-        name: &str,
-        id: &str,
-        limit: Option<u32>,
+        read: Option<ReadMessages>,
     ) -> Result<Value> {
-        let progress = progress(sub, id, who)?;
         let codec = Cursors::new(&self.master_key, &who.reader)?;
-        // Use the same redaction, membership checks and first-visibility order
-        // as a watch. No free-form filters can skip unprocessed rows.
-        let mut page = self.read_shared(
-            &codec,
-            who.policy,
-            ReadMessages {
-                conversation_id: id.to_owned(),
-                limit,
-                after_cursor: Some(codec.encode(id, progress.position)?),
-                ..Default::default()
-            },
-        )?;
-        let receipt = if page["messages"].as_array().is_some_and(|m| !m.is_empty()) {
-            let end = codec.decode(id, page["cursor"].as_str().context("missing cursor")?)?;
-            ensure!(end > progress.position, "invalid batch");
-            Some(codec.encode(&binding(who, name, id, sub, progress)?, end)?)
-        } else {
-            None
-        };
-        Ok(
-            json!({"binding_id":sub.binding_id,"subscription":name,"conversation_id":id,"messages":page["messages"].take(),
-            "has_more":page["has_more"],"receipt":receipt,
-            "coverage":{"source":"captured_notifications","chat_history_complete":"unknown","gap":progress.gap}}),
-        )
-    }
-
-    fn acknowledge(&self, entries: &mut Entries, who: &Identity<'_>, req: Ack) -> Result<bool> {
-        let batches = match (req.conversation_id, req.receipt, req.batches) {
-            (Some(conversation_id), Some(receipt), None) => vec![BatchReceipt {
-                conversation_id,
-                receipt,
-            }],
-            (None, None, Some(items)) if (1..=8).contains(&items.len()) => items,
-            _ => bail!("INVALID_BATCH"),
-        };
-        // entries belongs to a request-local ledger. No partial mutation can
-        // reach disk if any item fails the grant, position or receipt check.
-        let mut advanced = false;
-        for (i, item) in batches.iter().enumerate() {
-            ensure!(
-                !batches[..i]
-                    .iter()
-                    .any(|prior| prior.conversation_id == item.conversation_id),
-                "DUPLICATE_CONVERSATION"
-            );
-            advanced |= self.acknowledge_one(entries, who, &req.subscription, item)?;
+        let mut conversations = Vec::new();
+        let mut selected = None;
+        for (_, m) in ledger.bindings.get(who.scope).into_iter().flatten() {
+            let group = &ledger.groups[&m.group_id];
+            if m.paused || group.paused {
+                continue;
+            }
+            if let Some(req) = &read {
+                if req.binding_id.as_ref().is_some_and(|b| b != &m.binding_id) {
+                    continue;
+                }
+                if let Some(floor) = m.floors.get(&req.conversation_id) {
+                    ensure!(
+                        selected.replace((m.binding_id.clone(), *floor)).is_none(),
+                        "BINDING_REQUIRED"
+                    );
+                }
+            } else {
+                let mut policy = who.policy.clone();
+                policy.shared_threads.retain(|k| m.floors.contains_key(k));
+                let mut result =
+                    self.list_scoped(&codec, &policy, &m.floors, Some(&m.binding_id))?;
+                conversations.append(
+                    result["conversations"]
+                        .as_array_mut()
+                        .context("invalid projection")?,
+                );
+            }
         }
-        Ok(advanced)
-    }
-
-    fn acknowledge_one(
-        &self,
-        entries: &mut Entries,
-        who: &Identity<'_>,
-        name: &str,
-        req: &BatchReceipt,
-    ) -> Result<bool> {
-        let id = &req.conversation_id;
-        let sub = active(entries, name)?;
-        let p = progress(sub, id, who)?;
-        ensure!(req.receipt.len() == 88, "invalid receipt");
-        let digest = sha384_hex(req.receipt.as_bytes());
-        if p.last_receipt.as_ref() == Some(&digest) {
-            return Ok(false);
+        if let Some(mut req) = read {
+            let (id, floor) = selected.context("SUBSCRIPTION_UNAVAILABLE")?;
+            req.binding_id = Some(id);
+            return self.read_scoped(&codec, who.policy, req, floor, i64::MAX);
         }
-        let end = Cursors::new(&self.master_key, &who.reader)?
-            .decode(&binding(who, name, id, sub, p)?, &req.receipt)?;
-        ensure!(end > p.position, "stale receipt");
-        let sub = entries.get_mut(name).context("missing subscription")?;
-        let p = sub.threads.get_mut(id).context("missing thread")?;
-        p.position = end;
-        p.last_receipt = Some(digest);
-        sub.confirmed_batches = sub.confirmed_batches.saturating_add(1);
-        sub.last_ack_ms = Some(crate::state::now_epoch_ms());
-        Ok(true)
+        Ok(json!({"conversations":conversations}))
     }
-}
-
-fn current<'a>(
-    entries: &'a mut Entries,
-    name: &str,
-    revision: &str,
-) -> Result<&'a mut Subscription> {
-    entries
-        .get_mut(name)
-        .filter(|s| s.revision == revision)
-        .context("SUBSCRIPTION_CHANGED")
 }
 
 pub(in crate::storage) fn save(db: &Connection, sealed: &[u8]) -> Result<()> {
     db.execute(
-        "INSERT OR REPLACE INTO subscription_state (id,sealed) VALUES (1,?1)",
+        "INSERT OR REPLACE INTO consumer_state (id,sealed) VALUES (1,?1)",
         [sealed],
     )?;
     Ok(())
@@ -786,7 +828,7 @@ impl StorageActor {
             return Ok(None);
         }
         let mut ledger = self.ledger()?;
-        if ledger.bindings.is_empty() {
+        if ledger.groups.is_empty() {
             return Ok(None);
         }
         self.mem.execute_batch("CREATE TEMP TABLE IF NOT EXISTS removing (id INTEGER PRIMARY KEY); DELETE FROM removing;")?;
@@ -799,29 +841,29 @@ impl StorageActor {
         let mut affected = self.mem.prepare_cached(&format!(
             "SELECT 1 {SHARED_ROWS} AND m.package=?4
              AND (max(m.id,coalesce(witness.id,m.id)),m.id)>(?5,?6)
-             AND (m.id IN removing OR (?2='r_' AND witness.id IN removing)) LIMIT 1"
+             AND m.id>?7 AND (m.id IN removing OR (?2='r_' AND witness.id IN removing)) LIMIT 1"
         ))?;
         let mut changed = false;
-        for sub in ledger
-            .bindings
-            .values_mut()
-            .flat_map(|entries| entries.values_mut())
-        {
+        for sub in ledger.groups.values_mut() {
+            let mut invalidate = false;
             for (grant, progress) in &mut sub.threads {
                 let (kind, thread) = grant.split_at(2);
-                if !progress.gap
-                    && affected.exists(params![
-                        thread,
-                        kind,
-                        i64::MAX,
-                        progress.package,
-                        progress.position.visible,
-                        progress.position.row
-                    ])?
-                {
+                if affected.exists(params![
+                    thread,
+                    kind,
+                    i64::MAX,
+                    progress.package,
+                    progress.position.visible,
+                    progress.position.row,
+                    progress.inserted_after
+                ])? {
                     progress.gap = true;
+                    invalidate = true;
                     changed = true;
                 }
+            }
+            if invalidate {
+                sub.invalidate()?;
             }
         }
         self.mem.execute("DELETE FROM removing", [])?;

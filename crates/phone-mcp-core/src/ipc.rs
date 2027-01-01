@@ -66,6 +66,7 @@ pub enum UiRpcCmd {
     SetRetention,
     ListAgents,
     ListLauncherApps,
+    ManageAppPolicies,
     ListApprovalHistory,
     ClearApprovalHistory,
     DecideOperation,
@@ -124,6 +125,7 @@ impl UiRpcCmd {
                     | Self::SetRetention
                     | Self::ListAgents
                     | Self::ListLauncherApps
+                    | Self::ManageAppPolicies
                     | Self::ListApprovalHistory
                     | Self::ClearApprovalHistory
                     | Self::DecideOperation
@@ -564,6 +566,7 @@ mod tests {
         for cmd in [
             UiRpcCmd::ListAgents,
             UiRpcCmd::ListLauncherApps,
+            UiRpcCmd::ManageAppPolicies,
             UiRpcCmd::ListApprovalHistory,
             UiRpcCmd::ClearApprovalHistory,
             UiRpcCmd::DecideOperation,

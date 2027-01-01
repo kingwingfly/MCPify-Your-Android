@@ -416,20 +416,29 @@ pub fn generate_client_csr(
     role: ClientRole,
 ) -> Result<(Zeroizing<String>, ClientCsr)> {
     let key = KeyPair::generate_for(&PKCS_ML_DSA_87)?;
-    let public = key.public_key_raw();
-    let proof = key.sign(&client_csr_transcript(label, role, public))?;
     Ok((
         Zeroizing::new(key.serialize_pem()),
-        ClientCsr {
-            label: label.to_owned(),
-            role,
-            public_key_b64: B64.encode(public),
-            pop_sig_b64: B64.encode(proof),
-        },
+        ClientCsr::sign(label, role, &key)?,
     ))
 }
 
 impl ClientCsr {
+    /// Bind a new label to an existing role key without exporting the private key.
+    pub fn for_existing_key(label: &str, role: ClientRole, key_pem: &str) -> Result<Self> {
+        Self::sign(label, role, &KeyPair::from_pem(key_pem)?)
+    }
+
+    fn sign(label: &str, role: ClientRole, key: &KeyPair) -> Result<Self> {
+        let public = key.public_key_raw();
+        let proof = key.sign(&client_csr_transcript(label, role, public))?;
+        Ok(Self {
+            label: label.to_owned(),
+            role,
+            public_key_b64: B64.encode(public),
+            pop_sig_b64: B64.encode(proof),
+        })
+    }
+
     /// Compare with a certificate whose exact SHA-384 pin was already checked.
     pub fn matches_leaf_key(&self, pem: &[u8]) -> Result<bool> {
         let certs = load_certs_pem(pem)?;

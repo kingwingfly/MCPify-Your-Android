@@ -3,7 +3,8 @@
 mod cursor;
 pub(crate) mod subscriptions;
 
-use super::{DbCmd, EventStore, StorageActor};
+use super::DbCmd;
+use super::{EventStore, StorageActor};
 use anyhow::{Result, ensure};
 use cursor::{Cursors, Position};
 use phone_mcp_core::{config::IdentityPolicy, safety};
@@ -11,7 +12,9 @@ use rusqlite::{OptionalExtension, params};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::broadcast;
+#[cfg(test)]
+use tokio::sync::oneshot;
 
 // Filter before pagination, and never widen a prior marked-only grant.
 // local_thread already binds notification source, package and normalized key.
@@ -24,11 +27,44 @@ const SHARED_ROWS: &str = "
                   WHEN 'c_' THEN NOT m.chat_group
                   ELSE 0 END";
 
+// A joining consumer starts after a reviewed checkpoint. This is a fixed
+// history boundary, independent of future acknowledgements or owner resets.
+// Old "from now" grants retain their separate insertion-time restriction.
+#[derive(Clone, Copy, serde::Serialize, Deserialize)]
+#[serde(untagged)]
+enum ReadFloor {
+    Inserted(i64),
+    Checkpoint { inserted: i64, after: Position },
+}
+
+impl ReadFloor {
+    fn inserted(self) -> i64 {
+        match self {
+            Self::Inserted(row) | Self::Checkpoint { inserted: row, .. } => row,
+        }
+    }
+
+    fn after(self) -> Position {
+        match self {
+            Self::Inserted(_) => Position::default(),
+            Self::Checkpoint { after, .. } => after,
+        }
+    }
+
+    fn permits(self, pos: Position) -> bool {
+        pos.row > self.inserted() && pos > self.after()
+    }
+}
+
 #[derive(Clone, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReadMessages {
     /// Exact opaque ID from list_shared_conversations. Never pass a name here.
     pub conversation_id: String,
+    /// Use binding_id from list_shared_conversations when a chat is available in more than one task.
+    #[serde(default, deserialize_with = "subscriptions::explicit_value")]
+    #[schemars(with = "String", skip_serializing_if = "Option::is_none")]
+    pub binding_id: Option<String>,
     /// Optional inclusive lower bound on notification time in UTC epoch milliseconds.
     pub since_ms: Option<i64>,
     /// Optional exclusive upper bound on notification time in UTC epoch milliseconds.
@@ -93,6 +129,7 @@ impl EventStore {
         Arrivals(self.arrivals.subscribe())
     }
 
+    #[cfg(test)]
     pub(crate) async fn shared_messages(
         &self,
         pin: &[u8; 48],
@@ -113,6 +150,7 @@ impl EventStore {
 }
 
 impl StorageActor {
+    #[cfg(test)]
     pub(super) fn shared_messages(
         &self,
         pin: &[u8; 48],
@@ -128,26 +166,48 @@ impl StorageActor {
         }
     }
 
+    #[cfg(test)]
     fn list_shared(&self, cursors: &Cursors, policy: &IdentityPolicy) -> Result<Value> {
+        self.list_scoped(cursors, policy, &Default::default(), None)
+    }
+
+    fn list_scoped(
+        &self,
+        cursors: &Cursors,
+        policy: &IdentityPolicy,
+        floors: &std::collections::BTreeMap<String, ReadFloor>,
+        binding: Option<&str>,
+    ) -> Result<Value> {
         let mut query = self.mem.prepare(&format!(
             "SELECT m.package, COALESCE(witness.mcp_title,m.mcp_title), m.sender, m.posted_at_ms, m.id
-             {SHARED_ROWS} ORDER BY m.id DESC LIMIT 1"
+             {SHARED_ROWS} AND m.id>?4 AND (max(m.id,coalesce(witness.id,m.id)),m.id)>(?5,?6) ORDER BY m.id DESC LIMIT 1"
         ))?;
         let now = crate::state::now_epoch_ms();
         let mut conversations = Vec::new();
         for id in &policy.shared_threads {
             let (kind, thread) = id.split_at(2);
             let group = kind != "c_";
+            let floor = floors.get(id).copied().unwrap_or(ReadFloor::Inserted(0));
             let row = query
-                .query_row(params![thread, kind, now], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, i64>(4)?,
-                    ))
-                })
+                .query_row(
+                    params![
+                        thread,
+                        kind,
+                        now,
+                        floor.inserted(),
+                        floor.after().visible,
+                        floor.after().row
+                    ],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, i64>(4)?,
+                        ))
+                    },
+                )
                 .optional()?;
             let Some((pkg, title, sender, last_ms, latest)) = row else {
                 continue;
@@ -163,20 +223,35 @@ impl StorageActor {
             } else {
                 safety::pseudonymize_sender(&self.anon_key, id, "conversation")
             };
+            let context = binding
+                .map(|b| format!("{b}/{id}"))
+                .unwrap_or_else(|| id.clone());
             conversations.push(
                 json!({"conversation_id":id, "title":label, "is_group":group,
                 "package":pkg,"last_posted_at_ms":last_ms,
-                "cursor":cursors.encode(id, Position::tail(latest))?}),
+                "binding_id":binding,"cursor":cursors.encode(&context, Position::tail(latest))?}),
             );
         }
         Ok(json!({"conversations": conversations}))
     }
 
+    #[cfg(test)]
     fn read_shared(
         &self,
         cursors: &Cursors,
         policy: &IdentityPolicy,
         req: ReadMessages,
+    ) -> Result<Value> {
+        self.read_scoped(cursors, policy, req, ReadFloor::Inserted(0), i64::MAX)
+    }
+
+    fn read_scoped(
+        &self,
+        cursors: &Cursors,
+        policy: &IdentityPolicy,
+        req: ReadMessages,
+        floor: ReadFloor,
+        through: i64,
     ) -> Result<Value> {
         req.validate().map_err(anyhow::Error::msg)?;
         let id = &req.conversation_id;
@@ -185,10 +260,15 @@ impl StorageActor {
             "conversation unavailable"
         );
         let (kind, thread) = id.split_at(2);
+        let context = req
+            .binding_id
+            .as_ref()
+            .map(|b| format!("{b}/{id}"))
+            .unwrap_or_else(|| id.clone());
         let after = req
             .after_cursor
             .as_deref()
-            .map(|s| cursors.decode(id, s))
+            .map(|s| cursors.decode(&context, s))
             .transpose()?;
         let now = crate::state::now_epoch_ms();
         let snapshot = req.snapshot_ms.unwrap_or(now).min(now);
@@ -205,8 +285,9 @@ impl StorageActor {
         let tail = self
             .mem
             .query_row(
-                &format!("SELECT m.package,m.id {SHARED_ROWS} ORDER BY m.id DESC LIMIT 1"),
-                params![thread, kind, snapshot],
+                &format!("SELECT m.package,m.id {SHARED_ROWS} AND m.id>?4 AND max(m.id,coalesce(witness.id,m.id))<=?5
+                    AND (max(m.id,coalesce(witness.id,m.id)),m.id)>(?6,?7) ORDER BY m.id DESC LIMIT 1"),
+                params![thread, kind, snapshot,floor.inserted(),through,floor.after().visible,floor.after().row],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
             )
             .optional()?;
@@ -220,12 +301,20 @@ impl StorageActor {
         let anchor_missing = after.is_some()
             && start.row != 0
             && start != latest
+            && floor.permits(start)
             && !self.mem.query_row(
                 &format!(
                     "SELECT EXISTS(SELECT 1 {SHARED_ROWS} AND m.id=?4
-                    AND max(m.id,coalesce(witness.id,m.id))=?5)"
+                    AND max(m.id,coalesce(witness.id,m.id))=?5 AND m.id>?6)"
                 ),
-                params![thread, kind, snapshot, start.row, start.visible],
+                params![
+                    thread,
+                    kind,
+                    snapshot,
+                    start.row,
+                    start.visible,
+                    floor.inserted()
+                ],
                 |r| r.get::<_, bool>(0),
             )?;
         let mut next = latest;
@@ -253,7 +342,8 @@ impl StorageActor {
             let mut query = self.mem.prepare(&format!(
                 "SELECT m.package,m.sender,m.text,m.posted_at_ms,m.id,max(m.id,coalesce(witness.id,m.id))
                  {SHARED_ROWS} AND (?4 IS NULL OR m.posted_at_ms>=?4)
-                 AND (?5 IS NULL OR m.posted_at_ms<?5) {order} LIMIT ?8 OFFSET ?9"
+                 AND (?5 IS NULL OR m.posted_at_ms<?5) AND m.id>?10 AND max(m.id,coalesce(witness.id,m.id))<=?11
+                 AND (max(m.id,coalesce(witness.id,m.id)),m.id)>(?12,?13) {order} LIMIT ?8 OFFSET ?9"
             ))?;
             let mut rows = query.query(params![
                 thread,
@@ -265,6 +355,10 @@ impl StorageActor {
                 start.row,
                 sql_limit,
                 sql_offset,
+                floor.inserted(),
+                through,
+                floor.after().visible,
+                floor.after().row,
             ])?;
             while let Some(row) = rows.next()? {
                 check_package(&row.get::<_, String>(0)?)?;
@@ -308,7 +402,7 @@ impl StorageActor {
         Ok(json!({
             "conversation_id":id, "messages":messages, "snapshot_ms":snapshot,
             "next_offset":(more && after.is_none()).then(|| req.offset.saturating_add(limit as u32)),
-            "cursor": cursors.encode(id, next)?, "has_more":more,
+            "binding_id":req.binding_id, "cursor": cursors.encode(&context, next)?, "has_more":more,
             "coverage":{"source":"captured_notifications","chat_history_complete":"unknown",
                 "captured_matches_complete":!more && req.offset == 0, "cursor_anchor_missing":anchor_missing}
         }))

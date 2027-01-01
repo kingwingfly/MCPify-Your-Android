@@ -55,6 +55,7 @@ pub(crate) enum Lifetime {
     EndedByOwner,
     Disconnected,
     PolicyChanged,
+    DisplayChanged,
     ServiceStopped,
 }
 

@@ -1,7 +1,7 @@
 # Local release packaging. scripts/package-linux.sh prepares the payload.
 pkgname=phone-mcp-gateway
 pkgver=0.1.0
-pkgrel=33
+pkgrel=36
 pkgdesc='Prism Phone MCP Gateway, viewer and enrollment tools'
 arch=('x86_64')
 license=('MIT')

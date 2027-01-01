@@ -18,6 +18,7 @@ pub(crate) enum Setting {
     Controls,
     Launch,
     Tap,
+    UnidentifiedTap,
     Swipe,
     Text,
     Key,
@@ -57,7 +58,7 @@ impl Setting {
     // Use this only for a known tool omitted from this connection's inventory.
     pub fn hidden(tool: &str, policy: &IdentityPolicy) -> Option<Self> {
         Some(match tool {
-            "ack_shared_messages" => Self::Progress,
+            "claim_shared_messages" | "ack_shared_messages" => Self::Progress,
             "tap"
             | "swipe"
             | "read_scroll_feed"
@@ -83,6 +84,13 @@ impl Setting {
 
     pub fn denied(policy: &IdentityPolicy, mode: RuntimeMode, target: Target<'_>) -> Self {
         match target {
+            Target::UnidentifiedTap(pkg, ..) => {
+                if policy.rules(mode, pkg).tap == Rule::Deny {
+                    Self::Tap
+                } else {
+                    Self::UnidentifiedTap
+                }
+            }
             Target::App(pkg, action, submit) => {
                 // An explicit submit needs both the underlying action and submit.
                 if submit && policy.rules(mode, pkg).rule(action) != Rule::Deny {
@@ -99,10 +107,13 @@ impl Setting {
                 }
             }
             Target::Drag(pkg) => {
-                if policy.rules(mode, pkg).swipe == Rule::Deny {
+                let rules = policy.rules(mode, pkg);
+                if rules.swipe == Rule::Deny {
                     Self::Swipe
-                } else {
+                } else if rules.tap == Rule::Deny {
                     Self::Tap
+                } else {
+                    Self::UnidentifiedTap
                 }
             }
             Target::Progress(_) => Self::Binding,
@@ -123,14 +134,13 @@ impl Setting {
 
     fn location(self) -> &'static str {
         match self {
-            Self::Display => "Apps & displays",
-            Self::Apps => "Apps & displays > Add app",
-            Self::Messages => "Captured messages > Share captured messages",
-            Self::Progress => "Captured messages > Progress",
-            Self::Binding => "Captured messages > By binding",
+            Self::Display | Self::Apps => "Apps & displays > App policies",
+            Self::Messages => "Captured messages > Bindings",
+            Self::Progress | Self::Binding => "Captured messages > Claim and confirm",
             Self::Controls => "App permissions",
             Self::Launch => "Launch & reopen",
             Self::Tap => "Tap",
+            Self::UnidentifiedTap => "Unidentified tap",
             Self::Swipe => "Swipe & drag",
             Self::Text => "Type text",
             Self::Key => "Press keys",
@@ -146,8 +156,10 @@ impl Setting {
             Self::Display | Self::Apps | Self::Messages | Self::Progress | Self::Binding => {
                 format!("{base} > {label}")
             }
-            Self::Controls => format!("{base} > Apps & displays > {app}"),
-            _ => format!("{base} > Apps & displays > {app} > {label}"),
+            Self::Controls => {
+                format!("{base} > Apps & displays > App policies > Choose apps > {app}")
+            }
+            _ => format!("{base} > Apps & displays > App policies > Choose apps > {app} > {label}"),
         }
     }
 
@@ -233,6 +245,12 @@ mod tests {
         assert_eq!(missing(Target::Drag(pkg)), Setting::Tap);
         assert_eq!(Setting::hidden("unrelated_tool", &p), None);
         assert!(!manager_path("bad > label").contains("bad"));
+        assert!(
+            Setting::Tap
+                .path("office", pkg)
+                .contains("App policies > Choose apps")
+        );
+        assert!(Setting::Apps.path("office", pkg).ends_with("App policies"));
         assert!(!enabled_actions(&p, RuntimeMode::Root).contains(&"tap"));
     }
 }

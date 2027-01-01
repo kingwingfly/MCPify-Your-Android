@@ -1671,6 +1671,129 @@ async function exercise(width, theme) {
       !$('.binding-pending') && !$('.review-chats'),'stay in the same binding draft after granting, bind separately')
     await leaveSubscriptions()
     await leaveSubscriptions()
+    {
+      const q={group_id:'team',title:'Shared <img src=x>',members:['second'],working:['second'],definition_id:def.id,
+        pending:4,paused:false,revision:'g1'}
+      const member={...sharedAgent,policy_revision:'7',policy:{...sharedAgent.policy,
+        acknowledge:false,shared_threads:[],permissions:{apps:{},progress:'deny',bindings:{},viewer:'off',viewer_destroy:false,message_packages:null}}}
+      const currentInfo={...info,agents:[member],consumer_groups:true,scoped_permissions:true}
+      const writes=[], catalogEdits=[]
+      const id='b:'+'1'.repeat(32)
+      const joined={...bound,subscription:'default',binding_id:id,members:2,group_id:q.group_id,
+        chats:1,member_paused:false,group_paused:false,can_claim:true}
+      const snapshot=()=>({definitions:[def],subscriptions:writes.length?[joined]:[],limit:8,available:[],can_rename:true,
+        groups:[q],policy_revision:member.policy_revision})
+      callRpc=async(method,request)=>{
+        if(method==='list_agents')return {ok:true,data:currentInfo}
+        if(method==='set_agent_policy')throw new Error('must not create a direct grant')
+        if(method==='manage_subscriptions'){
+          if(request.op==='catalog')return {ok:true,data:{...data,groups:[q],bindings:writes.length?[joined]:[]}}
+          if(request.op==='list')return {ok:true,data:snapshot()}
+          if(['create_group','copy_group'].includes(request.op)){
+            catalogEdits.push(request)
+            return {ok:true}
+          }
+          if(request.op==='bind'){
+            writes.push(request)
+            member.policy_revision='8'
+            member.policy.shared_threads=[grant]
+            member.policy.permissions.bindings[id]='session'
+            return {ok:true,data:snapshot()}
+          }
+        }
+        return mock(method,request)
+      }
+      renderAgents(currentInfo)
+      await catalogAgent(agent.sha384,{pick:true})
+      check(!$('#agentEditor button.share-entry[data-ids]')&&$('#agentEditor .share-entry.hidden[data-ids]'),
+        'no direct chat grant on identities')
+      const panel=$('#subscriptionPanel')
+      check(panel.textContent.includes(q.title) && !panel.querySelector('img'),'choose existing progress by title')
+      await selectBinding(0)
+      check($('#saveAccessBtn').disabled && !panel.querySelector('img,[name=queue],.scope-choice,#subscriptionName,.sub-start') &&
+        panel.querySelector('#shareOptions') && !$('#shareScrim.open'),
+        'join in one step without creation, start position or access settings')
+      const atLimit={existing:Array.from({length:64},(_,i)=>String(i)),selected:new Set()}
+      check(fitsChatLimit(atLimit,['1'])&&!fitsChatLimit(atLimit,['extra']),
+        'reuse one chat across queues without double counting or exceeding the per-identity cap')
+      check($('#shareOptions input[value="'+grant+'"]') && !$('#shareOptions input:checked'),'select each exact source')
+      $('#shareOptions input[value="'+grant+'"]').click()
+      check(!writes.length && !$('#saveAccessBtn').disabled && panel.scrollWidth<=panel.clientWidth+1 &&
+        subscriptionPage.form.group.group_id==='team','review the same progress on every width')
+      saveSubscription()
+      check(!writes.length && $('#confirmDesc').textContent.includes('second') && !$('#confirmChats img'),'confirm impact before joining')
+      closeConfirm()
+      saveSubscription()
+      await runConfirmAction()
+      const change=writes[0]
+      check(writes.length===1 && change.op==='bind' && change.name==='default' && change.start==='checkpoint' &&
+        change.membership.threads.join()===grant && change.membership.group_revision==='g1' &&
+        change.membership.group_id==='team' && change.membership.rule==='session' &&
+        change.membership.policy_revision==='7' && editingAgent.policy_revision==='8',
+        'one versioned operation grants and joins, then reloads access')
+      check($('.subscription-row .sub-skip.hidden') && $('#subscriptionPanel').textContent.includes('2 identities'),
+        'shared backlog reset is a queue operation')
+      check($('.membership-caption')?.textContent.includes(def.title) && $('.membership-caption')?.textContent.includes(q.title),
+        'show current memberships under Captured messages on success')
+      await leaveSubscriptions()
+      openAccessSheet(0)
+      await Promise.resolve()
+      check($('.membership-caption')?.textContent.includes(q.title) && !$('.membership-caption img'),'show current membership inline after reopening identity')
+      await openScopeEditor($('.by-binding'),'bindings')
+      check($('.binding-options .scope-choice')?.value==='session' && $('.binding-options').textContent.includes(q.title) &&
+        !$('.binding-options img'),'claim scope refers to binding title')
+      finishScopeEditor(false)
+      await openSubscriptions($('.membership-caption').closest('button'))
+      check($('#bindingScrim.open .subscription-row') && $('.subscription-row summary').textContent.includes(q.title),
+        'nested identity editor shows existing membership')
+      bindingPicker()
+      check($('.subscription-choice:disabled .joined-note'),'existing memberships cannot be added twice')
+      leaveSubscriptions()
+      leaveSubscriptions()
+      closeAccessSheet()
+      await loadCatalog()
+      if(currentView==='subscriptions'){
+        setCatalogGroup(false)
+        renderCatalog()
+        check($('#catalogRows .queue-card')?.textContent.includes('Processing · second') && !$('#catalogRows img'),'owner sees the active processor on one escaped shared queue')
+        const row=$('#catalogRows .queue-card')
+        check(!row.textContent.includes('default') && row.querySelector('.catalog-item strong').textContent===member.name &&
+          getComputedStyle(row.querySelector('.catalog-item')).borderInlineStartWidth==='0px' &&
+          row.scrollWidth<=row.clientWidth+1,'identity replaces repeated aliases without stray borders')
+        row.querySelector('.queue-controls .btn').click()
+        check($('#definitionRows .catalog-item:disabled')?.textContent.includes('Joined'),'already joined disabled in identity picker')
+        closeUtility(definitionSheet())
+        queueMenu(0)
+        manageQueue(0,'copy')
+        check($('#definitionName') && !$('#definitionRows .subscription-start') && !$('#definitionSave').disabled,
+          'copy binding only asks for a name')
+        await saveDefinition()
+        const copy=catalogEdits[0]
+        check(copy?.op==='copy_group' && copy.definition_id===def.id && copy.revision===def.revision &&
+          copy.group_revision===q.revision && copy.group_id===q.group_id && copy.title==='default-copy' &&
+          !('start' in copy) && !('membership' in copy),'duplicate commits one versioned snapshot without grants')
+        groupForm(0)
+        check($('#definitionRows .subscription-start .active')?.textContent==='From now','new progress has an explicit start')
+        $('#definitionName').value='日报'
+        $('#definitionName').dispatchEvent(new Event('input'))
+        $('#definitionRows .subscription-start button:last-child').click()
+        await saveDefinition()
+        const created=catalogEdits[1]
+        check(catalogEdits.length===2 && created?.op==='create_group' && created.definition_id===def.id &&
+          created.revision===def.revision && created.title==='日报' && created.start==='history' && !('membership' in created),
+          'create progress without joining any identity')
+        setCatalogGroup(true)
+        check($('#catalogRows .catalog-item')?.textContent.includes(q.title) && !$('#catalogRows img'),
+          'the identity tab renders the binding title as plain text')
+        setCatalogGroup(false)
+        manageQueue(0,'skip')
+        check($('#confirmSheetScrim.open') && $('#confirmDesc').textContent.includes('Pending 4'),'queue action preview')
+        closeConfirm()
+      }
+      callRpc=mock
+      renderAgents(info)
+      await loadCatalog()
+    }
     const renameCalls=[]
     const occupied={...bound,subscription:'早报',revision:'s3'}
     let current={...bound,subscription:'晚报',paused:true,unavailable:1}
@@ -1830,10 +1953,10 @@ async function exercise(width, theme) {
   // pre-split daemon and must never implicitly acquire these grants.
   {
     const mock=callRpc;
-    const demo={...agent,policy:{approval:'phone',packages:['org.example.chat'],auto_renew:true,
+    const demo={...agent,connections:{readonly:1,act:0},policy:{approval:'phone',packages:['org.example.chat'],auto_renew:true,
       display_access:'control',acknowledge:false,shared_threads:[grant]}};
     const fixture={...inventory,scoped_permissions:true,split_permissions:true,conversation_sharing:true,
-      resolved_groups:true,message_subscriptions:true,agents:[demo]};
+      resolved_groups:true,message_subscriptions:true,subscription_catalog:true,agents:[demo]};
     check(scopedModel({...demo.policy,shared_threads:[]}).message_packages[0]==='org.example.chat',
       'first chat in a legacy limited identity respects the existing source limit');
     const packageName='org.example.chat';
@@ -1864,7 +1987,8 @@ async function exercise(width, theme) {
     const auditSearch=$('#auditSearch');
     auditSearch.value='alpha';
     auditSearch.dispatchEvent(new Event('input'));
-    check(all('#auditRows .audit-row').length===1 && $('#auditRows').textContent.includes('2 identities')
+    check(all('#auditRows .audit-row').length===1 && $('#auditRows .launcher-icon')?.dataset.app===packageName &&
+      $('#auditRows').textContent.includes('2 identities')
       && !$('#auditRows img') && $('#auditRows').scrollWidth<=$('#auditRows').clientWidth+1,
       'app search, inherited access, empty list, expired identity and escaped names');
     $('#auditRows button').click();
@@ -1922,6 +2046,10 @@ async function exercise(width, theme) {
     };
     check($('#saveAccessBtn').disabled && draft().permissions.message_packages[0]==='org.example.chat',
       'opening a legacy profile preserves its actual message limits');
+    check($('.binding-stat .access-sub')?.textContent==='Bindings' && $('.binding-stat .access-sub').offsetHeight>0 &&
+      $('.binding-stat').scrollWidth<=$('.binding-stat').clientWidth+1,'scoped identity has a visible binding caption');
+    check(!$('#agentEditor [data-permission=progress]') && $('.by-binding').textContent.includes('Progress') &&
+      $('.by-binding .scope-count').textContent==='Deny','single progress entry shows the default rule');
     const picker=$('.add-scope');
     const app=(pkg)=>$('#scopeCandidates input[value="'+pkg+'"]');
     const parent=picker.closest('.access-body');
@@ -1942,6 +2070,7 @@ async function exercise(width, theme) {
     const y=$('.viewer-mode').parentElement.offsetTop;
     await openAppPicker(picker);
     check(reads===1 && !$('#scopeCandidates img') && all('#scopeCandidates input').length===3 &&
+      all('#scopeCandidates .launcher-icon').length===3 &&
       $('#scopeAppsNext').disabled && $('#accessScrim.open.covered') && $('#agentEditor').offsetHeight,
       'only offer launchable apps on demand, labels are text and parent stays mounted');
     app('org.example.clock').click();
@@ -1951,6 +2080,36 @@ async function exercise(width, theme) {
     window.__bridgeHandleBack();
     check(!$('#requestsScrim.open') && app('org.example.clock').checked && !$('#scopeAppsScrim').inert,
       'return from approvals to the exact working set');
+    // Sample the actual CSS transitions, including frames that an end-state
+    // assertion misses. Only the child should move, even on a quick reversal.
+    const settleSheets=()=>document.getAnimations().forEach(a=>a.finish());
+    const boxOf=selector=>$(selector+' .sheet').getBoundingClientRect();
+    const sampleSheet=(child,parents,show,action)=>{
+      settleSheets();
+      const fixed=parents.map(boxOf);
+      action();
+      const slide=$(child+' .sheet').getAnimations().find(a=>a.transitionProperty==='transform');
+      check(slide || reduceMotion.matches,'child has a slide transition');
+      const duration=slide?.effect.getTiming().duration || 0;
+      let last=show ? Infinity : -Infinity;
+      const motions=document.getAnimations();
+      for(const fraction of [0,.1,.25,.5,.8,1]){
+        for(const a of motions)a.currentTime=duration*fraction;
+        const y=boxOf(child).top;
+        check(show ? y<=last : y>=last,'child moves in a single direction');
+        last=y;
+        parents.forEach((id,i)=>{
+          const now=boxOf(id);
+          check(now.top===fixed[i].top && now.bottom===fixed[i].bottom && now.width===fixed[i].width,
+            id+' stays fixed behind '+child);
+        });
+      }
+      settleSheets();
+    };
+    const parents=['#accessScrim','#scopeAppsScrim'];
+    sampleSheet('#scopeEditorScrim',parents,true,()=>$('#scopeAppsNext').click());
+    sampleSheet('#scopeEditorScrim',parents,false,()=>window.__bridgeHandleBack());
+    check(parent.scrollTop===saved && app('org.example.clock').checked,'edit and return preserve list selection and scroll');
     $('#scopeAppsNext').click();
     check($('#scopeAppsScrim.open.covered') && !$('#scopeEditorScrim').inert &&
       $('#scopeEditorBody').offsetHeight && $('#scopeEditorScrim .sheet').offsetHeight<=$('#scopeAppsScrim .sheet').offsetHeight,
@@ -1976,11 +2135,14 @@ async function exercise(width, theme) {
     check($('.scope-editor').scrollWidth<=$('.scope-editor').clientWidth+1,'app rule editor fits');
     commitAccessSheet();
     check($('.viewer-mode').parentElement.offsetTop===y && parent.scrollTop===saved &&
-      !$('.scope-list') && $('.add-scope .scope-count').textContent.includes('2') && !appPicker,'changing app count keeps following settings in place');
+      !$('.scope-list') && $('.add-scope .scope-count').textContent.includes('2'),'changing app count keeps following settings in place');
+    check($('#scopeAppsScrim.open:not([inert])') && appPicker.selected.size===0 &&
+      !$('#scopeCandidates input:checked') && $('#scopeAppsNext').textContent==='Back to permissions' &&
+      $('#scopeCandidates').scrollTop===0 && app('org.example.clock').closest('label').textContent.includes('Custom'),
+      'done returns one layer to the same picker with the rule updated and selection cleared');
     check(draft().permissions.apps['org.example.clock'].swipe==='auto'&&
           draft().permissions.apps['org.example.clock'].destroy==='deny'&&
           draft().permissions.message_packages.length===1 && draft().packages.length===2,'independent app and message permissions');
-    await openAppPicker(picker);
     app('org.example.clock').click();
     $('#scopeAppsNext').click();
     $('.scope-editor [data-preset=session]').click();
@@ -2006,11 +2168,16 @@ async function exercise(width, theme) {
       changes['org.example.chat'].tap==='session' && changes['manually.added'].tap==='deny' &&
       Object.values(changes).every(rule=>rule.key==='once') && !JSON.stringify(changes).includes('mixed'),
       'only the chosen permission changes for the selected apps, new apps start with input blocked');
-    await openAppPicker(picker);
+    check(reads===1 && !$('#scopeCandidates input:checked') && !appPicker.selected.size,
+      'two batches can be edited in one visit');
+    filter('manually');
     app('manually.added').click();
     $('#scopeAppsNext').click();
     $('.scope-editor .danger').click();
-    check(!draft().permissions.apps['manually.added'] && draft().packages.length===2,'remove just the selected rule');
+    check(!draft().permissions.apps['manually.added'] && draft().packages.length===2 &&
+      $('#scopeSearch').value==='manually' && !app('manually.added').checked,'remove just the selected rule and preserve search');
+    $('#scopeAppsNext').click();
+    check(!appPicker && !$('#accessScrim').inert && !$('#saveAccessBtn').disabled,'return to the draft for final review');
     let resume;
     callRpc=()=>new Promise(resolve=>{resume=resolve;});
     const late=openAppPicker(picker);
@@ -2018,6 +2185,46 @@ async function exercise(width, theme) {
     resume({ok:true,data:{apps:{'org.example.late':'Late'}}});
     await late;
     check(!appPicker && !$('#scopeAppsScrim.open') && !app('org.example.late'),'discard late launcher inventory');
+    // Synthesize visibility notifications independently of the browser's frame clock.
+    const nativeObserver=window.IntersectionObserver;
+    const picture=document.createElement('canvas');
+    picture.width=picture.height=72;
+    const png=picture.toDataURL('image/png').split(',')[1];
+    let notifyIcons, batches=0, lastIcons, lateIcons;
+    window.IntersectionObserver=class {
+      constructor(callback){notifyIcons=callback;}
+      observe(){}
+      disconnect(){}
+    };
+    callRpc=async(cmd,args)=>{
+      if(cmd!=='list_launcher_apps')return mock(cmd,args);
+      if(!args.icons)return {ok:true,data:{icon_batch:16,apps:{'org.example.clock':'Clock','org.example.timer':'Timer','org.example.other':'Other'}}};
+      ++batches;
+      lastIcons=args.icons;
+      if(batches>1)return new Promise(resolve=>{lateIcons=resolve;});
+      return {ok:true,data:{icons:{'org.example.clock':png,'org.example.timer':'<img src=x>','org.example.other':png}}};
+    };
+    await openAppPicker(picker);
+    const slot=pkg=>app(pkg).closest('label').querySelector('.launcher-icon');
+    const seen=pkg=>({target:slot(pkg),isIntersecting:true});
+    notifyIcons([seen('org.example.clock'),seen('org.example.timer'),seen('org.example.chat')]);
+    await new Promise(r=>setTimeout(r,100));
+    check(lastIcons?.join(',')==='org.example.clock,org.example.timer' &&
+      slot('org.example.clock').querySelector('img')?.src==='data:image/png;base64,'+png &&
+      !slot('org.example.timer').firstChild && !slot('org.example.other').firstChild,
+      'only visible launcher apps request thumbnails and only a matching PNG is applied');
+    filter('clock');
+    notifyIcons([seen('org.example.clock')]);
+    check(slot('org.example.clock').firstChild && batches===1,'filter reuses this picker’s thumbnail');
+    filter('other');
+    const oldSlot=slot('org.example.other');
+    notifyIcons([seen('org.example.other')]);
+    await new Promise(r=>setTimeout(r,100));
+    window.__bridgeHandleBack();
+    window.IntersectionObserver=nativeObserver;
+    lateIcons({ok:true,data:{icons:{'org.example.other':png}}});
+    await Promise.resolve();
+    check(!oldSlot.firstChild && !appPicker,'ignore late icons after dismissal');
     callRpc=async()=>({ok:false,error:'APP_LIST_UNAVAILABLE'});
     await openAppPicker(picker);
     filter('io.local.phonebridge');
@@ -2027,27 +2234,87 @@ async function exercise(width, theme) {
     window.__bridgeHandleBack();
     callRpc=async()=>({ok:true,data:{apps:Object.fromEntries(Array.from({length:80},(_,i)=>['org.example.a'+i,'App '+i]))}});
     await openAppPicker(picker);
+    const list=$('#scopeCandidates');
+    list.scrollTop=900;
+    const visibleRows=[...list.querySelectorAll('.app-row')].filter(row=>{
+      const {top,bottom}=row.getBoundingClientRect(), view=list.getBoundingClientRect();
+      return top>=view.top && bottom<=view.bottom;
+    });
+    const moving=visibleRows[1].querySelector('input').value;
+    const staying=visibleRows[0].querySelector('input').value;
+    const topBefore=app(staying).getBoundingClientRect().top;
+    app(moving).click();
+    $('#scopeAppsNext').click();
+    $('#scopeEditorDone').click();
+    check(Math.abs(app(staying).getBoundingClientRect().top-topBefore)<1 && !app(moving).checked,
+      'scrolled multi-batch picker keeps the unedited app anchored');
+    list.scrollTop=0;
+    app(moving).click();
+    $('#scopeAppsNext').click();
+    $('.scope-editor .danger').click();
+    check(list.scrollTop===0 && !app(moving).checked,'top of a long list stays fixed when rows move between sections');
     for(let i=0;i<63;i++) app('org.example.a'+i).click();
     check(appPicker.selected.size===62 && !app('org.example.a62').checked,'limit includes previously configured apps');
-    const list=$('#scopeCandidates');
     list.scrollTop=180;
     drag($('.app-row'),0,165);
     check(list.scrollTop===180 && $('#scopeAppsScrim.open') && $('#scopeAppsNext').offsetHeight>=44,
       'scrolling a long app list keeps its action visible and cannot dismiss the sheet');
+    const fullHeight=innerHeight;
+    const ime=height=>{
+      frameElement.height=height;
+      frameElement.getBoundingClientRect();
+      window.dispatchEvent(new Event('resize'));
+    };
+    $('#scopeSearch').focus({preventScroll:true});
+    ime(440);
+    $('#scopeAppsNext').click();
+    check(!$('#scopeEditorScrim.open') && $('#scopeAppsNext').disabled,'defer editor during keyboard dismissal');
+    ime(fullHeight);
+    check($('#scopeEditorScrim.open') && $('#scopeEditorBody').offsetHeight,'edit at the restored viewport');
+    window.__bridgeHandleBack();
+    $('#scopeSearch').focus({preventScroll:true});
+    ime(440);
+    $('#scopeAppsNext').click();
     drag($('#scopeAppsTitle'),0,235);
-    check(!appPicker && draft().packages.length===2,'drag header closes a scrolled list without applying');
+    ime(fullHeight);
+    check(!appPicker && !$('#scopeEditorScrim.open') && draft().packages.length===2,
+      'drag closes the scrolled list and cancels any queued editor before resize');
     const id='b:'+'1'.repeat(32);
+    callRpc=()=>new Promise(resolve=>{resume=resolve;});
+    const loading=openScopeEditor($('.by-binding'),'bindings');
+    choose($('.scope-editor [data-permission=progress]'),'session');
+    settleSheets();
+    const waitingHeight=boxOf('#scopeEditorScrim').height;
+    resume({ok:true,data:{subscriptions:Array.from({length:12},(_,i)=>({
+      binding_id:'b:'+i.toString(16).padStart(32,'0'),subscription:'report'+i}))}});
+    await loading;
+    const editorList=$('#scopeEditorBody');
+    check(boxOf('#scopeEditorScrim').height===waitingHeight && editorList.scrollHeight>editorList.clientHeight &&
+      $('.scope-editor [data-permission=progress]').value==='session',
+      'late binding results scroll instead of resizing the live editor');
+    window.__bridgeHandleBack();
+    check(draft().permissions.progress==='deny','cancelling the combined editor discards default changes');
     callRpc=async (op,q)=>({ok:op==='manage_subscriptions'&&q.sha384===agent.sha384,data:{
       subscriptions:[{binding_id:id,subscription:'daily <img onerror=1>'}]}});
     await openScopeEditor($('.by-binding'),'bindings');
     check($('#accessScrim.open.covered') && $('#agentEditor').offsetHeight && $('#scopeEditorScrim.open') &&
       $('#scopeEditorScrim .sheet').offsetHeight<$('#accessScrim .sheet').offsetHeight,'short binding editor leaves permissions visible');
-    check(!$('.scope-editor img') && $('.scope-editor .scope-choice').value==='inherit','binding editor escapes labels');
-    $('.scope-editor .scope-choice').click();
+    check(!$('.scope-editor img') && $('.binding-options .scope-choice').value==='inherit','binding editor escapes labels');
+    sampleSheet('#scopeOptionsScrim',['#accessScrim','#scopeEditorScrim'],true,()=>$('.binding-options .scope-choice').click());
     check(all('#scopeOptions button').length===5 && !$('#scopeOptionsTitle img') &&
       $('#scopeOptionsTitle').textContent.includes('daily <img'),'binding name escaped and default available');
-    $('#scopeOptionsScrim').click();
-    choose($('.scope-editor .scope-choice'),'auto');
+    sampleSheet('#scopeOptionsScrim',['#accessScrim','#scopeEditorScrim'],false,()=>$('#scopeOptionsScrim').click());
+    choose($('.binding-options .scope-choice'),'auto');
+    commitAccessSheet();
+    check($('.by-binding .scope-count').textContent==='Deny+1','one override and default visible together');
+    callRpc=async()=>({ok:false});
+    await openScopeEditor($('.by-binding'),'bindings');
+    choose($('.scope-editor [data-permission=progress]'),'once');
+    commitAccessSheet();
+    check(draft().permissions.progress==='once' && draft().permissions.bindings[id]==='auto' &&
+      $('.by-binding').scrollWidth<=$('.by-binding').clientWidth+1,'default available on failure, existing overrides retained');
+    await openScopeEditor($('.by-binding'),'bindings');
+    choose($('.scope-editor [data-permission=progress]'),'deny');
     commitAccessSheet();
     const before=JSON.stringify(draft());
     const body=$('#accessScrim .access-body');
@@ -2065,7 +2332,7 @@ async function exercise(width, theme) {
     diff41.permissions.apps[packageName].tap='deny';
     diff41.shared_threads=['c_'+'1'.repeat(32)];
     const markup41=accessChanges(sample41,diff41);
-    check(markup41.includes('Unlisted apps enabled') && markup41.includes('Tap · Per session → Deny') &&
+    check(markup41.includes('Allow apps outside this list enabled') && markup41.includes('Tap · Per session → Deny') &&
       markup41.includes('chats shared') && markup41.includes('chats unshared') && !markup41.includes('c_1111'),
       'preview distinguishes additions and removed grants even with the same shared count');
     commitAccessSheet();
@@ -2098,9 +2365,258 @@ async function exercise(width, theme) {
     check(review.includes('Desktop viewer') && review.includes('Destroy display')&&!review.includes('grant-slider'),'viewer destruction is a one-off decision');
     check(operationCard({...op,operation:{kind:'session',tool:'tap',package:'com.tencent.mobileqq'}}).includes('per-session actions'),
       'app approval explains which operations are included');
+    const blind=operationCard({...op,operation:{kind:'unidentified_tap_session',package:'com.tencent.mobileqq',display_id:3},
+      duration_options:[{minutes:10},{minutes:30},{minutes:60},{minutes:120},{minutes:240},{minutes:480},'until_disconnect']});
+    check(blind.includes('Unidentified tap') && blind.includes('purchase') && blind.includes('grant-slider') && blind.includes('#3'),
+      'blind tap session explains risk, duration and display');
     check(operationCard({...op,operation:{kind:'session',tool:'ack_shared_messages'}}).includes('Only this binding'),
       'progress approval explains binding scope');
     callRpc=mock;
+  }
+
+  // The catalog is owner-only. Exercise the same nested picker from both
+  // the standalone library and one identity with two other policy users.
+  {
+    const mock=callRpc, one='1'.repeat(32), two='2'.repeat(32);
+    const pkg='org.example.clock', alt='org.example.notes';
+    const name='Team <img src=x>', apps={[pkg]:uniformRules('session')};
+    const report={...inventory,scoped_permissions:true,split_permissions:true,grant_management:true,
+      unidentified_tap_apps:[pkg],
+      conversation_sharing:true,consumer_groups:true,app_policies:true,message_subscriptions:true,subscription_catalog:true,
+      agents:[{...agent,policy_revision:'8',app_policies:[name],policy:{
+        approval:'phone',display_access:'control',acknowledge:false,shared_threads:[],packages:[pkg],
+        permissions:{apps,bindings:{},progress:'deny',viewer:'off',viewer_destroy:false,message_packages:null}}}]};
+    const data={revision:'v1',policies:{[one]:{title:name,apps},[two]:{title:'Office',apps:{[alt]:uniformRules('deny')}}},
+      identities:[{sha384:agent.sha384,name:agent.name,current:true,policy_revision:'8',policies:[one],paused:false},
+        {sha384:'b'.repeat(96),name:'south',current:true,policy_revision:'2',policies:[one],paused:false}]};
+    let writes=0, body, stale=false;
+    callRpc=async(cmd,q)=>{
+      if(cmd==='list_agents')return {ok:true,data:report};
+      if(cmd==='list_launcher_apps')return {ok:true,data:{apps:{[pkg]:'Clock',[alt]:'Notes'}}};
+      check(cmd==='manage_app_policies','dedicated policy command '+cmd);
+      if(q.op==='list')return {ok:true,data:structuredClone(data)};
+      check(q.revision===data.revision,'same version during review');
+      if(q.op==='preview'){
+        body=q.change;
+        if(stale)return {ok:false,error:'POLICY_CHANGED'};
+        const affected=data.identities.filter(r=>body.op==='assign'?r.sha384===body.sha384:r.policies.includes(body.id));
+        check(body.op!=='delete' || !affected.length,'never request deletion of an assigned policy');
+        return {ok:true,data:{before:apps,after:q.change.apps||{},review:'exact',
+          affected:affected.map(r=>({name:r.name,was:'control',now:'control',viewer_was:'off',viewer_now:'off'}))}};
+      }
+      check(q.op==='commit' && q.review==='exact' && JSON.stringify(body)===JSON.stringify(q.change),'commit exact review');
+      if(stale)return {ok:false,error:'POLICY_CHANGED'};
+      ++writes;
+      data.revision='v'+(writes+1);
+      if(body.op==='delete')delete data.policies[body.id];
+      else {
+        const user=data.identities.find(r=>r.sha384===body.sha384);
+        user.policies=body.policies;
+        user.paused=body.paused;
+        user.policy_revision=String(Number(user.policy_revision)+1);
+        if(user.sha384===agent.sha384){
+          report.agents[0].policy_revision=user.policy_revision;
+          report.agents[0].app_policies=user.policies.map(id=>data.policies[id].title).sort();
+        }
+      }
+      return {ok:true,data:structuredClone(data)};
+    };
+    renderAgents(report);
+    check($('#appPolicyLink').textContent.includes('App policies') && !$('#appPolicyLink.hidden'),'library shortcut visible');
+    data.identities[1].current=false;
+    await openAppLibrary();
+    editAppPolicy(appLibrary.ids.indexOf(one));
+    $('#policyDelete').click();
+    check($('#policyRemoveRows').textContent.includes('Inactive') && all('#policyRemoveRows button').length===1 &&
+      $('#policyRemoveDone').disabled && !body,'inactive references block deletion without offering an invalid assignment');
+    window.__bridgeHandleBack();
+    window.__bridgeHandleBack();
+    window.__bridgeHandleBack();
+    data.identities[1].current=true;
+    await openAppLibrary();
+    check(!$('#policyListBody img') && $('#policyListBody').textContent.includes(name),'library escapes policy titles');
+    editAppPolicy(appLibrary.ids.indexOf(one));
+    check($('#policyEditTitle').textContent.includes('shared') && $('#policyEditBody').textContent.includes('south'),
+      'edit names every linked identity');
+    check($('#policyDelete').offsetWidth>0 && !$('#policyDelete').disabled &&
+      $('#policyEditScrim .access-footer').scrollWidth<=$('#policyEditScrim .access-footer').clientWidth+1,
+      'an assigned policy has a visible delete action in the fixed footer');
+    $('#policyDelete').click();
+    check($('#policyRemoveScrim.open:not([inert])') && $('#policyEditScrim.open[inert]') &&
+      $('#policyRemoveDone').disabled && all('#policyRemoveRows button').length===2 &&
+      !$('#policyRemoveBody img') && $('#policyRemoveName').textContent===name && !body,'delete lists references before any request');
+    window.__bridgeHandleBack();
+    check($('#policyEditScrim.open:not([inert])') && !$('#policyRemoveScrim.open'),'back returns to the editor');
+    await openAppPicker($('#policyApps .scope-link'));
+    $('#scopeCandidates input[value="'+pkg+'"]').click();
+    $('#scopeAppsNext').click();
+    const unknownTap=$('.scope-editor [data-permission=unidentified_tap]');
+    check(unknownTap?.value==='once','existing apps keep separate review for unidentified taps');
+    check(!appPreset(pkg,uniformRules('auto')) && appPreset(pkg,uniformRules('deny'))==='deny',
+      'a protected app without an explicit override is never labelled fully automatic');
+    unknownTap.click();
+    $('#scopeOptions [value=deny]').click();
+    $('.scope-editor [data-preset=deny]').click();
+    $('.scope-editor [data-preset=auto]').click();
+    check(unknownTap.value==='deny','view and automatic presets respect an explicit coordinate ban');
+    unknownTap.click();
+    $('#scopeOptions [value=once]').click();
+    $('.scope-editor [data-preset=auto]').click();
+    check(unknownTap.value==='once','the general automatic preset cannot approve unidentified taps');
+    unknownTap.click();
+    check($('#scopeOptions').textContent.includes('purchase'),'explain unidentified tap risk before choosing');
+    $('#scopeOptions [value=session]').click();
+    check(unknownTap.value==='session','explicit session rule');
+    $('.scope-editor [data-preset=session]').click();
+    $('.scope-editor [data-permission=tap]').click();
+    check($('#scopeOptionsScrim.open') && !$('#accessScrim.open'),'standalone policy choices without identity editor');
+    $('#scopeOptions [value=once]').click();
+    $('#scopeEditorDone').click();
+    check(!$('#scopeCandidates input:checked') && $('#scopeAppsScrim.open') && appLibrary.editor.card.scope.apps[pkg].tap==='once'
+      && appLibrary.editor.card.scope.apps[pkg].unidentified_tap==='session' && unknownTapRule(appLibrary.editor.card.scope.apps[pkg])==='once',
+      'catalog edits just the selected rules and returns to the list');
+    $('#scopeAppsNext').click();
+    check($('#policyDelete').disabled,'an unsaved rule cannot be silently discarded by a deletion');
+    $('#policyEditDone').click();
+    await Promise.resolve();
+    check($('#confirmSheetScrim.open') && $('#confirmReview').textContent.includes('south') &&
+      $('#confirmReview').textContent.includes('Ask each time') && body.op==='edit' && body.id===one,
+      'shared policy displays the action diff and affected identities');
+    window.__bridgeHandleBack();
+    window.__bridgeHandleBack();
+    window.__bridgeHandleBack();
+    check(!appLibrary && !writes && !$('#policyListScrim.open'),'back discards only local drafts');
+    openAccessSheet('pair');
+    check(all('#pairApproval .approval-mode').length===1 && $('#pairApproval .approval-mode:checked').value==='disabled',
+      'fresh pairing cannot grant unrestricted display access');
+    closeAccessSheet();
+    openAccessSheet(0);
+    const entry=$('.linked-policies button');
+    check(entry && !$('#agentEditor .display-access') && !$('#agentEditor .other-apps') &&
+      !$('#agentEditor img') && $('.linked-policies').textContent.includes(name),'identity links policies instead of global app controls');
+    await openAppLibrary(entry);
+    $('#policyListDone').click();
+    check($('#policyEditScrim.open') && $('#policyEditDone').disabled && !$('#policyCopy') && !$('#policyDelete').offsetWidth,
+      'a new assignment starts with no apps and requires a name');
+    $('#policyName').value='办公工具';
+    await openAppPicker($('#policyApps .scope-link'));
+    $('#scopeCandidates input[value="'+alt+'"]').click();
+    $('#scopeAppsNext').click();
+    $('.scope-editor [data-preset=session]').click();
+    $('#scopeEditorDone').click();
+    $('#scopeAppsNext').click();
+    $('#policyEditDone').click();
+    await Promise.resolve();
+    check(body.op==='create' && body.title==='办公工具' && body.apps[alt].tap==='session' &&
+      !body.apps[pkg] && body.sha384===agent.sha384 && $('#confirmSheetScrim.open'),
+      'a new policy uses the exact identity and only selected apps');
+    window.__bridgeHandleBack();
+    window.__bridgeHandleBack();
+    const first=$('#policyListBody input[value="'+one+'"]');
+    check(first.checked && !$('#policyPause').checked,'existing assignment and running state');
+    first.closest('.audit-row').querySelector('button').click();
+    $('#policyCopy').click();
+    check(!$('#policyDelete').offsetWidth,'a copy cannot delete its source');
+    $('#policyEditDone').click();
+    await Promise.resolve();
+    check(body.op==='copy' && body.sha384===agent.sha384 && body.id===one &&
+      $('#confirmReview').textContent.includes('original stays intact'),'fork replaces only this assignment');
+    window.__bridgeHandleBack();
+    window.__bridgeHandleBack();
+    $('#policyPause').click();
+    $('#policyListDone').click();
+    await Promise.resolve();
+    check(body.op==='assign' && body.paused && body.policies[0]===one,'pause keeps assignments');
+    window.__bridgeHandleBack();
+    $('#policyPause').click();
+    $('#policyListBody input[value="'+two+'"]').click();
+    stale=true;
+    $('#policyListDone').click();
+    await Promise.resolve();
+    check(!$('#confirmSheetScrim.open') && !writes && all('#policyListBody input:checked').length===2,
+      'a stale draft cannot commit and never auto-retries');
+    stale=false;
+    $('#policyListDone').click();
+    await Promise.resolve();
+    await runConfirmAction();
+    check(writes===1 && body.policies.length===2 && editingAgent.policy_revision==='9' &&
+      $('#policyListScrim.open') && $('#agentEditor .linked-policies').textContent.includes('Office'),
+      'multi-assign publishes once and refreshes the covered identity form');
+    check($('#policyListBody').scrollWidth<=$('#policyListBody').clientWidth+1,'policy list fits the viewport');
+    window.__bridgeHandleBack();
+    check($('#accessScrim.open:not([inert])') && $('#saveAccessBtn').disabled,'return to clean identity form');
+    window.__bridgeHandleBack();
+    check(!scrollLocked(),'closing the entire policy stack releases scroll lock');
+    const origin=report.agents[0];
+    origin.app_sources={[pkg]:1};
+    await showAppsAudit();
+    showAppOwners(auditPage.items.findIndex(item=>item.pkg===pkg));
+    check($('#auditDetailRows').textContent.includes('App policy · '+name) && !$('#auditDetailRows img'),
+      'app audit traces the effective rule to the correct escaped policy name');
+    window.__bridgeHandleBack();
+    window.__bridgeHandleBack();
+    // A shared policy can only be deleted after a separate, reviewed change
+    // to each current assignment. The phone returns a new revision each time.
+    data.identities[1].paused=true;
+    openAccessSheet(0);
+    await openAppLibrary($('.linked-policies button'));
+    editAppPolicy(appLibrary.ids.indexOf(one));
+    $('#policyDelete').click();
+    const detach=async i=>{all('#policyRemoveRows button')[i].click(); await Promise.resolve();};
+    await detach(1);
+    check(body.op==='assign' && body.sha384===data.identities[1].sha384 && body.paused && !body.policies.length &&
+      $('#confirmReview').textContent.includes('south') && !$('#confirmReview').textContent.includes(agent.name),
+      'unassignment preserves pause and only targets the selected identity');
+    window.__bridgeHandleBack();
+    check($('#policyRemoveScrim.open:not([inert])') && writes===1,'cancelling leaves both references');
+    await detach(0);
+    stale=true;
+    await runConfirmAction();
+    check(writes===1 && all('#policyRemoveRows button').length===2 && $('#policyRemoveDone').disabled,
+      'stale commit cannot drop an assignment or start deletion');
+    stale=false;
+    await detach(0);
+    check(body.policies.length===1 && body.policies[0]===two && !body.paused,'other policies stay assigned');
+    await runConfirmAction();
+    check(writes===2 && editingAgent.policy_revision==='10' && all('#policyRemoveRows button').length===1 &&
+      $('#policyRemoveDone').disabled && $('#policyRemoveRows').textContent.includes('south') &&
+      !$('#policyListBody input[value="'+one+'"]').checked,'refreshes the removal sheet and underlying identity');
+    await detach(0);
+    await runConfirmAction();
+    check(writes===3 && !$('#policyRemoveDone').disabled && !$('#confirmSheetScrim.open') &&
+      data.policies[one] && data.identities[1].paused,'last unassignment never deletes automatically');
+    $('#policyRemoveDone').click();
+    await Promise.resolve();
+    check(body.op==='delete' && body.id===one && $('#confirmOkBtn.btn-danger') &&
+      $('#confirmTitle').textContent.includes(name) && !$('#confirmTitle img'),'deletion needs a separate exact review');
+    window.__bridgeHandleBack();
+    window.__bridgeHandleBack();
+    check($('#policyEditScrim.open:not([inert])') && $('#policyEditBody').textContent.includes('No assignments'),
+      'cancelling final deletion retains the policy and updates its editor');
+    $('#policyDelete').click();
+    await Promise.resolve();
+    await runConfirmAction();
+    check(writes===4 && !data.policies[one] && data.policies[two] && $('#policyListScrim.open:not([inert])') &&
+      !$('#policyRemoveScrim.open, #policyEditScrim.open'),'deletes only the unused policy and returns to the list');
+    window.__bridgeHandleBack();
+    window.__bridgeHandleBack();
+    check(!scrollLocked(),'deletion releases the full stack');
+    // A CLI-issued identity can still have a global scope before its first
+    // assignment. Never imply that no policies means no access in this case.
+    delete origin.app_policies;
+    delete origin.app_sources;
+    origin.policy={approval:'phone',display_access:'control',packages:null,shared_threads:[]};
+    data.identities[0].policies=[];
+    renderAgents(report);
+    openAccessSheet(0);
+    check($('.linked-policies').textContent.includes('Global app limits apply'),'CLI scope shown on identity');
+    await openAppLibrary($('.linked-policies button'));
+    check($('#policySelected').textContent.includes('Global app limits apply') &&
+      !$('#policySelected').textContent.includes('blocked'),'unassigned CLI scope is not reported as denied');
+    window.__bridgeHandleBack();
+    window.__bridgeHandleBack();
+    callRpc=mock;
+    renderAgents(inventory);
   }
 
   // Rotate with the sheet open. A keyboard also leaves very little vertical space.

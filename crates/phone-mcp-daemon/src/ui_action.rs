@@ -162,7 +162,89 @@ pub(crate) struct ActionScreen {
     pub(crate) target: Option<UiElement>,
 }
 
+/// A coordinate can describe a target, but must never move to its centre.
+/// An overlapping button, disabled control or partial tree is not evidence
+/// of a blank canvas. Do not let an unidentified-tap grant cover those cases.
+fn point_target(tree: &CachedSnapshot, x: u32, y: u32) -> Result<Option<UiElement>, McpError> {
+    if tree.truncated || tree.elements.len() >= 1000 {
+        return Err(invalid("SCREEN_TREE_INCOMPLETE"));
+    }
+    if x >= tree.display_w || y >= tree.display_h {
+        return Err(invalid("LAYOUT_CHANGED"));
+    }
+    let (x, y) = (x as i32, y as i32);
+    let hits = tree.elements.iter().filter(|el| {
+        let [l, t, r, b] = el.bounds;
+        l <= x && x < r && t <= y && y < b
+    });
+    let mut found = None;
+    for el in hits {
+        let sensitive =
+            crate::actuation::tap_requires_elicitation(Some(el), &tree.foreground_pkg).is_some();
+        if !el.clickable && !el.editable && !sensitive {
+            continue;
+        }
+        if found.is_some() || !el.enabled || (sensitive && !el.clickable && !el.editable) {
+            return Err(invalid(
+                "AMBIGUOUS_TARGET: use a unique control or refresh the display",
+            ));
+        }
+        found = Some((el, sensitive));
+    }
+    let Some((el, sensitive)) = found else {
+        return Ok(None);
+    };
+    // A resource ID alone on a full-screen canvas does not identify a button.
+    let labelled = [el.text.as_deref(), el.desc.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|s| !s.trim().is_empty());
+    Ok((labelled || sensitive).then(|| el.clone()))
+}
+
 impl ActionScreen {
+    pub(crate) async fn coordinate(
+        state: &DaemonState,
+        window: &crate::gate::DeviceWindowState,
+        x: u32,
+        y: u32,
+        feedback: Option<&Feedback>,
+    ) -> Result<Self, McpError> {
+        if let Some(f) = feedback {
+            f.validate()?;
+        }
+        let live = ui_query::begin_capture(state, window.display_id).await?;
+        verify_tap_window(window, &live.window)?;
+        let options = crate::screen_tree::PruneOptions {
+            max_nodes: 1000,
+            ..Default::default()
+        };
+        // None means a valid helper response with no application root.
+        // A failed probe, locked phone or malformed dump propagates an error.
+        let before = ui_query::capture_tree(state, &live, options)
+            .await?
+            .map(|(s, _)| s);
+        let target = before
+            .as_ref()
+            .map(|s| point_target(s, x, y))
+            .transpose()?
+            .flatten();
+        Ok(Self { before, target })
+    }
+
+    pub(crate) fn same_point(&self, fresh: &Self) -> bool {
+        let same = match (&self.before, &fresh.before) {
+            (Some(a), Some(b)) => same_layout(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        same && match (&self.target, &fresh.target) {
+            (Some(a), Some(b)) => same_element(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     /// Without a selector/eid the tree is only a baseline for optional feedback.
     /// The helper still has to find a live focused editor on the requested display.
     pub(crate) fn focused_edit_fallback(error: McpError, targeted: bool) -> Result<Self, McpError> {
@@ -394,6 +476,31 @@ async fn feedback_image(state: &DaemonState, display: u32) -> Option<(Value, Con
     ))
 }
 
+pub(crate) fn verify_tap_window(
+    before: &crate::gate::DeviceWindowState,
+    after: &crate::gate::DeviceWindowState,
+) -> Result<(), McpError> {
+    fn single(w: &crate::gate::DeviceWindowState) -> Option<&str> {
+        let mut visible = w.visible_windows.iter().filter(|v| v.is_on_screen);
+        let top = visible.next()?;
+        (top.display_id == w.display_id
+            && top.package == w.foreground_pkg
+            && visible.next().is_none())
+        .then_some(top.title.as_str())
+    }
+    if before.display_id != after.display_id
+        || before.foreground_pkg != after.foreground_pkg
+        || before.foreground_activity != after.foreground_activity
+        || single(before).is_none()
+        || single(before) != single(after)
+    {
+        return Err(invalid(
+            "AMBIGUOUS_TARGET: refresh this display and use a unique control",
+        ));
+    }
+    Ok(())
+}
+
 fn same_layout(before: &CachedSnapshot, after: &CachedSnapshot) -> bool {
     before.display_id == after.display_id
         && before.foreground_pkg == after.foreground_pkg
@@ -508,6 +615,80 @@ mod tests {
             })
             .collect();
         make_snapshot("s".into(), 0, 2, "test.clock".into(), 600, 800, elements)
+    }
+
+    #[test]
+    fn coordinate_requires_an_unambiguous_live_label_and_keeps_outbound_risk() {
+        let mut page = tree(&["搜索", "发送"]);
+        page.foreground_pkg = "com.tencent.mobileqq".into();
+        let hit = |p: &CachedSnapshot, x| point_target(p, x, 1);
+        let search = hit(&page, 1).unwrap().unwrap();
+        assert!(
+            crate::actuation::tap_requires_elicitation(Some(&search), &page.foreground_pkg)
+                .is_none()
+        );
+        assert!(hit(&page, 80).unwrap().is_none());
+        let send = hit(&page, 91).unwrap().unwrap();
+        assert!(
+            crate::actuation::tap_requires_elicitation(Some(&send), &page.foreground_pkg)
+                .unwrap()
+                .outbound
+        );
+        let before = ActionScreen {
+            before: Some(page.clone()),
+            target: None,
+        };
+        assert!(!before.same_point(&ActionScreen {
+            before: Some(page.clone()),
+            target: Some(send)
+        }));
+        page.elements[0].text = None;
+        assert!(hit(&page, 1).unwrap().is_none());
+        page.elements[0].res_id = Some("send_button".to_owned());
+        assert!(hit(&page, 1).unwrap().is_some());
+        page.elements[0].clickable = false;
+        assert!(hit(&page, 1).is_err());
+        page.elements[0].clickable = true;
+        page.elements[0].enabled = false;
+        assert!(hit(&page, 1).is_err());
+        page.elements[0].enabled = true;
+        page.elements[0].bounds[2] = 150;
+        assert!(hit(&page, 91).is_err());
+        page.truncated = true;
+        assert!(hit(&page, 1).is_err());
+        assert!(hit(&tree(&[]), 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn coordinate_rejects_changed_or_obscured_windows() {
+        use crate::gate::{DeviceWindowState, VisibleWindow};
+        let pkg = "com.tencent.mobileqq";
+        let window = DeviceWindowState {
+            display_id: 7,
+            screen_on: true,
+            locked: false,
+            ce_unlocked: true,
+            foreground_pkg: pkg.into(),
+            foreground_activity: "main".into(),
+            visible_windows: vec![VisibleWindow {
+                display_id: 7,
+                title: "main".into(),
+                package: pkg.into(),
+                is_on_screen: true,
+                flag_secure: false,
+            }],
+            flag_secure: false,
+        };
+        let mut other = window.clone();
+        assert!(verify_tap_window(&window, &other).is_ok());
+        other.visible_windows.push(other.visible_windows[0].clone());
+        assert!(verify_tap_window(&window, &other).is_err());
+        other.visible_windows[1].is_on_screen = false;
+        assert!(verify_tap_window(&window, &other).is_ok());
+        other.visible_windows[0].title = "dialog".into();
+        assert!(verify_tap_window(&window, &other).is_err());
+        other.visible_windows.clear();
+        assert!(verify_tap_window(&window, &other).is_err());
     }
 
     #[test]

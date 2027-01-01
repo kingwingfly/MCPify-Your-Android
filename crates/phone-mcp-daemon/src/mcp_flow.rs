@@ -179,10 +179,18 @@ fn target(state: &DaemonState, id: u32) -> Result<VdTarget, &'static str> {
 }
 
 impl Action {
-    fn permission<'a>(&self, package: &'a str, dpi: u32) -> Target<'a> {
+    fn permission<'a>(&self, package: &'a str, display: u32, initial: &'a VdTarget) -> Target<'a> {
         match self {
+            // Earlier steps can change what is under a coordinate. Require
+            // permission for that possibility before the batch starts.
+            Self::Tap(p)
+                if p.x.is_some()
+                    && crate::actuation::SENSITIVE_RAW_TAP_PACKAGES.contains(&package) =>
+            {
+                Target::UnidentifiedTap(package, display, initial)
+            }
             Self::Tap(_) => Target::App(package, Cap::Tap, false),
-            Self::Swipe(p) if p.may_tap(dpi) => Target::Drag(package),
+            Self::Swipe(p) if p.may_tap(initial.dpi) => Target::Drag(package),
             Self::Swipe(_) => Target::App(package, Cap::Swipe, false),
             Self::InputText(p) => Target::App(package, Cap::Text, p.submit),
             Self::PressKey(p) => Target::App(package, Cap::Key, p.key == AndroidKey::Enter),
@@ -322,6 +330,7 @@ fn reason(message: &str) -> &'static str {
         "SNAPSHOT_FOREGROUND_CHANGED",
         "SELECTOR_NOT_FOUND",
         "SELECTOR_AMBIGUOUS",
+        "AMBIGUOUS_TARGET",
         "ELEMENT_DISABLED",
         "SCREEN_TREE_INCOMPLETE",
         "SCREEN_TREE_UNAVAILABLE",
@@ -458,6 +467,7 @@ impl Stop {
                 | "TOCTOU_SNAPSHOT_STALE"
                 | "SELECTOR_NOT_FOUND"
                 | "SELECTOR_AMBIGUOUS"
+                | "AMBIGUOUS_TARGET"
                 | "ELEMENT_DISABLED"
                 | "EID_NOT_FOUND"
                 | "TARGET_NOT_EDITABLE"
@@ -516,6 +526,7 @@ impl Stop {
             | "SNAPSHOT_FOREGROUND_CHANGED"
             | "SELECTOR_NOT_FOUND"
             | "SELECTOR_AMBIGUOUS"
+            | "AMBIGUOUS_TARGET"
             | "ELEMENT_DISABLED"
             | "EID_NOT_FOUND" => (true, "refresh_screen_before_continuing"),
             "RATE_LIMIT_EXCEEDED" => (true, "wait_for_rate_limit"),
@@ -625,7 +636,7 @@ pub(super) async fn batch(
         return Ok(Stop::before("RATE_LIMIT_EXCEEDED").report(id, 0));
     }
     for (index, step) in p.steps.iter().enumerate() {
-        let target = step.action.permission(&p.expected_package, initial.dpi);
+        let target = step.action.permission(&p.expected_package, id, &initial);
         if let Err(e) = access.rule(state, target) {
             let mut stop = Stop::before(reason(&e.to_string()));
             if stop.reason == "ACTION_NOT_ALLOWED"
@@ -1120,6 +1131,35 @@ mod tests {
             assert_eq!(id, Some(7));
             assert_eq!(expected.as_deref(), Some("example.clock"));
         }
+    }
+
+    #[test]
+    fn batch_preflights_unidentified_coordinates_separately_from_selectors() {
+        let (_dir, _state, vd) = crate::actuation::tests::test_display();
+        let initial = VdTarget::from(&vd);
+        let batch = plan(json!([
+            {"op":"tap","selector":{"desc":"Start"}},
+            {"op":"tap","x":12,"y":34}
+        ]));
+        let permission =
+            |i: usize, pkg: &'static str| batch.steps[i].action.permission(pkg, 7, &initial);
+        let chat = "com.tencent.mobileqq";
+        assert!(matches!(
+            permission(0, chat),
+            Target::App(_, Cap::Tap, false)
+        ));
+        assert!(matches!(
+            permission(1, chat),
+            Target::UnidentifiedTap(_, 7, _)
+        ));
+        assert!(matches!(
+            permission(1, "org.example.clock"),
+            Target::App(_, Cap::Tap, false)
+        ));
+        assert_eq!(
+            reason("AMBIGUOUS_TARGET: use a unique control"),
+            "AMBIGUOUS_TARGET"
+        );
     }
 
     #[test]

@@ -61,6 +61,18 @@ pub enum Operation {
     },
     /// Renew the same key pair without changing the agent's display scope.
     Renew,
+    /// Rename a current pair using a same-key public request on stdin. Local owner only.
+    Rename {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        new_name: String,
+        /// Current Act certificate fingerprint.
+        #[arg(long)]
+        sha384: String,
+        #[arg(long)]
+        request_sha384: String,
+    },
     /// Replace the server identity after comparing the current fingerprint.
     RotateServer {
         #[arg(long)]
@@ -70,8 +82,6 @@ pub enum Operation {
     Policy {
         #[arg(long)]
         set_approval: bool,
-        #[arg(long)]
-        set_shared_threads: bool,
         #[arg(long)]
         name: String,
         #[arg(long)]
@@ -132,6 +142,7 @@ pub(crate) fn approval_arg(mode: AgentApproval) -> &'static str {
 pub async fn apply_local_decision(paths: &ModePaths, choice: LocalDecision) -> Result<()> {
     validate_name(&choice.name)?;
     parse_sha384_hex(&choice.sha384)?;
+    ensure!(choice.approval == AgentApproval::Disabled, "PAIR_ONLY");
     let action = match choice.action {
         Decision::Approve => "approve",
         Decision::Reject => "reject",
@@ -219,6 +230,23 @@ pub fn run(paths: &ModePaths, operation: Operation) -> Result<()> {
             println!("{}", serde_json::to_string(&grant)?);
             Ok(())
         }
+        Operation::Rename {
+            name,
+            new_name,
+            sha384,
+            request_sha384,
+        } => {
+            let grant = rename(
+                paths,
+                &name,
+                &new_name,
+                &sha384,
+                &request_sha384,
+                &input(MAX_REQUEST_BYTES)?,
+            )?;
+            println!("{}", serde_json::to_string(&grant)?);
+            Ok(())
+        }
         Operation::RotateServer { sha384 } => {
             rotate_server(paths, &sha384)?;
             println!("{}", server_pin(paths)?);
@@ -228,7 +256,6 @@ pub fn run(paths: &ModePaths, operation: Operation) -> Result<()> {
             name,
             sha384,
             set_approval,
-            set_shared_threads,
         } => {
             let mut policy: IdentityPolicy = serde_json::from_slice(&input(32768)?)?;
             // A local app-policy edit preserves independent permissions.
@@ -237,7 +264,7 @@ pub fn run(paths: &ModePaths, operation: Operation) -> Result<()> {
                 let current = &active(&clients, &name, ClientRole::Act)?.policy;
                 if current.permissions.is_some() {
                     anyhow::ensure!(
-                        policy.packages == current.packages && !set_approval && !set_shared_threads,
+                        policy.packages == current.packages && !set_approval,
                         "edit scoped permissions in Manager"
                     );
                     let renew = policy.auto_renew;
@@ -247,9 +274,12 @@ pub fn run(paths: &ModePaths, operation: Operation) -> Result<()> {
                 if !set_approval {
                     policy.approval = current.approval;
                 }
-                if !set_shared_threads {
-                    policy.shared_threads.clone_from(&current.shared_threads);
-                }
+                anyhow::ensure!(
+                    policy.shared_threads.is_empty()
+                        || policy.shared_threads == current.shared_threads,
+                    "manage message memberships in Manager"
+                );
+                policy.shared_threads.clone_from(&current.shared_threads);
                 if policy.display_access.is_none() && policy.acknowledge.is_none() {
                     policy.display_access = current.display_access;
                     if current.acknowledge.is_some() || current.shared_threads.is_empty() {
@@ -647,20 +677,71 @@ fn renew(paths: &ModePaths, renewal: RenewalRequest) -> Result<AgentGrant> {
     ensure!(raw.len() <= MAX_REQUEST_BYTES, "request too large");
     let request: AgentRequest = serde_json::from_slice(raw)?;
     validate_name(&request.name)?;
+    // A regular (including remote) renewal always looks up the signed name.
+    let name = request.name.clone();
+    replace_pair(
+        paths,
+        &name,
+        request,
+        raw,
+        &renewal.readonly_cert_pem,
+        &renewal.act_cert_pem,
+    )
+}
+
+fn rename(
+    paths: &ModePaths,
+    name: &str,
+    new_name: &str,
+    pin: &str,
+    digest: &str,
+    raw: &[u8],
+) -> Result<AgentGrant> {
+    validate_name(name)?;
+    let request = checked_request(new_name, digest, raw)?;
+    ensure!(name != new_name, "identity name unchanged");
+    ensure!(
+        !pending_path(paths, new_name)?.try_exists()?,
+        "name has a pending request"
+    );
+    let current: AgentGrant = serde_json::from_slice(&fs::read(grant_path(paths, pin)?)?)?;
+    ensure!(
+        current.name == name && leaf_pin(&current.act_cert_pem)? == pin,
+        "identity has changed"
+    );
+    replace_pair(
+        paths,
+        name,
+        request,
+        raw,
+        &current.readonly_cert_pem,
+        &current.act_cert_pem,
+    )
+}
+
+fn replace_pair(
+    paths: &ModePaths,
+    name: &str,
+    request: AgentRequest,
+    raw: &[u8],
+    readonly_cert: &str,
+    act_cert: &str,
+) -> Result<AgentGrant> {
     let mut clients = AllowedClients::load(&paths.allowed_clients_path)?;
-    let act = active(&clients, &request.name, ClientRole::Act)?;
-    let ro = active(&clients, &request.name, ClientRole::Readonly)?;
+    ensure!(
+        request.name == name || !clients.clients.iter().any(|c| c.label == request.name),
+        "identity name already in use"
+    );
+    let act = active(&clients, name, ClientRole::Act)?;
+    let ro = active(&clients, name, ClientRole::Readonly)?;
     ensure!(
         act.is_current()
             && ro.is_current()
-            && leaf_pin(&renewal.act_cert_pem)? == act.sha384
-            && leaf_pin(&renewal.readonly_cert_pem)? == ro.sha384,
+            && leaf_pin(act_cert)? == act.sha384
+            && leaf_pin(readonly_cert)? == ro.sha384,
         "renewal requires the current pair of certificates"
     );
-    for (csr, pem) in [
-        (&request.act, &renewal.act_cert_pem),
-        (&request.readonly, &renewal.readonly_cert_pem),
-    ] {
+    for (csr, pem) in [(&request.act, act_cert), (&request.readonly, readonly_cert)] {
         ensure!(
             certificate_expiry(pem.as_bytes())? > crate::state::now_epoch_ms() / 1000,
             "expired agent must be enrolled again"
@@ -673,7 +754,7 @@ fn renew(paths: &ModePaths, renewal: RenewalRequest) -> Result<AgentGrant> {
     let scope = act.scope().to_owned();
     let policy = act.policy.clone();
     let old = grant_path(paths, &act.sha384)?;
-    clients.clients.retain(|c| c.label != request.name);
+    clients.clients.retain(|c| c.label != name);
     let grant = issue(paths, request, raw, clients, Some(scope), policy)?;
     let _ = fs::remove_file(old);
     Ok(grant)
@@ -729,6 +810,8 @@ fn revoke(paths: &ModePaths, name: &str) -> Result<()> {
     validate_name(name)?;
     let mut clients = AllowedClients::load(&paths.allowed_clients_path)?;
     let old = grant_path(paths, &active(&clients, name, ClientRole::Act)?.sha384)?;
+    let scope = active(&clients, name, ClientRole::Act)?.scope().to_owned();
+    clients.app_catalog.assignments.remove(&scope);
     let before = clients.clients.len();
     clients.clients.retain(|c| c.label != name);
     ensure!(clients.clients.len() < before, "unknown agent");
@@ -1065,6 +1148,141 @@ mod tests {
         approve(&paths, name, &old, first.as_bytes(), AgentApproval::Client).unwrap();
         assert!(decide(&paths, name, &pin, Decision::Revoke, AgentApproval::Client).is_err());
         assert!(pending_path(&paths, "../bad").is_err());
+    }
+
+    #[test]
+    fn only_the_local_owner_can_rename_a_current_same_key_pair() {
+        use phone_mcp_core::pqc::ClientCsr;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ModePaths::for_mode(RuntimeMode::Root, Some(dir.path()));
+        paths.ensure_dirs().unwrap();
+        init(&paths).unwrap();
+        let (ro, _) = generate_client_csr("before", ClientRole::Readonly).unwrap();
+        let (act, _) = generate_client_csr("before", ClientRole::Act).unwrap();
+        let signed = |name: &str| {
+            serde_json::to_vec(&AgentRequest {
+                name: name.into(),
+                readonly: ClientCsr::for_existing_key(name, ClientRole::Readonly, &ro).unwrap(),
+                act: ClientCsr::for_existing_key(name, ClientRole::Act, &act).unwrap(),
+            })
+            .unwrap()
+        };
+        let original = signed("before");
+        let old = approve(
+            &paths,
+            "before",
+            &sha384_hex(&original),
+            &original,
+            AgentApproval::Disabled,
+        )
+        .unwrap();
+        let pin = leaf_pin(&old.act_cert_pem).unwrap();
+        let pending = public_request("reserved");
+        submit(
+            &paths,
+            "reserved",
+            &sha384_hex(pending.as_bytes()),
+            pending.as_bytes(),
+        )
+        .unwrap();
+        let other = public_request("taken");
+        approve(
+            &paths,
+            "taken",
+            &sha384_hex(other.as_bytes()),
+            other.as_bytes(),
+            AgentApproval::Client,
+        )
+        .unwrap();
+
+        // Application references belong to the enrollment even though every
+        // owner edit and TLS request must still use the current leaf.
+        use crate::app_policies::manage;
+        use phone_mcp_core::permissions::{AppRules, Rule};
+        use serde_json::json;
+        let rev = manage(&paths, json!({"op":"list"})).unwrap()["revision"].clone();
+        let assignment = json!({"op":"create","sha384":pin,"title":"Office",
+            "apps":{"org.example.calc":AppRules::uniform(Rule::Session)}});
+        let plan = manage(
+            &paths,
+            json!({"op":"preview","revision":rev,"change":assignment}),
+        )
+        .unwrap();
+        manage(
+            &paths,
+            json!({"op":"commit","revision":rev,"change":assignment,"review":plan["review"]}),
+        )
+        .unwrap();
+        let proposal = signed("after");
+        let digest = sha384_hex(&proposal);
+        let renewal = |grant: &AgentGrant| RenewalRequest {
+            request: String::from_utf8(proposal.clone()).unwrap(),
+            act_cert_pem: grant.act_cert_pem.clone(),
+            readonly_cert_pem: grant.readonly_cert_pem.clone(),
+        };
+        let before = AllowedClients::load(&paths.allowed_clients_path).unwrap();
+        let change = |new_name: &str, raw: &[u8]| {
+            rename(&paths, "before", new_name, &pin, &sha384_hex(raw), raw)
+        };
+        assert!(renew(&paths, renewal(&old)).is_err());
+        for name in ["before", "reserved", "taken"] {
+            assert!(change(name, &signed(name)).is_err());
+        }
+        assert!(change("different", &proposal).is_err());
+        assert!(change("after", public_request("after").as_bytes()).is_err());
+        assert!(rename(&paths, "before", "after", &pin, &pin, &proposal).is_err());
+        assert!(rename(&paths, "before", "after", &digest, &digest, &proposal).is_err());
+        assert_eq!(
+            AllowedClients::load(&paths.allowed_clients_path).unwrap(),
+            before
+        );
+
+        let renamed = change("after", &proposal).unwrap();
+        assert!(change("after", &proposal).is_err());
+        assert!(collect(&paths, "before", &old.request_sha384).is_err());
+        assert_eq!(
+            collect(&paths, "after", &digest).unwrap().act_cert_pem,
+            renamed.act_cert_pem
+        );
+        assert!(renew(&paths, renewal(&old)).is_err());
+        let current = AllowedClients::load(&paths.allowed_clients_path).unwrap();
+        for role in [ClientRole::Act, ClientRole::Readonly] {
+            let first = active(&before, "before", role).unwrap();
+            let second = active(&current, "after", role).unwrap();
+            assert!(
+                current
+                    .find_by_sha384(&parse_sha384_hex(&first.sha384).unwrap())
+                    .is_none()
+            );
+            assert_eq!(second.scope(), first.scope());
+            assert_eq!(second.policy, first.policy);
+            assert_eq!(
+                active(&before, "taken", role).unwrap(),
+                active(&current, "taken", role).unwrap()
+            );
+        }
+        let renewed = renew(&paths, renewal(&renamed)).unwrap();
+        assert_eq!(renewed.name, "after");
+        assert_ne!(renewed.act_cert_pem, renamed.act_cert_pem);
+        let after = AllowedClients::load(&paths.allowed_clients_path).unwrap();
+        assert_eq!(after.app_catalog, before.app_catalog);
+        assert!(after.app_catalog.assignments.contains_key(&pin));
+        let fresh = manage(&paths, json!({"op":"list"})).unwrap();
+        assert!(
+            manage(
+                &paths,
+                json!({"op":"preview","revision":fresh["revision"],
+            "change":{"op":"assign","sha384":pin,"policies":[],"paused":false}})
+            )
+            .is_err()
+        );
+        revoke(&paths, "after").unwrap();
+        let unlinked = AllowedClients::load(&paths.allowed_clients_path)
+            .unwrap()
+            .app_catalog;
+        assert!(unlinked.assignments.is_empty());
+        assert_eq!(unlinked.policies, before.app_catalog.policies);
     }
 
     #[test]

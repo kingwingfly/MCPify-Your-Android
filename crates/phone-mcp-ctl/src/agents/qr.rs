@@ -167,7 +167,7 @@ pub(super) fn run(
             .eq_ignore_ascii_case(&parsed.server_cert_sha384[..16]),
         "server fingerprint not confirmed"
     );
-    install(pki, &grant, &sha384_hex(&grant), None, false)?;
+    install(pki, &grant, &sha384_hex(&grant), None, super::Install::New)?;
     let file = resolve_proxy_config_path(pki, None);
     let mut cfg = ProxyConfig::load(&file)?;
     cfg.target_addr = std::net::SocketAddr::new(ip, parsed.port).to_string();

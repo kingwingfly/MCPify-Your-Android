@@ -143,8 +143,12 @@ impl DaemonState {
         report["phone_approval"] = true.into();
         report["split_permissions"] = true.into();
         report["scoped_permissions"] = true.into();
+        report["app_policies"] = true.into();
+        report["unidentified_tap_apps"] =
+            serde_json::json!(crate::actuation::SENSITIVE_RAW_TAP_PACKAGES);
         report["message_subscriptions"] =
             (self.mode == phone_mcp_core::types::RuntimeMode::Root).into();
+        report["consumer_groups"] = report["message_subscriptions"].clone();
         report["subscription_catalog"] = report["message_subscriptions"].clone();
         report["chat_access"] = report["message_subscriptions"].clone();
         report["binding_counts"] = report["message_subscriptions"].clone();
@@ -161,6 +165,22 @@ impl DaemonState {
                     continue;
                 };
                 let scope = c.scope();
+                if let Some(link) = clients.app_catalog.assignments.get(scope) {
+                    let names: Vec<_> = link
+                        .policies
+                        .iter()
+                        .map(|id| &clients.app_catalog.policies[id].title)
+                        .collect();
+                    let mut sources = serde_json::Map::new();
+                    for (index, id) in link.policies.iter().enumerate() {
+                        for pkg in clients.app_catalog.policies[id].apps.keys() {
+                            sources.insert(pkg.clone(), index.into());
+                        }
+                    }
+                    row["app_sources"] = sources.into();
+                    row["app_policies"] = serde_json::json!(names);
+                    row["apps_paused"] = link.paused.into();
+                }
                 row["policy_revision"] = c.policy.revision().to_string().into();
                 if let Some(policy) = row["policy"].as_object_mut() {
                     policy.remove("revision");

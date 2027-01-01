@@ -17,8 +17,8 @@ use phone_mcp_core::{
         renewal_due, validate_name,
     },
     pqc::{
-        build_client_tls_config, generate_client_csr, parse_sha384_hex, sha384, sha384_hex,
-        write_secret_file,
+        ClientCsr, build_client_tls_config, generate_client_csr, load_certs_pem, parse_sha384_hex,
+        sha384, sha384_hex, write_secret_file,
     },
     types::{ClientRole, RuntimeMode},
 };
@@ -116,6 +116,12 @@ pub enum Operation {
         #[arg(long)]
         name: String,
     },
+    /// Stage a same-key request for the phone owner to rename this paired identity.
+    RenameRequest {
+        /// New identity name.
+        #[arg(long)]
+        name: String,
+    },
     /// As phone owner, approve one public request after checking its digest.
     Approve {
         #[command(flatten)]
@@ -166,6 +172,9 @@ pub enum Operation {
         /// Recover a renewed public grant with the existing keys and trust anchors.
         #[arg(long)]
         renewal: bool,
+        /// Finish the exact staged rename, preserving profile paths and trust anchors.
+        #[arg(long, conflicts_with = "renewal")]
+        rename: bool,
         #[arg(long)]
         sha384: String,
     },
@@ -335,7 +344,7 @@ fn pair_usb(
             response.as_bytes(),
             &sha384_hex(response.as_bytes()),
             phone.serial,
-            false,
+            Install::New,
         )?;
         let _ = fs::remove_file(pending);
     }
@@ -368,16 +377,70 @@ fn request(pki: &Path, name: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+const RENAME_PENDING: &str = "rename.pending";
+
+fn rename_request(pki: &Path, name: &str) -> Result<()> {
+    validate_name(name)?;
+    let lock = fs::File::open(pki)?;
+    lock.try_lock().context("another enrollment is running")?;
+    let pending = pki.join(RENAME_PENDING);
+    ensure!(
+        !pending.try_exists()? && !pki.join("renewal.pending").try_exists()?,
+        "resolve the previous rename or renewal first"
+    );
+    let cfg = ProxyConfig::load(&resolve_proxy_config_path(pki, None))?;
+    let current: AgentRequest = serde_json::from_slice(&fs::read(pki.join("request.json"))?)?;
+    validate_name(&current.name)?;
+    ensure!(current.name != name, "identity name unchanged");
+    let create = |role: ClientRole, cert: &Path| -> Result<_> {
+        let key = Zeroizing::new(fs::read_to_string(pki.join(format!("client-{role}.key")))?);
+        let csr = ClientCsr::for_existing_key(name, role, &key)?;
+        let pem = fs::read(cert)?;
+        ensure!(csr.matches_leaf_key(&pem)?, "profile key mismatch");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        ensure!(
+            certificate_expiry(&pem)? > now.as_secs() as i64,
+            "expired identity"
+        );
+        Ok((csr, sha384_hex(load_certs_pem(&pem)?[0].as_ref())))
+    };
+    let (readonly, _) = create(ClientRole::Readonly, &cfg.readonly_cert_path)?;
+    let (act, pin) = create(
+        ClientRole::Act,
+        cfg.act_cert_path.as_deref().context("missing Act")?,
+    )?;
+    let raw = serde_json::to_vec_pretty(&AgentRequest {
+        name: name.into(),
+        readonly,
+        act,
+    })?;
+    write_secret_file(&pending, &raw)?;
+    println!(
+        "Rename {} to {name}\nAct SHA-384 {pin}\nPublic request {}\nRequest SHA-384 {}",
+        current.name,
+        pending.display(),
+        sha384_hex(&raw)
+    );
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Install {
+    New,
+    Renewal,
+    Rename,
+}
+
 fn install(
     pki: &Path,
     raw: &[u8],
     digest: &str,
     serial: Option<String>,
-    renewal: bool,
+    kind: Install,
 ) -> Result<()> {
     let lock = fs::File::open(pki)?;
     lock.try_lock().context("another enrollment is running")?;
-    install_locked(pki, raw, digest, serial, renewal)
+    install_locked(pki, raw, digest, serial, kind)
 }
 
 fn install_locked(
@@ -385,13 +448,13 @@ fn install_locked(
     raw: &[u8],
     digest: &str,
     serial: Option<String>,
-    renewal: bool,
+    kind: Install,
 ) -> Result<()> {
     verify_digest(raw, digest)?;
     let grant: AgentGrant = serde_json::from_slice(raw)?;
     let pki = fs::canonicalize(pki)?;
     let config = resolve_proxy_config_path(&pki, None);
-    if renewal {
+    if kind != Install::New {
         let cfg = ProxyConfig::load(&config)?;
         ensure!(
             cfg.server_cert_sha384 == grant.server_cert_sha384
@@ -403,7 +466,20 @@ fn install_locked(
     } else {
         ensure!(!config.try_exists()?, "profile already paired");
     }
-    let original = fs::read(pki.join("request.json"))?;
+    let pending = pki.join(RENAME_PENDING);
+    ensure!(
+        pending.try_exists()? == (kind == Install::Rename),
+        "rename status does not match, check rename.pending and --rename"
+    );
+    let original = if kind == Install::Rename {
+        ensure!(
+            !pki.join("renewal.pending").try_exists()?,
+            "resolve the pending renewal first"
+        );
+        fs::read(&pending)?
+    } else {
+        fs::read(pki.join("request.json"))?
+    };
     verify_digest(&original, &grant.request_sha384)?;
     let req: AgentRequest = serde_json::from_slice(&original)?;
     ensure!(req.name == grant.name && grant.port > 0, "invalid grant");
@@ -421,7 +497,7 @@ fn install_locked(
         )
         .context("certificate does not match the local key")?;
     }
-    if !renewal {
+    if kind == Install::New {
         write_secret_file(&pki.join("ca-cert.pem"), grant.ca_cert_pem.as_bytes())?;
     }
     write_secret_file(
@@ -432,7 +508,17 @@ fn install_locked(
         &pki.join("client-act-cert.pem"),
         grant.act_cert_pem.as_bytes(),
     )?;
-    if renewal {
+    if kind == Install::Rename {
+        // The pending request survives interrupted certificate writes. Reinstall
+        // the collected grant in that case, never submit the rename again.
+        fs::rename(pending, pki.join("request.json"))?;
+        println!(
+            "Renamed paired identity to {}. Reconnect open clients.",
+            grant.name
+        );
+        return Ok(());
+    }
+    if kind == Install::Renewal {
         // Both new leaves have been installed, including after manual grant recovery.
         let _ = fs::remove_file(pki.join("renewal.pending"));
         println!(
@@ -465,6 +551,10 @@ fn install_locked(
 fn renew(pki: &Path, phone: Phone, if_due: bool) -> Result<()> {
     let lock = fs::File::open(pki)?;
     lock.try_lock().context("another enrollment is running")?;
+    ensure!(
+        !pki.join(RENAME_PENDING).try_exists()?,
+        "resolve the pending rename first"
+    );
     let config = ProxyConfig::load(&resolve_proxy_config_path(pki, None))?;
     let renewal = RenewalRequest {
         request: fs::read_to_string(pki.join("request.json"))?,
@@ -488,7 +578,7 @@ fn renew(pki: &Path, phone: Phone, if_due: bool) -> Result<()> {
     }
     let response = phone.invoke("renew", &serde_json::to_vec(&renewal)?)?;
     let digest = sha384_hex(response.as_bytes());
-    install_locked(pki, response.as_bytes(), &digest, None, true)
+    install_locked(pki, response.as_bytes(), &digest, None, Install::Renewal)
         .context("recover the current grant using agent collect and agent install --renewal")
 }
 
@@ -499,6 +589,10 @@ fn renew_remote(
 ) -> Result<()> {
     let lock = fs::File::open(pki)?;
     lock.lock()?;
+    ensure!(
+        !pki.join(RENAME_PENDING).try_exists()?,
+        "resolve the pending rename first"
+    );
     let cfg = ProxyConfig::load(&resolve_proxy_config_path(pki, None))?;
     let addr = if lan_ip_stdin {
         let mut bytes = [0_u8; 4];
@@ -582,7 +676,7 @@ fn renew_remote(
         body.as_bytes(),
         &sha384_hex(body.as_bytes()),
         None,
-        true,
+        Install::Renewal,
     )
 }
 
@@ -652,6 +746,7 @@ pub fn run(pki: &Path, operation: Operation) -> Result<()> {
                 sha384_hex(&bytes)
             );
         }
+        Operation::RenameRequest { name } => rename_request(pki, &name)?,
         Operation::Approve {
             phone,
             name,
@@ -729,7 +824,17 @@ pub fn run(pki: &Path, operation: Operation) -> Result<()> {
             grant,
             sha384,
             renewal,
-        } => install(pki, &fs::read(grant)?, &sha384, None, renewal)?,
+            rename,
+        } => {
+            let kind = if rename {
+                Install::Rename
+            } else if renewal {
+                Install::Renewal
+            } else {
+                Install::New
+            };
+            install(pki, &fs::read(grant)?, &sha384, None, kind)?;
+        }
 
         Operation::Enroll { phone, name } => {
             let path = pki.join("request.json");
@@ -749,7 +854,7 @@ pub fn run(pki: &Path, operation: Operation) -> Result<()> {
                 request(pki, &name)?
             };
             let grant = phone.approve(&name, &sha384_hex(&raw), &raw)?;
-            install(pki, &grant, &sha384_hex(&grant), phone.serial, false)?;
+            install(pki, &grant, &sha384_hex(&grant), phone.serial, Install::New)?;
         }
         Operation::List { phone } => print!("{}", phone.invoke("list", &[])?),
         Operation::Revoke { phone, name } => {

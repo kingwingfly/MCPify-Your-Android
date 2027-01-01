@@ -355,13 +355,13 @@ impl Panel {
             return "—".into();
         }
         match c.grant {
+            None | Some(SessionGrant::Inactive) if c.waiting => self.tr("待确认", "Pending").into(),
             Some(SessionGrant::Inactive) => self.tr("未授权", "Not granted").into(),
             Some(SessionGrant::UntilDisconnect) => self.tr("至断开", "Until disconnect").into(),
             Some(SessionGrant::Seconds(s)) if s >= 3600 => {
                 format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
             }
             Some(SessionGrant::Seconds(s)) => format!("{}:{:02}", s / 60, s % 60),
-            None if c.waiting => self.tr("待确认", "Pending").into(),
             None => "—".into(),
         }
     }
@@ -380,7 +380,14 @@ impl Panel {
             .flex_shrink_0()
             .child(
                 label(
-                    if view.tab == Tab::Clients {
+                    if view.tab == Tab::Clients
+                        && view.rows.iter().flatten().any(reconnected_without_grant)
+                    {
+                        self.tr(
+                            "重连不继承临时授权，请按手机提示重新确认",
+                            "Grants end on disconnect. Approve again on the phone when asked.",
+                        )
+                    } else if view.tab == Tab::Clients {
                         self.tr(
                             "名称由客户端报告，授权按连接计算",
                             "Client-reported names · grants per session",
@@ -501,6 +508,11 @@ impl Panel {
                         String::new()
                     };
                     (format!("{action}{count} · {}s", task.seconds), t.green)
+                } else if reconnected_without_grant(c) {
+                    (
+                        self.tr("在线 · 无授权", "Online · No grant").to_owned(),
+                        t.text,
+                    )
                 } else {
                     (self.tr("空闲", "Idle").to_owned(), t.muted)
                 };
@@ -540,4 +552,13 @@ impl Panel {
             }));
         frame.child(heading).child(rows).child(caption)
     }
+}
+
+fn reconnected_without_grant(c: &ConnectedClient) -> bool {
+    c.role.allows_act()
+        && c.grant == Some(SessionGrant::Inactive)
+        && c.link.is_some_and(|link| {
+            link.phase == phone_mcp_core::desktop::link::LinkPhase::Online
+                && link.last_issue.is_some()
+        })
 }

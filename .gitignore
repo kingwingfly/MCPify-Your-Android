@@ -29,5 +29,6 @@ grant.json
 desktop-client.uid
 desktop-paused
 renewal.pending
+rename.pending
 .cache/
 __pycache__/

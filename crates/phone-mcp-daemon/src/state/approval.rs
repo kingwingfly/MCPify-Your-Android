@@ -1,6 +1,7 @@
 //! Root Manager decisions. Every request lives only as long as its waiting
 //! operation. A decision cannot be carried to another connection or operation.
 use super::{ActCommit, DaemonState, now_epoch_ms};
+use crate::actuation::VdTarget;
 use crate::storage::approval_history::{Action, Entry, GrantDuration, Lifetime, Outcome, Source};
 use anyhow::{Context, Result, ensure};
 use parking_lot::Mutex;
@@ -52,6 +53,7 @@ enum Session {
 enum Scope {
     Pool,
     App(String),
+    UnidentifiedTap(String, u32, VdTarget),
     Progress(String),
 }
 
@@ -60,6 +62,7 @@ enum Scope {
 pub(crate) enum Target<'a> {
     Pool,
     App(&'a str, Capability, bool),
+    UnidentifiedTap(&'a str, u32, &'a VdTarget),
     Progress(&'a str),
     Help(&'a str),
     Drag(&'a str),
@@ -82,12 +85,16 @@ struct Grant {
 impl Grant {
     // One row per actual TLS transport, even for multiplexed grants. A
     // scope added or expired after review invalidates the owner's handle.
-    fn connections(grants: &[std::sync::Weak<Self>], now: Instant) -> Vec<Vec<Arc<Self>>> {
+    fn connections(
+        grants: &[std::sync::Weak<Self>],
+        now: Instant,
+        state: &DaemonState,
+    ) -> Vec<Vec<Arc<Self>>> {
         let mut groups = Vec::<Vec<Arc<Self>>>::new();
         for grant in grants
             .iter()
             .filter_map(std::sync::Weak::upgrade)
-            .filter(|g| g.live(now))
+            .filter(|g| g.live(now, state))
         {
             if let Some(group) = groups
                 .iter_mut()
@@ -106,10 +113,21 @@ impl Grant {
         hex_encode(&sha384(&tickets)[..16])
     }
 
-    fn live(&self, now: Instant) -> bool {
+    fn live(&self, now: Instant, state: &DaemonState) -> bool {
         !self.stop.is_cancelled()
             && !self.policy.is_cancelled()
             && self.until.is_none_or(|t| t > now)
+            && match &self.scope {
+                // Replacing a display, app or layout, or even a completed
+                // human takeover invalidates this separate grant.
+                Scope::UnidentifiedTap(_, id, target) => {
+                    state
+                        .input_view(*id, |vd| VdTarget::from(vd) == *target)
+                        .ok()
+                        == Some(Some(true))
+                }
+                _ => true,
+            }
     }
 }
 
@@ -146,6 +164,12 @@ pub(crate) struct ConnectionPermit {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Operation {
+    UnidentifiedTapSession {
+        package: String,
+        display_id: u32,
+        #[serde(skip)]
+        changed: tokio::sync::watch::Receiver<()>,
+    },
     Session {
         tool: String,
         package: Option<String>,
@@ -191,13 +215,17 @@ pub(crate) enum Operation {
 
 impl Operation {
     fn is_session(&self) -> bool {
-        matches!(self, Self::Session { .. } | Self::Viewer { .. })
+        matches!(
+            self,
+            Self::Session { .. } | Self::Viewer { .. } | Self::UnidentifiedTapSession { .. }
+        )
     }
 
     fn display(&self) -> Option<u32> {
         match self {
             Self::Session { .. } | Self::Viewer { .. } | Self::Once { .. } => None,
-            Self::Tap { display_id, .. }
+            Self::UnidentifiedTapSession { display_id, .. }
+            | Self::Tap { display_id, .. }
             | Self::DoubleTap { display_id, .. }
             | Self::Swipe { display_id, .. }
             | Self::Input { display_id, .. } => Some(*display_id),
@@ -266,6 +294,9 @@ impl Decision {
     // Only the signed Manager chooses a lifetime. An omitted duration keeps
     // older Manager builds on ten minutes; zero never means unlimited.
     fn verdict(&self, operation: &Operation) -> Result<Verdict> {
+        if self.allow && matches!(operation, Operation::UnidentifiedTapSession { .. }) {
+            ensure!(self.source == Some(Source::Manager), "APPROVAL_MISMATCH");
+        }
         ensure!(
             !self.notification_once || (self.allow && operation.allow_once()),
             "APPROVAL_MISMATCH"
@@ -365,7 +396,7 @@ impl DaemonState {
             .iter()
             .filter_map(std::sync::Weak::upgrade)
         {
-            if grant.pin != pin || !grant.live(now) {
+            if grant.pin != pin || !grant.live(now, self) {
                 continue;
             }
             connections.insert(grant.transport.as_ptr());
@@ -391,7 +422,7 @@ impl DaemonState {
         );
         let clients = AllowedClients::load(&self.paths.allowed_clients_path)?;
         let now = Instant::now();
-        let groups = Grant::connections(&self.approvals.grants.lock(), now);
+        let groups = Grant::connections(&self.approvals.grants.lock(), now, self);
         let mut rows = Vec::new();
         for group in groups {
             let first = &group[0];
@@ -402,12 +433,14 @@ impl DaemonState {
                 continue;
             }
             let scopes = group.iter().map(|g| {
-                let (kind, package) = match &g.scope {
-                    Scope::App(pkg) => ("app", Some(pkg.as_str())),
-                    Scope::Progress(_) => ("progress", None),
-                    Scope::Pool => ("pool", None),
+                let (kind, package, display) = match &g.scope {
+                    Scope::App(pkg) => ("app", Some(pkg.as_str()), None),
+                    Scope::UnidentifiedTap(pkg, id, _) => ("unidentified_tap", Some(pkg.as_str()), Some(id)),
+                    Scope::Progress(_) => ("progress", None, None),
+                    Scope::Pool => ("pool", None, None),
                 };
                 serde_json::json!({"viewer": g.session == Session::Viewer, "kind": kind, "package":package,
+                    "display_id":display,
                     "seconds":g.until.map(|t| (t-now).as_secs().max(1))})
             }).collect::<Vec<_>>();
             rows.push(serde_json::json!({"name":client.label,"sha384":first.pin,
@@ -458,7 +491,7 @@ impl DaemonState {
         let mut live = self.approvals.grants.lock();
         let now = Instant::now();
         let mut found = false;
-        for group in Grant::connections(&live, now) {
+        for group in Grant::connections(&live, now, self) {
             let grant = &group[0];
             if grant.pin == pin && handle.is_none_or(|requested| Grant::handle(&group) == requested)
             {
@@ -467,7 +500,7 @@ impl DaemonState {
                 found = true;
             }
         }
-        live.retain(|weak| weak.upgrade().is_some_and(|g| g.live(now)));
+        live.retain(|weak| weak.upgrade().is_some_and(|g| g.live(now, self)));
         ensure!(handle.is_none() || found, "GRANT_CHANGED");
         Ok(())
     }
@@ -623,7 +656,14 @@ impl DaemonState {
         let (response, result) = oneshot::channel();
         // The router has already matched the tool against the registered tools.
         // Do not serialize Operation here: it may contain private UI details.
+        let mut display_change = None;
         let action = match &operation {
+            Operation::UnidentifiedTapSession { changed, .. } => {
+                display_change = Some(changed.clone());
+                Action::Session {
+                    tool: "unidentified_tap".into(),
+                }
+            }
             Operation::Session { tool, .. } => Action::Session { tool: tool.clone() },
             Operation::Viewer { .. } => Action::Viewer,
             Operation::Once { tool, viewer, .. } => Action::Once {
@@ -666,7 +706,11 @@ impl DaemonState {
         };
         self.approvals_changed();
         self.wake_approval_ui();
-        let reply = tokio::time::timeout_at(expires, result).await;
+        let reply = tokio::select! {
+            biased;
+            _ = display_invalidated(&mut display_change) => anyhow::bail!("DISPLAY_CHANGED"),
+            reply = tokio::time::timeout_at(expires, result) => reply,
+        };
         if reply.is_err() || Instant::now() >= expires {
             waiting.outcome = Outcome::TimedOut;
             anyhow::bail!(
@@ -688,9 +732,19 @@ impl DaemonState {
             // Queue the row before dispatching the end event, including
             // simultaneous disconnection and approval.
             drop(waiting);
-            connection.track_lifetime(self, marker, until, policy.clone());
+            connection.track_lifetime(self, marker, until, policy.clone(), display_change);
         }
         Ok(verdict)
+    }
+}
+
+// Keep the same subscription across the owner's decision and the grant's
+// lifetime. A change in between is observed even before the task is polled.
+async fn display_invalidated(rx: &mut Option<tokio::sync::watch::Receiver<()>>) {
+    if let Some(rx) = rx {
+        let _ = rx.changed().await;
+    } else {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -705,6 +759,7 @@ impl ConnectionPermit {
         marker: Arc<()>,
         until: Option<Instant>,
         policy: CancellationToken,
+        mut display_change: Option<tokio::sync::watch::Receiver<()>>,
     ) {
         let store = state.store.clone();
         let reason = self.reason.clone();
@@ -721,6 +776,7 @@ impl ConnectionPermit {
                 _ = expiry => Lifetime::Expired,
                 _ = policy.cancelled() => Lifetime::PolicyChanged,
                 _ = stop.cancelled() => reason.lock().unwrap_or(Lifetime::Disconnected),
+                _ = display_invalidated(&mut display_change) => Lifetime::DisplayChanged,
             };
             store.finish_approval(marker, ended);
         });
@@ -737,7 +793,7 @@ impl ConnectionPermit {
         let target = Session::Mcp(sha384(session));
         let Some(grant) = slot
             .iter()
-            .filter(|g| g.session == target && g.live(now))
+            .filter(|g| g.session == target && g.live(now, state))
             .max_by_key(|g| (g.until.is_none(), g.until))
         else {
             return Some("inactive".into());
@@ -816,6 +872,10 @@ impl ConnectionPermit {
             })
     }
 
+    pub(crate) fn subscription_transport(&self) -> Option<std::sync::Weak<AllowedClientEntry>> {
+        self.client.as_ref().map(Arc::downgrade)
+    }
+
     pub(crate) fn subscription_client(&self) -> Option<&AllowedClientEntry> {
         self.client.as_deref()
     }
@@ -882,6 +942,16 @@ impl ConnectionPermit {
     pub fn rule(&self, state: &DaemonState, target: Target<'_>) -> Result<Rule> {
         let p = &self.client.as_ref().context("AGENT_REQUIRED")?.policy;
         let rule = match target {
+            Target::UnidentifiedTap(pkg, ..) => {
+                ensure!(p.can_control(), "DISPLAY_CONTROL_DISABLED");
+                ensure!(p.allows(pkg), "APP_NOT_ALLOWED");
+                let rules = p.rules(state.mode, pkg);
+                if state.mode == RuntimeMode::Root && self.approval(state).uses_phone() {
+                    rules.unidentified_tap_rule()
+                } else {
+                    rules.tap.intersect(Rule::Once)
+                }
+            }
             Target::Progress(id) => {
                 ensure!(
                     state.mode == RuntimeMode::Root && p.can_ack(),
@@ -902,7 +972,16 @@ impl ConnectionPermit {
             }
             Target::Drag(pkg) => {
                 let rules = p.rules(state.mode, pkg);
-                rules.swipe.intersect(rules.tap)
+                // A short drag can activate the control on UP. It still
+                // requires one-off review in protected apps, even on Auto.
+                let tap = if state.mode == RuntimeMode::Root
+                    && crate::actuation::SENSITIVE_RAW_TAP_PACKAGES.contains(&pkg)
+                {
+                    rules.unidentified_tap_rule()
+                } else {
+                    rules.tap
+                };
+                rules.swipe.intersect(tap)
             }
             Target::Help(pkg) => {
                 ensure!(p.can_control() && p.allows(pkg), "APP_NOT_ALLOWED");
@@ -935,6 +1014,10 @@ impl ConnectionPermit {
         self.check(state)?;
         let rule = self.rule(state, target)?;
         let (scope, package) = match target {
+            Target::UnidentifiedTap(pkg, id, before) => (
+                Scope::UnidentifiedTap(pkg.into(), id, before.clone()),
+                Some(pkg.to_owned()),
+            ),
             Target::Pool => (Scope::Pool, None),
             Target::App(pkg, ..) | Target::Help(pkg) | Target::Drag(pkg) => {
                 (Scope::App(pkg.to_owned()), Some(pkg.to_owned()))
@@ -960,14 +1043,31 @@ impl ConnectionPermit {
                 let id = session
                     .filter(|s| !s.is_empty())
                     .context("MISSING_MCP_SESSION")?;
+                let operation = match target {
+                    Target::UnidentifiedTap(pkg, display_id, expected) => {
+                        let changed = state
+                            .input_view(display_id, |vd| {
+                                (VdTarget::from(vd) == *expected)
+                                    .then(|| vd.input.tap_scope.subscribe())
+                            })?
+                            .flatten()
+                            .context("DISPLAY_CHANGED")?;
+                        Operation::UnidentifiedTapSession {
+                            package: pkg.into(),
+                            display_id,
+                            changed,
+                        }
+                    }
+                    _ => Operation::Session {
+                        tool: tool.to_owned(),
+                        package,
+                    },
+                };
                 self.session(
                     state,
                     Session::Mcp(sha384(id)),
                     scope,
-                    Operation::Session {
-                        tool: tool.to_owned(),
-                        package,
-                    },
+                    operation,
                     commit,
                     true,
                 )
@@ -1085,7 +1185,7 @@ impl ConnectionPermit {
         };
         let mut grant = slot.try_lock().context("PHONE_APPROVAL_PENDING")?;
         let now = Instant::now();
-        grant.retain(|g| g.live(now));
+        grant.retain(|g| g.live(now, state));
         if let Some(g) = grant
             .iter()
             .find(|g| g.session == session && g.scope == scope)
@@ -1120,7 +1220,7 @@ impl ConnectionPermit {
             policy,
         });
         let mut live = state.approvals.grants.lock();
-        ensure!(granted.live(Instant::now()), "APPROVAL_EXPIRED");
+        ensure!(granted.live(Instant::now(), state), "APPROVAL_EXPIRED");
         live.retain(|g| g.strong_count() != 0);
         live.push(Arc::downgrade(&granted));
         grant.push(granted);
@@ -1198,6 +1298,7 @@ pub(super) mod tests {
         fs::write(owner.paths.pki_dir.join("authority.json"), b"{}").unwrap();
         AllowedClients {
             clients: vec![client.clone(), reader],
+            ..Default::default()
         }
         .save(&owner.paths.allowed_clients_path)
         .unwrap();
@@ -1243,6 +1344,68 @@ pub(super) mod tests {
         let permit =
             ConnectionPermit::new(CancellationToken::new(), Some(clients.clients[0].clone()));
         (dir, owner, state, permit)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn app_policy_publish_invalidates_live_grant_dispatch_and_pending_approval() {
+        use crate::app_policies::{initialize, manage};
+        use serde_json::json;
+        let (_dir, owner, state, _) = scoped(false);
+        let paths = &state.paths;
+        initialize(paths).unwrap();
+        let clients = AllowedClients::load(&paths.allowed_clients_path).unwrap();
+        let leaf = clients
+            .clients
+            .iter()
+            .find(|c| c.role == ClientRole::Act)
+            .unwrap();
+        let link = ConnectionPermit::new(CancellationToken::new(), Some(leaf.clone()));
+        let commit = link.commit(&state).unwrap();
+        let ask = |pkg| {
+            link.authorize(
+                &state,
+                Some(b"approved"),
+                &commit,
+                "tap",
+                Target::App(pkg, Capability::Tap, false),
+            )
+        };
+        let allow = async {
+            owner
+                .resolve_approval(pending(&owner, true).await)
+                .await
+                .unwrap();
+        };
+        let calc = "org.example.calculator";
+        assert!(tokio::join!(ask(calc), allow).0.unwrap());
+        assert!(!ask(calc).await.unwrap());
+        let list = manage(paths, json!({"op":"list"})).unwrap();
+        let row = &list["identities"][0];
+        let change =
+            json!({"op":"assign","sha384":row["sha384"],"policies":row["policies"],"paused":true});
+        let result = manage(
+            paths,
+            json!({"op":"preview","change":change,"revision":list["revision"]}),
+        )
+        .unwrap();
+        let update = async {
+            let answer = pending(&owner, true).await;
+            manage(paths,json!({"op":"commit","change":change,"revision":list["revision"],"review":result["review"]})).unwrap();
+            assert!(owner.resolve_approval(answer).await.is_err());
+            assert!(link.check(&state).is_err());
+            assert!(commit.check_lifecycle(&state).is_err());
+            link.stop.cancel();
+        };
+        assert!(tokio::join!(ask("org.example.clock"), update).0.is_err());
+        let fresh = AllowedClients::load(&paths.allowed_clients_path).unwrap();
+        let now = fresh
+            .clients
+            .iter()
+            .find(|c| c.role == ClientRole::Act)
+            .unwrap();
+        assert!(now.policy.can_ack());
+        assert!(!now.policy.can_control());
+        assert!(now.policy.packages.as_ref().unwrap().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1378,6 +1541,170 @@ pub(super) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn unidentified_taps_require_opt_in_and_cannot_expand_submit_or_drag() {
+        use phone_mcp_core::permissions::AppRules;
+        let (_dir, owner, state, permit) = scoped(false);
+        let pkg = "com.tencent.mobileqq";
+        let (_tmp, _display_state, vd) = crate::actuation::tests::test_display();
+        let vd = VdTarget::from(&vd);
+        let raw = Target::UnidentifiedTap(pkg, 7, &vd);
+        let connection = |unidentified_tap| {
+            let mut client = permit.client.as_deref().unwrap().clone();
+            client.policy.packages = Some(vec![pkg.into()]);
+            let apps = &mut client.policy.permissions.as_mut().unwrap().apps;
+            apps.clear();
+            apps.insert(
+                pkg.into(),
+                AppRules {
+                    submit: Rule::Deny,
+                    unidentified_tap,
+                    ..AppRules::uniform(Rule::Auto)
+                },
+            );
+            client.policy.validate().unwrap();
+            ConnectionPermit::new(CancellationToken::new(), Some(client))
+        };
+        assert_eq!(connection(None).rule(&state, raw).unwrap(), Rule::Once);
+        let auto = connection(Some(Rule::Auto));
+        assert_eq!(auto.rule(&state, raw).unwrap(), Rule::Auto);
+        assert!(
+            auto.rule(&state, Target::App(pkg, Capability::Tap, true))
+                .is_err()
+        );
+        let denied = connection(Some(Rule::Deny));
+        assert!(denied.rule(&state, raw).is_err());
+        assert!(denied.rule(&state, Target::Drag(pkg)).is_err());
+        assert_eq!(
+            denied
+                .rule(&state, Target::App(pkg, Capability::Tap, false))
+                .unwrap(),
+            Rule::Auto
+        );
+        owner.store.shutdown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unidentified_taps_need_separate_display_and_session_grants() {
+        let (_dir, owner, state, _) = scoped(false);
+        let package = "com.tencent.mobileqq";
+        let mut clients = AllowedClients::load(&owner.paths.allowed_clients_path).unwrap();
+        for c in &mut clients.clients {
+            c.policy.packages = Some(vec![package.into()]);
+            let apps = &mut c.policy.permissions.as_mut().unwrap().apps;
+            apps.clear();
+            let mut rules = phone_mcp_core::permissions::AppRules::uniform(Rule::Session);
+            rules.unidentified_tap = Some(Rule::Session);
+            apps.insert(package.into(), rules);
+        }
+        clients.save(&owner.paths.allowed_clients_path).unwrap();
+        let connection =
+            || ConnectionPermit::new(CancellationToken::new(), Some(clients.clients[0].clone()));
+        let link = connection();
+        let (_, _, mut vd) = crate::actuation::tests::test_display();
+        vd.owner = state.identity_scope.clone();
+        vd.foreground_pkg = Some(package.into());
+        owner.insert_vd_entry(vd.clone()).unwrap();
+        vd.display_id = 8;
+        vd.name = "other".into();
+        vd.created_seq = 2;
+        vd.input = Default::default();
+        owner.insert_vd_entry(vd).unwrap();
+        let commit = link.commit(&state).unwrap();
+        let manager = &owner;
+        let approve = |kind: &'static str| async move {
+            let mut answer = pending(manager, true).await;
+            let row = manager.approval_list().remove(0);
+            assert_eq!(row["operation"]["kind"], kind);
+            if kind == "unidentified_tap_session" {
+                assert_eq!(row["allow_once"], false);
+                assert!(row["duration_options"].is_array());
+                answer.source = Some(Source::Notification);
+                assert!(manager.resolve_approval(answer).await.is_err());
+                answer = pending(manager, true).await;
+            }
+            manager.resolve_approval(answer).await.unwrap();
+        };
+        let ordinary = Target::App(package, Capability::Tap, false);
+        assert!(
+            tokio::join!(
+                link.authorize(&state, Some(b"a"), &commit, "tap", ordinary),
+                approve("session")
+            )
+            .0
+            .unwrap()
+        );
+        let first = crate::actuation::vd_target(&state, 7).unwrap();
+        let second = crate::actuation::vd_target(&state, 8).unwrap();
+        let raw = Target::UnidentifiedTap(package, 7, &first);
+        let other = Target::UnidentifiedTap(package, 8, &second);
+        let ask = |session, target| link.authorize(&state, Some(session), &commit, "tap", target);
+        let confirm = || approve("unidentified_tap_session");
+        assert!(tokio::join!(ask(b"a", raw), confirm()).0.unwrap());
+        assert!(!ask(b"a", raw).await.unwrap());
+        assert!(tokio::join!(ask(b"b", raw), confirm()).0.unwrap());
+        assert!(tokio::join!(ask(b"a", other), confirm()).0.unwrap());
+        let separate = connection();
+        let permit = separate.commit(&state).unwrap();
+        assert!(
+            tokio::join!(
+                separate.authorize(&state, Some(b"a"), &permit, "tap", raw),
+                confirm()
+            )
+            .0
+            .unwrap()
+        );
+        owner.set_vd_human_lock(7, true).unwrap();
+        owner.set_vd_human_lock(7, false).unwrap();
+        assert_eq!(
+            owner.list_temporary_grants().unwrap()["connections"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let fresh = crate::actuation::vd_target(&state, 7).unwrap();
+        assert!(
+            tokio::join!(
+                ask(b"a", Target::UnidentifiedTap(package, 7, &fresh)),
+                confirm()
+            )
+            .0
+            .unwrap()
+        );
+        assert!(!ask(b"a", other).await.unwrap());
+        assert!(!ask(b"a", ordinary).await.unwrap());
+        // Changing control while a new approval is on screen retires it,
+        // including a rapid lock-unlock before the waiter is scheduled.
+        let interrupt = async {
+            let stale = pending(&owner, true).await;
+            owner.set_vd_human_lock(8, true).unwrap();
+            owner.set_vd_human_lock(8, false).unwrap();
+            stale
+        };
+        let (attempt, stale) = tokio::join!(ask(b"c", other), interrupt);
+        assert_eq!(attempt.unwrap_err().to_string(), "DISPLAY_CHANGED");
+        assert!(owner.resolve_approval(stale).await.is_err());
+        assert!(owner.approval_list().is_empty());
+        tokio::task::yield_now().await;
+        let history = owner.store.approval_history(false).await.unwrap();
+        assert_eq!(
+            history
+                .iter()
+                .filter(|e| e.lifetime == Some(Lifetime::DisplayChanged))
+                .count(),
+            4
+        );
+        assert_eq!(
+            history
+                .iter()
+                .filter(|e| e.lifetime == Some(Lifetime::Active))
+                .count(),
+            2
+        );
+        owner.store.shutdown();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn viewer_destroy_is_one_off_and_cannot_outlive_intervening_input() {
         let (_dir, owner, state, link) = scoped(true);
         let package = "org.example.calculator";
@@ -1497,7 +1824,10 @@ pub(super) mod tests {
         new.enrollment_id = Some(old.act_pin.clone());
         new.sha384 = "ab".repeat(48);
         new.act_pin = new.sha384.clone();
-        let mut current = AllowedClients { clients: vec![new] };
+        let mut current = AllowedClients {
+            clients: vec![new],
+            ..Default::default()
+        };
         let ordinary = ConnectionPermit::new(CancellationToken::new(), Some(old.clone()));
         assert!(ordinary.admit_request(false) && ordinary.admit_request(false));
         assert!(!ordinary.admit_request(true));
@@ -2049,7 +2379,7 @@ pub(super) mod tests {
         tokio::join!(viewer(), approve()).0.unwrap();
 
         // No disconnect or expiry. The next use of either grant must recheck the live pins.
-        AllowedClients { clients: vec![] }
+        AllowedClients::default()
             .save(&owner.paths.allowed_clients_path)
             .unwrap();
         for result in [mcp().await, viewer().await] {

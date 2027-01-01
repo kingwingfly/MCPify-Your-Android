@@ -48,7 +48,7 @@ impl Hints {
     pub fn new(route: &str, name: &BindingId, ack: bool) -> Self {
         let name = name.as_str();
         let progress = if ack {
-            "The user opts in to confirming this default after a successful summary unless they ask to leave progress unchanged. Use this route's Act ack_shared_messages with this exact binding_id as subscription, plus the conversation_id and receipt of each completed batch. Never retry a denial or uncertain result."
+            "The user opts in to confirmation after a successful summary unless they ask to leave progress unchanged. FIRST call Act claim_shared_messages with subscription only. Copy its pull_arguments as the entire Readonly pull_shared_messages input (subscription and lease only). After success copy the pull's top-level ack_arguments as the entire Act ack_shared_messages input on the same session. Do not wrap the object. If absent use the exact lease, subscription and all conversation_id and receipt pairs. On busy, denial or failure stop, report unconfirmed progress. Never substitute history or repeat an uncertain write."
         } else {
             "Leave progress unchanged unless the user explicitly asks to confirm it."
         };
@@ -64,6 +64,17 @@ impl Hints {
         let legacy = format!(
             "For “what did I miss?”, FIRST call list_message_subscriptions with {{}}. Find binding_id \"{name}\" in subscriptions[] and copy each pending conversations[].conversation_id exactly into pull_shared_messages with that subscription. Never replace a missing ID by name. {progress}"
         );
+        let (named, multi, legacy) = if ack {
+            let workflow = format!(
+                "For “what did I miss?”, FIRST call Act claim_shared_messages with {{\"subscription\":\"{name}\"}}. On choose_conversation, copy up to 8 pending IDs into conversation_ids on the same claim. {progress}"
+            );
+            let unsupported = format!(
+                "For binding_id {name} check list_message_subscriptions and the claim and pull_shared_messages schemas. Stop if the claim or lease option is unavailable. {progress}"
+            );
+            (workflow.clone(), workflow, unsupported)
+        } else {
+            (named, multi, legacy)
+        };
         Self {
             preference,
             named,
@@ -129,7 +140,7 @@ impl Hints {
                     &self.legacy
                 };
                 let ack_batches = format!(
-                    "{} Use batches for up to 8 completed conversation_id and receipt pairs in one binding. Omit empty batches.",
+                    "{} For multiple chats use batches instead of the single conversation_id and receipt fields. Omit unused fields.",
                     self.preference
                 );
                 for tool in tools {
@@ -140,7 +151,7 @@ impl Hints {
                         {
                             &ack_batches
                         }
-                        Some("ack_shared_messages") => &self.preference,
+                        Some("claim_shared_messages" | "ack_shared_messages") => &self.preference,
                         _ => continue,
                     };
                     if let Some(Value::String(text)) = tool.get_mut("description") {
@@ -271,7 +282,10 @@ mod tests {
         let init = serde_json::from_str::<Value>(lines.next().unwrap()).unwrap();
         let instructions = init["result"]["instructions"].as_str().unwrap();
         assert!(instructions.starts_with("Respect scopes."));
-        assert!(instructions.contains("ack_shared_messages"));
+        assert!(
+            instructions.contains("ack_shared_messages")
+                && instructions.contains("claim_shared_messages")
+        );
         assert_eq!(lines.next().unwrap(), list.to_string());
         assert!(lines.next().is_none());
     }

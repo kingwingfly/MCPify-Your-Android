@@ -877,7 +877,7 @@ async fn handle_ui_rpc(
                 Ok(status)
             }
             UiRpcCmd::SetRetention => state.set_retention(payload).await,
-            UiRpcCmd::ListApprovalHistory | UiRpcCmd::ClearApprovalHistory | UiRpcCmd::ListLauncherApps |
+            UiRpcCmd::ListApprovalHistory | UiRpcCmd::ClearApprovalHistory | UiRpcCmd::ListLauncherApps | UiRpcCmd::ManageAppPolicies |
             UiRpcCmd::ManageSubscriptions | UiRpcCmd::ListAgents | UiRpcCmd::DecideOperation | UiRpcCmd::ListTemporaryGrants | UiRpcCmd::EndTemporaryConnection | UiRpcCmd::EndTemporaryGrants | UiRpcCmd::DecideAgent | UiRpcCmd::SetAgentPolicy |
             UiRpcCmd::InspectWifi | UiRpcCmd::PairAgent | UiRpcCmd::StartLan | UiRpcCmd::StopLan | UiRpcCmd::RotateServer => {
                 if role != PeerRole::Bridge || state.mode != RuntimeMode::Root || state.is_identity_scoped() {
@@ -888,13 +888,20 @@ async fn handle_ui_rpc(
                 }
                 match cmd {
                     UiRpcCmd::InspectWifi => return crate::lan::wifi::inspect(state).await,
+                    UiRpcCmd::ManageAppPolicies => {
+                        let result = crate::app_policies::manage(&state.paths, payload)?;
+                        if crate::gate::probe_keyguard_locked().await {
+                            bail!("PHONE_LOCKED");
+                        }
+                        return Ok(result);
+                    }
                     UiRpcCmd::ListLauncherApps => {
-                        let apps = crate::launcher_apps::list(&state.paths.shell_helper_dex_path).await
+                        let result = state.launcher.list(&state.paths.shell_helper_dex_path, &payload).await
                             .map_err(|_| anyhow!("APP_LIST_UNAVAILABLE"))?;
                         if crate::gate::probe_keyguard_locked().await {
                             bail!("PHONE_LOCKED");
                         }
-                        return Ok(serde_json::json!({"apps": apps}));
+                        return Ok(result);
                     }
                     UiRpcCmd::ListApprovalHistory | UiRpcCmd::ClearApprovalHistory => {
                         let clear = cmd == UiRpcCmd::ClearApprovalHistory;
@@ -3041,6 +3048,7 @@ mod regressions {
         let (_dir, mut state) = fixture();
         for cmd in [
             UiRpcCmd::ListLauncherApps,
+            UiRpcCmd::ManageAppPolicies,
             UiRpcCmd::InspectWifi,
             UiRpcCmd::StartLan,
             UiRpcCmd::StopLan,

@@ -1,6 +1,7 @@
 mod act_auth;
 mod actuation;
 mod android;
+mod app_policies;
 mod authority;
 mod bridge_ipc;
 mod gate;
@@ -726,6 +727,13 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
     let tls_cfg = build_server_tls_config(&ca_pem, &srv_cert_pem, &srv_key_pem)?;
     let mut acceptor = TlsAcceptor::from(tls_cfg);
 
+    // Revoke retired chat grants before even the first connection can see a
+    // policy snapshot. No actor or listener is running during the reset.
+    let reset_queue =
+        mode == RuntimeMode::Root && storage::shared::subscriptions::discard_legacy_grants(&paths)?;
+    if mode == RuntimeMode::Root {
+        app_policies::initialize(&paths)?;
+    }
     // Ensure allowed_clients.toml exists and parses cleanly at startup
     let initial_clients = AllowedClients::load(&paths.allowed_clients_path)
         .with_context(|| format!("load allowlist {}", paths.allowed_clients_path.display()))?;
@@ -754,6 +762,11 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
         tokio::spawn(async move {
             let mut health_tick = tokio::time::interval(Duration::from_secs(15));
             let mut ttl_tick = tokio::time::interval(Duration::from_secs(3_600));
+            if reset_queue {
+                // The first tick is immediate. Leave existing messages untouched
+                // on queue reset, then follow the owner's normal hourly policy.
+                ttl_tick.reset();
+            }
             loop {
                 tokio::select! {
                     _ = bg_cancel.cancelled() => break,

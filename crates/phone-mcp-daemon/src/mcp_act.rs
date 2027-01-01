@@ -407,6 +407,7 @@ impl ActMcpServer {
             && policy.as_ref().is_some_and(|p| p.can_ack());
         if !ack_allowed {
             tool_router.remove_route("ack_shared_messages");
+            tool_router.remove_route("claim_shared_messages");
         }
         for tool in tool_router.list_all() {
             let can = |action| {
@@ -426,25 +427,43 @@ impl ActMcpServer {
                 _ => true,
             };
             if !enabled
-                || tool.name != "ack_shared_messages"
-                    && !(control
-                        && matches!(
-                            tool.name.as_ref(),
-                            "manage_virtual_display"
-                                | "read_scroll_feed"
-                                | "tap"
-                                | "swipe"
-                                | "press_key"
-                                | "input_text"
-                                | "launch_app"
-                                | "batch"
-                                | "handoff"
-                        ))
+                || !matches!(
+                    tool.name.as_ref(),
+                    "ack_shared_messages" | "claim_shared_messages"
+                ) && !(control
+                    && matches!(
+                        tool.name.as_ref(),
+                        "manage_virtual_display"
+                            | "read_scroll_feed"
+                            | "tap"
+                            | "swipe"
+                            | "press_key"
+                            | "input_text"
+                            | "launch_app"
+                            | "batch"
+                            | "handoff"
+                    ))
             {
                 tool_router.remove_route(&tool.name);
             }
         }
         Self { state, tool_router }
+    }
+
+    fn consumer(ctx: &RequestContext<RoleServer>) -> Result<subscriptions::Consumer, McpError> {
+        let transport = ctx
+            .extensions
+            .get::<ConnectionPermit>()
+            .and_then(ConnectionPermit::subscription_transport)
+            .ok_or_else(|| McpError::invalid_request("AGENT_REQUIRED", None))?;
+        let session = ctx
+            .extensions
+            .get::<http::request::Parts>()
+            .and_then(|p| p.headers.get("mcp-session-id"))
+            .map(|v| v.as_bytes())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| McpError::invalid_request("MISSING_MCP_SESSION", None))?;
+        Ok(subscriptions::Consumer::new(transport, session))
     }
 
     fn commit_permit(ctx: &RequestContext<RoleServer>) -> Result<ActCommit, McpError> {
@@ -473,7 +492,10 @@ impl ActMcpServer {
             ) && let Some(client) = access.subscription_client()
             {
                 let pkg = match target {
-                    Target::App(pkg, ..) | Target::Drag(pkg) | Target::Help(pkg) => Some(pkg),
+                    Target::App(pkg, ..)
+                    | Target::Drag(pkg)
+                    | Target::Help(pkg)
+                    | Target::UnidentifiedTap(pkg, ..) => Some(pkg),
                     _ => None,
                 };
                 return Setting::denied(&client.policy, self.state.mode, target)
@@ -659,8 +681,90 @@ fn map_elicitation_error(err: ElicitationError) -> McpError {
 #[tool_router]
 impl ActMcpServer {
     #[tool(
+        name = "claim_shared_messages",
+        description = "To advance progress, start with ONLY subscription (the binding_id). Omit other fields. On choose_conversation add conversation_ids. On claimed copy pull_arguments verbatim as the Readonly pull_shared_messages arguments. After a successful summary use its ack_arguments on this Act session. On busy or failure stop. Never substitute history. For renew, status or release supply action, subscription and lease only. Never retry ambiguous writes.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn claim_shared_messages(
+        &self,
+        Parameters(mut p): Parameters<subscriptions::Claim>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        self.check_access(&ctx)?;
+        let client = ctx
+            .extensions
+            .get::<ConnectionPermit>()
+            .and_then(ConnectionPermit::subscription_client)
+            .ok_or_else(|| McpError::invalid_request("AGENT_REQUIRED", None))?;
+        let owner = Self::consumer(&ctx)?;
+        let explain = |e: anyhow::Error| match e.to_string().as_str() {
+            "ACK_NOT_ALLOWED" => Setting::Binding.error(&self.state, None),
+            "EARLIER_ACCESS_REQUIRED" => McpError::invalid_request(
+                "EARLIER_ACCESS_REQUIRED: earlier work requires an authorized member or an owner skip",
+                None,
+            ),
+            "LEASE_UNAVAILABLE" => McpError::invalid_request("LEASE_UNAVAILABLE", None),
+            "SUBSCRIPTION_CHANGED" => McpError::invalid_request(
+                "SUBSCRIPTION_CHANGED: review progress before trying again",
+                None,
+            ),
+            _ => McpError::invalid_request(
+                "CLAIM_UNAVAILABLE: check membership and batch selection",
+                None,
+            ),
+        };
+        if p.needs_review() {
+            let query = subscriptions::Request::claim(
+                &self.state.paths,
+                client,
+                owner.clone(),
+                Self::commit_permit(&ctx)?,
+                p.clone(),
+            )
+            .map_err(input_error)?;
+            let resolved = self
+                .state
+                .store
+                .subscriptions(query)
+                .await
+                .map_err(explain)?;
+            self.check_access(&ctx)?;
+            if let Some(reply) = p.prepare(resolved).map_err(input_error)? {
+                return Ok(CallToolResult::success(vec![ContentBlock::text(
+                    reply.to_string(),
+                )]));
+            }
+            self.authorize(
+                &ctx,
+                "claim_shared_messages",
+                Target::Progress(&p.subscription),
+                false,
+            )
+            .await?;
+        }
+        let req = subscriptions::Request::claim(
+            &self.state.paths,
+            client,
+            owner,
+            Self::commit_permit(&ctx)?,
+            p,
+        )
+        .map_err(input_error)?;
+        let result = self.state.store.subscriptions(req).await.map_err(explain)?;
+        self.check_access(&ctx)?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            result.to_string(),
+        )]))
+    }
+
+    #[tool(
         name = "ack_shared_messages",
-        description = "Confirm completed pull_shared_messages results for one binding. Set subscription to the returned binding_id or current binding name. Provide conversation_id and receipt or batches containing 1 to 8 distinct {conversation_id, receipt} pairs. A failed check commits none. Only use after the requested work succeeds and the user wants subscription progress advanced. Changes only this subscription. On a stale or uncertain result check subscription status before continuing. Never retry a write automatically.",
+        description = "After successful processing only, copy the entire top-level ack_arguments object from the leased pull verbatim as this tool's arguments, without a wrapper. Keep the original Act session. Never combine single and multi-chat fields. Advances progress for all members. On failure report unconfirmed progress. Never repeat an uncertain write.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -690,20 +794,19 @@ impl ActMcpServer {
                 McpError::invalid_request("ACK_UNAVAILABLE", None)
             }
         })?;
-        p.subscription = resolved
+        p.subscription = resolved["binding_id"]
             .as_str()
             .ok_or_else(|| McpError::invalid_request("ACK_UNAVAILABLE", None))?
             .to_owned();
-        self.authorize(
-            &ctx,
-            "ack_shared_messages",
-            Target::Progress(&p.subscription),
-            false,
+        // Only the original, still-live claim can authorize this exact commit.
+        let request = subscriptions::Request::ack(
+            &self.state.paths,
+            client,
+            Self::consumer(&ctx)?,
+            Self::commit_permit(&ctx)?,
+            p,
         )
-        .await?;
-        let request =
-            subscriptions::Request::ack(&self.state.paths, client, Self::commit_permit(&ctx)?, p)
-                .map_err(|_| McpError::invalid_request("AGENT_REQUIRED", None))?;
+        .map_err(|_| McpError::invalid_request("AGENT_REQUIRED", None))?;
         let result = self.state.store.subscriptions(request).await.map_err(|_| {
             McpError::invalid_request(
                 "ACK_UNAVAILABLE: check subscription status and access before continuing",
@@ -1163,25 +1266,34 @@ impl ActMcpServer {
                 .await
                 .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
 
-        let mut observation = ActionScreen::prepare(
-            &self.state,
-            display_id,
-            &win_state.foreground_pkg,
-            resolved_snap.as_ref().zip(p.eid),
-            p.selector.as_ref(),
-            p.feedback.as_ref(),
-        )
-        .await?;
+        let pkg = win_state.foreground_pkg.as_str();
+        let protected = p.x.zip(p.y).filter(|_| {
+            self.state.mode == phone_mcp_core::types::RuntimeMode::Root
+                && actuation::SENSITIVE_RAW_TAP_PACKAGES.contains(&pkg)
+        });
+        let mut observation = if let Some((x, y)) = protected {
+            ActionScreen::coordinate(&self.state, &win_state, x, y, p.feedback.as_ref()).await?
+        } else {
+            ActionScreen::prepare(
+                &self.state,
+                display_id,
+                pkg,
+                resolved_snap.as_ref().zip(p.eid),
+                p.selector.as_ref(),
+                p.feedback.as_ref(),
+            )
+            .await?
+        };
         let resolved_el = observation.target.as_ref();
-        let (rx, ry) = if let Some(el) = resolved_el {
+        let (rx, ry) = if let (Some(x), Some(y)) = (p.x, p.y) {
+            let (disp_w, disp_h) = resolve_display_dimensions(&self.state, display_id).await;
+            validate_raw_tap_bounds(display_id, x, y, disp_w, disp_h)?;
+            (x, y)
+        } else if let Some(el) = resolved_el {
             let (w, h) = resolve_display_dimensions(&self.state, display_id).await;
             let [x, y] = el.center;
             validate_raw_tap_bounds(display_id, x as u32, y as u32, w, h)?;
             (x as u32, y as u32)
-        } else if let (Some(x), Some(y)) = (p.x, p.y) {
-            let (disp_w, disp_h) = resolve_display_dimensions(&self.state, display_id).await;
-            validate_raw_tap_bounds(display_id, x, y, disp_w, disp_h)?;
-            (x, y)
         } else {
             return Err(McpError::invalid_params(
                 "tap requires a selector, eid or both x and y",
@@ -1189,19 +1301,38 @@ impl ActMcpServer {
             ));
         };
 
-        let risk = tap_requires_elicitation(resolved_el, &win_state.foreground_pkg);
-        let waited = self
-            .authorize(
-                &ctx,
-                "tap",
-                Target::App(
-                    &win_state.foreground_pkg,
-                    Cap::Tap,
-                    risk.as_ref().is_some_and(|r| r.outbound),
-                ),
-                risk.is_some(),
-            )
-            .await?;
+        let mut risk = tap_requires_elicitation(resolved_el, pkg);
+        let simple = p.count == 1 && p.long_press_ms.is_none();
+        let target = if protected.is_some() && resolved_el.is_none() {
+            let before = intent
+                .target()
+                .ok_or_else(|| McpError::invalid_request("INVALID_DISPLAY_ID", None))?;
+            let target = Target::UnidentifiedTap(pkg, display_id, before);
+            // Only an explicit, protected-app policy may authorize an
+            // unlabelled single tap. Never reuse an ordinary app grant.
+            if simple
+                && ctx
+                    .extensions
+                    .get::<ConnectionPermit>()
+                    .is_some_and(|access| {
+                        use phone_mcp_core::permissions::Rule;
+                        matches!(
+                            access.rule(&self.state, target),
+                            Ok(Rule::Auto | Rule::Session)
+                        )
+                    })
+            {
+                risk = None;
+            }
+            target
+        } else {
+            if protected.is_some() && !simple && risk.is_none() {
+                risk = tap_requires_elicitation(None, pkg);
+            }
+            Target::App(pkg, Cap::Tap, risk.as_ref().is_some_and(|r| r.outbound))
+        };
+        intent.verify(&self.state).map_err(input_error)?;
+        let waited = self.authorize(&ctx, "tap", target, risk.is_some()).await?;
         if let Some(risk) = risk {
             let action = if p.count == 2 { "DOUBLE TAP" } else { "TAP" };
             let prompt = format!(
@@ -1230,9 +1361,19 @@ impl ActMcpServer {
         }
         if waited {
             intent.verify(&self.state).map_err(input_error)?;
-            observation
-                .recheck(&self.state, p.selector.as_ref())
-                .await?;
+            if let Some((x, y)) = protected {
+                let fresh =
+                    ActionScreen::coordinate(&self.state, &win_state, x, y, p.feedback.as_ref())
+                        .await?;
+                if !observation.same_point(&fresh) {
+                    return Err(McpError::invalid_request("TOCTOU_SNAPSHOT_STALE", None));
+                }
+                observation = fresh;
+            } else {
+                observation
+                    .recheck(&self.state, p.selector.as_ref())
+                    .await?;
+            }
             if resolved_snap
                 .as_ref()
                 .is_some_and(|s| self.state.snapshots.get(&s.snapshot_id).is_none())
@@ -1242,10 +1383,14 @@ impl ActMcpServer {
                     None,
                 ));
             }
-            // Re-verify per-display gate after waiting for user confirmation (prevents TOCTOU window switch!)
-            preflight_act_on_display(&self.state, display_id, Some(&win_state.foreground_pkg))
+        }
+        if waited || protected.is_some() {
+            let current = preflight_act_on_display(&self.state, display_id, Some(pkg))
                 .await
                 .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+            if protected.is_some() {
+                crate::ui_action::verify_tap_window(&win_state, &current)?;
+            }
         }
 
         self.check_access(&ctx)?;
@@ -1965,7 +2110,7 @@ impl ServerHandler for ActMcpServer {
     #[allow(deprecated)]
     fn get_info(&self) -> McpServerConfig {
         McpServerConfig::new(ServerCapabilities::builder().enable_tools().enable_logging().build())
-                .with_instructions("For chat summaries use the Readonly shared conversation tools. If unavailable, explain that the owner must share conversations in Prism Manager. Do not create displays, open apps or search local files as a fallback. For explicit screen tasks create your own display with package and observe=tree_or_image. Check launch.ready before acting. If false use wait_for. Otherwise inspect the returned screen when present. Pass display_id and the latest layout_id for coordinates when present. Use feedback for compact changes or feedback={image:true} for visual verification. Check editor focus with the same tap using feedback={condition:editor,wait_ms:700}. If typing is needed but the editor tree is unavailable, stop tapping. Use the returned main_screen_input handoff once. Do not ask again after handback. While help_requested or owner_assisting, stop input and follow the returned handoff wait arguments. After last_help=returned use the returned reopen arguments once if provided, adding observe=tree_or_image. Verify completed work on the new screen. Follow error.data.next. On review_access explain the missing permission and manager_path to the owner. For a missing tool check Readonly phone://status for this identity. Never repeat confirmed or uncertain writes. Stop on denied, unavailable or expired approval. Do not ask for help to bypass a denial. Phone-wide actions are reserved for the owner.")
+                .with_instructions("For chat summaries use the Readonly shared conversation tools. If unavailable, explain that the owner must select chats when binding this identity to a subscription in Prism Manager. Do not create displays, open apps or search local files as a fallback. For explicit screen tasks create your own display with package and observe=tree_or_image. Check launch.ready before acting. If false use wait_for. Otherwise inspect the returned screen when present. Pass display_id and the latest layout_id for coordinates when present. Use feedback for compact changes or feedback={image:true} for visual verification. Check editor focus with the same tap using feedback={condition:editor,wait_ms:700}. If typing is needed but the editor tree is unavailable, stop tapping. Use the returned main_screen_input handoff once. Do not ask again after handback. While help_requested or owner_assisting, stop input and follow the returned handoff wait arguments. After last_help=returned use the returned reopen arguments once if provided, adding observe=tree_or_image. Verify completed work on the new screen. Follow error.data.next. On review_access explain the missing permission and manager_path to the owner. For a missing tool check Readonly phone://status for this identity. Never repeat confirmed or uncertain writes. Stop on denied, unavailable or expired approval. Do not ask for help to bypass a denial. Phone-wide actions are reserved for the owner.")
     }
 
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {

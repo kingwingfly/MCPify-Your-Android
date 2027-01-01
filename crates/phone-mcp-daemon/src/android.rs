@@ -1992,20 +1992,20 @@ pub fn parse_wm_density(text: &str) -> Option<u32> {
     found
 }
 
+#[cfg(all(test, target_arch = "x86_64", target_env = "musl"))]
+pub(crate) use tests::guest_paths;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
-    #[tokio::test]
-    #[ignore = "only the disposable Android chat guest provides the shell worker pipes"]
-    async fn chat_guest() {
+    pub(crate) fn guest_paths() -> phone_mcp_core::config::ModePaths {
         use phone_mcp_core::{config::ModePaths, types::RuntimeMode};
         assert_eq!(
-            Command::new("/system/bin/getprop")
+            std::process::Command::new("/system/bin/getprop")
                 .arg("ro.boot.qemu")
                 .output()
-                .await
                 .unwrap()
                 .stdout,
             b"1\n"
@@ -2021,6 +2021,15 @@ mod tests {
         );
         let paths = ModePaths::for_mode(RuntimeMode::Root, Some(&dir));
         assert_eq!(std::env::current_exe().unwrap(), paths.bin_dir.join("chat"));
+        paths
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+    #[tokio::test]
+    #[ignore = "only the disposable Android chat guest provides the shell worker pipes"]
+    async fn chat_guest() {
+        use phone_mcp_core::types::RuntimeMode;
+        let paths = guest_paths();
         CHAT_GUEST_BIN.set(paths.bin_dir.clone()).unwrap();
         crate::init_tracing();
         crate::cmd_serve(RuntimeMode::Root, paths).await.unwrap();

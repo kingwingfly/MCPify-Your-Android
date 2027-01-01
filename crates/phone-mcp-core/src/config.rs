@@ -314,6 +314,11 @@ impl AllowedClientEntry {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllowedClients {
+    #[serde(
+        default,
+        skip_serializing_if = "crate::app_catalog::AppCatalog::is_empty"
+    )]
+    pub app_catalog: crate::app_catalog::AppCatalog,
     #[serde(default)]
     pub clients: Vec<AllowedClientEntry>,
 }
@@ -365,10 +370,12 @@ impl AllowedClients {
                 "incomplete or ambiguous agent certificate pair"
             );
         }
+        parsed.app_catalog.validate(&parsed.clients)?;
         Ok(parsed)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
+        self.app_catalog.validate(&self.clients)?;
         let s = toml::to_string_pretty(self)?;
         write_secret_file(path, s.as_bytes())
     }

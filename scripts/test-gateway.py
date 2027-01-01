@@ -328,20 +328,44 @@ transport = "direct"
     print("Persistent UID binding passed")
 
 
+def synthetic_policy(home, name, policy):
+    """Publish the two fixture leaves together. This can never grant queue membership."""
+    path = home / "pki/allowed_clients.toml"
+    require(home.name == "headless" and home.parent.name.startswith("prism-gateway-"),
+            "Expected the disposable Gateway fixture")
+    clients = tomllib.loads(path.read_text())["clients"]
+    pair = [entry for entry in clients if entry["label"] == name]
+    require(len(pair) == 2, "missing synthetic pair")
+    policy["revision"] = pair[0].get("policy", {}).get("revision", 0) + 1
+    for entry in pair:
+        entry["policy"] = policy
+
+    # Fixture values are ASCII strings, numbers, booleans and arrays of strings.
+    def render(value):
+        if isinstance(value, dict):
+            return "{" + ", ".join(f"{json.dumps(k)} = {render(v)}" for k, v in value.items()) + "}"
+        return json.dumps(value)
+
+    text = "clients = [" + ", ".join(map(render, clients)) + "]"
+    require(tomllib.loads(text)["clients"] == clients, "fixture policy serialization")
+    temporary = path.with_suffix(".fixture")
+    temporary.touch(mode=0o600, exist_ok=False)
+    temporary.write_text(text)
+    temporary.replace(path)
+
+
 def prepare_headless(root, binaries):
     """Create a temporary phone, one identity per approval policy and the matching routes."""
     home = root / "headless"
     roles = {"limited": "allowed_apps", "report": "phone", "screen": "phone", "interruption": "phone", "refresh": "phone",
-             "old": "desktop", "off": "read_only"}
+             "burst": "phone", "old": "desktop", "off": "read_only"}
     phone = prepare(root, home.name, roles, binaries)
     phone[0][2] = "root"  # Disposable local data directory. No privileged OS operations.
     cfg = home / "gateway.toml"
     cfg.touch(mode=0o600)
     prefix = "ssh-" + secrets.token_hex(4)
     routes = []
-    clients = tomllib.loads((home / "pki/allowed_clients.toml").read_text())["clients"]
     for name, mode in roles.items():
-        identity = next(c for c in clients if c["label"] == name and c["role"] == "act")
         fields = {"approval": mode, "packages": ["org.example.calculator"],
                   "shared_threads": [TEST_THREAD] if name in ("off", "limited", "screen", "report") else []}
         if name != "old":
@@ -353,20 +377,18 @@ def prepare_headless(root, binaries):
                          text="deny", submit="deny", destroy="deny")
             fields["permissions"] = dict(
                 apps={} if report else {"org.example.calculator": rules},
-                bindings={}, progress="session" if report else "deny", message_packages=None,
+                bindings={}, progress="session" if report else "deny",
                 viewer="off" if report else "view", viewer_destroy=False)
             if report:
                 fields["packages"] = []
-        policy = json.dumps(fields).encode()
-        run(*phone[0], "authority", "policy", "--name", name, "--sha384", identity["sha384"],
-            "--set-approval", "--set-shared-threads", data=policy)
+        synthetic_policy(home, name, fields)
         routes.append(f'[[route]]\nname="{prefix}-{name}"\nprofile="../{name}/proxy.toml"\n'
                       'transport="direct"\naccess="act"\nauto_preview=true\n')
     cfg.write_text("".join(routes))
     return phone, cfg, prefix
 
 
-def check_message_wait(phone, cfg, reader):
+def check_no_membership(reader):
     """Use a synthetic empty grant. Never query a real phone or a desktop profile."""
     def read(seq, **fields):
         params = {"name": "read_shared_messages", "arguments": {"conversation_id": TEST_THREAD, **fields}}
@@ -380,42 +402,20 @@ def check_message_wait(phone, cfg, reader):
     pull = call(reader, "tools/call", {"name": "pull_shared_messages",
         "arguments": {"subscription":"default","conversation_id":TEST_THREAD}}, 11)
     require("SUBSCRIPTION_UNAVAILABLE" in json.dumps(pull), "pull without owner opt-in")
-    start = data(read(3))
-    require(not start["messages"] and start["coverage"]["chat_history_complete"] == "unknown",
-            "empty captures were treated as a complete chat")
-    before = time.monotonic()
-    page = data(read(4, after_cursor=start["cursor"], query="fixture", wait_ms=120))
-    require(page["wait_timed_out"] and not page["messages"] and time.monotonic() - before >= .10,
-            "message wait did not respect its deadline")
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        waiting = pool.submit(read, 5, after_cursor=page["cursor"], wait_ms=20000)
-        time.sleep(.3)
-        require(not waiting.done(), "message wait ended before revocation")
-        clients = tomllib.loads((cfg.parent / "pki/allowed_clients.toml").read_text())["clients"]
-        current = next(c for c in clients if c["label"] == "off" and c["role"] == "act")
-        policy = {**current["policy"], "shared_threads": []}
-        run(*phone[0], "authority", "policy", "--name", "off", "--sha384", current["sha384"],
-            "--set-shared-threads", data=json.dumps(policy).encode())
-        try:
-            reply = waiting.result(timeout=5)
-        except (BrokenPipeError, EOFError):
-            pass
-        except RuntimeError as error:
-            require(str(error) == "stdio proxy exited", "revocation failed to close the message wait")
-        else:
-            require("error" in reply, "message wait returned data after revocation")
-    print("Bounded shared-message wait and live access revocation passed")
+    for args in ({}, {"query":"fixture","wait_ms":120,"after_cursor":"0"*88}):
+        require("SHARED_CONVERSATION_UNAVAILABLE" in json.dumps(read(3, **args)),
+                "a policy without a membership permitted an inbox read")
+    print("An orphaned grant cannot read or wait for messages")
 
 
-def set_refresh_policy(phone, cfg, *, display, share):
+def set_refresh_policy(cfg, *, display, share):
     clients = tomllib.loads((cfg.parent / "pki/allowed_clients.toml").read_text())["clients"]
     current = next(c for c in clients if c["label"] == "refresh" and c["role"] == "act")
     policy = current["policy"]
     policy["acknowledge"] = share
     policy["display_access"] = display
     policy["shared_threads"] = [TEST_THREAD] if share else []
-    run(*phone[0], "authority", "policy", "--name", "refresh", "--sha384", current["sha384"],
-        "--set-approval", "--set-shared-threads", data=json.dumps(policy).encode())
+    synthetic_policy(cfg.parent, "refresh", policy)
 
 
 def wait_catalog(p, timeout=26):
@@ -493,7 +493,7 @@ def check_headless(root, binaries, wait_for_expiry=False):
                     guidance = reply["result"]["instructions"]
                     require(subscription in guidance and ("after a successful summary" in guidance) == ack,
                             "client did not get its own progress preference")
-                    targets = {"ack_shared_messages"} if role == "act" else {
+                    targets = {"claim_shared_messages","ack_shared_messages"} if role == "act" else {
                         "list_message_subscriptions", "pull_shared_messages"}
                     require({t["name"] for t in tools if subscription in t["description"]} == targets,
                             "client hints missing or attached to unrelated tools")
@@ -515,7 +515,7 @@ def check_headless(root, binaries, wait_for_expiry=False):
         params = {"name": "manage_virtual_display", "arguments": {"op": "list"}}
         binding_a, binding_b = "b:" + "1"*32, "b:" + "2"*32
         client("off", allowed=False)
-        check_message_wait(phone, cfg, client("off", "readonly"))
+        check_no_membership(client("off", "readonly"))
         first = client("limited", "readonly", subscription=binding_a, ack=True)
         second = client("limited", "readonly", subscription=binding_b, fmt="agy")
         direct = call(second, "tools/call", {"name": "pull_shared_messages",
@@ -571,7 +571,7 @@ def check_headless(root, binaries, wait_for_expiry=False):
         report = client("report")
         def names(p):
             return {t["name"] for t in call(p, "tools/list", {}, 8)["result"]["tools"]}
-        require(names(report) == {"ack_shared_messages"}, "message-only Act leaked screen control")
+        require(names(report) == {"claim_shared_messages","ack_shared_messages"}, "message-only Act leaked screen control")
         require(names(client("report", "readonly")) == {"list_message_subscriptions", "pull_shared_messages",
                 "list_shared_conversations", "read_shared_messages"}, "message-only reader leaked screen access")
         def denied(reply, permission, identity):
@@ -615,7 +615,7 @@ def check_headless(root, binaries, wait_for_expiry=False):
         before = names(act), names(viewer)
         require("tap" in before[0] and "read_shared_messages" not in before[1], "wrong initial tools")
         for display, shared in (("view", True), ("view", False), ("control", False)):
-            set_refresh_policy(phone, cfg, display=display, share=shared)
+            set_refresh_policy(cfg, display=display, share=shared)
             for p in (act, viewer):
                 wait_catalog(p)
             current = names(act)
@@ -688,9 +688,19 @@ def check_headless(root, binaries, wait_for_expiry=False):
             print("Fresh connection after cancellation and real phone approval timeout passed")
 
         ack = call(limited, "tools/call", {"name":"ack_shared_messages","arguments":{
-            "subscription":"default","conversation_id":TEST_THREAD,"receipt":"0"*88}}, 12)
+            "subscription":"default","lease":"0"*32,"conversation_id":TEST_THREAD,"receipt":"0"*88}}, 12)
         require("ACK_UNAVAILABLE" in json.dumps(ack), "signed Act accepted an unknown subscription")
         print("Explicit subscription opt-in and refusal of invalid signed acknowledgements passed")
+
+        # First stdio session consumes seven signed requests including SSE.
+        # Reconnect immediately so discovery exceeds the ten-request burst.
+        burst = client("burst")
+        for seq in range(3, 6):
+            require("result" in call(burst, "tools/list", {}, seq), "initial catalog unavailable")
+        burst.terminate()
+        burst.wait(timeout=4)
+        client("burst")
+        print("Act discovery after an immediate reconnect passed")
 
         # A transport loss while the phone is waiting for consent must finish the
         # original RPC promptly, even if the local stdio connection is still open.

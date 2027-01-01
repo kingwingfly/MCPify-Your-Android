@@ -17,8 +17,11 @@ use crate::state::DaemonState;
 const SCROLL_MAX_PAGES_HARD: u32 = 8;
 const SCROLL_BUDGET: Duration = Duration::from_secs(25);
 
-/// Messaging / commerce packages where blind raw (x, y) tap without an `eid` requires Elicitation.
+/// Messaging / commerce apps with a separate rule for unidentified taps.
 pub const SENSITIVE_RAW_TAP_PACKAGES: &[&str] = &[
+    // The offline AVD probe alternates between a canvas and real controls.
+    #[cfg(all(test, target_arch = "x86_64", target_env = "musl"))]
+    "io.local.prismchatprobe",
     "com.tencent.mm",
     "com.tencent.mobileqq",
     "com.taobao.taobao",
@@ -205,7 +208,7 @@ pub fn check_act_gate_with_state(
 
 /// The app and coordinate space must survive both a window probe and any
 /// delay between actions. Timestamps and cached artwork may change freely.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VdTarget {
     owner: Option<String>,
     created_seq: u64,
@@ -219,20 +222,25 @@ pub(crate) struct VdTarget {
     pub(crate) dpi: u32,
 }
 
+impl From<&crate::state::ManagedVdEntry> for VdTarget {
+    fn from(vd: &crate::state::ManagedVdEntry) -> Self {
+        Self {
+            owner: vd.owner.clone(),
+            created_seq: vd.created_seq,
+            worker_gen: vd.worker_gen,
+            app_epoch: vd.app_epoch,
+            input_revision: vd.input.revision,
+            layout_id: vd.input.layout_id.clone(),
+            app_exited: vd.app_exited,
+            width: vd.width,
+            height: vd.height,
+            dpi: vd.dpi,
+        }
+    }
+}
+
 pub(crate) fn vd_target(state: &DaemonState, id: u32) -> Result<VdTarget> {
-    let Some(target) = state.input_view(id, |vd| VdTarget {
-        owner: vd.owner.clone(),
-        created_seq: vd.created_seq,
-        worker_gen: vd.worker_gen,
-        app_epoch: vd.app_epoch,
-        input_revision: vd.input.revision,
-        layout_id: vd.input.layout_id.clone(),
-        app_exited: vd.app_exited,
-        width: vd.width,
-        height: vd.height,
-        dpi: vd.dpi,
-    })?
-    else {
+    let Some(target) = state.input_view(id, |vd| VdTarget::from(vd))? else {
         if state.is_identity_scoped() && state.recent_vd_tombstone(id).is_none() {
             bail!("INVALID_DISPLAY_ID: select a virtual display owned by this agent");
         }
@@ -261,6 +269,10 @@ pub(crate) struct InputIntent {
 }
 
 impl InputIntent {
+    pub(crate) fn target(&self) -> Option<&VdTarget> {
+        self.before.as_ref()
+    }
+
     pub(crate) fn observe(state: &DaemonState, id: u32) -> Result<Self> {
         let before = (id > 0).then(|| vd_target(state, id)).transpose()?;
         let writes = *Self::try_turn(state, id)?;
@@ -862,6 +874,15 @@ pub(crate) mod tests {
             )
             .is_none()
         );
+
+        // In QQ a coordinate alone still requires review even for the same spot as Search.
+        let qq = "com.tencent.mobileqq";
+        let search = sample_el(13, Some("搜索"), None, Some("search_btn"));
+        let send = sample_el(14, Some("发送"), None, Some("send_btn"));
+        assert!(tap_requires_elicitation(Some(&search), qq).is_none());
+        let raw = tap_requires_elicitation(None, qq).unwrap();
+        assert!(!raw.outbound && raw.keyword.is_none());
+        assert!(tap_requires_elicitation(Some(&send), qq).unwrap().outbound);
 
         // Raw (x, y) without eid requires L2 in SENSITIVE_RAW_TAP_PACKAGES (including PDD), not in Launcher3/Bili
         assert!(tap_requires_elicitation(None, "com.tencent.mm").is_some());

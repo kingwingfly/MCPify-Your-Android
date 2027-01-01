@@ -96,6 +96,9 @@ final class ApprovalPrompt {
     private String summary(boolean zh) {
         switch (detail == null ? "" : detail) {
             case "viewer": return zh ? "投屏控制" : "Viewer control";
+            case "claim_shared_messages":
+                if (kind != Kind.SESSION) return zh ? "领取并确认这一批消息" : "Claim and confirm one batch";
+                return zh ? "会话授权 · 领取并确认消息" : "Session · Claim and confirm batches";
             case "ack_shared_messages":
                 if (kind != Kind.SESSION) return zh ? "确认本次订阅进度" : "Confirm progress once";
                 return zh ? "会话授权 · 确认订阅进度" : "Session · Confirm subscription progress";
@@ -108,6 +111,7 @@ final class ApprovalPrompt {
             case "input":
             case "input_text": return zh ? "输入文字" : "Enter text";
             case "tap": return zh ? "点按" : "Tap";
+            case "unidentified_tap_session": return zh ? "会话授权 · 未识别点按" : "Session · Unidentified taps";
             case "double_tap": return zh ? "双击" : "Double tap";
             case "long_press": return zh ? "长按" : "Long press";
             case "swipe": return zh ? "滑动" : "Swipe";
@@ -202,7 +206,8 @@ final class ApprovalPrompt {
                     pin == null || !pin.matches("[0-9a-f]{96}") ||
                     name == null || name.isEmpty() || (!privateDisplay && (seconds < 1 || seconds > 56)) ||
                     !(help || privateDisplay || "once".equals(kind) || "session".equals(kind) || "viewer".equals(kind) ||
-                      "tap".equals(kind) || "double_tap".equals(kind) || "swipe".equals(kind) || "input".equals(kind))) continue;
+                      "unidentified_tap_session".equals(kind) || "tap".equals(kind) || "double_tap".equals(kind) ||
+                      "swipe".equals(kind) || "input".equals(kind))) continue;
             List<Object> choices = MiniJson.getList(row, "duration_options");
             ApprovalPrompt prompt = new ApprovalPrompt(request, pin, name, seconds, op,
                     Boolean.TRUE.equals(row.get("allow_once")), choices != null && choices.size() > 1);

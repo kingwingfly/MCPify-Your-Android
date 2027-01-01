@@ -291,6 +291,29 @@
   }
   .binding-rows { background:var(--surface-container); border-radius:14px; padding-inline:12px; }
   .binding-rows:empty { display:none; }
+  .queue-card { border-radius:16px; background:var(--surface-container); padding:0 12px; }
+  .queue-card + .queue-card { margin-top:10px; }
+  .queue-title { display:flex; align-items:center; gap:8px; padding-top:12px; }
+  .queue-title strong { overflow-wrap:anywhere; font-size:1.0625rem; }
+  .queue-title .glyph,.queue-card .catalog-item > .glyph:first-child { color:var(--primary); width:22px; flex:none; }
+  .queue-overview,.queue-controls { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+  .queue-overview { flex-wrap:wrap; padding-block:5px 4px; overflow-wrap:anywhere; font-size:.9375rem; color:var(--muted); }
+  .queue-overview strong { color:var(--primary); font-variant-numeric:tabular-nums; font-weight:560; }
+  .queue-card .access-sub { display:block; margin-top:3px; }
+  .queue-card .binding-rows { padding:0; background:none; }
+  .queue-card .binding-rows .catalog-item strong { font-size:1rem; }
+  .queue-card .catalog-item { border:0; }
+  .queue-controls { padding-block:4px; border-top:1px solid var(--border); }
+  .queue-controls .btn { padding-inline:8px; }
+  .queue-controls .icon-btn { flex:none; min-width:44px; min-height:44px; }
+  .queue-controls .icon-btn svg { stroke-width:3.6; stroke-linecap:round; }
+  .queue-actions button { min-height:52px; }
+  .queue-actions .danger { color:var(--danger); }
+  .subscription-start { margin:10px 0 14px; }
+  .queue-name-error { min-height:1.5em; color:var(--danger); margin-bottom:6px; }
+  .catalog-card .new-queue { width:100%; margin-top:8px; justify-content:center; color:var(--primary); }
+  .subscription-choice .joined-note { flex:none; font-size:.875rem; color:var(--muted); }
+  .subscription-choice:disabled { opacity:.65; }
   .binding-rows .catalog-item { padding:11px 0; gap:8px; }
   .binding-rows .catalog-item:first-child { border-top:none; }
   .binding-rows .catalog-item strong { font-size:1.0625rem; }
@@ -310,7 +333,6 @@
   .catalog-item .access-sub:empty { display:none; }
   .catalog-item .access-sub.warning { color:var(--danger); }
   .catalog-item:disabled { opacity:.6; }
-  #definitionRows { min-height:0; height:min(60dvh,500px); }
   #definitionRows .search-input, .share-search input, .scope-search input, #auditSearch {
     background:var(--surface-container); border-radius:20px; padding-inline:14px; min-width:0;
   }
@@ -1069,6 +1091,43 @@
     gap:8px; padding:6px; background:var(--surface-container); color:var(--primary);
     border-radius:16px; line-height:1.2; font-weight:600;
   }
+  #appPolicyLink { grid-column:1 / -1; justify-content:flex-start; }
+  #appPolicyLink .glyph:last-child { margin-inline-start:auto; }
+  #policyListScrim .sheet { height:min(80dvh,680px); }
+  #policyEditScrim .sheet { height:min(76dvh,630px); }
+  #policyRemoveScrim .sheet { height:min(60dvh,480px); }
+  #policyListBody, #policyEditBody, #policyRemoveBody { flex:1; }
+  #policyEditScrim .access-footer { display:flex; gap:10px; }
+  #policyEditScrim .access-footer button { min-width:0; padding-inline:12px; overflow-wrap:anywhere; }
+  #policyEditDone { flex:1; }
+  #policyDelete { max-width:46%; }
+  #policyRemoveName { overflow-wrap:anywhere; font-weight:600; }
+  #policyRemoveBody .access-sub { margin:6px 0; }
+  #policyRemoveBody .btn { flex:none; }
+  #policyListBody .audit-row { gap:10px; }
+  #policyListBody .audit-name { display:block; text-align:start; }
+  .policy-pick { display:flex; align-items:center; flex:1; min-width:0; gap:12px; min-height:44px; }
+  .policy-pick .audit-name { flex:1; min-width:0; overflow-wrap:anywhere; }
+  .policy-chip { display:flex; align-items:center; justify-content:center; min-width:44px; min-height:44px;
+    border-radius:50%; background:var(--surface-tonal); color:var(--primary); }
+  .policy-chip .glyph { color:inherit; }
+  .policy-users { padding:12px 14px; background:var(--surface-tonal); border-radius:16px; overflow-wrap:anywhere; }
+  .review-app > .access-sub { display:block; overflow-wrap:anywhere; }
+  .policy-users bdi, .policy-summary { display:block; line-height:1.5; overflow-wrap:anywhere; }
+  .policy-users + .field-label { margin-top:16px; }
+  #policyEditBody .scope-link { margin-block:12px 4px; }
+  #policyEditBody .form-value { margin-top:6px; width:100%; }
+  #policyEditBody .policy-buttons { display:flex; flex-wrap:wrap; gap:8px; margin-top:16px; }
+  .policy-summary, #policyEditBody .audit-row { padding-inline:4px; }
+  #policyListScrim .access-sub, #policyEditScrim .access-sub { overflow-wrap:anywhere; }
+  #policyListBody .access-setting { margin:0; justify-content:space-between; }
+  #policyListBody .access-setting input { flex:none; }
+  .linked-policies .policy-summary { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
+  .policy-pick input { flex:none; width:22px; height:22px; appearance:none; display:grid; place-content:center; border:2px solid var(--muted); border-radius:6px; margin:0; }
+  .policy-pick input:checked { background:var(--primary); border-color:var(--primary); }
+  .policy-pick input:checked::after { content:""; width:10px; height:5px; transform:translateY(-1px) rotate(-45deg);
+    border:solid var(--primary-ink); border-width:0 0 2px 2px; }
+  .policy-state { font-size:.9375rem; color:var(--muted); padding:5px 2px 12px; }
   .access-shortcuts button:active, .audit-row:active { background:var(--surface-tonal); }
   .access-shortcuts .glyph { flex:none; width:20px; height:20px; }
   #liveCount { font-size:.875rem; font-variant-numeric:tabular-nums; line-height:1.45;
@@ -1079,9 +1138,9 @@
   :is(#grantsScrim,#auditScrim) .access-heading > div { flex:1; }
   #auditSearch { width:calc(100% - 36px); margin:0 18px 10px; flex:none; }
   .audit-row { display:flex; align-items:center; gap:12px; width:100%; text-align:start; padding:14px 2px; border-bottom:1px solid var(--border); }
-  .audit-row > span:first-child, .grant-row strong { flex:1; min-width:0; overflow-wrap:anywhere; }
+  .audit-row > .audit-name, .grant-row strong { flex:1; min-width:0; overflow-wrap:anywhere; }
   .audit-row .glyph { color:var(--muted); width:18px; height:18px; flex:none; }
-  .audit-row > span:nth-child(2) { flex:none; color:var(--muted); font-size:.9375rem; }
+  .audit-row > .audit-count { flex:none; color:var(--muted); font-size:.9375rem; }
   #auditDetailScrim .access-heading > div { flex:1; overflow-wrap:anywhere; }
   #grantsScrim .grant-row header strong { flex:auto; }
   #grantsScrim .grant-row header { gap:4px 10px; }
@@ -1284,7 +1343,12 @@
   .scope-link > span:last-of-type { margin-inline-start:auto; font-size:.9375rem; color:var(--muted); flex:none; }
   .scope-link .glyph { width:18px; height:18px; flex:none; color:var(--muted); }
   .scope-link.add-scope { border:0; color:var(--primary); }
-  .scope-apps .access-setting { border-top:1px solid var(--border); }
+  .scope-link.by-binding { gap:6px; }
+  .scope-link.by-binding .scope-count { display:flex; flex:0 1 auto; align-items:center; gap:6px; text-align:end; }
+  .by-binding .scope-count b {
+    color:var(--primary); background:var(--surface); font-size:.875rem;
+    font-variant-numeric:tabular-nums; border-radius:12px; padding:3px 7px;
+  }
   .scope-apps .scope-count { font-variant-numeric:tabular-nums; }
   .scope-candidates { flex:1; min-height:0; }
   .scope-search { flex:none; padding:0 18px 10px; }
@@ -1299,6 +1363,17 @@
   }
   .app-row:has(:checked) { background:var(--surface-tonal); }
   .app-row input { flex:none; }
+  .launcher-icon {
+    display:grid; place-items:center; flex:none; width:40px; height:40px; border-radius:12px;
+    overflow:hidden; color:var(--primary); font-size:1.125rem; font-style:normal; font-weight:640;
+  }
+  .launcher-icon:empty { background:var(--surface-tonal); }
+  .launcher-icon:empty::before { content:attr(data-letter); }
+  .launcher-icon img { display:block; width:100%; height:100%; pointer-events:none; }
+  @media(max-width:360px) {
+    .app-row, .audit-row { gap:8px; }
+    .audit-row .launcher-icon { width:34px; height:34px; }
+  }
   .app-row > span { min-width:0; flex:1; }
   .app-row bdi { display:block; font-weight:600; overflow-wrap:anywhere; line-height:1.3; }
   .app-row .access-sub, .app-summary .access-sub { overflow-wrap:anywhere; line-height:1.35; }
@@ -1309,8 +1384,12 @@
   .app-summary p { margin:.55rem 0; line-height:1.25; }
   .scope-editor .danger { margin-top:12px; }
   #scopeEditorBody { min-height:0; }
-  #scopeEditorScrim[data-kind="bindings"] .scope-editor { min-height:120px; }
-  #scopeEditorScrim[data-kind="bindings"] .scope-choice:first-of-type { margin-top:12px; }
+  /* Loading, empty and populated results share a viewport. Only the list scrolls. */
+  #scopeEditorScrim[data-kind="bindings"] .sheet { height:min(68dvh,560px); }
+  #scopeEditorScrim[data-kind="preview"] .sheet { height:min(80dvh,700px); }
+  #scopeEditorScrim:is([data-kind="bindings"],[data-kind="preview"]) #scopeEditorBody { flex:1; }
+  #scopeEditorScrim[data-kind="bindings"] .scope-editor > .scope-choice { border:0; padding-top:0; }
+  .binding-options-title { margin:14px 0 8px; color:var(--primary); font-weight:600; }
   #scopeEditorScrim .access-sub.mono { overflow-wrap:anywhere; }
   #scopeAppsScrim .app-note { color:var(--muted); margin:8px 2px; }
   #scopeAppsScrim .btn-tonal { margin:6px 0; width:100%; overflow-wrap:anywhere; }
@@ -1344,7 +1423,12 @@
   .agent-policy .renewal + .access-sub { margin-top: 12px; }
   .share-entry { width: 100%; text-align: start; background: none; color: var(--text); border-top: 1px solid var(--border); }
   .share-entry .glyph { color: var(--muted); }
-  #subscriptionPanel { min-height:0; height:min(61dvh,530px); }
+  .share-entry .membership-caption { display:block; margin-top:4px; line-height:1.45;
+    min-height:1.45em; overflow-wrap:anywhere; white-space:pre-line; }
+  .sheet:has(> #subscriptionPanel:not(.hidden)), #shareScrim .sheet, #definitionScrim .sheet {
+    height:min(84dvh,710px);
+  }
+  #subscriptionPanel, #sharePicker, #definitionRows { flex:1; min-height:0; }
   #subscriptionPanel .sub-tools, .subscription-row summary, .sub-progress, .sub-chat {
     display:flex; align-items:center; justify-content:space-between; gap:10px;
   }
@@ -1407,7 +1491,6 @@
   .sub-chat { border-top:1px solid var(--border); padding:12px 0; }
   .sub-chat span:first-child { min-width:0; overflow-wrap:anywhere; }
   .sub-chat span:last-child { flex:none; }
-  #sharePicker { min-height:0; height:min(61dvh,530px); }
   .share-note { padding: 0 2px 12px; font-size: .9375rem; line-height: 1.45; color: var(--muted); }
   .share-tools { background:var(--surface); }
   @media (min-height:580px) {
@@ -1480,6 +1563,11 @@
   #confirmDesc { font-size: 1rem; margin-block: 10px 16px; line-height: 1.55; overflow-wrap: anywhere; }
   #confirmChats:not(:empty) { max-height:none; overflow:visible; padding:0 14px; margin-bottom:16px; }
   #confirmChats:empty { display:none; }
+  .join-review { display:grid; gap:9px; line-height:1.4; }
+  .join-review strong { color:var(--text); font-size:1.0625rem; }
+  .join-review small { font-size:.9375rem; }
+  .join-review > span { display:flex; align-items:flex-start; gap:9px; }
+  .join-review .glyph { flex:none; width:20px; color:var(--primary); }
   #confirmSheetScrim .btn { border-radius: 24px; }
   #confirmSheetScrim .btn-ghost { background: var(--surface-container); color: var(--text); }
   @media (max-width: 23rem) {
@@ -1491,38 +1579,34 @@
   }
 
   /* Bottom sheets */
-  .sheet-scrim { display: flex; z-index: 30; align-items: flex-end; justify-content: center; overscroll-behavior: contain; }
+  .sheet-scrim { display: flex; z-index: 30; align-items: flex-end; justify-content: center; overflow:clip; overscroll-behavior: contain; }
   .sheet-scrim::before { content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none; }
   .sheet-scrim:not(.open), .sheet-scrim[inert], .drawer:not(.open) { pointer-events: none; }
   .sheet {
     width: 100%;
     max-width: 580px;
-    max-height: calc(100dvh - var(--inset) - 14px - var(--depth,0) * clamp(22px,5dvh,46px));
+    --available: calc(100dvh - var(--inset) - 14px - var(--depth,0) * clamp(22px,5dvh,46px));
+    max-height: min(var(--available),var(--parent-limit,100dvh),var(--sheet-limit,100dvh));
     overflow-y: auto;
     overscroll-behavior: none;
     background: var(--surface);
     border-radius: 26px 26px 0 0;
     padding: 0 20px calc(max(16px, env(safe-area-inset-bottom)) + 10px);
-    transform: translateY(100%);
-    transform-origin: center top;
-    transition: transform var(--settle), box-shadow var(--settle), scrollbar-color .2s;
+    transform: translateY(calc(100% + 24px));
+    transition: transform var(--settle), scrollbar-color .2s;
   }
-  .sheet-scrim.open .sheet { transform: none; }
-  .sheet-scrim.open.stacked .sheet { box-shadow:0 -6px 24px #00000016; }
+  .sheet-scrim.open .sheet { transform: translateY(0); }
+  .sheet-scrim.stacked .sheet { box-shadow:0 -4px 16px #00000016; }
   .sheet-scrim.open.stacked::before { opacity:calc(.5 * var(--shade,1)); }
-  .sheet-scrim.open.covered .sheet {
-    transform:translateY(calc((3px - var(--lift,0px)) * (1 - var(--reveal,0))))
-      scale(calc(1 - .025 * (var(--back,1) - var(--reveal,0))));
-    box-shadow:0 36px var(--surface);
-  }
-  .sheet-scrim .access-heading { transition:opacity .14s; }
+  .sheet-scrim .access-heading { transition:opacity var(--settle); }
   .sheet-scrim.open.covered.edge-only .access-heading { opacity:var(--reveal,0); }
   .sheet-scrim.revealing :is(.sheet,.access-heading) { transition:none; }
   .sheet-scrim.open.covered .sheet-handle::before { background:var(--muted); }
   .sheet-scrim .access-body { min-height:0; overflow-anchor:none; }
   #scopeAppsScrim .sheet { height:min(86dvh,760px); }
-  #scopeEditorScrim .sheet { max-height:min(80dvh,calc(100dvh - var(--inset) - 14px - var(--depth,1) * clamp(22px,5dvh,46px))); }
-  #scopeOptionsScrim .sheet { max-height:min(70dvh,calc(100dvh - var(--inset) - 14px - var(--depth,1) * clamp(22px,5dvh,46px))); }
+  #scopeEditorScrim .sheet { --sheet-limit:80dvh; }
+  #scopeOptionsScrim .sheet { --sheet-limit:70dvh; }
+  #scopeOptions { grid-auto-rows:max-content; }
   .sheet-scrim.stacked .access-heading { padding-bottom:13px; }
   .sheet-scrim .access-heading .card-title, #scopeOptionsTitle, #confirmTitle {
     display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;
@@ -1893,6 +1977,7 @@
         </button>
       </div>
       <div class="access-shortcuts hidden" id="accessShortcuts">
+        <button id="appPolicyLink" class="hidden" onclick="openAppLibrary()"></button>
         <button onclick="showAppsAudit()" id="auditLink"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"/></svg><span data-i18n="by_app"></span></button>
         <button onclick="showLiveAccess()" id="grantsLink"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 6v6l4 2"/></svg><span data-i18n="sessions"></span><span id="liveCount"></span></button>
       </div>
@@ -2308,6 +2393,49 @@
       </div>
       <div id="sharePicker" class="access-body"></div>
       <div class="access-footer"><button class="btn btn-primary btn-full" id="shareDone" onclick="finishSharePicker(true)"></button></div>
+    </section>
+  </div>
+
+  <div class="sheet-scrim" id="policyListScrim" inert onclick="if(event.target===this)closeAppLibrary()">
+    <section class="sheet access-sheet" role="dialog" aria-modal="true" aria-labelledby="policyListTitle">
+      <div class="sheet-handle"></div>
+      <div class="access-heading">
+        <div><div class="card-title" id="policyListTitle"></div><div class="access-sub" id="policyListSubtitle"></div></div>
+        <button class="icon-btn" data-label="btn_cancel" onclick="closeAppLibrary()"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+      </div>
+      <div id="policyListBody" class="access-body"></div>
+      <div class="access-footer"><button class="btn btn-primary btn-full" id="policyListDone" onclick="applyAppSelection()"></button></div>
+    </section>
+  </div>
+
+  <div class="sheet-scrim" id="policyEditScrim" inert onclick="if(event.target===this)closeAppPolicy()">
+    <section class="sheet access-sheet" role="dialog" aria-modal="true" aria-labelledby="policyEditTitle">
+      <div class="sheet-handle"></div>
+      <div class="access-heading">
+        <div><div class="card-title" id="policyEditTitle"></div><div class="access-sub" id="policyEditSubtitle"></div></div>
+        <button class="icon-btn" data-label="btn_cancel" onclick="closeAppPolicy()"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+      </div>
+      <div id="policyEditBody" class="access-body"></div>
+      <div class="access-footer">
+        <button class="btn btn-danger hidden" id="policyDelete" onclick="removeAppPolicy()"></button>
+        <button class="btn btn-primary" id="policyEditDone" onclick="saveAppPolicy()"></button>
+      </div>
+    </section>
+  </div>
+
+  <div class="sheet-scrim" id="policyRemoveScrim" inert onclick="if(event.target===this)closePolicyRemoval()">
+    <section class="sheet access-sheet" role="dialog" aria-modal="true" aria-labelledby="policyRemoveTitle">
+      <div class="sheet-handle"></div>
+      <div class="access-heading">
+        <div class="card-title" id="policyRemoveTitle"></div>
+        <button class="icon-btn" data-label="btn_cancel" onclick="closePolicyRemoval()"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+      </div>
+      <div class="access-body" id="policyRemoveBody">
+        <bdi id="policyRemoveName"></bdi>
+        <div class="access-sub" id="policyRemoveHint" aria-live="polite"></div>
+        <div id="policyRemoveRows"></div>
+      </div>
+      <div class="access-footer"><button class="btn btn-danger btn-full" id="policyRemoveDone" onclick="removeAppPolicy()"></button></div>
     </section>
   </div>
 
@@ -2986,19 +3114,28 @@
   // Sheets are ordered from parents to children in the document. Keep each
   // parent mounted and scrollable at the same position, but inert under a child.
   function showSheet(scrim) {
+    scrim.exit=null;
+    scrim.querySelector('.sheet').style.removeProperty('height');
     scrim.classList.add('open');
     syncScrollLock();
   }
 
   function hideSheet(scrim, cleanup) {
+    const sheet=scrim.querySelector('.sheet');
+    // Outgoing content may be reused by the next dialog. Keep this frame's
+    // dimensions until it has passed the bottom edge, even on a quick Back.
+    sheet.style.height=getComputedStyle(sheet).height;
     const exit=Symbol();
     scrim.exit=exit;
     scrim.inert=true;
     scrim.classList.remove('open');
     syncScrollLock();
-    if (!cleanup) return;
-    const motion=scrim.querySelector('.sheet').getAnimations();
-    const finish=()=>{ if (exit===scrim.exit && !scrim.classList.contains('open')) cleanup(); };
+    const motion=sheet.getAnimations().filter(a=>a.transitionProperty==='transform');
+    const finish=()=>{
+      if (exit!==scrim.exit || scrim.classList.contains('open')) return;
+      sheet.style.removeProperty('height');
+      cleanup?.();
+    };
     if (motion.length) Promise.allSettled(motion.map(a=>a.finished)).then(finish);
     else finish();
   }
@@ -3013,6 +3150,8 @@
 
   function closeUtility(scrim) {
     if (scrim.id === 'auditScrim') {
+      auditPage?.icons?.close();
+      renderedRows.delete(document.getElementById('auditRows'));
       auditPage=null;
       const search=document.getElementById('auditSearch');
       search.blur();
@@ -3055,6 +3194,14 @@
       closeConfirm();
       return;
     }
+    if(appLibrary) {
+      if(activeScopeChoice)return closeScopeOptions();
+      if(appPicker?.card.editingScope)return finishScopeEditor(false);
+      if(appPicker)return closeAppPicker();
+      if(appLibrary.removing)return closePolicyRemoval();
+      if(appLibrary.editor)return closeAppPolicy();
+      return closeAppLibrary();
+    }
     const requests=document.querySelector('#requestsScrim.open');
     if(requests)return closeUtility(requests);
     if (document.getElementById('accessScrim').classList.contains('open')) {
@@ -3089,28 +3236,29 @@
 
   function layoutSheets() {
     const layers=[...document.querySelectorAll('.sheet-scrim.open')];
+    const step=Math.max(22,Math.min(46,innerHeight*.05));
+    let parentHeight=0;
     layers.forEach((scrim,i)=>{
-      const back=layers.length-1-i;
-      scrim.inert=back>0;
-      scrim.classList.toggle('covered',back>0);
+      const covered=i<layers.length-1;
+      scrim.inert=covered;
+      scrim.classList.toggle('covered',covered);
       scrim.classList.toggle('stacked',i>0);
       scrim.style.setProperty('--depth',i);
-      scrim.style.setProperty('--back',back);
+      // Reserve the step in the incoming sheet. Never move or scale the
+      // parent to make room for a taller child. A very short parent can be
+      // covered so that a confirmation still has usable space.
+      if(i && parentHeight-step>=Math.min(340,innerHeight*.55))
+        scrim.style.setProperty('--parent-limit',Math.floor(parentHeight-step)+'px');
+      else scrim.style.removeProperty('--parent-limit');
+      const height=scrim.querySelector('.sheet').offsetHeight;
+      if(i)layers[i-1].classList.toggle('edge-only',parentHeight-height<70);
+      parentHeight=height;
     });
-    // Reveal the edge of a shorter parent even when its next sheet is tall.
-    let below=0;
-    for (const scrim of layers.reverse()) {
-      const h=scrim.querySelector('.sheet').offsetHeight;
-      const lift=Math.max(0,below-h);
-      scrim.style.setProperty('--lift',lift+'px');
-      scrim.classList.toggle('edge-only',h+lift-below<70);
-      below=h+lift+Math.min(40,innerHeight*.05);
-    }
   }
   window.addEventListener('resize', layoutSheets);
   if (window.ResizeObserver) {
     const sheetSizes=new ResizeObserver(entries=>{
-      if(entries.some(e=>e.target.closest('.sheet-scrim.open.stacked')))layoutSheets();
+      if(entries.some(e=>e.target.closest('.sheet-scrim.open:is(.stacked,.covered)')))layoutSheets();
     });
     document.querySelectorAll('.sheet-scrim > .sheet').forEach(sheet=>sheetSizes.observe(sheet));
   }
@@ -5344,7 +5492,7 @@
         const status=[b.paused && localText('已暂停','Paused'),b.gap && localText('历史有缺失','History gap'),
           b.pending===null && localText('无读取权限','No access')].filter(Boolean);
         return `<div class="catalog-item"><span>${escapeHtml(b.identity)}
-          <span class="access-sub">${escapeHtml(b.name)}${status.length?' · '+status.join(' · '):''}</span></span>
+          <span class="access-sub">${[b.name==='default'&&consumerGroups?'':escapeHtml(b.name),...status].filter(Boolean).join(' · ')}</span></span>
           ${b.pending===null ? '' : `<b class="pending-badge${b.pending?'':' done'}">${localText(b.pending+' 条待处理',b.pending+' pending')}</b>`}</div>`;
       }).join('');
       const single=s.source_count===1;
@@ -5394,7 +5542,7 @@
       const desc=single ? localText('这是唯一来源。删除整个订阅及其所有绑定和进度。','This is the only source. Delete the entire subscription, all bindings and their progress.')
         : localText('所有绑定将停止接收此会话，并清除它在各绑定中的进度。其他会话不变。','Stop delivery and remove progress for this chat across all bindings. Other chats stay unchanged.');
       openConfirm(title+' · '+s.title,chatScope(s.conversation_id)+' · '+page.title+' · '+labelBindings(s.bindings.length)+'\n'+desc+
-        localText('保留消息和读取权限。',' Messages and access stay.'),run(async()=>{
+        localText('保留手机消息，撤销这份订阅授予的相关读取权限。',' Keep messages and remove the corresponding access through this subscription.'),run(async()=>{
           const res=await callRpc('manage_subscriptions',change);
           showToast(res.ok ? localText('订阅已更新','Subscriptions updated') : accessFailure(res.error));
         }));
@@ -5642,12 +5790,14 @@
   function accessIcon(name) {
     const path = {
       phone:'M7 2h10q2 0 2 2v16q0 2-2 2H7q-2 0-2-2V4q0-2 2-2M11 18h2',
+      identity:'M16 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0M4 21v-1a8 6 0 0 1 16 0v1Z',
       desktop:'M4 4h16q2 0 2 2v10H2V6q0-2 2-2M1 19h22',
       sources:'m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5',
       refresh:'M20 4v6h-6M4 20v-6h6M4.6 9a8 8 0 0 1 15-1L20 10M4 14l.4 2a8 8 0 0 0 15-1',
       link:'M10 13a5 5 0 0 0 7 .1l3.1-3.1a5 5 0 0 0-7.1-7l-1.8 1.8M14 11a5 5 0 0 0-7-.1L3.9 14a5 5 0 0 0 7.1 7l1.8-1.8',
       edit:'m15 5 4 4M3 21l5-1L21 7a2 2 0 0 0 0-3l-1-1a2 2 0 0 0-3 0L4 16z',
       plus:'M5 12h14M12 5v14',
+      more:'M5 12h.01M12 12h.01M19 12h.01',
       allowed_apps:'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z',
       read_only:'M2 12Q12-3 22 12 12 27 2 12M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
       next:'m9 6 6 6-6 6',
@@ -5660,6 +5810,9 @@
 
   let approvalGroup = 0;
   function approvalSelect(selected, existing = false) {
+    if (hasAppPolicies && !existing) return `<input type="radio" checked hidden class="approval-mode" value="disabled">
+      <strong>${localText('仅配对','Pair only')}</strong>
+      <div class="access-sub">${localText('配对后再关联应用策略或加入绑定。','After pairing, assign app policies or join a binding.')}</div>`;
     const modes = existing ? ['phone','allowed_apps','read_only'] : scopedAccess?['disabled','read_only','phone']:['phone','read_only'];
     const group = 'approval-' + (++approvalGroup);
     const labels = {
@@ -5690,7 +5843,7 @@
   })[level];
   function accessSummary(policy) {
     const level = displayLevel(policy);
-    const display = level === 'control' ? approvalLabel(policy?.approval === 'allowed_apps' ? 'allowed_apps' : 'phone',true) : displayLabel(level);
+    const display = !hasAppPolicies && level === 'control' ? approvalLabel(policy?.approval === 'allowed_apps' ? 'allowed_apps' : 'phone',true) : displayLabel(level);
     const count = policy?.shared_threads?.length || 0;
     if (!count) return display;
     return display + ' · ' + localText(count+' 个会话', count === 1 ? '1 chat' : count+' chats');
@@ -5698,12 +5851,24 @@
 
   // A draft lives only on its own identity card. Opening an app or a binding
   // takes a copy. Closing that subpage discards its own uncommitted edits.
-  let scopedAccess=false;
+  let scopedAccess=false, hasAppPolicies=false, appLibrary=null;
   const actionKeys=['launch','tap','swipe','text','key','submit','destroy'];
+  let protectedTapApps=new Set();
+  const unknownTapWarning=()=>localText('无法识别按钮时，点按可能直接发送消息或购买商品。','An unidentified tap could send a message or make a purchase.');
+  const unknownTapRule=rules=>{
+    const order=['deny','once','session','auto'];
+    return order[Math.min(order.indexOf(rules.tap),order.indexOf(rules.unidentified_tap??'once'))]||'deny';
+  };
   const uniformRules=rule=>Object.fromEntries(actionKeys.map(k=>[k,rule]));
+  function appPreset(pkg,rules) {
+    if(!rules||!actionKeys.every(k=>rules[k]===rules.tap))return null;
+    if(protectedTapApps.has(pkg)&&unknownTapRule(rules)!==rules.tap)return null;
+    return rules.tap;
+  }
   const ruleNames=()=>({deny:localText('禁止','Deny'),once:localText('每次确认','Ask each time'),
     session:localText('会话确认','Per session'),auto:localText('自动允许','Automatic')});
   const actionNames=()=>({launch:localText('启动与重开','Launch & reopen'),tap:localText('点按','Tap'),
+    unidentified_tap:localText('未识别点按','Unidentified tap'),
     swipe:localText('滑动与拖动','Swipe & drag'),text:localText('输入文字','Type text'),
     key:localText('按键','Press keys'),submit:localText('发送与提交','Send & submit'),destroy:localText('销毁副屏','Destroy display')});
   function scopedModel(policy) {
@@ -5731,26 +5896,34 @@
   }
 
   function openScopeOptions(button) {
-    if(activeScopeChoice || button.disabled || !editingAgent || agentSaving)return;
+    if(activeScopeChoice || button.disabled || (!editingAgent && !appLibrary?.editor) || agentSaving)return;
     const scrim=document.getElementById('scopeOptionsScrim');
     const options=document.getElementById('scopeOptions');
     const binding=button.dataset.permission.startsWith('b:');
-    const progress=binding||button.dataset.permission==='progress';
-    const labels=binding?{inherit:localText('默认','Default'),...ruleNames()}:
+    const progress=binding||['progress','membership'].includes(button.dataset.permission);
+    const labels=binding&&!consumerGroups?{inherit:localText('默认','Default'),...ruleNames()}:
       button.hasAttribute('data-mixed')?{mixed:mixedLabel(),...ruleNames()}:ruleNames();
     const help={
       mixed:localText('保留原有规则，新应用默认禁止此操作','Keep each rule. Block this action for new apps.'),
       inherit:localText('沿用当前的进度设置','Use the default progress setting'),
-      deny:localText('不允许，也不发起审批','Block without asking'),
-      once:localText('每次操作前在手机上确认','Ask on the phone before each action'),
+      deny:progress&&consumerGroups?localText('仅可查看，不领取任务','Read only, without reserving work'):localText('不允许，也不发起审批','Block without asking'),
+      once:progress&&consumerGroups?localText('每批确认一次，包含领取和完成','Approve each batch once, from claim to completion'):localText('每次操作前在手机上确认','Ask on the phone before each action'),
       session:progress?localText('本次连接按绑定授权，可选时长','Choose a duration for this binding and connection'):
         localText('本次连接按应用授权，可选时长','Choose a duration for this app and connection'),
       auto:progress?localText('允许自动确认进度','Allow progress updates without asking'):
         localText('敏感操作仍需单独确认','Sensitive actions still ask')
     };
+    if(button.dataset.permission==='unidentified_tap') {
+      help.once=localText('在 Manager 逐次核对坐标','Review each tap in Manager');
+      help.session=localText('单独授权当前连接和副屏。接手后失效。','Approve this connection and display separately. Ends on takeover.');
+      help.auto=unknownTapWarning();
+    } else if(button.dataset.permission==='tap') {
+      help.auto=localText('自动点按普通控件。未识别点按另行设置。','Allow ordinary controls. Unidentified taps can have a separate rule.');
+    }
     activeScopeChoice=button;
     button.setAttribute('aria-expanded','true');
-    document.getElementById('scopeOptionsTitle').textContent=button.firstElementChild.textContent;
+    document.getElementById('scopeOptionsTitle').textContent=button.dataset.permission==='progress'
+      ?localText('默认进度确认','Default progress approval'):button.firstElementChild.textContent;
     options.innerHTML=Object.entries(labels).map(([rule,label])=>
       `<button class="scope-option" type="button" role="radio" aria-checked="${button.value===rule}"
         value="${rule}" onclick="closeScopeOptions(this.value)">
@@ -5780,6 +5953,13 @@
       `<label class="seg-btn"><input class="${type}" type="radio" name="${type}" value="${key}" ${current===key?'checked':''}>${label}</label>`).join('')}</div>`;
   }
 
+  function existingAppScope(item) {
+    if(!item?.policy || item.app_policies?.length || displayLevel(item.policy)==='off')return '';
+    const packages=item.policy.packages;
+    if(packages==null)return localText('当前遵循全局应用限制','Global app limits apply');
+    return packages.length?localText('当前单独授权 '+packages.length+' 个应用',packages.length+' apps granted directly'):'';
+  }
+
   function scopedPermissions(item,metrics) {
     const policy=item.policy, model=scopedModel(policy);
     const levels={off:localText('关闭','Off'),view:localText('仅观看','View'),control:localText('可操作','Control')};
@@ -5789,21 +5969,26 @@
     <section class="permission-block">
       <h3>${accessIcon('messages')}${localText('捕获的消息','Captured messages')}</h3>
       ${shareButton(policy)}
-      ${scopeChoice('progress',localText('确认进度','Progress'),model.progress)}
-      <button class="scope-link by-binding" onclick="openScopeEditor(this,'bindings')"><span>${localText('按绑定设置','By binding')}</span><span class="scope-count"></span>${accessIcon('next')}</button>
+      <button class="scope-link by-binding" onclick="openScopeEditor(this,'bindings')" aria-haspopup="dialog">
+        <span>${consumerGroups?localText('领取与确认','Claim and confirm'):localText('确认进度','Progress')}</span><span class="scope-count"></span>${accessIcon('next')}</button>
       ${Array.isArray(model.message_packages)?`<label class="access-setting"><span><strong>${localText('保留原消息来源限制','Keep previous source limits')}</strong>
         <span class="access-sub">${escapeHtml(model.message_packages.join(', ')||localText('禁止所有来源','No sources'))}</span></span>
         <input class="keep-sources" type="checkbox" role="switch" checked></label>`:''}
-      ${metrics?'':subscriptionButton()}
+      ${metrics&&!consumerGroups?'':subscriptionButton()}
     </section>
     <section class="permission-block">
       <h3>${accessIcon('allowed_apps')}${display}</h3>
-      ${scopeSegments('display-access',display,levels,displayLevel(policy))}
+      ${hasAppPolicies?`<div class="scope-apps linked-policies">
+        <button class="scope-link" onclick="openAppLibrary(this)">
+          <span>${localText('应用策略','App policies')}</span>
+          <span class="scope-count">${item.apps_paused?localText('已暂停','Paused'):displayLabel(displayLevel(policy))}</span>${accessIcon('next')}
+        </button>
+        <span class="access-sub policy-summary">${item.app_policies?.length?escapeHtml(item.app_policies.join(' · ')):
+          existingAppScope(item)||localText('未关联策略，点击选择或新建。','Choose or create a policy to grant access.')}</span>
+      </div>`:`${scopeSegments('display-access',display,levels,displayLevel(policy))}
       <div class="scope-apps">
         <button class="scope-link add-scope" onclick="openAppPicker(this)"><span>${localText('选择应用','Choose apps')}</span><span class="scope-count"></span>${accessIcon('next')}</button>
-        <label class="access-setting"><span><strong>${localText('未单独设置的应用','Unlisted apps')}</strong><span class="access-sub scope-other"></span></span>
-          <input class="other-apps" type="checkbox" role="switch" ${policy.packages==null?'checked':''}></label>
-      </div>
+      </div>`}
     </section>
     <section class="permission-block">
       <h3>${accessIcon('desktop')}${viewer}</h3>
@@ -5816,28 +6001,31 @@
   }
 
   function scopedDraft(card) {
-    const display_access=card.querySelector('.display-access:checked').value;
+    const display_access=card.linkedPolicy?displayLevel(card.linkedPolicy):card.querySelector('.display-access:checked').value;
     const shared_threads=chosenThreads(card.querySelector('.share-entry[data-ids]'));
     const permissions=JSON.parse(JSON.stringify(card.scope));
-    permissions.progress=shared_threads.length?card.querySelector('[data-permission=progress]').value:'deny';
-    if (!shared_threads.length) permissions.bindings={};
+    if (!shared_threads.length) {
+      permissions.progress='deny';
+      permissions.bindings={};
+    }
     if (!card.querySelector('.keep-sources:checked')) permissions.message_packages=null;
     permissions.viewer=card.querySelector('.viewer-mode:checked').value;
     permissions.viewer_destroy=permissions.viewer==='control' && card.querySelector('.viewer-destroy input').checked;
     const acknowledge=permissions.progress!=='deny'||Object.values(permissions.bindings).some(r=>r!=='deny');
-    const packages=card.querySelector('.other-apps').checked?null:Object.keys(permissions.apps);
+    const packages=card.linkedPolicy?(card.linkedPolicy.packages??null):Object.keys(permissions.apps);
     return {packages,auto_renew:card.querySelector('.renew').checked,approval:display_access==='control'||acknowledge?'phone':'read_only',
       shared_threads,display_access,acknowledge,permissions};
   }
 
   // Mirrors the daemon's intersection for composite actions. The preview
   // only describes the draft. It never issues a grant or predicts a window check.
-  function effectiveApp(rules, control, viewer) {
+  function effectiveApp(rules, control, viewer, pkg) {
     const order=['deny','once','session','auto'];
     const effective=(...keys)=>!control?'deny':
       order[Math.min(...keys.map(k=>order.indexOf(rules[k])))]||'deny';
     const names=actionNames();
     const actions=actionKeys.filter(k=>k!=='submit').map(k=>[k==='swipe'?localText('滑动','Swipe'):names[k],effective(k)]);
+    if(protectedTapApps.has(pkg))actions.push([names.unidentified_tap,control?unknownTapRule(rules):'deny']);
     actions.push([localText('拖动','Drag'),effective('tap','swipe')]);
     const submits=[['tap',localText('点按发送','Tap send')],['text',localText('输入并提交','Type & submit')],['key',localText('回车','Enter')]];
     if (submits.every(([key])=>effective(key,'submit')==='deny')) {
@@ -5880,12 +6068,22 @@
       if(old!==next)change(name,ruleNames()[old],ruleNames()[next],order.indexOf(next)-order.indexOf(old));
     };
     level(localText('副屏','Displays'),before.display_access,after.display_access);
-    flag(localText('未单独设置的应用','Unlisted apps'),before.packages==null,after.packages==null);
+    flag(localText('允许访问列表外应用','Allow apps outside this list'),before.packages==null,after.packages==null);
     for(const pkg of new Set([...Object.keys(a.apps),...Object.keys(b.apps)])) {
       const title=appLabelFor(pkg,labels?.get(pkg)), name=title===pkg?pkg:title+' · '+pkg;
       const old=appAccess(before,pkg,a), next=appAccess(after,pkg,b);
       if(!!old!==!!next)push(name+(next?localText(' · 新增副屏访问',' · Display access added'):localText(' · 移除副屏访问',' · Display access removed')),next?1:-1);
       if(!next)continue;
+      if(protectedTapApps.has(pkg)) {
+        const from=old?.control?unknownTapRule(old.rules):'deny', to=next.control?unknownTapRule(next.rules):'deny';
+        const label=name+' · '+actionNames().unidentified_tap;
+        rule(label,from,to);
+        if(from===to && old){
+          const saved=old.rules.unidentified_tap??'once', chosen=next.rules.unidentified_tap??'once';
+          if(saved!==chosen)rule(label+localText('（受点按限制）',' (limited by Tap)'),saved,chosen);
+        }
+        if(from!==to && ['auto','session'].includes(to))push(unknownTapWarning(),1);
+      }
       const changes=new Map();
       for(const k of actionKeys){
         const from=old?.control?old.rules[k]:'deny', to=next.control?next.rules[k]:'deny';
@@ -5943,7 +6141,7 @@
     if(packages==null)apps.push([null,uniformRules('session')]);
     const rows=blocked?note(level==='off'?displayLabel('off'):localText('未允许任何应用','No apps allowed')):
       apps.map(([pkg,rules])=>{
-        const {actions,desktop}=effectiveApp(rules,control,p.viewer);
+        const {actions,desktop}=effectiveApp(rules,control,p.viewer,pkg);
         const title=pkg?appLabelFor(pkg,appLabels?.get(pkg)):localText('其他应用','Other apps');
         const groups=['auto','session','once','deny'].map(rule=>{
           const matches=actions.filter(([,r])=>r===rule).map(([label])=>label);
@@ -5963,12 +6161,12 @@
       const count=chats.length;
       messages=note(localText('只读脱敏消息 · 已选 '+count+' 个会话',count+' selected · Read masked messages'))+
         (p.message_packages?note(localText('保留原消息来源限制','Previous source limits apply')):'')+
-        line(localText('默认进度确认','Default progress'),labels[p.progress]);
+        (consumerGroups?'':line(localText('默认进度确认','Default progress'),labels[p.progress]));
       const overrides=Object.entries(p.bindings);
       if(overrides.length) {
         const names=new Map((bindings||[]).map(row=>[row.binding_id,row.subscription]));
         messages+='<div class="review-bindings">'+overrides.map(([id,rule],i)=>
-          line(names.get(id)||localText('绑定例外 ','Override ')+(i+1),labels[rule])).join('')+'</div>';
+          line(names.get(id)||(consumerGroups?localText('绑定 ','Binding '):localText('绑定例外 ','Override '))+(i+1),labels[rule])).join('')+'</div>';
       }
     }
     return section('allowed_apps',localText('应用与副屏','Apps & displays'),rows+restrictions)+desktop+
@@ -5977,15 +6175,14 @@
 
   function updateScopedCard(card) {
     if (card.editingScope) return;
-    const level=card.querySelector('.display-access:checked').value, control=level==='control';
+    const level=card.linkedPolicy?displayLevel(card.linkedPolicy):card.querySelector('.display-access:checked').value, control=level==='control';
     const disabled=level==='off';
-    card.querySelector('.scope-apps').classList.toggle('hidden',disabled);
-    const other=card.querySelector('.other-apps').checked;
-    card.querySelector('.scope-other').textContent=!other?localText('禁止','Blocked'):control?
-      localText('手机会话确认，敏感操作另行确认。','Phone session. Sensitive actions still ask.'):displayLabel('view');
-    const configured=Object.keys(card.scope.apps).length;
-    card.querySelector('.add-scope .scope-count').textContent=configured
-      ?localText(configured+' 个已设置',configured+' configured'):localText('未设置','None');
+    if(!card.linkedPolicy) {
+      card.querySelector('.scope-apps').classList.toggle('hidden',disabled);
+      const configured=Object.keys(card.scope.apps).length;
+      card.querySelector('.add-scope .scope-count').textContent=configured
+        ?localText(configured+' 个已设置',configured+' configured'):localText('未设置','None');
+    }
     for (const input of card.querySelectorAll('.viewer-mode')) {
       input.disabled=input.value!=='off' && (disabled || input.value==='control' && !control);
       if(input.checked&&input.disabled)card.querySelector('.viewer-mode[value='+(disabled?'off':'view')+']').checked=true;
@@ -5996,13 +6193,23 @@
       ?localText('默认观看。切换控制后首次输入需手机确认，仍受应用权限限制。','Starts in view mode. Control requires phone approval and follows app limits.')
       :viewer==='view'?localText('电脑可观看，不能发送输入。','The desktop can watch without sending input.'):localText('不向电脑投屏。','Desktop viewing is off.');
     const hasChats=chosenThreads(card.querySelector('.share-entry[data-ids]')).length>0;
-    const progress=card.querySelector('[data-permission=progress]');
-    progress.disabled=!hasChats;
-    if(!hasChats){setScopeChoice(progress,'deny');card.scope.bindings={};}
+    if(!hasChats){card.scope.progress='deny';card.scope.bindings={};}
     const binding=card.querySelector('.by-binding');
     binding.disabled=!hasChats;
     const count=Object.keys(card.scope.bindings).length;
-    binding.querySelector('.scope-count').textContent=count?localText(count+' 项例外',count+' overrides'):localText('使用默认值','Default');
+    const exceptions=localText(count+' 个绑定单独设置',count===1?'1 override':count+' overrides');
+    const rule=card.scope.progress;
+    const summary={deny:localText('禁止','Deny'),once:localText('每次确认','Ask'),session:localText('会话确认','Session'),auto:localText('自动','Auto')};
+    binding.setAttribute('aria-label',[localText('确认进度','Progress updates'),ruleNames()[rule],count&&exceptions].filter(Boolean).join(' · '));
+    binding.querySelector('.scope-count').innerHTML=summary[rule]+
+      (count?`<b aria-label="${exceptions}">+${count}</b>`:'');
+    if(consumerGroups) {
+      const active=Object.values(card.scope.bindings).filter(rule=>rule!=='deny').length;
+      const detail=active?localText(active+' 个可处理',active+' can process'):localText('仅读取','Read only');
+      binding.querySelector('.scope-count').textContent=detail;
+      binding.setAttribute('aria-label',localText('领取与确认','Claim and confirm')+' · '+detail);
+      binding.classList.toggle('hidden',!hasChats);
+    }
     const dirty=JSON.stringify(scopedDraft(card))!==initialAccess;
     const save=document.getElementById('saveAccessBtn');
     save.disabled=!dirty;
@@ -6014,12 +6221,16 @@
 
   function scopePreset(button,rule) {
     const panel=button.closest('.scope-editor');
-    for(const input of panel.querySelectorAll('.scope-choice'))setScopeChoice(input,rule);
+    for(const input of panel.querySelectorAll('.scope-choice')){
+      // A broad preset cannot opt the owner into unreviewed coordinates.
+      if(input.dataset.permission==='unidentified_tap')continue;
+      setScopeChoice(input,rule);
+    }
     showScopePreset(panel);
   }
 
   function showScopePreset(panel) {
-    const values=[...panel.querySelectorAll('.scope-choice')].map(s=>s.value);
+    const values=[...panel.querySelectorAll('.scope-choice:not([data-permission=unidentified_tap])')].map(s=>s.value);
     for(const btn of panel.querySelectorAll('[data-preset]')) {
       const active=values.every(v=>v===btn.dataset.preset);
       btn.classList.toggle('active',active);
@@ -6034,13 +6245,105 @@
       !['io.local.phonebridge','io.local.phonecapture','io.local.vdhost'].includes(pkg);
   }
 
+  function launcherIcon(pkg,name) {
+    const letter=Array.from(name.trim())[0]||pkg[0];
+    return `<i class="launcher-icon" data-app="${escapeHtml(pkg)}" data-letter="${escapeHtml(letter.toUpperCase())}" aria-hidden="true"></i>`;
+  }
+
+  // Each open list owns one batch in flight. A search can replace every row
+  // before the reply arrives, so match the live slots by package, never index.
+  function launcherIcons(box,data) {
+    if(!Number.isInteger(data.icon_batch)||data.icon_batch<1)return null;
+    const limit=Math.min(data.icon_batch,16);
+    const cache=new Map(), visible=new Set();
+    let closed=false, busy=false, scheduled=false;
+    function paint(slot) {
+      const png=cache.get(slot.dataset.app);
+      if(!png||slot.firstChild)return;
+      const image=new Image();
+      image.alt='';
+      image.onerror=()=>image.remove();
+      image.src='data:image/png;base64,'+png;
+      slot.append(image);
+    }
+    function schedule() {
+      // Coalesce a frame, not the entire scroll. Always serve visible rows
+      // before the adjacent screen, even after a fast fling or a new search.
+      if(busy||closed||scheduled||!visible.size)return;
+      scheduled=true;
+      queueMicrotask(()=>{scheduled=false;fetchBatch();});
+    }
+    async function fetchBatch() {
+      if(closed||busy||document.hidden||!lastMeta.local_uds)return;
+      const candidates=[];
+      const bounds=box.getBoundingClientRect();
+      for(const slot of visible) {
+        const pkg=slot.dataset.app;
+        if(cache.has(pkg)||!Object.hasOwn(data.apps,pkg))continue;
+        const rect=slot.getBoundingClientRect();
+        candidates.push({pkg,distance:Math.max(0,bounds.top-rect.bottom,rect.top-bounds.bottom)});
+      }
+      const icons=candidates.sort((a,b)=>a.distance-b.distance).slice(0,limit).map(c=>c.pkg);
+      if(!icons.length)return;
+      busy=true;
+      let res;
+      try { res=await callRpc('list_launcher_apps',{icons}); } catch {}
+      busy=false;
+      if(closed||!res?.ok||!res.data?.icons)return;
+      for(const pkg of icons){
+        const value=res.data.icons[pkg];
+        cache.set(pkg,typeof value==='string'&&value.length<=32768&&/^iVBORw0KGgo[A-Za-z0-9+/]+=*$/.test(value)?value:null);
+      }
+      const keep=new Set([...visible].map(slot=>slot.dataset.app));
+      for(const pkg of cache.keys()){
+        if(cache.size<=64)break;
+        if(!keep.has(pkg))cache.delete(pkg);
+      }
+      visible.forEach(paint);
+      schedule();
+    }
+    const observer=new IntersectionObserver(entries=>{
+      for(const {target,isIntersecting} of entries) {
+        if(closed||!box.contains(target))continue;
+        if(isIntersecting) {
+          visible.add(target);
+          paint(target);
+        }else {
+          visible.delete(target);
+          target.replaceChildren();
+        }
+      }
+      schedule();
+    },{root:box,rootMargin:'320px 0px'});
+    document.addEventListener('visibilitychange',schedule);
+    return {
+      watch(){
+        observer.disconnect();
+        const previous=new Set([...visible].map(slot=>slot.dataset.app));
+        visible.clear();
+        for(const slot of box.querySelectorAll('.launcher-icon')){
+          if(previous.has(slot.dataset.app))paint(slot);
+          observer.observe(slot);
+        }
+      },
+      close(){
+        closed=true;
+        document.removeEventListener('visibilitychange',schedule);
+        observer.disconnect();
+        visible.clear();
+        cache.clear();
+      }
+    };
+  }
+
   async function openAppPicker(button) {
     const card=button.closest('.agent-policy'), agent=editingAgent;
-    if(!card?.scope || appPicker || !agent || agentSaving || !lastMeta.local_uds)return;
+    if(!card?.scope || appPicker || (!agent && !card.library) || agentSaving || !lastMeta.local_uds)return;
     const apps=new Map(Object.keys(card.scope.apps).map(pkg=>[pkg,appLabelFor(pkg,card.appLabels?.get(pkg))]));
     const state=appPicker={card,apps,selected:new Set(),loading:true};
     const search=document.getElementById('scopeSearch');
     search.value='';
+    search.onfocus=()=>{state.beforeIme={width:innerWidth,height:innerHeight};};
     search.placeholder=localText('搜索应用或输入包名','Search apps or enter a package');
     search.setAttribute('aria-label',search.placeholder);
     document.getElementById('scopeAppsTitle').textContent=localText('选择应用','Choose apps');
@@ -6057,13 +6360,17 @@
       for(const [pkg,label] of Object.entries(catalog)) {
         if(validAppPackage(pkg)&&typeof label==='string') apps.set(pkg,appLabelFor(pkg,label));
       }
+      state.icons=launcherIcons(document.getElementById('scopeCandidates'),result.data);
     }
     renderAppPicker();
   }
 
   function closeAppPicker() {
     if(!appPicker || appPicker.card.editingScope)return;
+    appPicker.cancelEdit?.();
+    appPicker.icons?.close();
     appPicker=null;
+    document.getElementById('scopeSearch').onfocus=null;
     hideSheet(document.getElementById('scopeAppsScrim'),()=>{
       document.getElementById('scopeCandidates').replaceChildren();
       document.getElementById('scopeSearch').value='';
@@ -6073,8 +6380,9 @@
   function updateAppCount() {
     const n=appPicker.selected.size;
     const next=document.getElementById('scopeAppsNext');
-    next.disabled=!n;
-    next.textContent=localText('设置权限','Edit permissions')+(n?' ('+n+')':'');
+    next.disabled=(!n&&!appPicker.applied) || !!appPicker.cancelEdit;
+    next.textContent=!n&&appPicker.applied?localText('返回权限设置','Back to permissions'):
+      localText('设置权限','Edit permissions')+(n?' ('+n+')':'');
   }
 
   function toggleApp(input) {
@@ -6095,15 +6403,16 @@
     const {apps,card,selected,loading,unavailable}=appPicker;
     const query=document.getElementById('scopeSearch').value.trim(), match=query.toLowerCase();
     const list=document.getElementById('scopeCandidates');
-    const control=card.querySelector('.display-access:checked').value==='control';
+    const control=card.library || card.querySelector('.display-access:checked').value==='control';
     const configured=[], available=[];
     const row=([pkg,name])=>{
       const rules=card.scope.apps[pkg];
-      const preset=rules && new Set(Object.values(rules)).size===1?rules.tap:null;
+      const preset=appPreset(pkg,rules);
       const policy=!control||preset==='deny'?displayLabel('view'):ruleNames()[preset]||localText('自定义','Custom');
-      return `<label class="app-row"><input type="checkbox" value="${escapeHtml(pkg)}" ${selected.has(pkg)?'checked':''} onchange="toggleApp(this)">
+      return `<label class="app-row">${launcherIcon(pkg,name)}
         <span><bdi>${escapeHtml(name)}</bdi>${name!==pkg?`<span class="access-sub">${escapeHtml(pkg)}</span>`:''}
-        ${rules?`<span class="access-sub app-policy">${policy}</span>`:''}</span></label>`;
+        ${rules?`<span class="access-sub app-policy">${policy}</span>`:''}</span>
+        <input type="checkbox" value="${escapeHtml(pkg)}" ${selected.has(pkg)?'checked':''} onchange="toggleApp(this)"></label>`;
     };
     for(const [pkg,name] of apps){
       if(match && !pkg.toLowerCase().includes(match) && !name.toLowerCase().includes(match))continue;
@@ -6119,28 +6428,52 @@
       html?'':localText('没有匹配的应用。也可以输入完整包名。','No matches. You can enter a full package name.');
     list.innerHTML=(note?`<p class="app-note">${note}</p>`:'')+html;
     if(reset)list.scrollTop=0;
+    appPicker.icons?.watch();
     updateAppCount();
   }
 
   function editSelectedApps() {
-    if(!appPicker?.selected.size)return;
+    const state=appPicker;
+    if(state?.applied&&!state.selected.size)return closeAppPicker();
+    if(!state?.selected.size || state.cancelEdit)return;
+    const base=state.beforeIme;
     document.getElementById('scopeSearch').blur();
-    openScopeEditor(null,'app');
+    // The WebView resizes when the IME leaves. Starting a slide at keyboard
+    // height and finishing it at full height moves its bottom anchor mid-flight.
+    const compressed=()=>base && base.width===innerWidth && innerHeight<base.height;
+    if(!compressed())return openScopeEditor(null,'app');
+    const ready=()=>{if(!compressed())present();};
+    const present=()=>{
+      if(appPicker!==state || !state.cancelEdit)return;
+      state.cancelEdit();
+      updateAppCount();
+      if(!document.getElementById('scopeAppsScrim').inert && state.selected.size)openScopeEditor(null,'app');
+    };
+    // A floating keyboard or a changed window may never restore the old size.
+    const timer=setTimeout(present,300);
+    state.cancelEdit=()=>{
+      clearTimeout(timer);
+      window.removeEventListener('resize',ready);
+      state.cancelEdit=null;
+      state.beforeIme=null;
+    };
+    window.addEventListener('resize',ready);
+    updateAppCount();
   }
 
   async function openScopeEditor(button,kind) {
     const card=kind==='app'?appPicker?.card:button.closest('.agent-policy'), agent=editingAgent;
-    if(!card?.scope || card.editingScope || !agent || agentSaving)return;
+    if(!card?.scope || card.editingScope || (!agent && !card.library) || agentSaving)return;
     const scrim=document.getElementById('scopeEditorScrim');
     const panel=scrim.querySelector('.scope-editor');
     const page=card.editingScope={kind};
     const save=document.getElementById('scopeEditorDone');
     const title=document.getElementById('scopeEditorTitle');
     save.textContent=localText('完成','Done');
-    save.disabled=kind==='bindings';
+    save.disabled=false;
     card.classList.add('scope-open');
     scrim.dataset.kind=kind;
-    document.getElementById('scopeEditorSubtitle').textContent=agent.name;
+    document.getElementById('scopeEditorSubtitle').textContent=card.library?document.getElementById('policyName').value:agent.name;
     panel.classList.toggle('review-access',kind==='preview');
     panel.oninput=null;
     const present=()=>{
@@ -6158,31 +6491,35 @@
         const res=await callRpc('manage_subscriptions',{sha384:agent.sha384,op:'list'});
         if(!card.isConnected || editingAgent!==agent || card.editingScope!==page)return;
         if(res.ok&&Array.isArray(res.data?.subscriptions)){
-          card.bindingLabels=res.data.subscriptions;
+          if(consumerGroups)showMemberships(card,res.data);
+          else card.bindingLabels=res.data.subscriptions;
           panel.innerHTML=reviewDraft(draft,card);
         }
       }
       return;
     }
     if(kind==='bindings') {
-      title.textContent=localText('按绑定设置','By binding');
-      panel.textContent=tr('msg_loading');
+      title.textContent=consumerGroups?localText('领取与确认','Claim and confirm'):localText('确认进度','Progress updates');
+      panel.innerHTML=(consumerGroups?'':scopeChoice('progress',localText('默认规则','Default'),card.scope.progress))+
+        `<div class="access-sub">${localText('只更新订阅处理进度，不改变手机未读。','Updates subscription progress without changing unread counts on your phone.')}</div>
+        <div class="binding-options-title">${localText('按绑定设置','By binding')}</div>
+        <div class="binding-options">${tr('msg_loading')}</div>`;
+      const options=panel.querySelector('.binding-options');
       present();
-      const res=await callRpc('manage_subscriptions',{sha384:agent.sha384,op:'list'});
+      let res;
+      try { res=await callRpc('manage_subscriptions',{sha384:agent.sha384,op:'list'}); } catch {}
       if(!card.isConnected || editingAgent!==agent || card.editingScope!==page)return;
-      if(!res.ok||!Array.isArray(res.data?.subscriptions)){
-        panel.textContent=localText('获取绑定失败，请返回重试。','Could not load bindings. Go back to retry.');
+      if(!res?.ok||!Array.isArray(res.data?.subscriptions)){
+        options.textContent=localText('获取绑定失败，已保留原有设置。','Could not load bindings. Existing overrides are preserved.');
         return;
       }
-      card.bindingLabels=res.data.subscriptions;
+      if(consumerGroups)showMemberships(card,res.data);
+      else card.bindingLabels=res.data.subscriptions;
       const names={inherit:localText('默认','Default'),...ruleNames()};
-      const rows=res.data.subscriptions.filter(row=>/^b:[0-9a-f]{32}$/.test(row.binding_id));
-      const progress=card.querySelector('[data-permission=progress]').value;
-      panel.innerHTML=rows.length?`<p class="access-sub">${localText('默认进度确认','Default progress')} · ${ruleNames()[progress]}</p>`+
-        rows.map(row=>scopeChoice(row.binding_id,row.subscription,card.scope.bindings[row.binding_id]||'inherit',names)).join(''):
-        `<p>${localText('暂无绑定','No bindings yet')}</p>`;
-      save.disabled=false;
-      if(!rows.length)save.textContent=localText('返回设置','Back to settings');
+      const rows=card.bindingLabels.filter(row=>/^b:[0-9a-f]{32}$/.test(row.binding_id));
+      options.innerHTML=rows.length
+        ?rows.map(row=>scopeChoice(row.binding_id,row.subscription,card.scope.bindings[row.binding_id]||(consumerGroups?'deny':'inherit'),names)).join('')
+        :`<span class="access-sub">${localText('暂无绑定','No bindings yet')}</span>`;
       layoutSheets();
       return;
     }
@@ -6190,18 +6527,22 @@
     const n=packages.length;
     const label=pkg=>appLabelFor(pkg,appPicker.apps.get(pkg));
     title.textContent=n===1?label(packages[0]):localText(n+' 个应用的权限','Permissions for '+n+' apps');
-    const control=card.querySelector('.display-access:checked').value==='control';
+    const control=card.library || card.querySelector('.display-access:checked').value==='control';
     const originals=packages.map(pkg=>card.scope.apps[pkg]||uniformRules('deny'));
     const rules=Object.fromEntries(actionKeys.map(k=>[k,originals.every(r=>r[k]===originals[0][k])?originals[0][k]:'mixed']));
-    const removeLabel=card.querySelector('.other-apps').checked
-      ?localText('改用未单独设置的规则','Use unlisted app rules')
-      :localText('移除应用','Remove from list');
+    const protectedApps=packages.filter(pkg=>protectedTapApps.has(pkg));
+    const unknown=protectedApps.map(pkg=>card.scope.apps[pkg]?.unidentified_tap??'once');
+    const unknownRow=!unknown.length?'':scopeChoice('unidentified_tap',actionNames().unidentified_tap,
+      unknown.every(v=>v===unknown[0])?unknown[0]:'mixed')+
+      '<p class="access-sub">'+(protectedApps.length<n?escapeHtml(protectedApps.map(label).join(' · '))+' · ':'')+
+      localText('同时受「点按」限制。','Also limited by Tap. ')+unknownTapWarning()+'</p>';
+    const removeLabel=localText('移除应用','Remove from list');
     panel.innerHTML=(n===1?`<div class="access-sub mono">${escapeHtml(packages[0])}</div>`:
       `<details class="app-summary"><summary>${localText('已选应用','Selected apps')} · ${n}</summary>${packages.map(pkg=>
         `<p><bdi>${escapeHtml(label(pkg))}</bdi>${label(pkg)!==pkg?`<span class="access-sub">${escapeHtml(pkg)}</span>`:''}</p>`).join('')}</details>`)+
       (control?`<div class="segmented scope-presets">${Object.entries({deny:localText('仅观看','View'),session:localText('手机确认','Ask'),auto:localText('自动','Auto')}).map(([r,t])=>
         `<button class="seg-btn" data-preset="${r}" onclick="scopePreset(this,'${r}')">${t}</button>`).join('')}</div>
-        ${actionKeys.map(k=>scopeChoice(k,actionNames()[k],rules[k])).join('')}
+        ${actionKeys.map(k=>scopeChoice(k,actionNames()[k],rules[k])+(k==='tap'?unknownRow:'')).join('')}
         <p class="access-sub">${localText('敏感操作仍需确认。点按也可能发送表情或图片，仅观看可禁止所有输入。','Sensitive actions still ask. A tap can send a sticker or photo. Choose View to block all input.')}</p>`
         :`<p>${localText('仅允许查看副屏。','View only.')}</p>`)+
       (packages.every(pkg=>Object.hasOwn(card.scope.apps,pkg))?`<button class="btn danger btn-full" onclick="finishScopeEditor(true,true)">${removeLabel}</button>`:'');
@@ -6211,7 +6552,7 @@
   }
 
   function finishScopeEditor(apply,remove=false) {
-    const card=document.querySelector('#agentEditor .agent-policy'),page=card?.editingScope;
+    const card=appPicker?.card || document.querySelector('#agentEditor .agent-policy'),page=card?.editingScope;
     if (!page)return;
     const scrim=document.getElementById('scopeEditorScrim');
     const panel=scrim.querySelector('.scope-editor');
@@ -6220,7 +6561,8 @@
       const entries=[...panel.querySelectorAll('.scope-choice')].map(s=>[s.dataset.permission,s.value]);
       if(page.kind==='bindings'){
         for(const [id,rule] of entries) {
-          if(rule==='inherit')delete card.scope.bindings[id];
+          if(id==='progress')card.scope.progress=rule;
+          else if(rule==='inherit')delete card.scope.bindings[id];
           else card.scope.bindings[id]=rule;
         }
       }else{
@@ -6232,7 +6574,16 @@
             continue;
           }
           const original=card.scope.apps[pkg]||uniformRules('deny');
-          card.scope.apps[pkg]=entries.length?Object.fromEntries(entries.map(([k,r])=>[k,r==='mixed'?original[k]:r])):original;
+          const updated={...original};
+          for(const [key,value] of entries){
+            if(value==='mixed')continue;
+            if(key==='unidentified_tap'){
+              if(!protectedTapApps.has(pkg))continue;
+              if(value==='once'){delete updated.unidentified_tap;continue;}
+            }
+            updated[key]=value;
+          }
+          card.scope.apps[pkg]=updated;
           card.appLabels.set(pkg,appPicker.apps.get(pkg));
         }
       }
@@ -6240,8 +6591,320 @@
     card.editingScope=null;
     card.classList.remove('scope-open');
     hideSheet(scrim,()=>panel.replaceChildren());
-    if(apply && page.kind==='app')closeAppPicker();
-    updateScopedCard(card);
+    if(apply && page.kind==='app'){
+      // Configured rows move to the first section. Keep the next unedited
+      // app in view and leave the search query intact for the next batch.
+      const list=document.getElementById('scopeCandidates');
+      const top=list.getBoundingClientRect().top;
+      const anchor=list.scrollTop>0
+        ?[...list.querySelectorAll('input:not(:checked)')].find(el=>el.getBoundingClientRect().top>=top)
+        :null;
+      const offset=anchor?.getBoundingClientRect().top;
+      appPicker.selected.clear();
+      appPicker.applied=true;
+      renderAppPicker();
+      const next=anchor&&list.querySelector('input[value="'+CSS.escape(anchor.value)+'"]');
+      if(next)list.scrollTop+=next.getBoundingClientRect().top-offset;
+    }
+    if(card.library)updatePolicyApps();
+    else updateScopedCard(card);
+  }
+
+  // Application policies have a separate commit boundary. Never rebase a
+  // pending identity form on top of a newer catalog or discard its changes.
+  const policyEl=id=>document.getElementById('policy'+id);
+  const policyUsers=(page,id)=>page.data.identities.filter(row=>row.policies.includes(id));
+  function policyError(error) {
+    if(error?.startsWith('APP_POLICY_OVERLAP '))return localText('应用重复，请只保留一份策略 · ','Overlapping app · ')+error.slice('APP_POLICY_OVERLAP '.length);
+    const reason={
+      APP_POLICY_IN_USE:localText('请先解除所有身份的引用。','Remove all assignments before deleting.'),
+      APP_POLICY_TITLE:localText('请使用不同的策略名称。','Choose a unique policy name.'),
+      APP_POLICY_APPS:localText('请选择 1 到 64 个允许的应用。','Choose 1 to 64 permitted apps.'),
+      APP_POLICY_LIMIT:localText('已达到策略上限。每个身份最多 64 个应用。','Policy limit reached. Each identity can use up to 64 apps.'),
+      APP_POLICY_BUSY:localText('另一项授权正在保存，请稍后重新预览。','An access update is in progress. Review again shortly.'),
+      APP_POLICY_UNCHANGED:localText('策略没有变化。','No changes to review.')
+    };
+    return reason[error]||accessFailure(error);
+  }
+  function appCountLabel(apps) {
+    const n=Object.keys(apps).length;
+    return localText(n+' 个应用',n===1?'1 app':n+' apps');
+  }
+  async function openAppLibrary(button) {
+    if(!hasAppPolicies || appLibrary || agentSaving || !lastMeta.local_uds)return;
+    const actor=button?editingAgent:null;
+    if(button && (!actor || JSON.stringify(policyDraft(button.closest('.agent-policy')))!==initialAccess))
+      return showToast(localText('请先保存当前身份的更改。','Save the identity changes first.'));
+    const page=appLibrary={pin:actor?.sha384,actor,busy:false};
+    policyEl('ListTitle').textContent=localText('应用策略','App policies');
+    policyEl('ListSubtitle').textContent=actor?.name || localText('多个身份可以引用同一份策略。','Multiple identities can use one policy.');
+    policyEl('ListBody').textContent=tr('msg_loading');
+    policyEl('ListDone').disabled=true;
+    policyEl('ListDone').textContent=tr('msg_loading');
+    showSheet(policyEl('ListScrim'));
+    const result=await callRpc('manage_app_policies',{op:'list'});
+    if(appLibrary!==page)return;
+    if(!result.ok || !result.data?.policies) {
+      closeAppLibrary();
+      return showToast(policyError(result.error));
+    }
+    const row=actor && result.data.identities.find(r=>r.sha384===page.pin);
+    if(actor && (!row?.current || String(row.policy_revision)!==String(actor.policy_revision))) {
+      closeAppLibrary();
+      return showToast(accessFailure('POLICY_CHANGED'));
+    }
+    renderAppLibrary(page,result.data);
+  }
+  function closeAppLibrary() {
+    if(!appLibrary || appLibrary.busy || appLibrary.editor)return;
+    appLibrary=null;
+    hideSheet(policyEl('ListScrim'),()=>policyEl('ListBody').replaceChildren());
+  }
+  function policySelection(page) {
+    if(!page.row)return null;
+    return {op:'assign',sha384:page.pin,policies:[...policyEl('ListBody').querySelectorAll('.policy-check:checked')].map(el=>el.value).sort(),
+      paused:policyEl('Pause').checked};
+  }
+  function policySelectionDirty(page) {
+    const selection=policySelection(page);
+    return !!selection && (page.row.paused!==selection.paused || JSON.stringify([...page.row.policies].sort())!==JSON.stringify(selection.policies));
+  }
+  function updateAppSelection() {
+    const page=appLibrary;
+    if(!page?.data)return;
+    const dirty=policySelectionDirty(page);
+    policyEl('ListDone').textContent=dirty?localText('核对更改','Review changes'):localText('新建策略','New policy');
+    policyEl('ListDone').disabled=page.busy;
+    if(page.row) {
+      const selection=policySelection(page);
+      const count=selection.policies.length, existing=existingAppScope(page.actor);
+      if(existing) {
+        policyEl('Selected').textContent=existing+localText('。关联策略或暂停后，原应用授权会被替换。',
+          '. Assigning a policy or pausing replaces this access.');
+        return;
+      }
+      policyEl('Selected').textContent=selection.paused?localText('暂停后保留已选策略，电脑投屏会关闭。','Keeps assignments and switches desktop viewing off.'):
+        count?localText('已选 '+count+' 份策略，未列出的应用禁止访问。',count+' selected. All other apps are blocked.'):
+        localText('没有选中的策略，所有应用禁止访问。','No policies selected. All apps are blocked.');
+    }
+  }
+  function renderAppLibrary(page,data) {
+    page.data=data;
+    page.row=page.pin && data.identities.find(r=>r.sha384===page.pin);
+    const box=policyEl('ListBody');
+    const ids=page.ids=Object.keys(data.policies).sort((a,b)=>data.policies[a].title.localeCompare(data.policies[b].title,resolvedLang));
+    const rows=ids.map((id,i)=>{
+      const item=data.policies[id];
+      const names=policyUsers(page,id).map(r=>r.name);
+      const note=names.length?names.join(' · '):localText('未关联身份','Not assigned');
+      const label=`<span class="audit-name"><bdi><b>${escapeHtml(item.title)}</b></bdi>
+        <span class="access-sub">${appCountLabel(item.apps)} · ${escapeHtml(note)}</span></span>`;
+      if(!page.row)return `<button class="audit-row" onclick="editAppPolicy(${i})">${label}${accessIcon('next')}</button>`;
+      return `<div class="audit-row"><label class="policy-pick">
+        <input type="checkbox" class="policy-check" value="${escapeHtml(id)}" onchange="updateAppSelection()" ${page.row.policies.includes(id)?'checked':''}>
+        ${label}</label><button class="policy-chip" aria-label="${escapeHtml(localText('查看和编辑 ','View and edit ')+item.title)}" onclick="editAppPolicy(${i})">${accessIcon('edit')}</button></div>`;
+    }).join('');
+    box.innerHTML=(page.row?`<label class="access-setting"><strong>${localText('暂停应用访问','Pause app access')}</strong>
+       <input type="checkbox" id="policyPause" role="switch" onchange="updateAppSelection()" ${page.row.paused?'checked':''}></label>
+       <div class="policy-state" id="policySelected"></div>`:'')+
+       (rows || `<p class="access-sub">${localText('先新建一份策略，再为需要的身份选择它。','Create a policy, then select it on each identity that needs it.')}</p>`);
+    box.scrollTop=0;
+    updateAppSelection();
+  }
+  function applyAppSelection() {
+    const page=appLibrary;
+    if(!page?.data || page.busy)return;
+    if(!policySelectionDirty(page))return editAppPolicy(-1);
+    reviewAppChange(policySelection(page),localText('更改关联策略','Change assignments'));
+  }
+  function editAppPolicy(index,copy=false) {
+    const page=appLibrary;
+    if(!page?.data || page.busy || appPicker)return;
+    if(policySelectionDirty(page))return showToast(localText('请先保存或取消勾选更改。','Save or undo the selection first.'));
+    const id=page.ids[index], original=page.data.policies[id];
+    const users=original?policyUsers(page,id):[];
+    const linked=page.row?.policies.includes(id);
+    const editor=page.editor={id,original,copy,linked};
+    const box=policyEl('EditBody');
+    const title=copy?linked?localText('仅为此身份复制','Copy for this identity'):localText('复制策略','Copy policy'):
+      !original?localText('新建策略','New policy'):users.length>1?localText('修改共享策略','Edit shared policy'):localText('编辑策略','Edit policy');
+    policyEl('EditTitle').textContent=title;
+    policyEl('EditSubtitle').textContent=copy?localText('副本后续独立修改。','Future changes are independent.'):
+      !original && page.row?localText('创建并关联到 ','Create and assign to ')+page.row.name:localText('每个应用只能来自一份策略。','Each app can come from one policy per identity.');
+    const audience=copy?(linked?[page.row]:[]):original?users:page.row?[page.row]:[];
+    const impact=audience.length?localText('影响的身份','Affected identities'):localText('暂不关联身份','No assignments');
+    box.innerHTML=`<div class="policy-users"><strong>${impact}</strong><bdi>${escapeHtml(audience.map(r=>r.name).join(' · '))}</bdi></div>
+      <label class="field-label"><span class="source-label">${localText('策略名称','Policy name')}</span>
+        <input id="policyName" class="form-value" maxlength="64" autocomplete="off" oninput="updatePolicySave()"></label>
+      <div class="agent-policy" id="policyApps">
+        ${copy?'':`<button class="scope-link" onclick="openAppPicker(this)"><span>${localText('选择应用','Choose apps')}</span><span id="policyAppCount" class="scope-count"></span>${accessIcon('next')}</button>`}
+        <div id="policyAppSummary"></div>
+      </div>
+      ${original && !copy?`<div class="policy-buttons">
+        <button class="btn btn-tonal" id="policyCopy" onclick="editAppPolicy(${index},true)">${linked?localText('仅为此身份复制','Copy for this identity'):localText('复制策略','Copy policy')}</button>
+      </div>`:''}`;
+    const suffix=copy?localText(' 副本',' copy'):'';
+    policyEl('Name').value=original?[...original.title].slice(0,64-suffix.length).join('')+suffix:'';
+    const card=editor.card=policyEl('Apps');
+    card.library=true;
+    card.scope={apps:JSON.parse(JSON.stringify(original?.apps||{}))};
+    policyEl('Delete').classList.toggle('hidden',!original || copy);
+    policyEl('Delete').textContent=localText('删除策略','Delete policy');
+    policyEl('EditDone').textContent=localText('核对更改','Review changes');
+    updatePolicyApps();
+    box.scrollTop=0;
+    if(!copy)showSheet(policyEl('EditScrim'));
+  }
+  function updatePolicySave() {
+    const e=appLibrary?.editor;
+    if(!e)return;
+    const name=policyEl('Name').value.trim();
+    const same=!e.copy && e.original && name===e.original.title && JSON.stringify(e.card.scope.apps)===JSON.stringify(e.original.apps);
+    policyEl('EditDone').disabled=appLibrary.busy || !name || !Object.keys(e.card.scope.apps).length || !!same;
+    policyEl('Delete').disabled=appLibrary.busy || !same;
+    if(policyEl('Copy'))policyEl('Copy').disabled=!same;
+  }
+  function updatePolicyApps() {
+    const card=appLibrary.editor.card, apps=card.scope.apps;
+    if(policyEl('AppCount'))policyEl('AppCount').textContent=appCountLabel(apps);
+    policyEl('AppSummary').innerHTML=Object.entries(apps).map(([pkg,rules])=>{
+      const preset=appPreset(pkg,rules);
+      const label=preset==='deny'?displayLabel('view'):ruleNames()[preset]||localText('自定义','Custom');
+      const name=appLabelFor(pkg,card.appLabels?.get(pkg));
+      return `<div class="audit-row"><span class="audit-name"><bdi>${escapeHtml(name)}</bdi>${name===pkg?'':`<span class="access-sub">${escapeHtml(pkg)}</span>`}</span>
+        <span class="audit-count">${label}</span></div>`;
+    }).join('');
+    updatePolicySave();
+  }
+  function closeAppPolicy() {
+    if(!appLibrary?.editor || appLibrary.busy || appPicker)return;
+    appLibrary.editor=null;
+    hideSheet(policyEl('EditScrim'),()=>policyEl('EditBody').replaceChildren());
+  }
+  function showPolicyRemoval(page) {
+    const {id,original}=page.editor;
+    const users=policyUsers(page,id);
+    const label=localText('删除策略','Delete policy');
+    policyEl('RemoveTitle').textContent=policyEl('RemoveDone').textContent=label;
+    policyEl('RemoveName').textContent=original.title;
+    policyEl('RemoveDone').disabled=!!users.length;
+    policyEl('RemoveHint').textContent=users.length?
+      localText('请先逐个解除以下身份与此策略的关联。','Unassign this policy from each identity before deleting it.'):
+      localText('已解除全部关联，可以删除这份策略。','All assignments removed. You can now delete this policy.');
+    const rows=policyEl('RemoveRows');
+    rows.replaceChildren();
+    for(const user of users){
+      const row=document.createElement('div');
+      row.className='audit-row';
+      const status=!user.current?localText('身份已失效，请先在身份页撤销配对。','Inactive. Revoke the pairing in Identities first.'):
+        user.paused?localText('应用访问已暂停','App access paused'):'';
+      row.innerHTML=`<span class="audit-name"><bdi>${escapeHtml(user.name)}</bdi>
+        ${status?`<span class="access-sub">${status}</span>`:''}</span>`;
+      if(user.current){
+        const button=document.createElement('button');
+        button.className='btn btn-tonal btn-sm';
+        button.textContent=localText('解除关联','Unassign');
+        button.onclick=()=>{
+          if(page!==appLibrary || !page.removing || page.editor.id!==id || !rows.contains(row))return;
+          reviewAppChange({op:'assign',sha384:user.sha384,paused:user.paused,policies:user.policies.filter(p=>p!==id)},
+            localText('解除关联','Unassign')+' · '+original.title);
+        };
+        row.append(button);
+      }
+      rows.append(row);
+    }
+    if(!page.removing){
+      page.removing=true;
+      policyEl('RemoveBody').scrollTop=0;
+      showSheet(policyEl('RemoveScrim'));
+    }
+  }
+  function closePolicyRemoval() {
+    if(!appLibrary?.removing || appLibrary.busy)return;
+    appLibrary.removing=false;
+    hideSheet(policyEl('RemoveScrim'),()=>{
+      policyEl('RemoveRows').replaceChildren();
+      policyEl('RemoveName').textContent='';
+    });
+  }
+  function removeAppPolicy() {
+    const page=appLibrary, editor=page?.editor;
+    if(!editor?.original || editor.copy || page.busy || appPicker || policyEl('Delete').disabled)return;
+    if(policyUsers(page,editor.id).length)return showPolicyRemoval(page);
+    reviewAppChange({op:'delete',id:editor.id},localText('删除策略','Delete policy')+' · '+editor.original.title);
+  }
+  function saveAppPolicy() {
+    const page=appLibrary, e=page?.editor;
+    if(!e || policyEl('EditDone').disabled)return;
+    const title=policyEl('Name').value.trim(), apps=e.card.scope.apps;
+    const change=e.copy?{op:'copy',id:e.id,sha384:e.linked?page.pin:null,title}:
+      e.original?{op:'edit',id:e.id,title,apps}:{op:'create',title,apps,sha384:page.pin||null};
+    reviewAppChange(change,policyEl('EditTitle').textContent+' · '+title);
+  }
+  function appImpactHtml(impact,change,page) {
+    const row=(title,text)=>`<div class="review-app"><bdi><b>${escapeHtml(title)}</b></bdi><span class="access-sub">${escapeHtml(text)}</span></div>`;
+    let html=impact.affected.map(r=>{
+      let text=r.paused?localText('暂停中','Paused'):displayLabel(r.was)+' → '+displayLabel(r.now);
+      if(r.viewer_was!==r.viewer_now)text+=' · '+localText('桌面投屏','Desktop viewer')+' '+displayLabel(r.viewer_was)+' → '+displayLabel(r.viewer_now);
+      if(r.was_unrestricted)text+=' · '+localText('收回列表外权限','Removing unrestricted access');
+      return row(r.name,text);
+    }).join('');
+    if(change.op==='edit' && page.data.policies[change.id].title!==change.title)
+      html+=row(localText('策略名称','Policy name'),page.data.policies[change.id].title+' → '+change.title);
+    if(change.op==='assign')html+=row(localText('关联策略','Assigned policies'),change.policies.map(id=>page.data.policies[id].title).join(' · ')||localText('无','None'));
+    if(change.op==='copy')html+=row(page.data.policies[change.id].title+' → '+change.title,
+      change.sha384?localText('仅替换此身份的引用。原策略不变。','Only this assignment changes. The original stays intact.'):localText('新副本暂不关联身份。','The copy starts unassigned.'));
+    const snapshot=apps=>({packages:Object.keys(apps),approval:'phone',display_access:'control',shared_threads:[],
+      permissions:{apps,progress:'deny',bindings:{},viewer:'off'}});
+    return html+accessChanges(snapshot(impact.before),snapshot(impact.after),[],page.editor?.card.appLabels);
+  }
+  async function reviewAppChange(change,title) {
+    const page=appLibrary;
+    if(!page?.data || page.busy || pendingConfirmFn)return;
+    const request={revision:page.data.revision,change:JSON.parse(JSON.stringify(change))};
+    page.busy=true;
+    const res=await callRpc('manage_app_policies',{op:'preview',...request});
+    page.busy=false;
+    if(page!==appLibrary)return;
+    if(!res.ok)return showToast(policyError(res.error));
+    const impact=res.data;
+    const note=change.op==='delete'?localText('此策略没有关联身份。删除后无法恢复。','This policy has no assignments. Deletion is permanent.'):
+      impact.affected.length?localText('保存后，以下身份的连接和临时授权将失效。','These identities must reconnect. Temporary access will end.'):
+      localText('不会更改任何身份的访问权限。','No identity access will change.');
+    openConfirm(title,note,async()=>{
+      if(appLibrary!==page || page.busy)return;
+      page.busy=true;
+      const result=await callRpc('manage_app_policies',{op:'commit',...request,review:impact.review});
+      if(!result.ok){page.busy=false;return showToast(policyError(result.error));}
+      const refresh=await loadAgents();
+      page.busy=false;
+      if(page!==appLibrary)return;
+      const remaining=page.removing && change.op==='assign' ? page.editor.id : null;
+      if(!remaining) {
+        if(page.removing)closePolicyRemoval();
+        if(page.editor)closeAppPolicy();
+      }
+      if(page.actor) {
+        const fresh=registeredAgents.find(a=>a.sha384===page.pin);
+        const row=result.data.identities.find(r=>r.sha384===page.pin);
+        if(!refresh || !fresh || !row || String(row.policy_revision)!==String(fresh.policy_revision)){
+          if(page.removing)closePolicyRemoval();
+          if(page.editor)closeAppPolicy();
+          closeAppLibrary();
+          closeAccessSheet();
+          return showToast(localText('已保存，请重新打开身份。','Saved. Reopen the identity.'));
+        }
+        editingAgent=page.actor=fresh;
+        mountAgentPolicy(fresh);
+      }
+      renderAppLibrary(page,result.data);
+      if(remaining) {
+        editAppPolicy(page.ids.indexOf(remaining));
+        showPolicyRemoval(page);
+      }
+      showToast(tr('agent_saved'));
+    },'',change.op!=='delete');
+    document.getElementById('confirmReview').innerHTML=appImpactHtml(impact,request.change,page);
   }
 
   function displayPermissions(policy) {
@@ -6283,7 +6946,7 @@
   }
 
   // The phone owns definitions. Only a binding name goes out to a client.
-  let supportsCatalog = false, catalogData = null, catalogGeneration = 0;
+  let consumerGroups = false, supportsCatalog = false, catalogData = null, catalogGeneration = 0;
   let byAgent = false, definitionDraft = null;
   const catalogBox = () => document.querySelector('#catalogRows > .active');
   const definitionBox = () => document.getElementById('definitionRows');
@@ -6311,7 +6974,8 @@
       <span><strong>${counts.readonly}</strong><span class="access-sub">${localText('只读连接','Read-only')}</span></span>
       <span><strong>${counts.act}</strong><span class="access-sub">${localText('操作连接','Act')}</span></span>
       <button class="share-entry binding-stat" onclick="openSubscriptions(this)">
-        <strong><span class="binding-total">${n??'—'}</span>${accessIcon('next')}</strong><span class="access-sub"></span>
+        <strong><span class="binding-total">${n??'—'}</span>${accessIcon('next')}</strong>
+        <span class="access-sub">${localText('订阅绑定','Bindings')}</span>
       </button>
     </div>`;
   }
@@ -6368,6 +7032,13 @@
     if (enabled && !document.getElementById('catalogRows').inert) loadAgents(true);
   }
 
+  function groupTitle(data,group) {
+    if(!group)return '';
+    const siblings=data.groups.filter(g=>g.definition_id===group.definition_id && g.title===group.title);
+    const title=group.title==='default'?localText('默认进度','Default binding'):group.title;
+    return siblings.length>1 ? title+' · '+(siblings.indexOf(group)+1) : title;
+  }
+
   function renderCatalog(grouped=byAgent,box=catalogBox()) {
     if (!catalogData) {
       box.textContent = localText('解锁手机后刷新订阅','Unlock the phone and refresh subscriptions');
@@ -6379,30 +7050,134 @@
       const items = grouped ? bindings.filter(b=>b.sha384===entry.sha384) : linked(catalogData,entry);
       const title = grouped ? entry.name : entry.title;
       const open = grouped ? 'catalogAgent(this.dataset.pin)' : 'editDefinition('+index+')';
-      const body = items.map(b => {
+      const renderMember = b => {
         const who = grouped ? definitions.find(d=>d.id===b.definition_id)?.title : b.agent;
+        if(consumerGroups) {
+          const detail=[grouped&&groupTitle(catalogData,catalogData.groups.find(g=>g.group_id===b.group_id)),b.paused&&localText('已暂停','Paused'),b.gap&&localText('历史有缺失','History gap'),
+            Number.isSafeInteger(b.chats)&&labelChats(b.chats),
+            typeof b.can_claim==='boolean'&&(b.can_claim?localText('可处理','Can process'):localText('仅读取','Read only'))].filter(Boolean);
+          return `<button class="catalog-item" data-pin="${escapeHtml(b.sha384)}" data-binding="${escapeHtml(b.subscription)}"
+            onclick="catalogAgent(this.dataset.pin,{name:this.dataset.binding})">
+            ${accessIcon(grouped?'sources':'identity')}<span><strong>${escapeHtml(who||'')}</strong>
+              <span class="access-sub">${escapeHtml(detail.join(' · '))}</span></span>
+            ${grouped?`<b class="pending-badge${b.pending?'':' done'}" aria-label="${localText(b.pending+' 条待处理',b.pending+' pending')}">${b.pending}</b>`:''}
+            ${accessIcon('next')}</button>`;
+        }
         return `<button class="catalog-item" data-pin="${escapeHtml(b.sha384)}" data-binding="${escapeHtml(b.subscription)}"
             onclick="catalogAgent(this.dataset.pin,{name:this.dataset.binding})">
             <span><strong>${escapeHtml(b.subscription)}</strong>
               <span class="binding-peer">${accessIcon(grouped?'sources':'desktop')}${escapeHtml(who||'')}</span>
               <span class="access-sub${b.gap?' warning':''}">${escapeHtml(bindingSummary(b))}</span></span>
-            <b class="pending-badge${b.pending?'':' done'}" aria-label="${localText(b.pending+' 条待处理',b.pending+' pending')}">${b.pending}</b>
+            <b class="pending-badge${consumerGroups&&!grouped?' hidden':''}${b.pending?'':' done'}" aria-label="${localText(b.pending+' 条待处理',b.pending+' pending')}">${b.pending}</b>
             ${accessIcon('next')}</button>`;
+      };
+      const queues=(catalogData.groups||[]).filter(g=>g.definition_id===entry.id);
+      const body = grouped || !consumerGroups ? items.map(renderMember).join('') : queues.map(g=>{
+        const members=items.filter(b=>b.group_id===g.group_id);
+        const n=members.length;
+        const count=localText(n+' 个身份',n===1?'1 identity':n+' identities');
+        const state=g.paused?localText('已暂停','Paused'):localText(g.pending+' 条待处理',g.pending+' pending');
+        const working=g.working?.length?localText('处理中 · ','Processing · ')+g.working.join(', '):'';
+        const id=catalogData.groups.indexOf(g);
+        const menu=localText('更多操作','More actions');
+        return `<div class="queue-card">
+          <div class="queue-title">${accessIcon('link')}<strong>${escapeHtml(groupTitle(catalogData,g))}</strong></div>
+          <div class="queue-overview"><strong>${state}</strong><span>${count}</span></div>
+          ${working?`<span class="access-sub">${escapeHtml(working)}</span>`:''}
+          <div class="binding-rows">${members.map(renderMember).join('')}</div>
+          <div class="queue-controls">
+            <button class="btn btn-sm btn-ghost" onclick="chooseSubscriber(${index},${id})">${accessIcon('plus')}${localText('添加身份','Add identity')}</button>
+            <button class="icon-btn" title="${menu}" aria-label="${menu}" onclick="queueMenu(${id})">${accessIcon('more')}</button>
+          </div></div>`;
       }).join('');
       return `<section class="card catalog-card">
         <button class="catalog-heading" data-pin="${escapeHtml(entry.sha384||'')}" onclick="${open}">
           <span class="catalog-mark">${accessIcon(grouped?'desktop':'sources')}</span>
           <span class="catalog-copy"><strong>${escapeHtml(title)}</strong>${grouped?'':`<span class="access-sub">${labelChats(entry.threads.length)}</span>`}</span>
           ${accessIcon(grouped?'next':'edit')}</button>
-        <div class="binding-bar">
+        ${consumerGroups&&!grouped?body+`<button class="btn btn-sm btn-ghost new-queue" onclick="groupForm(${index})">${accessIcon('plus')}${localText('新建绑定','New binding')}</button>`:`<div class="binding-bar">
           <span class="binding-label">${accessIcon('link')}${labelBindings(items.length)}</span>
           ${grouped ? bindAgentButton(entry) : `<button class="btn btn-sm btn-ghost" onclick="chooseSubscriber(${index})">${accessIcon('plus')}${localText('绑定身份','Bind identity')}</button>`}
         </div>
-        <div class="binding-rows">${body}</div>
+        <div class="binding-rows">${body}</div>`}
         </section>`;
     }).join('');
     updateRows(box,rows || `<div class="card empty-state">${grouped ? tr('agent_empty') :
         localText('点 ＋ 选择会话，创建订阅。','Tap + to create a subscription.')}</div>`);
+  }
+
+  function queueMenu(index) {
+    const group=catalogData?.groups?.[index];
+    const def=catalogData?.definitions.find(d=>d.id===group?.definition_id);
+    if(!def || !consumerGroups)return;
+    const draft=beginDefinition(groupTitle(catalogData,group),false);
+    if(!draft)return;
+    draft.group=group;
+    draft.def=def;
+    const button=(key,label)=>`<button class="catalog-item${key==='delete'?' danger':''}" onclick="manageQueue(${index},'${key}')">${label}</button>`;
+    definitionBox().innerHTML=`<div class="queue-actions">
+      ${group.paused?button('resume',localText('恢复全部成员','Resume all members')):button('pause',localText('暂停全部成员','Pause all members'))}
+      ${group.pending?button('skip',localText('跳过积压','Skip backlog')):''}
+      ${button('copy',localText('复制绑定','Duplicate binding'))}
+      ${button('delete',localText('删除绑定','Delete binding'))}
+      </div>`;
+  }
+
+  function groupForm(index,copy=null) {
+    const source=catalogData?.definitions[index];
+    if(!consumerGroups || !source || (copy&&copy.definition_id!==source.id))return;
+    const title=copy?localText('复制绑定','Duplicate binding'):localText('新建绑定','New binding');
+    const draft=beginDefinition(title,true);
+    if(!draft)return;
+    draft.groupSource=source;
+    draft.copy=copy;
+    draft.ready=true;
+    const groups=catalogData.groups.filter(g=>g.definition_id===source.id);
+    const names=groups.map(g=>({subscription:g.title}));
+    const base=copy&&validBindingName(copy.title)?copy.title:'default';
+    const name=copy?membershipAlias({title:[...base].slice(0,27).join('')+'-copy'},names):groups.length?'':'default';
+    const box=definitionBox();
+    box.innerHTML=`<p class="source-label">${accessIcon('sources')}${escapeHtml(source.title)} · ${labelChats(source.threads.length)}</p>
+      <label class="field-label">${localText('绑定名称','Binding name')}
+        <input class="form-value" id="definitionName" maxlength="64" placeholder="daily" autocapitalize="off" autocomplete="off" spellcheck="false" value="${escapeHtml(name)}"></label>
+      <div class="queue-name-error" role="status"></div>
+      ${copy?'':`<div class="segmented subscription-start">
+        <button class="seg-btn active" aria-pressed="true" onclick="subscriptionStart(this,'now')">${localText('从现在开始','From now')}</button>
+        <button class="seg-btn" aria-pressed="false" onclick="subscriptionStart(this,'history')">${localText('含保留历史','Include history')}</button></div>`}
+      <p class="access-sub">${copy?localText('保存时复制已确认的进度。副本使用同一份会话列表，独立处理，不复制成员和授权。','Copy confirmed progress at save time. Keep the same chat list. The copy runs independently with no members or permissions.'):
+        localText('每个绑定单独记录进度。创建后可添加多个身份。','Each binding tracks its own progress. Add identities after creating it.')}</p>`;
+    const field=document.getElementById('definitionName');
+    const save=document.getElementById('definitionSave');
+    save.textContent=title;
+    field.oninput=()=>{
+      const value=field.value.trim();
+      const error=value?bindingNameError(value,names):'';
+      box.querySelector('.queue-name-error').textContent=error;
+      save.disabled=!value || !!error;
+    };
+    field.oninput();
+  }
+
+  function manageQueue(index,action) {
+    const data=catalogData, group=data?.groups?.[index];
+    if (!consumerGroups || !group || pendingConfirmFn || !lastMeta.local_uds) return;
+    if(definitionDraft?.group && (definitionDraft.group!==group || definitionDraft.data!==data))return;
+    if(action==='copy')return groupForm(data.definitions.findIndex(d=>d.id===group.definition_id),group);
+    const members=data.bindings.filter(b=>b.group_id===group.group_id);
+    const note={
+      skip:localText('跳过全组当前积压，所有成员从保存时的新消息开始。','Skip all pending work for this queue through the time of saving.'),
+      pause:localText('暂停所有成员的访问，保留进度。','Pause access for all members. Progress is saved.'),
+      resume:localText('恢复所有未单独暂停的成员。','Resume access for members who are individually enabled.'),
+      delete:localText('删除这份进度并移除所有成员，保留订阅和手机消息。','Delete progress and remove all members. Keep the subscription and messages.')
+    }[action];
+    if (!note) return;
+    openConfirm(groupTitle(data,group),note+' '+localText('待处理 ','Pending ')+group.pending+' · '+describeImpact(members),async()=>{
+      if (catalogData!==data || currentView!=='subscriptions') return;
+      if(definitionDraft?.group===group)closeUtility(definitionSheet());
+      const reply=await callRpc('manage_subscriptions',{op:'manage_group',action,group_id:group.group_id,revision:group.revision});
+      if (!reply.ok) showToast(accessFailure(reply.error));
+      await loadCatalog();
+    });
   }
 
   function beginDefinition(title,editable) {
@@ -6421,22 +7196,28 @@
     return definitionDraft={busy:false, data:catalogData};
   }
 
-  function chooseSubscriber(index) {
+  function chooseSubscriber(index,groupIndex) {
     const def=catalogData.definitions[index];
-    const draft=beginDefinition(def.title,false);
+    const group=catalogData.groups?.[groupIndex];
+    if(!def || (consumerGroups && group?.definition_id!==def.id))return;
+    const draft=beginDefinition(group?def.title+' · '+groupTitle(catalogData,group):def.title,false);
     if (!draft) return;
     draft.definition=def;
+    draft.join=group;
     definitionBox().innerHTML = registeredAgents.map(a=>{
       const selected=def.threads.filter(id=>a.policy?.shared_threads?.includes(id)).length;
-      const disabled=Number.isSafeInteger(a.expires_at) && a.expires_at*1000 <= Date.now();
-      return `<button class="catalog-item" data-pin="${escapeHtml(a.sha384)}" onclick="catalogAgent(this.dataset.pin,{def:definitionDraft.definition})" ${disabled?'disabled':''}>
-        ${accessIcon('desktop')}<span><strong>${escapeHtml(a.name)}</strong>
-        <span class="access-sub">${localText('已共享 ','Shared ')}${selected} / ${def.threads.length}</span></span>${accessIcon('next')}</button>`;
+      const joined=group && catalogData.bindings.some(row=>row.group_id===group.group_id && row.sha384===a.sha384);
+      const expired=Number.isSafeInteger(a.expires_at) && a.expires_at*1000 <= Date.now();
+      const disabled=joined || expired;
+      const status=expired?localText('已过期','Expired'):joined?localText('已加入','Joined'):group?'':localText('已共享 ','Shared ')+selected+' / '+def.threads.length;
+      return `<button class="catalog-item" data-pin="${escapeHtml(a.sha384)}" onclick="catalogAgent(this.dataset.pin,{def:definitionDraft.definition,group:definitionDraft.join})" ${disabled?'disabled':''}>
+        ${accessIcon('identity')}<span><strong>${escapeHtml(a.name)}</strong>
+        <span class="access-sub">${status}</span></span>${disabled?'':accessIcon('next')}</button>`;
     }).join('') || escapeHtml(tr('agent_empty'));
   }
 
   function bindAgentButton(agent,compact=false) {
-    const label=localText('绑定订阅','Bind subscription');
+    const label=consumerGroups?localText('加入绑定','Join binding'):localText('绑定订阅','Bind subscription');
     const disabled=Number.isSafeInteger(agent.expires_at) && agent.expires_at*1000 <= Date.now();
     return `<button class="bind-subscription ${compact?'icon-btn':'btn btn-sm btn-ghost'}"
       data-pin="${escapeHtml(agent.sha384)}" title="${label}" aria-label="${label} · ${escapeHtml(agent.name)}"
@@ -6444,7 +7225,7 @@
       ${compact?accessIcon('link'):accessIcon('plus')+label}</button>`;
   }
 
-  function catalogAgent(pin,{name='',def=null,pick=false}={}) {
+  function catalogAgent(pin,{name='',def=null,group=null,pick=false}={}) {
     if (!lastMeta.local_uds || !supportsCatalog || agentSaving) return;
     const i=registeredAgents.findIndex(a=>a.sha384===pin);
     if (i<0) return showToast(tr('agent_unavailable'));
@@ -6453,7 +7234,7 @@
     if (editingAgent?.sha384!==pin) return;
     const button=document.querySelector('#agentEditor .share-entry:not([data-ids])');
     if (!button) return;
-    return openSubscriptions(button,{fromCatalog:currentView==='subscriptions',direct:pick,fromList:def,expand:name});
+    return openSubscriptions(button,{fromCatalog:currentView==='subscriptions',direct:pick,fromList:def,fromGroup:group,expand:name});
   }
 
   function expandBinding(page,name) {
@@ -6539,6 +7320,7 @@
 
   function describeImpact(rows) {
     if (!rows.length) return localText('尚未绑定任何身份。','No identities bound.');
+    if(consumerGroups)return [...new Set(rows.map(b=>b.agent))].join(', ');
     return labelBindings(rows.length)+' · '+rows.map(b=>b.agent+' / '+b.subscription).join(', ');
   }
 
@@ -6563,6 +7345,14 @@
     if (!draft?.ready || draft.busy) return;
     const title=document.getElementById('definitionName').value.trim();
     if (!title) return showToast(localText('请填写订阅名称','Enter a subscription name'));
+    if(draft.groupSource) {
+      const {groupSource:source,copy}=draft;
+      if(!validBindingName(title)||document.getElementById('definitionSave').disabled)return;
+      const base={title,definition_id:source.id,revision:source.revision};
+      if(copy)return applyDefinition(draft,{...base,op:'copy_group',group_id:copy.group_id,group_revision:copy.revision});
+      const start=draft.start||'now';
+      return applyDefinition(draft,{...base,op:'create_group',start});
+    }
     const threads=Array.from(draft.selected);
     if (!threads.length || threads.length>64) return;
     if (!draft.def) return applyDefinition(draft,{op:'define',title,threads});
@@ -6574,8 +7364,8 @@
     const write=()=>applyDefinition(draft,{op:'edit_definition',definition_id:def.id,revision:def.revision,title,threads});
     const affected=linked(draft.data,def);
     if (!changed || !affected.length) return write();
-    const impact=localText('新会话从现在开始，移除的会话会清除对应进度。其他进度和读取授权不变。',
-      'New chats start now. Removed chats lose their progress. Other progress and permissions stay unchanged.');
+    const impact=localText('新会话从现在开始，不自动授权。移除会话会清除对应进度和这份订阅授予的读取权限。',
+      'New chats start now with no access granted. Removing chats clears their progress and access through this subscription.');
     openConfirm(localText('更改来源','Change chats')+' · '+title,impact+' '+describeImpact(affected),write,'',true);
   }
 
@@ -6584,7 +7374,7 @@
     if (!draft?.def || draft.busy) return;
     const def=draft.def;
     openConfirm(localText('删除订阅','Delete subscription')+' · '+def.title,
-      localText('同时删除所有绑定和处理进度。保留原消息和会话授权。','Remove all bindings and progress. Keep messages and access.')+' '+describeImpact(draft.affected),
+      localText('同时删除全部绑定、成员授权和处理进度。保留已捕获的消息。','Remove queues, members and progress. Keep captured messages.')+' '+describeImpact(draft.affected),
       ()=>applyDefinition(draft,{op:'delete_definition',definition_id:def.id,revision:def.revision}));
   }
 
@@ -6626,31 +7416,53 @@
     const granted=new Set(available.map(c=>c.conversation_id));
     const full=subscriptions.length>=limit;
     page.form={picking:true};
-    page.title.textContent=localText('选择订阅','Choose subscription');
+    page.title.textContent=consumerGroups?localText('加入绑定','Join binding'):localText('选择订阅','Choose subscription');
     page.subtitle.textContent=editingAgent.name;
     const save=page.save;
     save.disabled=true;
     save.textContent='';
-    const choices=definitions.map((d,i)=>{
+    const choices=consumerGroups?page.data.groups.map((group,i)=>{
+      const d=definitions.find(d=>d.id===group.definition_id);
+      if(!d)return '';
+      const joined=subscriptions.some(row=>row.group_id===group.group_id);
+      const title=groupTitle(page.data,group);
+      const info=[d.title,labelChats(d.threads.length),group.paused&&localText('已暂停','Paused')].filter(Boolean).join(' · ');
+      return `<button class="subscription-choice" onclick="selectBinding(${i})" ${full||joined?'disabled':''}>
+        <span class="catalog-mark">${accessIcon('link')}</span>
+        <span class="catalog-copy"><strong>${escapeHtml(title)}</strong><span class="access-sub">${escapeHtml(info)}</span></span>
+        ${joined?`<span class="joined-note">${localText('已加入','Joined')}</span>`:accessIcon('next')}</button>`;
+    }).join(''):definitions.map((d,i)=>{
       const n=d.threads.length, shared=d.threads.filter(id=>granted.has(id)).length;
-      const detail=shared===n ? labelChats(n) : localText('已共享 '+shared+' / '+n+' 个会话',shared+' of '+n+' chats shared');
+      const detail=consumerGroups || shared===n ? labelChats(n) : localText('已共享 '+shared+' / '+n+' 个会话',shared+' of '+n+' chats shared');
       return `<button class="subscription-choice" onclick="bindingForm(subscriptionPage.data.definitions[${i}])" ${full?'disabled':''}>
         <span class="catalog-mark">${accessIcon('sources')}</span>
         <span class="catalog-copy"><strong>${escapeHtml(d.title)}</strong><span class="access-sub">${detail}</span></span>
         ${accessIcon('next')}</button>`;
     }).join('');
     page.panel.innerHTML=`${full?`<p class="subscription-warning">${localText('此身份的绑定数已达上限','Binding limit reached for this identity')}</p>`:''}
-      <div class="subscription-options">${choices || `<div class="empty-state">${localText('还没有订阅，请先在收件箱中选择会话创建订阅。','Create a subscription in Inbox first.')}</div>`}</div>`;
+      <div class="subscription-options">${choices || `<div class="empty-state">${consumerGroups?localText('还没有绑定。请先在收件箱的订阅下创建绑定。','No bindings yet. Create one under a subscription in Inbox.'):localText('还没有订阅，请先在收件箱中选择会话创建订阅。','Create a subscription in Inbox first.')}</div>`}</div>`;
     page.panel.scrollTop=page.pickerScroll || 0;
   }
 
   // Same code point limit and allowed characters as SubscriptionName on the phone.
   const validBindingName = name => /^[\p{Unified_Ideograph}〇A-Za-z0-9][\p{Unified_Ideograph}〇A-Za-z0-9_-]{0,31}$/u.test(name);
 
-  function bindingForm(def) {
+  function selectBinding(i) {
+    const data=subscriptionPage?.data;
+    const group=data?.groups?.[i];
+    if(group)return bindingForm(data.definitions.find(d=>d.id===group.definition_id),group);
+  }
+
+  function bindingForm(def,group=null) {
     const page=subscriptionPage;
     if (!page || page.busy || !page.data?.definitions?.includes(def) || page.pin!==editingAgent?.sha384) return;
     if (page.form?.picking) page.pickerScroll=page.panel.scrollTop;
+    if(consumerGroups) {
+      if(!group || !page.data.groups.includes(group) || group.definition_id!==def.id ||
+        page.data.subscriptions.some(row=>row.group_id===group.group_id) || page.data.subscriptions.length>=page.data.limit)return renderSubscriptions();
+      page.form={def,group,additions:[]};
+      return openSharePicker(page.card.querySelector('.share-entry[data-ids]'),page);
+    }
     subscriptionForm(undefined,def);
     page.form.additions=[];
     renderBindingAccess(page);
@@ -6678,6 +7490,46 @@
         ${localText('管理会话授权','Review chat access')}${accessIcon('next')}</button>`:''}
       ${subscriptionChats([...pending,...shared],ids)}
       ${review && !additions.length?`<p class="access-sub">${localText('仅显示已授权且仍有记录的会话。','Only shared chats with saved messages appear here.')}</p>`:''}`;
+  }
+
+  // Only the reviewed alias is public. Never use a source title or another
+  // member's client alias to resolve access or to select a progress stream.
+  function membershipAlias(group,subscriptions) {
+    const base=validBindingName(group.title)?group.title:'default';
+    const taken=new Set(subscriptions.map(row=>row.subscription));
+    let name=base;
+    for(let i=2;taken.has(name);i++) {
+      const suffix='-'+i;
+      name=[...base].slice(0,32-suffix.length).join('')+suffix;
+    }
+    return name;
+  }
+
+  function confirmMembership(page) {
+    const form=page.form;
+    const {def,group:g,picker}=form;
+    if(pendingConfirmFn || !consumerGroups || picker.loading || picker.failed || !page.data.groups.includes(g) ||
+      !page.data.definitions.includes(def) || g.definition_id!==def.id || page.data.policy_revision!==editingAgent.policy_revision)return;
+    const additions=picker.choices.filter(c=>picker.selected.has(c.id));
+    if(!additions.length || additions.length!==picker.selected.size || !fitsChatLimit(picker,[]))return;
+    const name=membershipAlias(g,page.data.subscriptions);
+    const start='checkpoint';
+    const membership={policy_revision:page.data.policy_revision,threads:additions.map(c=>c.id),
+      rule:'session',group_id:g.group_id,group_revision:g.revision};
+    const members=g.members.length?localText('共同处理 · ','Also used by ')+g.members.join(', '):'';
+    const label=[def.title,groupTitle(page.data,g),g.paused&&localText('已暂停','Paused')].filter(Boolean).join(' · ');
+    const alias=name===g.title?'':localText('客户端别名 · ','Client alias · ')+name;
+    openConfirm(localText('确认加入','Confirm membership'),'',()=>{
+      if (page!==subscriptionPage || form!==page.form || page.pin!==editingAgent?.sha384 || !lastMeta.local_uds)return;
+      return subscriptionRequest({op:'bind',name,start,definition_id:def.id,revision:def.revision,membership});
+    },groupedFingerprint(page.pin),true);
+    document.getElementById('confirmDesc').innerHTML=`<span class="join-review">
+      <strong>${escapeHtml(editingAgent.name)} → ${escapeHtml(label)}</strong>
+      ${[members,alias].filter(Boolean).map(line=>`<small>${escapeHtml(line)}</small>`).join('')}
+      <span>${accessIcon('read_only')}${localText('可读加入时的待处理消息和新消息，发送人使用化名。','Read pending and new messages with masked sender names.')}</span>
+      <span>${accessIcon('shield')}${localText('领取和确认需手机会话授权，确认后所有成员共用新进度。','Phone approval per session for claims and confirmations. Confirming advances progress for everyone.')}</span>
+      </span>`;
+    document.getElementById('confirmChats').innerHTML=additions.map(c=>`<li>${accessIcon('messages')}<span><strong>${escapeHtml(c.title)}</strong><span class="access-sub">${escapeHtml(c.app)}</span></span></li>`).join('');
   }
 
   function reviewBindingAccess() {
@@ -6814,11 +7666,48 @@
     rows.replaceChildren(section.childNodes.length ? section : tr('agent_empty'));
     rows.scrollTop = scroll;
   }
+  function membershipTitle(data,row) {
+    const source=data.definitions?.find(d=>d.id===row.definition_id)?.title;
+    const group=data.groups?.find(g=>g.group_id===row.group_id);
+    if(!group||!source)return source||row.subscription;
+    return source+' · '+groupTitle(data,group);
+  }
+
+  // Only an open identity editor asks for titles. Never pull the chat catalog
+  // from the background status poll, or show a previous identity's late reply.
+  function showMemberships(card,data) {
+    const rows=data?.subscriptions;
+    if(!Array.isArray(rows))return;
+    const caption=card.querySelector('.membership-caption');
+    const stat=card.querySelector('.binding-total');
+    if(stat)stat.textContent=String(rows.length);
+    card.bindingLabels=rows.map(row=>({...row,subscription:membershipTitle(data,row)}));
+    if(caption)caption.textContent=rows.length ? rows.map(row=>
+      membershipTitle(data,row)+(row.paused?' · '+localText('已暂停','Paused'):'')).join('\n')
+      :localText('尚未加入订阅','No subscriptions yet');
+  }
+
+  async function loadMemberships(card,agent) {
+    const caption=card.querySelector('.membership-caption');
+    if(!caption || !lastMeta.local_uds)return;
+    const pending=card.reading=callRpc('manage_subscriptions',{sha384:agent.sha384,op:'list'});
+    let res;
+    try { res=await pending; } catch {}
+    if(card.reading!==pending)return;
+    card.reading=null;
+    if(editingAgent!==agent || !card.isConnected || !lastMeta.local_uds)return;
+    if(!res?.ok || !Array.isArray(res.data?.subscriptions) || res.data.policy_revision!==agent.policy_revision){
+      caption.textContent=localText('点此刷新','Tap to refresh');
+      return;
+    }
+    showMemberships(card,res.data);
+  }
+
   function subscriptionButton() {
     if (!supportsSubscriptions) return '';
     return `<button class="share-entry access-setting" onclick="openSubscriptions(this)">
       <span><strong>${subscriptionsTitle()}</strong>
-      <span class="access-sub"></span></span>
+      ${consumerGroups?`<span class="access-sub membership-caption">${tr('msg_loading')}</span>`:'<span class="access-sub"></span>'}</span>
       ${accessIcon('next')}</button>`;
   }
   function openSubscriptions(button,origin={}) {
@@ -6861,7 +7750,7 @@
       closeAccessSheet();
       if (backToIdentities) {
         const i=catalogData?.definitions.findIndex(d=>d.id===page.fromList.id && d.revision===page.fromList.revision);
-        if (i>=0) return chooseSubscriber(i);
+        if (i>=0) return chooseSubscriber(i,catalogData.groups?.findIndex(g=>g.group_id===page.fromGroup?.group_id));
       }
       if (page.fromCatalog) return loadCatalog();
       return;
@@ -6884,18 +7773,19 @@
     save.disabled = true;
     page.busy = true;
     page.panel.inert = true;
-    const reply = await callRpc('manage_subscriptions',{sha384:page.pin,...request});
+    const reply = await ((request.op==='list' && page.card.reading) ||
+      callRpc('manage_subscriptions',{sha384:page.pin,...request}));
     if (subscriptionPage !== page) return;
     page.busy = page.panel.inert = false;
     const listing=request.op==='list';
-    const draft=listing && page.form?.def;
+    const draft=listing && !consumerGroups && page.form?.def;
     const first=listing && !page.data && !draft;
     if (!reply.ok || !Array.isArray(reply.data?.subscriptions) || !Array.isArray(reply.data.available)) {
       // A failed read after saving access may refresh the list, never replay
       // the policy change or a binding write.
-      if (!draft) page.form=null;
+      if (!draft) {page.form=null;page.fromList=null;page.fromGroup=null;}
       page.data=null;
-      const error=draft ? document.getElementById('bindingAccess') : page.panel;
+      const error=(draft && document.getElementById('bindingAccess')) || page.panel;
       error.textContent = reply.error === 'PHONE_LOCKED' ?
         localText('请解锁手机后重试','Unlock the phone and try again') :
         localText('请刷新以核对当前订阅和会话授权。','Refresh to check subscriptions and access.');
@@ -6903,7 +7793,31 @@
       save.textContent = tr('btn_refresh');
       return;
     }
+    if (consumerGroups && (!Array.isArray(reply.data.groups) || typeof reply.data.policy_revision!=='string' ||
+        (listing && reply.data.policy_revision!==editingAgent.policy_revision))) {
+      page.data=null;
+      page.panel.textContent=localText('请刷新身份授权','Refresh identity access');
+      save.disabled=false;
+      save.textContent=tr('btn_refresh');
+      return;
+    }
     page.data = reply.data;
+    if (consumerGroups && !listing && ['bind','delete'].includes(request.op)) {
+      page.busy=page.panel.inert=true;
+      const refreshed=await loadAgents();
+      if (page!==subscriptionPage) return;
+      page.busy=page.panel.inert=false;
+      const fresh=registeredAgents.find(a=>a.sha384===page.pin);
+      if (!refreshed || !fresh || fresh.policy_revision!==page.data.policy_revision) {
+        subscriptionPage=null;
+        closeAccessSheet();
+        showToast(localText('授权有变化，请刷新','Access changed. Please refresh.'));
+        return;
+      }
+      editingAgent=fresh;
+      page.card=mountAgentPolicy(fresh);
+    }
+    if(consumerGroups)showMemberships(page.card,page.data);
     bindingCounts.set(page.pin,page.data.subscriptions.length);
     const metric=page.card.querySelector('.binding-total');
     if (metric) metric.textContent=String(page.data.subscriptions.length);
@@ -6919,12 +7833,21 @@
         page.form=null;
         return leaveSubscriptions();
       }
+      if (!draft && page.fromGroup) {
+        const group=page.data.groups.find(g=>g.group_id===page.fromGroup.group_id && g.revision===page.fromGroup.revision);
+        if(!group) {
+          showToast(localText('进度已更改，请重新选择','Binding changed. Select it again.'));
+          page.form=null;
+          return leaveSubscriptions();
+        }
+        return bindingForm(fresh,group);
+      }
       if (!draft) return bindingForm(fresh);
       page.form.def=fresh;
       return renderBindingAccess(page);
     }
     if (first && page.direct) return bindingPicker();
-    renderSubscriptions(first ? page.expand : request.new_name);
+    renderSubscriptions(first ? page.expand : request.new_name || (consumerGroups&&request.op==='bind'?request.name:null));
   }
   function subscriptionName(entry) {
     return entry ? stripUnreadSuffix(entry.title || '') || appLabelFor(entry.package,entry.app)
@@ -6965,7 +7888,7 @@
     save.disabled = false;
     save.textContent = localText('完成','Done');
     const picking = supportsCatalog;
-    const add = picking ? localText('绑定订阅','Bind subscription') : localText('新建订阅','New');
+    const add = consumerGroups?localText('加入绑定','Join binding'):picking ? localText('绑定订阅','Bind subscription') : localText('新建订阅','New');
     const pending = n => n ? localText(n+' 条待处理', n+' pending') : localText('已处理完','Up to date');
     const labels = new Map(available.map(chat => [chat.conversation_id, subscriptionName(chat)]));
     const rows = subscriptions.map((item,i) => {
@@ -6977,33 +7900,34 @@
       const warn = chats.some(c => c.gap) ? localText('部分待处理记录已清理','Some pending messages were removed') : '';
       const state = item.paused ? localText('已暂停','Paused') : n ? pending(item.pending) : localText('无可用会话','No shared chats');
       return `<details class="subscription-row">
-        <summary><span><strong class="binding-title">${definition?accessIcon('link'):''}${escapeHtml(item.subscription)}</strong>
-          ${definition?`<span class="access-sub"><span class="source-label">${accessIcon('sources')}${escapeHtml(definition.title)}</span></span>`:''}
+        <summary><span><strong class="binding-title">${definition?accessIcon('link'):''}${escapeHtml(consumerGroups?membershipTitle(page.data,item):item.subscription)}</strong>
+          ${definition&&!consumerGroups?`<span class="access-sub"><span class="source-label">${accessIcon('sources')}${escapeHtml(definition.title)}</span></span>`:''}
           <span class="access-sub">${localText(n+' 个会话',n===1?'1 chat':n+' chats')} · <b>${state}</b></span></span>
           ${accessIcon('next')}</summary>
+        ${consumerGroups?`<div class="access-sub">${localText('客户端别名','Client alias')} · ${escapeHtml(item.subscription)} · ${localText(item.members+' 个身份',item.members===1?'1 identity':item.members+' identities')} · ${item.can_claim?localText('可处理','Can process'):localText('仅读取','Read only')}</div>`:''}
         <div class="sub-progress">
           <span class="access-sub">${escapeHtml(last)}</span>
           ${page.data.can_rename===true ? `<button class="btn btn-ghost btn-sm sub-rename" onclick="renameBinding(${i})">${accessIcon('edit')}${localText('改名','Rename')}</button>` : ''}
-          <button class="btn btn-tonal btn-sm sub-skip" onclick="skipBacklog(${i})" ${backlogThreads(item,available).length?'':'disabled'}>${localText('跳过积压','Skip backlog')}</button>
+          <button class="btn btn-tonal btn-sm sub-skip ${consumerGroups?'hidden':''}" onclick="skipBacklog(${i})" ${backlogThreads(item,available).length?'':'disabled'}>${localText('跳过积压','Skip backlog')}</button>
         </div>
         ${warn ? `<p class="subscription-warning">${warn}</p>` : ''}
-        ${item.unavailable ? `<p class="access-sub">${localText('部分会话未授权，请检查会话共享。','Some chats are unavailable. Review chat access.')}</p>` : ''}
+        ${item.unavailable ? `<p class="access-sub">${consumerGroups?localText('部分会话未授权。要重选会话，请解绑后重新加入原进度。','To change which chats are shared, unbind and rejoin this queue.'):localText('部分会话未授权，请检查会话共享。','Some chats are unavailable. Review chat access.')}</p>` : ''}
         ${chats.map(c => `<div class="sub-chat"><span>${escapeHtml(labels.get(c.conversation_id)||subscriptionName(null))}</span>
           <span>${c.gap?'⚠ ':''}${pending(c.pending)}</span></div>`).join('')}
         <div class="btn-row">
-          <button class="btn btn-tonal btn-sm" onclick="updateSubscription(${i})">${item.paused ? localText('继续','Resume') : localText('暂停','Pause')}</button>
-          <button class="btn btn-ghost btn-sm" onclick="subscriptionForm(${i})" ${!available.length || item.unavailable?'disabled':''}>${localText('重设','Reset')}</button>
+          <button class="btn btn-tonal btn-sm" onclick="updateSubscription(${i})">${(item.member_paused??item.paused) ? localText('继续','Resume') : localText('暂停','Pause')}</button>
+          ${consumerGroups?'':`<button class="btn btn-ghost btn-sm" onclick="subscriptionForm(${i})" ${!available.length || item.unavailable || item.members>1?'disabled':''}>${localText('重设','Reset')}</button>`}
           <button class="btn btn-ghost btn-sm danger" onclick="updateSubscription(${i},true)">${supportsCatalog ? localText('解绑','Unbind') : localText('删除','Delete')}</button>
         </div></details>`;
     }).join('');
-    const help = !available.length ? localText('请先共享至少一个有记录的会话并保存授权。','Share at least one chat with saved messages first.')
+    const help = consumerGroups ? localText('加入已有绑定，与其他成员共用进度。','Join an existing binding to share progress with its members.') : !available.length ? localText('请先共享至少一个有记录的会话并保存授权。','Share at least one chat with saved messages first.')
       : supportsCatalog ? localText('每个绑定单独记录处理进度。','Each binding tracks its own progress.')
       : localText('为每项任务建一个订阅，分别记录进度。','Create a subscription for each task to track its progress separately.');
     page.panel.innerHTML = `<div class="sub-tools">
         <button class="btn btn-tonal btn-sm" onclick="${picking?'bindingPicker()':'subscriptionForm()'}" ${(!picking && !available.length) || subscriptions.length>=limit?'disabled':''}>＋ ${add}</button>
         <button class="icon-btn" aria-label="${tr('btn_refresh')}" onclick="subscriptionRequest({op:'list'})">${accessIcon('refresh')}</button></div>
       ${!rows || !available.length ? `<p class="access-sub">${help}</p>` : ''}
-      ${!canAcknowledge(editingAgent.policy)?`<p class="subscription-warning">${localText('此身份无权确认进度，同一批消息会重复返回。','Progress confirmation is off. Pulls will repeat the same batch.')}</p>`:''}
+      ${!consumerGroups&&!canAcknowledge(editingAgent.policy)?`<p class="subscription-warning">${localText('此身份无权确认进度，同一批消息会重复返回。','Progress confirmation is off. Pulls will repeat the same batch.')}</p>`:''}
       ${rows || `<div class="empty-state">${supportsCatalog ? localText('尚无绑定','No bindings yet') : localText('尚未启用订阅','No subscriptions enabled')}</div>`}`;
     page.panel.scrollTop=0;
     if (expanded) expandBinding(page,expanded);
@@ -7016,13 +7940,13 @@
     if (!item?.revision) return;
     page.form={rename:item};
     const def=page.data.definitions?.find(d=>d.id===item.definition_id);
-    page.title.textContent=localText('修改绑定名','Rename binding');
+    page.title.textContent=consumerGroups?localText('修改客户端别名','Rename client alias'):localText('修改绑定名','Rename binding');
     page.subtitle.textContent=def?'':editingAgent.name;
     const save=page.save;
     save.textContent=localText('保存','Save');
     save.disabled=true;
     page.panel.innerHTML=`${bindingContext(def)}
-      <label class="field-label"><span class="binding-title">${accessIcon('link')}${localText('新绑定名','New binding name')}</span>
+      <label class="field-label"><span class="binding-title">${accessIcon('link')}${consumerGroups?localText('客户端别名','Client alias'):localText('新绑定名','New binding name')}</span>
         <input id="subscriptionName" class="form-value" maxlength="64" value="${escapeHtml(item.subscription)}"
           aria-describedby="renameError renameNote" autocapitalize="off" autocomplete="off" spellcheck="false"></label>
       <p class="rename-note" id="renameNote">${localText('进度和暂停状态会保留。若客户端指定了旧名，请同步更新默认绑定。',
@@ -7055,10 +7979,10 @@
   function updateSubscription(index, remove=false) {
     const page=subscriptionPage;
     const item=page.data.subscriptions[index];
-    const req={op:remove?'delete':item.paused?'resume':'pause',name:item.subscription, revision:item.revision};
+    const req={op:remove?'delete':(item.member_paused??item.paused)?'resume':'pause',name:item.subscription, revision:item.revision};
     if (!remove) return subscriptionRequest(req);
     openConfirm((supportsCatalog ? localText('解除绑定','Unbind') : localText('删除订阅','Delete subscription'))+' · '+item.subscription,
-      localText('只删除此绑定和对应进度。订阅、原消息和共享权限都会保留。',
+      consumerGroups ? localText('仅移除此身份的成员权限，保留处理进度、订阅和原消息。','Remove this membership. Keep the queue, progress and messages.') : localText('只删除此绑定和对应进度。订阅、原消息和共享权限都会保留。',
         'Remove only this binding and its progress. Keep messages, subscriptions and access.'),
       () => subscriptionPage===page && subscriptionRequest(req));
   }
@@ -7105,7 +8029,10 @@
   }
 
   function subscriptionStart(button,start) {
-    subscriptionPage.form.start=start;
+    if(button.closest('#definitionRows')) {
+      if(!definitionDraft?.groupSource || definitionDraft.copy)return;
+      definitionDraft.start=start;
+    } else subscriptionPage.form.start=start;
     for (const el of button.parentElement.children) {
       el.setAttribute('aria-pressed',String(el===button));
       el.classList.toggle('active',el===button);
@@ -7118,7 +8045,8 @@
     if (!page.data) return subscriptionRequest({op:'list'});
     if (!page.form) return leaveSubscriptions();
     if (page.form.picking || page.save.disabled) return;
-    if (page.form.additions?.length) return saveBindingAccess(page);
+    if (page.form.picker) return confirmMembership(page);
+    if (!consumerGroups && page.form.additions?.length) return saveBindingAccess(page);
     const {previous,start,def,rename}=page.form;
     const name=document.getElementById('subscriptionName').value.trim();
     const error=bindingNameError(name,previous ? [] : page.data.subscriptions);
@@ -7143,6 +8071,7 @@
   let hasConversationSharing = false;
   let resolvesGroups = false;
   let sharePicker = null;
+  const activeChatPicker=()=>sharePicker||subscriptionPage?.form?.picker;
   const shareId = /^[gcr]_[0-9a-f]{32}$/;
 
   function sharingLabel(count) {
@@ -7153,6 +8082,7 @@
   function shareButton(policy) {
     if (!hasConversationSharing) return '';
     const ids = (policy.shared_threads || []).filter(id => shareId.test(id)).sort();
+    if (consumerGroups) return `<span class="share-entry hidden" data-ids="${ids.join(',')}"></span>`;
     return `<button class="share-entry access-setting" data-ids="${ids.join(',')}" onclick="openSharePicker(this)">
       <span><strong>${localText('共享捕获消息','Share captured messages')}</strong>
         <span class="access-sub">${sharingLabel(ids.length)}</span></span>${accessIcon('next')}</button>`;
@@ -7186,12 +8116,14 @@
   }
 
   function updateShareCount() {
-    const {binding,selected,missing,loading,failed}=sharePicker;
+    const {binding,selected,missing,loading,failed,inline}=activeChatPicker();
     const ready=!loading && !failed;
     const count=selected.size-(binding?0:missing.length);
-    const status=binding ? localText('新增 '+count+' 个会话',count+' to share') : localText('已选 '+count+' 个会话',count+' selected');
-    document.getElementById('shareSubtitle').textContent=editingAgent.name+(ready?' · '+status:'');
-    document.getElementById('shareDone').disabled=!ready;
+    const status=binding && !consumerGroups ? localText('新增 '+count+' 个会话',count+' to share') : localText('已选 '+count+' 个会话',count+' selected');
+    const subtitle=inline?binding.subtitle:document.getElementById('shareSubtitle');
+    subtitle.textContent=editingAgent.name+(ready?' · '+status:'');
+    if(inline)binding.save.disabled=!ready||!count||binding.busy;
+    else document.getElementById('shareDone').disabled=!ready;
     const clear=document.getElementById('clearShared');
     if (clear) clear.disabled=!ready || !count;
     const select=document.getElementById('selectListed');
@@ -7203,13 +8135,20 @@
     }
   }
 
+  // A second binding can select a previously shared chat, but must not
+  // silently inherit it. Count unique sources across this identity.
+  function fitsChatLimit(picker, extra) {
+    return new Set([...picker.existing, ...picker.selected, ...extra]).size<=64;
+  }
+
   function toggleShared(input) {
-    if (!sharePicker || input.disabled) return;
-    const {selected,capacity}=sharePicker;
+    const picker=activeChatPicker();
+    if (!picker || input.disabled) return;
+    const {selected}=picker;
     if (!input.checked) {
       selected.delete(input.value);
       if (input.dataset.revokeOnly !== undefined) input.disabled = true;
-    } else if (selected.size < capacity) selected.add(input.value);
+    } else if (fitsChatLimit(picker,[input.value])) selected.add(input.value);
     else {
       input.checked=false;
       showToast(localText('此身份最多共享 64 个会话','Up to 64 chats per identity'));
@@ -7277,7 +8216,7 @@
   }
 
   function shareCard(row) {
-    const {selected,packages,original}=sharePicker;
+    const {selected,packages,original}=activeChatPicker();
     const {title,app,pkg}=row;
     const id=choiceId(row,original);
     const blocked=packages && !packages.includes(pkg);
@@ -7294,7 +8233,8 @@
   }
 
   function renderShareOptions() {
-    const state=sharePicker;
+    const state=activeChatPicker();
+    if(!state)return;
     const {choices,loading,failed,binding}=state;
     const list=document.getElementById('shareOptions');
     // Never infer missing grants or allow edits from a partial response.
@@ -7316,11 +8256,11 @@
   }
 
   function selectListChats() {
-    const picker=sharePicker;
+    const picker=activeChatPicker();
     if (!picker?.binding || picker.failed || picker.loading) return;
     const inputs=Array.from(document.querySelectorAll('#shareOptions input:enabled'));
     const unchecked=inputs.filter(input=>!input.checked);
-    if (picker.selected.size+unchecked.length>picker.capacity)
+    if (!fitsChatLimit(picker,unchecked.map(input=>input.value)))
       return showToast(localText('此身份最多共享 64 个会话','Up to 64 chats per identity'));
     for (const input of inputs) {
       input.checked=!!unchecked.length;
@@ -7334,16 +8274,27 @@
     if (!editingAgent || agentSaving || sharePicker || !lastMeta.local_uds || !hasConversationSharing) return;
     const card=button.closest('.agent-policy');
     const body=binding?.panel || button.closest('.access-body');
-    const panel=document.getElementById('sharePicker');
-    const grants=chosenThreads(button);
+    const inline=consumerGroups && !!binding?.form?.group;
+    const panel=inline?binding.panel:document.getElementById('sharePicker');
+    if (consumerGroups && !inline) return;
+    const existing=chosenThreads(button);
+    const grants=consumerGroups?[]:existing;
     const draft=policyDraft(card);
-    const state=sharePicker={button,binding,scroll:body.scrollTop,groupPrefix:resolvesGroups?'r_':'g_',
-      packages:draft.permissions?draft.permissions.message_packages:draft.packages,capacity:64-(binding?grants.length:0),
+    const state={button,binding,inline,scroll:body.scrollTop,groupPrefix:resolvesGroups?'r_':'g_',
+      packages:draft.permissions?draft.permissions.message_packages:draft.packages,existing:binding?existing:[],
       original:new Set(grants),selected:new Set(binding ? binding.form.additions.map(row=>row.id) : grants),
       entries:new Map(),missing:[],loading:true,failed:false};
-    document.getElementById('shareTitle').textContent=binding
-      ? localText('新增共享会话','Share chats') : localText('选择会话','Choose chats');
-    panel.innerHTML=`<div class="share-note">${localText(
+    if(inline) {
+      binding.form.picker=state;
+      binding.title.textContent=groupTitle(binding.data,binding.form.group);
+      binding.save.textContent=localText('核对并加入','Review access');
+    } else {
+      sharePicker=state;
+      document.getElementById('shareTitle').textContent=binding
+        ? localText('新增共享会话','Share chats') : localText('选择会话','Choose chats');
+      document.getElementById('shareDone').textContent=localText('完成选择','Use selection');
+    }
+    panel.innerHTML=`<div class="share-note">${inline?localText('勾选此身份可以读取的会话。加入后与其他成员共用进度。','Select the chats this identity can read. Members share progress.'):localText(
       '授权后，共用此身份的客户端可随时读取历史和新消息。发送人用化名，群名和正文可见。',
       'All clients using this identity can read past and new messages without prompts. Senders use aliases. Group names and text are visible.')}</div>
       <div class="share-tools">
@@ -7356,11 +8307,10 @@
           <button class="btn btn-tonal btn-sm" id="selectListed" onclick="selectListChats()"></button></div>`:''}
       </div>
       <div id="shareOptions"></div>`;
-    showSheet(document.getElementById('shareScrim'));
+    if(!inline)showSheet(document.getElementById('shareScrim'));
     panel.scrollTop=0;
-    document.getElementById('shareDone').textContent=localText('完成选择','Use selection');
     renderShareOptions();
-    const current=()=>sharePicker===state;
+    const current=()=>activeChatPicker()===state && lastMeta.local_uds;
     try {
       await loadSourceEntries(state,current);
       if (current()) prepareChatChoices(state);
@@ -7463,9 +8413,8 @@
     const missingApps = automatic && !draft.packages?.length;
     const save = document.getElementById('saveAccessBtn');
     save.disabled = !dirty || missingApps;
-    const subscriptions = card.querySelector('.share-entry:not([data-ids])');
+    const subscriptions = card.querySelector('.share-entry:not([data-ids],.binding-stat)');
     if (subscriptions) subscriptions.querySelector('.access-sub').textContent =
-      subscriptions.classList.contains('binding-stat') ? localText('订阅绑定','Bindings') :
       dirty ? localText('保存授权后继续','Save changes and continue')
         : localText('按任务管理消息处理进度','Track progress for each task');
     save.textContent = missingApps ? localText('请先添加应用','Add an app to continue') :
@@ -7485,6 +8434,7 @@
     editor.innerHTML=agentDetails(agent,hasPhoneApproval);
     const card=editor.querySelector('.agent-policy');
     if(card.querySelector('.scope-apps'))card.scope=scopedModel(agent.policy);
+    if(card.querySelector('.linked-policies'))card.linkedPolicy=agent.policy;
     initialAccess=JSON.stringify(policyDraft(card));
     updateAccessEditor(card);
     return card;
@@ -7519,7 +8469,8 @@
       save.textContent = tr('pair_review');
       save.disabled = false;
     } else {
-      mountAgentPolicy(editingAgent);
+      const card=mountAgentPolicy(editingAgent);
+      if(consumerGroups)loadMemberships(card,editingAgent);
     }
     showSheet(scrim);
     scrim.querySelector('.access-body').scrollTop = 0;
@@ -7554,6 +8505,7 @@
 
   function operationLabel(tool) {
     return ({
+      claim_shared_messages: localText('领取并确认消息','Claim and confirm messages'),
       ack_shared_messages: localText('确认订阅进度','Confirm subscription progress'),
       create:localText('新建副屏','Create display'),destroy:localText('销毁副屏','Destroy display'),reopen:localText('重开应用','Reopen app'),
       manage_virtual_display: localText('管理副屏','Manage displays'),
@@ -7562,6 +8514,7 @@
       batch: localText('批量操作','Run a batch'),
       handoff: localText('副屏接手与恢复','Display handoff'),
       tap: localText('点按','Tap'),
+      unidentified_tap: localText('未识别点按','Unidentified tap'),
       input_text: localText('输入文字','Enter text'),
       swipe: localText('滑动','Swipe'),
       press_key: localText('按键','Press key'),
@@ -7597,6 +8550,7 @@
     }
     const sources={notification:localText('通知按钮','Notification'),manager:localText('管理页面','Manager')};
     const lifetimes={active:localText('授权中','Active'),expired:localText('已到期','Expired'),
+      display_changed:localText('副屏或控制权已变化','Display or control changed'),
       ended_by_owner:localText('机主已结束','Ended by owner'),disconnected:localText('连接已断开','Disconnected'),
       policy_changed:localText('权限或安全策略变化','Policy changed'),service_stopped:localText('服务已重启','Service restarted')};
     const results = {
@@ -7680,7 +8634,7 @@
   function operationCard(item) {
     if (!/^[0-9a-f]{64}$/.test(item.request) || !/^[0-9a-f]{96}$/.test(item.sha384)) return '';
     const op = item.operation || {};
-    const session = op.kind === 'session' || op.kind === 'viewer';
+    const session = op.kind === 'session' || op.kind === 'viewer' || op.kind==='unidentified_tap_session';
     const tool = operationLabel(op.tool);
     const packageDisplay = escapeHtml(op.package || '') + ' · #' + Number(op.display_id);
     if (op.kind === 'help' || op.kind === 'assisting') {
@@ -7721,12 +8675,17 @@
     let detail;
     const picker = session ? grantDurationControl(item.duration_options) : '';
     const app=op.package?escapeHtml(appLabelFor(op.package))+' · ':'';
-    if(op.kind==='once' && typeof tool==='string'){
+    if(op.kind==='unidentified_tap_session'){
+      if(!Number.isInteger(op.display_id)||op.display_id<=0||!op.package)return '';
+      detail=packageDisplay+' · '+actionNames().unidentified_tap+' · '+unknownTapWarning()+' '+
+        localText('仅限本次连接和当前副屏，接手后失效。','Only this connection and display. Ends on takeover.');
+    } else if(op.kind==='once' && typeof tool==='string'){
       detail=app+tool+' · '+localText('仅本次','This action only');
     } else if (op.kind === 'session' && op.package && typeof tool === 'string') {
-      detail=app+tool+' · '+localText('本次连接可执行该应用中设为「会话确认」的操作。敏感操作仍需单独批准。',
-        'Covers this app’s per-session actions on this connection. Sensitive actions still ask.');
-    } else if (op.kind === 'session' && op.tool==='ack_shared_messages' && scopedAccess) {
+      detail=app+tool+' · '+localText('本次连接可执行此应用的普通会话操作。敏感操作单独审批。',
+        'Covers this app’s ordinary per-session actions. Sensitive actions still ask.');
+      if(protectedTapApps.has(op.package))detail+=' '+localText('未识别点按单独授权。','Unidentified taps have a separate rule.');
+    } else if (op.kind === 'session' && ['claim_shared_messages','ack_shared_messages'].includes(op.tool) && scopedAccess) {
       detail=tool+' · '+localText('只允许此连接确认当前绑定的进度。','Only this binding on this connection.');
     } else if (op.kind === 'session' && typeof tool === 'string') {
       detail = app + tool + ' · ' + localText('仅允许本次连接在已有权限内操作。敏感操作仍需逐次确认。',
@@ -7894,8 +8853,11 @@
     page.loading=false;
     const list=result?.ok && result.data?.apps;
     page.unavailable=!list||typeof list!=='object'||Array.isArray(list);
-    if(!page.unavailable)for(const [pkg,name] of Object.entries(list)) {
-      if(validAppPackage(pkg)&&typeof name==='string')page.catalog.set(pkg,name);
+    if(!page.unavailable){
+      for(const [pkg,name] of Object.entries(list)) {
+        if(validAppPackage(pkg)&&typeof name==='string')page.catalog.set(pkg,name);
+      }
+      page.icons=launcherIcons(document.getElementById('auditRows'),result.data);
     }
     renderAppsAudit();
   }
@@ -7936,12 +8898,13 @@
       localText('本机列表不可用，仅显示单独设置的应用。','App list unavailable. Showing configured apps only.'):'';
     let html=hint?`<p class="access-sub">${hint}</p>`:'';
     for(const [i,{pkg,name,count}] of items.entries()) {
-      html+=`<button class="audit-row" onclick="showAppOwners(${i})"><span><bdi><b>${escapeHtml(name)}</b></bdi>
+      html+=`<button class="audit-row" onclick="showAppOwners(${i})">${launcherIcon(pkg,name)}<span class="audit-name"><bdi><b>${escapeHtml(name)}</b></bdi>
         ${pkg===name?'':`<span class="access-sub">${escapeHtml(pkg)}</span>`}</span>
-        <span>${count?localText(count+' 个身份',count===1?'1 identity':count+' identities'):localText('无','None')}</span>${accessIcon('next')}</button>`;
+        <span class="audit-count">${count?localText(count+' 个身份',count===1?'1 identity':count+' identities'):localText('无','None')}</span>${accessIcon('next')}</button>`;
     }
     updateRows(box,html||`<div class="empty-state">${localText('没有匹配的应用','No matching apps')}</div>`);
     if(reset)box.scrollTop=0;
+    page.icons?.watch();
     if(page.pkg)renderAppOwners();
   }
 
@@ -7965,8 +8928,10 @@
       const access=appAccess(agent.policy,pkg,model);
       if(!access)return '';
       const {rules,control,viewer,custom}=access;
-      const {actions,desktop}=effectiveApp(rules,control,viewer);
-      const source=custom?localText('单独设置','App rule'):localText('沿用其他应用设置','Unlisted app rules');
+      const {actions,desktop}=effectiveApp(rules,control,viewer,pkg);
+      const policyName=agent.app_policies?.[agent.app_sources?.[pkg]];
+      const source=policyName ? localText('应用策略 · ','App policy · ')+policyName:
+        custom?localText('单独设置','App rule'):localText('沿用其他应用设置','Unlisted app rules');
       const groups=['auto','session','once'].map(rule=>{
         const names=actions.filter(([,r])=>r===rule).map(([name])=>name);
         return names.length?line(labels[rule],join(names)):'';
@@ -7974,7 +8939,7 @@
       const cast=viewer==='off'?localText('关闭','Off'):displayLabel('view');
       return `<article class="grant-row"><header><strong>${escapeHtml(agent.name)}</strong>
         <button class="btn btn-tonal btn-sm" onclick="editAppOwner(${i})">${localText('管理','Manage')}</button></header>
-        <div class="access-sub">${source}</div>
+        <div class="access-sub">${escapeHtml(source)}</div>
         ${groups||line('MCP',displayLabel('view'))}
         ${line(localText('电脑投屏','Viewer'),desktop.length?join(desktop):cast)}
         ${viewer==='control' && model.viewer_destroy?line(localText('电脑销毁副屏','End in viewer'),labels.once):''}
@@ -8017,6 +8982,7 @@
   }
 
   function scopeCaption(g) {
+    if(g.kind==='unidentified_tap')return g.package+' · #'+g.display_id+' · '+actionNames().unidentified_tap;
     return g.kind==='app'?g.package:g.kind==='progress'?
       localText('确认订阅进度','Confirm progress'):localText('副屏管理','Display management');
   }
@@ -8396,6 +9362,11 @@
   function renderAgents(data) {
     document.getElementById('historyLink').classList.toggle('hidden', !lastMeta.local_uds || data?.approval_history !== true);
     const tools = !!lastMeta.local_uds && data?.managed && data?.grant_management===true;
+    hasAppPolicies=!!lastMeta.local_uds && data?.app_policies===true;
+    protectedTapApps=new Set(hasAppPolicies&&Array.isArray(data.unidentified_tap_apps)?data.unidentified_tap_apps:[]);
+    const policyLink=document.getElementById('appPolicyLink');
+    policyLink.classList.toggle('hidden',!hasAppPolicies);
+    policyLink.innerHTML=accessIcon('sources')+'<span>'+localText('应用策略','App policies')+'</span>'+accessIcon('next');
     document.getElementById('accessShortcuts').classList.toggle('hidden', !tools);
     const count = (data?.agents||[]).reduce((n,a)=>n+(a.temporary_grants?.connections||0),0);
     document.getElementById('liveCount').textContent=count?String(count):'';
@@ -8410,6 +9381,7 @@
     }
     supportsSubscriptions = inventoryAvailable && lastMeta.local_uds && data.message_subscriptions === true;
     supportsCatalog = supportsSubscriptions && data.subscription_catalog === true;
+    consumerGroups = supportsCatalog && data.consumer_groups===true;
     supportsChatAccess = supportsCatalog && data.chat_access === true;
     if (activeThreadKey) document.getElementById('threadInfo').disabled =
       !canInspectChat(conversationRows().find(t => t.key === activeThreadKey));

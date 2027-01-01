@@ -19,6 +19,7 @@ pub async fn start(state: &DaemonState, payload: serde_json::Value) -> Result<()
             .cloned()
             .unwrap_or_else(|| "disabled".into()),
     )?;
+    ensure!(approval == AgentApproval::Disabled, "PAIR_ONLY");
     let invite = Invitation::parse(payload["invite"].as_str().context("missing QR")?)?;
     ensure!(
         state.paths.pki_dir.join("authority.json").is_file(),

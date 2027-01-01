@@ -133,6 +133,9 @@ pub(crate) struct InputState {
     // resume a preflight across another connection's completed write.
     pub turn: Arc<AsyncMutex<u64>>,
     pub revision: u64,
+    // Only temporary coordinate approvals subscribe. Closing the display
+    // drops the sender. Ordinary input does not end a grant.
+    tap_scope: tokio::sync::watch::Sender<()>,
     pub layout_id: Option<String>,
     pub layout: Arc<tokio::sync::RwLock<()>>,
     pub help: Option<Arc<assistance::Help>>,
@@ -204,8 +207,18 @@ impl ManagedVdEntry {
         true
     }
 
-    fn invalidate_layout(&mut self) {
+    fn advance_app_epoch(&mut self) {
+        self.app_epoch = self.app_epoch.wrapping_add(1);
+        self.input.tap_scope.send_replace(());
+    }
+
+    fn interrupt_remote_input(&mut self) {
         self.input.revision = self.input.revision.wrapping_add(1);
+        self.input.tap_scope.send_replace(());
+    }
+
+    fn invalidate_layout(&mut self) {
+        self.interrupt_remote_input();
         self.input.layout_id = Some(format!(
             "{}-{}-{}x{}-{}-{}",
             self.display_id,
@@ -272,6 +285,11 @@ impl ActCommit {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn disconnect_for_test(&self) {
+        self.connection.cancel();
+    }
+
     pub async fn policy_changed(&self) {
         self.permit.cancelled().await;
     }
@@ -309,6 +327,7 @@ pub struct DaemonState {
     identity_scope: Option<String>,
     activity: Arc<SyncMutex<HashMap<String, access::Activity>>>,
     approvals: Arc<approval::Queue>,
+    pub(crate) launcher: crate::launcher_apps::Launcher,
     pub lan: tokio::sync::watch::Sender<Option<Arc<crate::lan::Listener>>>,
     pub lan_changes: Arc<AsyncMutex<()>>,
     pub wifi: Arc<SyncMutex<crate::lan::wifi::Policy>>,
@@ -466,6 +485,7 @@ impl DaemonState {
             identity_scope: None,
             activity: Default::default(),
             approvals: Default::default(),
+            launcher: Default::default(),
             lan: tokio::sync::watch::channel(None).0,
             lan_changes: Arc::new(AsyncMutex::new(())),
             wifi: Default::default(),
@@ -1225,7 +1245,7 @@ impl DaemonState {
             if self.is_identity_scoped() {
                 current.check_viewer_target(expected)?;
             }
-            current.input.revision = current.input.revision.wrapping_add(1);
+            current.interrupt_remote_input();
             current.input.revision
         };
         Ok((turn.lock_owned().await, revision))
@@ -1291,7 +1311,7 @@ impl DaemonState {
             let now = now_epoch_ms();
             let was_yielding = now < vd.human_yield_until_ms;
             vd.human_yield_until_ms = now.saturating_add(HUMAN_YIELD_DURATION_MS);
-            vd.input.revision = vd.input.revision.wrapping_add(1);
+            vd.interrupt_remote_input();
             if desktop {
                 vd.input.desktop_until_ms = vd.human_yield_until_ms;
             }
@@ -1342,7 +1362,7 @@ impl DaemonState {
             }
             let changed = vd.human_locked != locked;
             if changed {
-                vd.input.revision = vd.input.revision.wrapping_add(1);
+                vd.interrupt_remote_input();
             }
             vd.human_locked = locked;
             vd.last_used_ms = now_epoch_ms();
@@ -1742,7 +1762,7 @@ impl DaemonState {
                     "DISPLAY_CHANGED"
                 );
             }
-            entry.app_epoch = entry.app_epoch.wrapping_add(1);
+            entry.advance_app_epoch();
         }
 
         let handled_by_test = {
@@ -1776,7 +1796,7 @@ impl DaemonState {
             let mut guard = self.vds.write();
             if let Some(entry) = guard.get_mut(&display_id) {
                 entry.app_exited = false;
-                entry.app_epoch = entry.app_epoch.wrapping_add(1);
+                entry.advance_app_epoch();
                 entry.last_used_ms = now_epoch_ms();
             }
         }
@@ -1840,13 +1860,13 @@ impl DaemonState {
                 let mut fg_changed = false;
                 if vd.foreground_pkg.as_deref() != Some(pkg) {
                     vd.foreground_pkg = Some(pkg.to_string());
-                    vd.app_epoch = vd.app_epoch.wrapping_add(1);
+                    vd.advance_app_epoch();
                     changed = true;
                     fg_changed = true;
                 }
                 if vd.app_exited {
                     vd.app_exited = false;
-                    vd.app_epoch = vd.app_epoch.wrapping_add(1);
+                    vd.advance_app_epoch();
                     changed = true;
                 }
                 if let Some(meta) = resolved {
@@ -2867,7 +2887,7 @@ impl DaemonState {
                         if let Some(vd) = guard.get_mut(&display_id) {
                             vd.foreground_pkg = Some(pkg.to_string());
                             vd.app_exited = false;
-                            vd.app_epoch = vd.app_epoch.wrapping_add(1);
+                            vd.advance_app_epoch();
                             vd.last_used_ms = now_epoch_ms();
                         }
                     }

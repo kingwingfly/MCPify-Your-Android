@@ -46,6 +46,10 @@ pub enum Action {
 pub struct AppRules {
     pub launch: Rule,
     pub tap: Rule,
+    /// Additional constraint for unidentified coordinate taps in protected apps.
+    /// Omitted by older Managers and general presets. Never infer Auto from Tap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unidentified_tap: Option<Rule>,
     pub swipe: Rule,
     pub text: Rule,
     pub key: Rule,
@@ -53,6 +57,18 @@ pub struct AppRules {
     pub destroy: Rule,
 }
 impl AppRules {
+    pub fn unidentified_tap_rule(self) -> Rule {
+        self.tap
+            .intersect(self.unidentified_tap.unwrap_or(Rule::Once))
+    }
+
+    pub fn view_only(self) -> bool {
+        Self {
+            unidentified_tap: None,
+            ..self
+        } == Self::uniform(Rule::Deny)
+    }
+
     /// A help request must be about an app the identity can operate.
     pub fn allows_help(self) -> bool {
         [self.launch, self.tap, self.swipe, self.key, self.text]
@@ -64,6 +80,7 @@ impl AppRules {
         Self {
             launch: rule,
             tap: rule,
+            unidentified_tap: None,
             swipe: rule,
             text: rule,
             key: rule,
@@ -240,6 +257,42 @@ mod tests {
     use super::*;
     const CHAT: &str = "org.example.chat";
     const CLOCK: &str = "org.example.clock";
+
+    #[test]
+    fn unidentified_tap_must_be_explicit_and_cannot_widen_tap() {
+        let old = AppRules::uniform(Rule::Auto);
+        let encoded = serde_json::to_value(old).unwrap();
+        assert!(encoded.get("unidentified_tap").is_none());
+        let mut rules = serde_json::from_value::<AppRules>(encoded).unwrap();
+        assert_eq!(rules.unidentified_tap_rule(), Rule::Once);
+        for rule in [Rule::Deny, Rule::Once, Rule::Session, Rule::Auto] {
+            rules.unidentified_tap = Some(rule);
+            assert_eq!(rules.unidentified_tap_rule(), rule);
+            assert_eq!(
+                AppRules {
+                    tap: Rule::Deny,
+                    ..rules
+                }
+                .unidentified_tap_rule(),
+                Rule::Deny
+            );
+        }
+        assert_eq!(
+            AppRules {
+                tap: Rule::Session,
+                ..rules
+            }
+            .unidentified_tap_rule(),
+            Rule::Session
+        );
+        assert!(
+            AppRules {
+                unidentified_tap: Some(Rule::Auto),
+                ..AppRules::uniform(Rule::Deny)
+            }
+            .view_only()
+        );
+    }
 
     #[test]
     fn explicit_rules_are_bounded_and_do_not_expand_captured_chats() {

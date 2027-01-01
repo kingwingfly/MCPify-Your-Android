@@ -58,12 +58,19 @@ public final class ApprovalPromptTest {
     public static void main(String[] args) {
         final String once = ApprovalReceiver.ALLOW_ONCE;
         verify(Map.of("kind", "session"), ApprovalReceiver.ALLOW);
+        ApprovalPrompt unlabelled = verify(Map.of("kind","unidentified_tap_session","package",QQ,"display_id",7),null);
+        check(unlabelled.title(false).contains("Unidentified taps") && !unlabelled.chooseDuration);
         ApprovalPrompt destroy=verify(Map.of("kind","once","viewer",true,"tool","destroy","package",QQ), null);
         check(destroy.title(false).contains("Destroy display") && destroy.source(false).equals("Viewer"));
         ApprovalPrompt app = verify(Map.of("kind","session","tool","tap","package",QQ),ApprovalReceiver.ALLOW);
         check(app.source(false).equals("MCP") && app.title(false).equals("App session · Tap · QQ"));
         check(verify(Map.of("kind","once","tool","ack_shared_messages"),null)
                 .title(false).startsWith("Confirm progress once"));
+        check(verify(Map.of("kind","once","tool","claim_shared_messages"),null)
+                .title(false).startsWith("Claim and confirm one batch"));
+        check(verify(Map.of("kind","session","tool","claim_shared_messages",
+                "subscription","private-title","text","private-content"),ApprovalReceiver.ALLOW)
+                .title(false).equals("Session · Claim and confirm batches"));
         ApprovalPrompt ack = verify(Map.of("kind", "session", "tool", "ack_shared_messages",
                 "subscription", "private-title", "text", "private-content"), ApprovalReceiver.ALLOW);
         check(ack.title(true).equals("会话授权 · 确认订阅进度"));
