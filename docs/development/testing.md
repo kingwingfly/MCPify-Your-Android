@@ -80,6 +80,7 @@ node phone-bridge/tests/check-inbox.cjs phone-bridge/dist/phone-bridge-root.apk
 
 ```bash
 # Disposable x86_64 Android 16 guest. Requires Linux KVM. No physical device needed.
+# Check PiP source size and visible Clock controls through zoom, rotation, app switches and wake.
 ./scripts/test-emulator.sh
 # Storage actor, membership, claim fencing and rmcp tests on synthetic captures
 ./scripts/test-emulator.sh --queues

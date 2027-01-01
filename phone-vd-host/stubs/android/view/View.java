@@ -38,6 +38,8 @@ public class View {
     public void setClickable(boolean clickable) {}
     public void setContentDescription(CharSequence contentDescription) {}
     public void setElevation(float elevation) {}
+    public void setScaleX(float scaleX) {}
+    public void setScaleY(float scaleY) {}
     public boolean isFocused() { return false; }
     public boolean requestFocus() { return false; }
     public android.view.accessibility.AccessibilityNodeInfo createAccessibilityNodeInfo() { return null; }

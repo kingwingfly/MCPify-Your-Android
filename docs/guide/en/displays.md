@@ -30,7 +30,9 @@ Once a bubble settles at a new size, the service adjusts the app layout. Observe
 
 Grant desktop viewing in Manager, then select the route and open the viewer. Auto-open can launch a window when a graphical session is available. Headless SSH still works. If the window is waiting for a display, launch an allowed app first.
 
-The viewer starts in View. Control requires a separate phone decision. Mouse clicks and drags require both Tap and Swipe to allow Per session or Automatic. Move the window with the grip. The pin opens the system window menu. Floating windows fit the video. Maximized windows may have bars. Rotating a bubble can reflow the app. Picture-in-picture scales the preview.
+The viewer starts in View. Control requires a separate phone decision. Mouse clicks and drags require both Tap and Swipe to allow Per session or Automatic. Move the window with the grip. The pin opens the system window menu. Floating windows fit the video. Maximized windows may have bars. Rotating a bubble can reflow the app.
+
+To start picture-in-picture, double-tap the top of the expanded bubble and tap the leftmost toolbar icon. Moving or resizing the small window keeps the virtual display at its original resolution. The entire frame stays centered. You may see margins if the window and app have different shapes.
 
 ## Manual control or private takeover
 

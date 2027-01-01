@@ -148,15 +148,19 @@ def install(guest, home):
     guest.adb("push", rule, DATA + "/rules.toml")
 
 
+def system_animations(guest, enabled):
+    keys = ("window_animation_scale", "transition_animation_scale", "animator_duration_scale")
+    guest.shell("; ".join(f"settings put global {key} {int(enabled)}" for key in keys))
+
+
 def manager(guest, report, *, first_boot):
     # Coordinates are scoped to the pinned English AOSP image at 900x1860, 360 dpi.
     # Each risky step has a separate Android or authenticated daemon postcondition.
     guest.verify()
     require("900x1860" in guest.shell("wm size") and "360" in guest.shell("wm density"),
             "Unexpected screen geometry")
-    guest.shell("settings put system screen_off_timeout 1800000; "
-                "settings put global window_animation_scale 0; settings put global transition_animation_scale 0; "
-                "settings put global animator_duration_scale 0")
+    guest.shell("settings put system screen_off_timeout 1800000")
+    system_animations(guest, False)
 
     def unlocked():
         if "showing=false" in guest.shell("dumpsys window policy"):
@@ -311,6 +315,76 @@ def bubble(guest, report, did):
     wait(lambda: selected(308, 491), "Could not return to Clock", 10)
 
 
+def check_clock_pip(guest, size):
+    """Check actual task pixels. A pinned activity with the right VD size can still be cropped."""
+    def frame(stage, landscape=False):
+        windows = guest.shell("dumpsys window windows").split("Window #")
+        window = next((w for w in windows if "VdPipActivity" in w.split("\n")[0]), "")
+        match = re.search(r" frame=\[(\d+),(\d+)\]\[(\d+),(\d+)\]", window)
+        require(match, f"Missing PiP bounds after {stage}")
+        left, top, right, bottom = map(int, match.groups())
+        w, h = right - left, bottom - top
+        screen_w, screen_h = (1860, 900) if landscape else (900, 1860)
+        require(0 <= left < right <= screen_w and 0 <= top < bottom <= screen_h,
+                f"PiP outside the screen after {stage}")
+        # AOSP can render correctly even if TextureView briefly makes its
+        # buffer as small as the window. Check the source view as well.
+        view = guest.shell("dumpsys activity io.local.vdhost/.VdPipActivity")
+        child = re.search(r"(?:VdPipActivity\$FrameTexture|android\.view\.TextureView)\{[^\n]*? "
+                          r"(-?\d+),(-?\d+)-(-?\d+),(-?\d+)", view)
+        require(child, f"Missing PiP texture after {stage}")
+        x1, y1, x2, y2 = map(int, child.groups())
+        require([x2 - x1, y2 - y1] == size, f"PiP texture followed window size after {stage}")
+        pixel = screen(guest, screen_w)
+        scale = min(w / size[0], h / size[1])
+        cx, cy = (left + right) // 2, (top + bottom) // 2
+        # DeskClock's selected tab underline and globe in the same 828x1342 source
+        # used by the keyboard check. Measure relative to the current PiP frame.
+        x = round(cx + (270 - size[0] / 2) * scale)
+        y = round(cy + (135 - size[1] / 2) * scale)
+        require(any(min(pixel(x, row)) > 155 for row in range(y - 3, y + 4)),
+                f"PiP lost the Clock header after {stage}")
+        end = round(cy + size[1] * scale / 2)
+        rows = [row for row in range(end - round(165 * scale), end)
+                if pixel(cx, row)[0] > 150 and pixel(cx, row)[2] < 100]
+        require(rows and abs(rows[0] - (end - 132 * scale)) <= 3
+                and abs(rows[-1] - (end - 34 * scale)) <= 3,
+                f"PiP cropped or stretched the bottom action after {stage}")
+        return cx, cy, w
+
+    def toggle(x, y):
+        guest.shell(f"input tap {x} {y}; sleep .08; input tap {x} {y}; sleep 2")
+
+    x, y, initial = frame("Bubble to PiP")
+    toggle(x, y)
+    require(frame("enlargement")[2] > initial, "PiP did not enlarge")
+    try:
+        guest.shell("wm user-rotation lock 1; sleep 2")
+        frame("rotation", landscape=True)
+    finally:
+        guest.shell("wm user-rotation lock 0; sleep 2")
+    x, y, _ = frame("return to portrait")
+    toggle(x, y)
+    x, y, final = frame("shrink")
+    require(abs(final - initial) <= 2, "PiP did not return to its initial size")
+
+    # Reuse the same pinned task. Some devices reset the texture only when it
+    # becomes visible again, after the initial PiP transition looked correct.
+    guest.shell("am start -W -a android.settings.SETTINGS >/dev/null; sleep 1")
+    frame("opening Settings")
+    guest.shell("input keyevent KEYCODE_HOME; sleep 1")
+    frame("return to Home")
+    guest.shell("input keyevent KEYCODE_SLEEP; sleep 2; input keyevent KEYCODE_WAKEUP; "
+                "wm dismiss-keyguard; sleep 2")
+    x, y, _ = frame("screen wake")
+    toggle(x, y)
+    x, y, enlarged = frame("second enlargement")
+    require(enlarged > initial, "PiP did not enlarge after screen wake")
+    toggle(x, y)
+    x, y, _ = frame("second shrink")
+    return x, y
+
+
 def bubble_control(guest, report, agent, reader, did):
     def display():
         item = agent.display("list")["virtual_displays"][0]
@@ -433,11 +507,19 @@ def bubble_control(guest, report, agent, reader, did):
     require(not unlocked["human_locked"], "Manual lock did not release")
     snapshot(guest, report, "pip")
     require("mode=pinned" in guest.shell("dumpsys activity activities"), "Missing picture in picture")
-    time.sleep(unlocked["human_yield_remaining_ms"] / 1000 + .25)
-    require(unlocked["layout_id"] == restored, "PiP resized the guest to thumbnail dimensions")
+    # The old texture could survive one cycle and then crop the top-left
+    # after the second screen wake with normal system animations.
+    check_clock_pip(guest, size)
+    try:
+        system_animations(guest, True)
+        cx, cy = check_clock_pip(guest, size)
+        snapshot(guest, report, "pip-restored")
+    finally:
+        system_animations(guest, False)
+    require(unlocked["layout_id"] == display()["layout_id"] == restored, "PiP changed the guest layout")
     agent.tool("tap", **args, layout_id=portrait, expected_error="LAYOUT_CHANGED")
     agent.tool("tap", **args, layout_id=restored)
-    guest.shell("input swipe 715 1360 450 1700 600; sleep 1")
+    guest.shell(f"input swipe {cx} {cy} 450 1700 600; sleep 1")
     return display()
 
 
@@ -584,7 +666,8 @@ def sessions(guest, home, report, passed):
         # The handoff test makes several Act calls, including rejected ones.
         # Let two credits refill (30/min) even if the user has already released.
         time.sleep(max(remaining / 1000, 4) + .25)
-        passed("Clock, Timer, Bubble rotation and keyboard reflow, stale coordinates, manual takeover and PiP")
+        passed("Clock, Timer, Bubble rotation and keyboard reflow, stale coordinates and manual takeover")
+        passed("Full PiP frame and stable layout through zoom, rotation, app switching and screen wake")
         did = check_handoff(guest, alpha, beta, reader, did, (clock["width"], clock["height"]))
         passed("Phone takeover, explicit reopen, fresh-read requirement and stale handoff rejection")
         require(not beta.display("list")["virtual_displays"], "Foreign display visible")
