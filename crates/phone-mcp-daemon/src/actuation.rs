@@ -250,6 +250,10 @@ pub(crate) fn vd_target(state: &DaemonState, id: u32) -> Result<VdTarget> {
 }
 
 impl VdTarget {
+    pub(crate) fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
     pub(crate) fn validate_layout(&self, supplied: Option<&str>) -> Result<()> {
         if self.layout_id.as_deref() != supplied {
             bail!(
@@ -262,6 +266,7 @@ impl VdTarget {
 
 /// Record before waiting for approval. Human input and display changes retire
 /// this intent even if the human releases control again before the reply.
+#[derive(Clone)]
 pub(crate) struct InputIntent {
     id: u32,
     before: Option<VdTarget>,

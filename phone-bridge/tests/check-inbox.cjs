@@ -2369,6 +2369,46 @@ async function exercise(width, theme) {
       duration_options:[{minutes:10},{minutes:30},{minutes:60},{minutes:120},{minutes:240},{minutes:480},'until_disconnect']});
     check(blind.includes('Unidentified tap') && blind.includes('purchase') && blind.includes('grant-slider') && blind.includes('#3'),
       'blind tap session explains risk, duration and display');
+    {
+      const tap={...op,operation:{kind:'unidentified_tap_session',package:'com.tencent.mobileqq',display_id:3},
+        tap_review:{reason:'unidentified',display_id:3,package:'com.tencent.mobileqq',x:9,y:2,tap:'auto',unidentified_tap:'session'}};
+      check(!operationCard({...tap,tap_review:{...tap.tap_review,display_id:0}}).includes('tap-open'),
+        'no main display preview');
+      check(operationCard({...tap,tap_review:{...tap.tap_review,tap:'once',unidentified_tap:'auto'}})
+        .includes('Limited by Tap · Ask each time'),'ordinary tap constraints remain visible');
+      const canvas=document.createElement('canvas');
+      canvas.width=20; canvas.height=10;
+      const frame={ok:true,data:{width:20,height:10,x:9,y:2,jpeg:canvas.toDataURL('image/jpeg').split(',')[1]}};
+      callRpc=async(cmd,args)=>{
+        check(cmd==='preview_tap' && args.request===op.request && args.sha384===agent.sha384 &&
+          Object.keys(args).length===2,'owner requests a preview by pending request and pin only');
+        return frame;
+      };
+      renderOperations([tap]);
+      showSheet($('#requestsScrim'));
+      const open=$('.tap-open');
+      check(open && $('.tap-review').textContent.includes('Tap · Automatic') &&
+        $('.tap-review').textContent.includes('Unidentified tap · Per session') && !$('.tap-frame'),
+        'explain effective tap rules before requesting any image');
+      await previewTap(open);
+      for(let n=0;n<20 && !$('.tap-frame');n++)await new Promise(r=>setTimeout(r,20));
+      const mark=$('.tap-frame');
+      check(mark?.querySelector('img') && mark.style.getPropertyValue('--x')==='47.5%' &&
+        mark.style.getPropertyValue('--y')==='25%' && !$('.tap-review').closest('.approval-request').querySelector('.btn-primary').disabled,
+        'preview places a marker at pixel center before enabling approval');
+      renderOperations([tap]);
+      check($('.tap-frame')===mark,'polling preserves the preview');
+      window.__hideTapPreview();
+      check(!$('.tap-screen img') && !shownTap && open.getAttribute('aria-expanded')==='false','hide removes preview');
+      let finish;
+      callRpc=()=>new Promise(resolve=>{finish=resolve});
+      const late=previewTap(open);
+      renderOperations([]);
+      finish(frame);
+      await late;
+      check(!shownTap && !$('.tap-screen img'),'late frame after expiry is discarded');
+      closeUtility($('#requestsScrim'));
+    }
     check(operationCard({...op,operation:{kind:'session',tool:'ack_shared_messages'}}).includes('Only this binding'),
       'progress approval explains binding scope');
     callRpc=mock;
@@ -2475,6 +2515,9 @@ async function exercise(width, theme) {
     check(!$('#scopeCandidates input:checked') && $('#scopeAppsScrim.open') && appLibrary.editor.card.scope.apps[pkg].tap==='once'
       && appLibrary.editor.card.scope.apps[pkg].unidentified_tap==='session' && unknownTapRule(appLibrary.editor.card.scope.apps[pkg])==='once',
       'catalog edits just the selected rules and returns to the list');
+    const dragRule=unidentified_tap=>Object.fromEntries(effectiveApp(
+      {...uniformRules('auto'),unidentified_tap},true,'control',pkg).actions)['Short drag'];
+    check(dragRule('auto')==='once' && dragRule('deny')==='deny','protected short drag follows the stricter gate');
     $('#scopeAppsNext').click();
     check($('#policyDelete').disabled,'an unsaved rule cannot be silently discarded by a deletion');
     $('#policyEditDone').click();

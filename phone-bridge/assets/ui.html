@@ -1511,6 +1511,20 @@
   .access-save-note { color: var(--primary); }
   #pairApproval { margin-top: 18px; }
   #enableApprovals { margin-bottom: 12px; }
+  .tap-review { padding: 12px 14px 0; background: var(--surface-container); border-radius: 16px; overflow-wrap: anywhere; }
+  .tap-review strong { display: block; font-weight: 600; margin-bottom: 5px; }
+  .tap-review .access-sub { line-height: 1.5; }
+  .tap-open { min-height: 44px; background: none; border: 0; padding: 0; font: inherit; font-weight: 600; color: var(--primary); }
+  .tap-screen:not([hidden]) { padding-bottom: 14px; text-align: center; }
+  .tap-frame { position: relative; width: min(100%, calc(36svh * var(--ratio))); margin: auto; isolation: isolate; }
+  .tap-frame img { width: 100%; display: block; pointer-events: none; }
+  .tap-frame::before, .tap-frame::after { content:""; position:absolute; left:var(--x); top:var(--y);
+    transform: translate(-50%, -50%); pointer-events:none; }
+  .tap-frame::before { width: 20px; height: 20px; border: 2px solid #ff424e; border-radius: 50%;
+    box-shadow: 0 0 0 1px #fff, inset 0 0 0 1px #fff, 0 1px 4px #0008; }
+  .tap-frame::after { width: 32px; height: 32px; background:
+    linear-gradient(#f32c40,#f32c40) center/2px 100% no-repeat,
+    linear-gradient(#f32c40,#f32c40) center/100% 2px no-repeat; filter: drop-shadow(0 0 1px #fff); }
   .approval-request { border: 1px solid var(--primary); }
   .approval-request .btn-row { justify-content: flex-end; margin-top: 14px; }
   .approval-request .rule-summary { color: var(--text); margin-block: 10px; }
@@ -2994,7 +3008,7 @@
         return;
       }
       const id = 'c' + (rpcCounter++);
-      pendingRpcs[id] = resolve;
+      pendingRpcs[id] = cmd==='preview_tap' ? response=>resolve({...response,localPreviewId:id}) : resolve;
       window.LocalBridge.callRpcAsync(id, cmd, JSON.stringify(payload || {}));
     });
   }
@@ -3167,6 +3181,7 @@
       for (const el of scrim.querySelectorAll('#auditRows,#auditDetailTitle,#auditPackage,#auditDetailRows,#grantRows,#chatTitle,#chatSummary,#chatRows,#definitionRows,#subscriptionRows,#historyRows'))
         el.replaceChildren();
     });
+    if (scrim.id === 'requestsScrim') hideTapPreview();
     if (scrim.id === 'requestsScrim' && durationRequest) {
       durationRequest = '';
       updateRequestCount();
@@ -6025,8 +6040,15 @@
       order[Math.min(...keys.map(k=>order.indexOf(rules[k])))]||'deny';
     const names=actionNames();
     const actions=actionKeys.filter(k=>k!=='submit').map(k=>[k==='swipe'?localText('滑动','Swipe'):names[k],effective(k)]);
-    if(protectedTapApps.has(pkg))actions.push([names.unidentified_tap,control?unknownTapRule(rules):'deny']);
-    actions.push([localText('拖动','Drag'),effective('tap','swipe')]);
+    if(protectedTapApps.has(pkg)) {
+      const blind=control?unknownTapRule(rules):'deny';
+      actions.push([names.unidentified_tap,blind]);
+      // In a protected app a short drag can activate the button on UP.
+      const blocked=blind==='deny'||effective('swipe')==='deny';
+      actions.push([localText('短拖动','Short drag'),blocked?'deny':'once']);
+    } else {
+      actions.push([localText('拖动','Drag'),effective('tap','swipe')]);
+    }
     const submits=[['tap',localText('点按发送','Tap send')],['text',localText('输入并提交','Type & submit')],['key',localText('回车','Enter')]];
     if (submits.every(([key])=>effective(key,'submit')==='deny')) {
       actions.push([names.submit,'deny']);
@@ -8631,6 +8653,110 @@
     slider.parentElement.style.setProperty('--fill', (slider.valueAsNumber / Number(slider.max) * 100) + '%');
   }
 
+  // Only a live card in the foreground may own an image. Keep image data
+  // out of the inventory, serialized UI state, templates and notifications.
+  let shownTap=null;
+  function releaseTap(id) {
+    if (id) window.LocalBridge?.dismissTapPreview?.(id);
+  }
+  function hideTapPreview() {
+    const view=shownTap;
+    if (!view) return;
+    shownTap=null;
+    view.box.querySelector('img')?.removeAttribute('src');
+    view.box.replaceChildren();
+    view.box.hidden=true;
+    view.button.setAttribute('aria-expanded','false');
+    view.button.textContent=localText('查看落点','Preview tap');
+    releaseTap(view.id);
+  }
+  window.__hideTapPreview=hideTapPreview;
+  document.addEventListener('visibilitychange',()=>{ if(document.hidden)hideTapPreview(); });
+  window.addEventListener('pagehide',hideTapPreview);
+
+  async function previewTap(button) {
+    const close=shownTap?.button===button;
+    hideTapPreview();
+    if (close || agentSaving || !lastMeta.local_uds || document.hidden) return;
+    const card=button.closest('.approval-request'), box=card.querySelector('.tap-screen');
+    const allow=card.querySelector('.btn-primary');
+    if (!card.closest('#requestsScrim.open') || card.classList.contains('hidden')) return;
+    const {request,pin}=card.dataset;
+    const view=shownTap={card,box,button};
+    button.setAttribute('aria-expanded','true');
+    button.textContent=localText('正在核对…','Checking…');
+    box.hidden=false;
+    box.textContent=localText('正在核对副屏…','Checking display…');
+    allow.disabled=true;
+    const reply=await callRpc('preview_tap',{request,sha384:pin});
+    if (view!==shownTap || !card.closest('#requestsScrim.open') || card.classList.contains('hidden') ||
+        document.hidden || !lastMeta.local_uds || card.dataset.request!==request || card.dataset.pin!==pin) {
+      if(view===shownTap)hideTapPreview();
+      releaseTap(reply.localPreviewId);
+      return;
+    }
+    view.id=reply.localPreviewId;
+    const {width:w,height:h,x,y,jpeg}=reply.data||{};
+    const fail=()=>{
+      if (shownTap!==view) return;
+      hideTapPreview();
+      showToast(localText('无法核对落点，请拒绝并重新读屏','Preview unavailable. Deny and refresh the screen.'));
+    };
+    if (!reply.ok || ![w,h,x,y].every(Number.isSafeInteger) || x<0 || x>=w || y<0 || y>=h ||
+        button.dataset.x!==String(x) || button.dataset.y!==String(y) ||
+        typeof jpeg!=='string' || jpeg.length>524288 || !/^\/9j\/[A-Za-z0-9+/]*={0,2}$/.test(jpeg)) return fail();
+    const frame=document.createElement('div'), image=new Image();
+    frame.className='tap-frame';
+    frame.style.setProperty('--ratio',w/h);
+    frame.style.setProperty('--x',((x+.5)*100/w)+'%');
+    frame.style.setProperty('--y',((y+.5)*100/h)+'%');
+    image.alt=localText('副屏点按位置','Tap on virtual display')+' ('+x+', '+y+')';
+    image.draggable=false;
+    image.oncontextmenu=e=>e.preventDefault();
+    image.onerror=fail;
+    image.onload=()=>{
+      if (shownTap!==view || !card.isConnected || document.hidden) return;
+      if (Math.abs(image.naturalWidth*h-image.naturalHeight*w)>Math.max(w,h)) return fail();
+      frame.append(image);
+      box.replaceChildren(frame);
+      button.textContent=localText('收起画面','Hide preview');
+      allow.disabled=false;
+    };
+    image.src='data:image/jpeg;base64,'+jpeg;
+  }
+
+  function policySource(agent,pkg) {
+    const title=agent?.app_policies?.[agent.app_sources?.[pkg]];
+    if(title) return localText('策略 · ','Policy · ')+title;
+    if(agent?.policy?.permissions?.apps?.[pkg])return localText('单独设置','App rule');
+    return '';
+  }
+  function tapExplanation(item) {
+    const tap=item.tap_review;
+    if(!tap || !lastMeta.local_uds || tap.package!==item.operation.package ||
+       ![tap.display_id,tap.x,tap.y].every(Number.isSafeInteger) || tap.display_id<=0 || tap.x<0 || tap.y<0) return '';
+    const agent=registeredAgents.find(a=>a.sha384===item.sha384);
+    const why={
+      sensitive:localText('触发敏感操作保护，需单独确认','Sensitive action. Confirm separately.'),
+      outbound:localText('可能发出内容，需单独确认','May send content. Confirm separately.'),
+      unidentified:localText('未能识别落点，按未识别点按规则审批','No verified control. The unidentified tap rule applies.'),
+      gesture:localText('长按和双击需要单独确认','Long presses and double taps require separate approval.'),
+      policy:tap.tap==='session'?localText('此连接还没有有效的会话授权','No active session grant for this app.'):
+        localText('应用要求每次点按都确认','This app asks for each tap.')
+    }[tap.reason];
+    if(!why) return '';
+    const keys=['tap','unidentified_tap','submit'], names=actionNames(), labels=ruleNames();
+    const rules=keys.filter(k=>Object.hasOwn(labels,tap[k])).map(k=>names[k]+' · '+labels[tap[k]]);
+    if(tap.reason==='unidentified' && tap.unidentified_tap!==undefined && tap.unidentified_tap!==unknownTapRule(tap))
+      rules.push(localText('受点按限制 · ','Limited by Tap · ')+labels[unknownTapRule(tap)]);
+    const source=policySource(agent,tap.package);
+    const detail=[source,...rules].filter(Boolean).map(escapeHtml).join('　');
+    return `<section class="tap-review"><strong>${why}</strong>
+      <div class="access-sub">${detail}</div>
+      <button class="tap-open" aria-expanded="false" data-x="${tap.x}" data-y="${tap.y}" onclick="previewTap(this)">${localText('查看落点','Preview tap')}</button>
+      <div class="tap-screen" hidden></div></section>`;
+  }
+
   function operationCard(item) {
     if (!/^[0-9a-f]{64}$/.test(item.request) || !/^[0-9a-f]{96}$/.test(item.sha384)) return '';
     const op = item.operation || {};
@@ -8711,6 +8837,7 @@
       <div class="rule-top"><strong class="agent-name">${escapeHtml(item.name)}</strong>
         <span class="time-left" data-until="${Date.now()+Number(item.seconds)*1000}">${Math.max(0,Number(item.seconds))} s</span></div>
       <div class="rule-summary">${op.kind==='viewer'||op.viewer?localText('桌面投屏','Desktop viewer'):'MCP'} · ${detail}</div>
+      ${tapExplanation(item)}
       ${picker}
       <div class="btn-row">
         <button class="btn btn-tonal" onclick="decideOperation(this,false)">${localText('拒绝','Deny')}</button>
@@ -8739,6 +8866,7 @@
       matched ||= visible;
     }
     document.getElementById('enrollmentList').classList.toggle('hidden', single);
+    if(shownTap && (!shownTap.card.isConnected || shownTap.card.classList.contains('hidden')))hideTapPreview();
     const empty = document.getElementById('noRequests');
     empty.classList.toggle('hidden', single ? matched : count > 0);
     empty.textContent = single ? localText('这条请求已失效或暂不可用','This request has expired or is unavailable') : tr('no_requests');
@@ -8751,7 +8879,8 @@
     const previous = new Map(Array.from(list.children, el => [el.dataset.request, el]));
     let count = 0;
     for (const item of Array.isArray(items) ? items : []) {
-      const key = JSON.stringify([resolvedLang, item.name, item.sha384, item.operation, item.duration_options]);
+      const key = JSON.stringify([resolvedLang, item.name, item.sha384, item.operation, item.duration_options, item.tap_review,
+        item.tap_review && policySource(registeredAgents.find(a=>a.sha384===item.sha384),item.tap_review.package)]);
       let row = previous.get(item.request);
       if (row?.approvalKey !== key) {
         const html = operationCard(item);
@@ -8794,6 +8923,8 @@
   async function decideOperation(button, allow, helpAction) {
     if (agentSaving) return;
     const card = button.closest('.approval-request');
+    if (allow && button.disabled) return;
+    hideTapPreview();
     const {request, pin} = card.dataset;
     agentSaving = true;
     ++agentGeneration;
@@ -8816,6 +8947,7 @@
         showToast(localText('未交还。请回到原应用的普通页面再试，或关闭副屏。','Still private. Return to a safe screen in the original app or close the display.'));
       } else {
         showToast(res.error === 'PHONE_LOCKED' ? tr('agent_locked') :
+          /^PREVIEW_/.test(res.error) ? localText('画面已变化或无法核对，未执行点按','Screen changed or unavailable. Tap cancelled.') :
           localText('请求已结束或权限已更改','Request ended or access changed'));
       }
     } finally {

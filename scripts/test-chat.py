@@ -407,15 +407,23 @@ class ChatGuest:
                 # Configured rows have moved to the first group while the
                 # picker preserves the scroll anchor for the next batch.
                 _, footer = bounds_for("back to permissions")
-                shell(f"input swipe 460 {footer-490} 460 {footer-155} 350; sleep .7")
+                # A package label may already be in the accessibility tree
+                # while hidden under the fixed search field. Reach the
+                # configured group before choosing the next batch.
+                shell(f"input swipe 460 {footer-680} 460 {footer-175} 180; sleep .8")
+                _, group = bounds_for("configured")
             else:
                 _, footer = bounds_for("edit permissions" if count == 1 else "edit permissions (1)")
             x, y = bounds_for(key)
+            if applied:
+                require(group < y, "Configured app is above its group header")
             if y > footer - 145:
                 shell(f"input swipe 460 {footer-190} 460 {footer-460} 550; sleep .6")
                 x, y = bounds_for(key)
             require(y < footer - 90, f"App target covered by footer ({y}, {footer})")
-            shell(f"input tap {x} {y}; sleep .5")
+            # Hit the row itself. Package text can have its own text
+            # selection handle on WebView when it has just moved.
+            shell(f"input tap 715 {y}; sleep .5")
             rows(f"edit permissions ({count})")
 
         select_app(CHAT.lower(), 1)
@@ -507,12 +515,30 @@ class ChatGuest:
     def flags(self):
         return set(self.root(f"ls /data/user/0/{CHAT}/files 2>/dev/null || true").decode().split())
 
-    def approve_unidentified(self, display_id):
+    def approve_unidentified(self, display_id, change_frame=False):
         # The launch grant is already live. A canvas tap still needs a
         # separate decision in the signed Manager, with no notification Allow.
         self.action("review", "unidentified taps")
-        for _ in range(5):
+        stage = "preview tap"
+        for _ in range(12):
             rows = [(k, b) for k, pkg, b in self.items() if pkg == "io.local.phonebridge"]
+            if stage:
+                preview = [b for k, b in rows if k == stage]
+                if len(preview) == 1:
+                    x, y, r, b = preview[0]
+                    require(0 <= x < r <= 900 and 0 <= y < b <= 1860, "Unexpected preview bounds")
+                    self.guest.verify()
+                    if stage == "hide preview" and change_frame:
+                        # Update only the synthetic header on this guest's
+                        # private display while Manager still shows the old frame.
+                        require(display_id > 0, "Refusing a main-display action")
+                        self.guest.shell(f"input -d {display_id} tap 110 135; sleep .5")
+                        require("updated" in self.flags(), "Fixture did not change")
+                    self.guest.shell(f"input tap {(x+r)//2} {(y+b)//2}; sleep .5")
+                    stage = "hide preview" if stage == "preview tap" else ""
+                else:
+                    time.sleep(.5)
+                continue
             controls = [b for k, b in rows if k == "allow"]
             if len(controls) == 1 and any("unidentified tap" in k and CHAT in k
                                           and f"#{display_id}" in k.split() for k, _ in rows):
@@ -520,10 +546,9 @@ class ChatGuest:
                 require(0 <= x < r <= 900 and 0 <= y < b <= 1860, "Unexpected approval bounds")
                 self.guest.verify()
                 self.guest.shell(f"input tap {(x+r)//2} {(y+b)//2}; sleep .8; input keyevent KEYCODE_HOME")
-                print("PASS  Manager approved a separate unidentified-tap session on this display")
                 return
             time.sleep(.6)
-        raise RuntimeError("Missing isolated unidentified tap decision")
+        raise RuntimeError("Missing isolated unidentified tap decision at " + (stage or "allow"))
 
     def assist(self, send):
         self.action("take over", "main screen")
@@ -581,7 +606,7 @@ class ChatGuest:
         def tool(name, *, denied=None, **args):
             role = self.read if name in ("get_screen_tree", "wait_for") else self.act
             t = time.monotonic()
-            reply = call(role, "tools/call", {"name": name, "arguments": args}, next(seq), timeout=40)
+            reply = call(role, "tools/call", {"name": name, "arguments": args}, next(seq), timeout=65)
             row = metric(args.get("op", name), time.monotonic() - t, reply)
             if denied:
                 require(row["outcome"] == "error" and denied in json.dumps(reply), f"Expected {denied}")
@@ -638,12 +663,25 @@ class ChatGuest:
             "Wrong suggestion",
         )
         if check_editor:
+            if approval:
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    review = executor.submit(self.approve_unidentified, old, True)
+                    tool("tap", x=240, y=400, layout_id=first["layout_id"], display_id=old,
+                         expected_package=CHAT, denied="PHONE_APPROVAL_CANCELLED")
+                    review.result()
+                require("editor-tapped" not in self.flags(), "Changed preview dispatched an editor tap")
+                print("PASS  Changed frame cancelled the reviewed tap before dispatch")
+                refreshed = call(self.read, "tools/call", {"name": "get_screen_tree", "arguments": {
+                    "display_id": old, "image_if_sparse": True}}, next(seq))
+                first = json.loads(refreshed["result"]["content"][0]["text"])
+                require(first["display_id"] == old and first["foreground_pkg"] == CHAT, "Wrong refreshed target")
             with ThreadPoolExecutor(max_workers=1) as executor:
                 review = executor.submit(self.approve_unidentified, old)
                 tap = tool("tap", x=240, y=400, layout_id=first["layout_id"], display_id=old,
                            expected_package=CHAT, feedback={"condition": "editor", "wait_ms": 700})
                 review.result()
             require(tap["executed"], "Initial editor tap failed")
+            print("PASS  A fresh preview and grant allowed exactly one editor tap")
             probe = tool("wait_for", display_id=old, condition="editor", package=CHAT, timeout_ms=0)
             for report in (tap["feedback"], probe):
                 require(not report["matched"] and report["editor_state"] == "tree_unavailable"

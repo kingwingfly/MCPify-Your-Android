@@ -56,6 +56,10 @@ public final class MainActivity extends Activity {
     private static final int STARRY_BG = 0xFF0E1422;
 
     private WebView mWebView;
+    private static final int FLAG_SECURE = 0x00002000;
+    private volatile int previewGeneration;
+    private boolean resumed;
+    private String securePreview;
     private final Runnable revealPage = () -> {
         if (mWebView != null) mWebView.setVisibility(View.VISIBLE);
     };
@@ -233,6 +237,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
         BridgeApp.ensureIpc(this).setStatusListener(() -> runOnUiThread(() -> {
             if (mWebView != null) {
                 mWebView.evaluateJavascript("if(window.__bridgeRefresh){window.__bridgeRefresh();}", null);
@@ -286,6 +291,11 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        resumed = false;
+        ++previewGeneration;
+        if (mWebView != null) {
+            mWebView.evaluateJavascript("window.__hideTapPreview?.()", null);
+        }
         BridgeApp.ensureIpc(this).setStatusListener(null);
         super.onPause();
     }
@@ -489,20 +499,43 @@ public final class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void dismissTapPreview(final String callId) {
+            runOnUiThread(() -> {
+                if (mWebView == null || !callId.equals(securePreview)) return;
+                // The page has detached the image. Wait for the WebView to
+                // draw the cleared surface before allowing screenshots again.
+                mWebView.postVisualStateCallback(0L, new WebView.VisualStateCallback() {
+                    @Override public void onComplete(long id) {
+                        if (mWebView == null || !callId.equals(securePreview)) return;
+                        securePreview = null;
+                        getWindow().clearFlags(FLAG_SECURE);
+                    }
+                });
+            });
+        }
+
+        @JavascriptInterface
         public void callRpcAsync(final String callId, final String cmd, final String payloadJson) {
+            final boolean preview = "preview_tap".equals(cmd);
+            final int generation = previewGeneration;
             mRpcExec.execute(new Runnable() {
                 @Override
                 public void run() {
                     BridgeIpcServer ipc = BridgeApp.ensureIpc(MainActivity.this);
                     final String respJson = ipc.callUiRpc(cmd, payloadJson);
-                    Log.i(TAG, "UI_RPC_DONE cmd=" + cmd + " respLen=" + respJson.length());
+                    if (!preview) Log.i(TAG, "UI_RPC_DONE cmd=" + cmd + " respLen=" + respJson.length());
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
                             if (mWebView != null) {
+                                boolean stale = preview && (!resumed || generation != previewGeneration);
+                                if (preview && !stale) {
+                                    getWindow().addFlags(FLAG_SECURE);
+                                    securePreview = callId;
+                                }
                                 String js = "window.__bridgeRpcCallback("
                                         + MiniJson.quote(callId) + ","
-                                        + MiniJson.quote(respJson) + ");";
+                                        + MiniJson.quote(stale ? "{\"ok\":false}" : respJson) + ");";
                                 mWebView.evaluateJavascript(js, null);
                             }
                         }

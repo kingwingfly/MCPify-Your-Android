@@ -25,13 +25,14 @@ def main():
         result = guest.adb("shell", "-n",
             f"TMPDIR=/data/local/tmp {path} shared::subscriptions:: app_policies::tests:: "
             "app_policy_publish_invalidates_ mcp_readonly::review::shared_ "
-            "unidentified_taps_ ui_action::tests::coordinate_ batch_preflights_unidentified_ "
+            "unidentified_taps_ tap_preview_ ui_action::tests::coordinate_ batch_preflights_unidentified_ "
             "mcp_readonly::review::subscription_mcp_ --test-threads=3; echo EXIT=$?", timeout=90).decode()
         if not result.strip().endswith("EXIT=0"):
             failed = re.findall(r"^test ([a-z0-9_:]+) \.\.\. FAILED", result, re.MULTILINE)
             raise RuntimeError("Android queue test failures " + ", ".join(failed))
         require("app_policy_publish_invalidates_live_grant_dispatch_and_pending_approval ... ok" in result and
                 "unidentified_taps_need_separate_display_and_session_grants ... ok" in result and
+                "tap_preview_requires_live_owner_request_and_unchanged_frame ... ok" in result and
                 "unidentified_taps_require_opt_in_and_cannot_expand_submit_or_drag ... ok" in result and
                 "coordinate_rejects_changed_or_obscured_windows ... ok" in result and
                 "batch_preflights_unidentified_coordinates_separately_from_selectors ... ok" in result and

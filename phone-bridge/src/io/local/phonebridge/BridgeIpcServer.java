@@ -37,7 +37,7 @@ public final class BridgeIpcServer extends PeerIpc {
 
     private static final Set<String> ALLOWED_UI_CMDS = Collections.unmodifiableSet(new HashSet<String>(Arrays.asList(
             "get_status",
-            "pair_agent", "inspect_wifi", "start_lan", "stop_lan", "rotate_server", "set_agent_policy", "set_retention",
+            "pair_agent", "inspect_wifi", "preview_tap", "start_lan", "stop_lan", "rotate_server", "set_agent_policy", "set_retention",
             "list_agents", "list_launcher_apps", "manage_app_policies", "manage_subscriptions", "set_inbox_read",
             "list_approval_history", "clear_approval_history",
             "decide_operation", "end_temporary_grants", "list_temporary_grants", "end_temporary_connection",
@@ -78,7 +78,8 @@ public final class BridgeIpcServer extends PeerIpc {
         msg.put("req_id", reqId);
         msg.put("cmd", cmd);
         msg.put("payload", new MiniJson.RawJson(payloadJson != null && !payloadJson.trim().isEmpty() ? payloadJson : "{}"));
-        boolean slow = "pair_agent".equals(cmd) || "inspect_wifi".equals(cmd) || "start_lan".equals(cmd);
+        boolean slow = "pair_agent".equals(cmd) || "inspect_wifi".equals(cmd) || "start_lan".equals(cmd)
+                || "preview_tap".equals(cmd) || "decide_operation".equals(cmd);
         Map<String, Object> resp = request(reqId, MiniJson.stringify(msg), slow ? 12000L : 5000L);
         if (resp == null) {
             return "{\"ok\":false,\"error\":\"rpc_timeout\"}";

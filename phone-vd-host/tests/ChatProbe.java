@@ -52,7 +52,15 @@ public final class ChatProbe extends Activity {
         page.setOrientation(LinearLayout.VERTICAL);
         page.setPadding(24, 80, 24, 0);
         page.setBackgroundColor(0xff102a39);
-        row(page, "Echo", 0xff204864);
+        TextView heading = row(page, "Echo", 0xff204864);
+        if (opaque) {
+            // An incoming update can change pixels without changing the window,
+            // display layout, or daemon input revision.
+            heading.setOnClickListener(v -> {
+                heading.setBackgroundColor(0xff903d16);
+                mark(new File(getFilesDir(), "updated"));
+            });
+        }
         row(page, "Echo: Ready?", 0xff102a39);
         editor = null;
         if (sent.exists()) {

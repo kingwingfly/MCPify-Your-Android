@@ -264,7 +264,7 @@ def check(package, flavor):
             assert (b"get_secret" in dex) == (flavor == "noroot")
         for cmd in (b"list_agents", b"list_launcher_apps", b"manage_app_policies", b"decide_agent", b"decide_operation", b"end_temporary_grants", b"end_temporary_connection", b"list_temporary_grants", b"list_approval_history",
                     b"clear_approval_history", b"set_agent_policy", b"rotate_server", b"pair_agent",
-                    b"inspect_wifi", b"start_lan", b"stop_lan", b"set_retention", b"manage_subscriptions", b"set_inbox_read"):
+                    b"inspect_wifi", b"preview_tap", b"start_lan", b"stop_lan", b"set_retention", b"manage_subscriptions", b"set_inbox_read"):
             assert (cmd in dex) == (package == "phone-bridge"), (apk.name, cmd)
         listeners = [a for tag, a in manifest if tag == "service" and
                      a.get("permission") == "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"]

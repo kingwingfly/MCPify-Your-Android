@@ -1332,6 +1332,14 @@ impl ActMcpServer {
             Target::App(pkg, Cap::Tap, risk.as_ref().is_some_and(|r| r.outbound))
         };
         intent.verify(&self.state).map_err(input_error)?;
+        // The request owns its extensions, including each step of a batch.
+        // Never install tap details on the long-lived connection or a grant.
+        let mut ctx = ctx;
+        if self.state.mode == phone_mcp_core::types::RuntimeMode::Root
+            && let Some(permit) = ctx.extensions.get_mut::<ConnectionPermit>()
+        {
+            permit.describe_tap(&intent, &win_state, [rx, ry], target, risk.is_some());
+        }
         let waited = self.authorize(&ctx, "tap", target, risk.is_some()).await?;
         if let Some(risk) = risk {
             let action = if p.count == 2 { "DOUBLE TAP" } else { "TAP" };

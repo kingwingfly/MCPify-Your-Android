@@ -32,7 +32,7 @@ const methods = vm.runInNewContext(
   part('const APP_LABELS =', 'function showToast(') +
   part('let agentGeneration =', 'function renderRules(') +
   '({renderAgents, confirmAgent, loadAgents, operationCard, decideHelp, language(v) { resolvedLang = v; lastMeta.ipc_connected = true }})', {
-    durationRequest:'', window:{}, document: { documentElement:{dataset:{theme:'light'}}, getElementById, querySelector:getElementById },
+    durationRequest:'', window:{addEventListener(){}}, document: { addEventListener(){}, documentElement:{dataset:{theme:'light'}}, getElementById, querySelector:getElementById },
     updateHeroCopy(){}, renderVdList(){},
     openConfirm(title, description, callback, fingerprint, approving) { confirm = { title, description, callback, fingerprint, approving } },
     showToast(text) { message = text },

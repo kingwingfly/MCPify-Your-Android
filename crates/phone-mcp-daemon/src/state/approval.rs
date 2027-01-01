@@ -31,6 +31,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod preview;
+
 const DECISION_TIMEOUT: Duration = Duration::from_secs(55);
 // The first choice is also the compatibility default for older Managers.
 const GRANT_CHOICES: &[GrantDuration] = &[
@@ -159,6 +161,8 @@ pub(crate) struct ConnectionPermit {
     reason: Arc<Mutex<Option<Lifetime>>>,
     mcp_grant: Arc<AsyncMutex<Vec<Arc<Grant>>>>,
     viewer_grant: Arc<AsyncMutex<Vec<Arc<Grant>>>>,
+    // Request-local, never shared through the connection's grant vectors.
+    tap: Option<Arc<preview::Tap>>,
 }
 
 #[derive(Serialize)]
@@ -263,6 +267,8 @@ impl Operation {
 struct Pending {
     client: Arc<AllowedClientEntry>,
     operation: Operation,
+    tap: Option<Arc<preview::Tap>>,
+    previewed: Option<[u8; 48]>,
     expires: Instant,
     response: oneshot::Sender<(Verdict, Option<Source>)>,
 }
@@ -332,13 +338,24 @@ pub(super) fn current(paths: &ModePaths, client: &AllowedClientEntry) -> Result<
 }
 
 impl Queue {
-    fn resolve_locked(&self, paths: &ModePaths, answer: Decision) -> Result<()> {
+    fn resolve_locked(
+        &self,
+        paths: &ModePaths,
+        answer: Decision,
+        checked_frame: Option<[u8; 48]>,
+    ) -> Result<()> {
         let mut pending = self.pending.lock();
         let request = pending.get(&answer.request).context("APPROVAL_EXPIRED")?;
         ensure!(request.client.sha384 == answer.sha384, "APPROVAL_MISMATCH");
         current(paths, &request.client)?;
         ensure!(Instant::now() < request.expires, "APPROVAL_EXPIRED");
         let verdict = answer.verdict(&request.operation)?;
+        // A preview may have completed between the asynchronous checks and
+        // this lock. No affirmative decision can skip its frame check.
+        ensure!(
+            !answer.allow || request.previewed == checked_frame,
+            "PREVIEW_CHANGED"
+        );
         let request = pending
             .remove(&answer.request)
             .context("APPROVAL_EXPIRED")?;
@@ -543,6 +560,9 @@ impl DaemonState {
                 if p.operation.is_session() {
                     item["duration_options"] = serde_json::json!(GRANT_CHOICES);
                 }
+                if let Some(tap) = &p.tap {
+                    item["tap_review"] = tap.details(&p.client, &p.operation);
+                }
                 item
             })
             .chain(self.assistance_cards())
@@ -571,8 +591,16 @@ impl DaemonState {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
                 ensure!(!locked().await, "PHONE_LOCKED");
             }
+            let checked_frame = self.recheck_preview(&answer).await?;
+            if checked_frame.is_some() {
+                ensure!(!locked().await, "PHONE_LOCKED");
+            }
             match crate::authority::PkiLock::acquire(&dir) {
-                Ok(_lock) => return self.approvals.resolve_locked(&self.paths, answer),
+                Ok(_lock) => {
+                    return self
+                        .approvals
+                        .resolve_locked(&self.paths, answer, checked_frame);
+                }
                 Err(fs::TryLockError::WouldBlock) => continue,
                 Err(fs::TryLockError::Error(err)) => return Err(err.into()),
             }
@@ -656,6 +684,7 @@ impl DaemonState {
         let (response, result) = oneshot::channel();
         // The router has already matched the tool against the registered tools.
         // Do not serialize Operation here: it may contain private UI details.
+        let track_display = matches!(operation, Operation::UnidentifiedTapSession { .. });
         let mut display_change = None;
         let action = match &operation {
             Operation::UnidentifiedTapSession { changed, .. } => {
@@ -675,6 +704,9 @@ impl DaemonState {
             Operation::Swipe { .. } => Action::Swipe,
             Operation::Input { .. } => Action::Input,
         };
+        if let Some(tap) = &connection.tap {
+            display_change = Some(tap.subscribe(self)?);
+        }
         {
             let mut queue = self.approvals.pending.lock();
             if let Some(id) = operation.display() {
@@ -689,6 +721,8 @@ impl DaemonState {
                 Pending {
                     client: client.clone(),
                     operation,
+                    tap: connection.tap.clone(),
+                    previewed: None,
                     expires,
                     response,
                 },
@@ -732,7 +766,13 @@ impl DaemonState {
             // Queue the row before dispatching the end event, including
             // simultaneous disconnection and approval.
             drop(waiting);
-            connection.track_lifetime(self, marker, until, policy.clone(), display_change);
+            connection.track_lifetime(
+                self,
+                marker,
+                until,
+                policy.clone(),
+                if track_display { display_change } else { None },
+            );
         }
         Ok(verdict)
     }
@@ -829,6 +869,7 @@ impl ConnectionPermit {
             reason: Default::default(),
             mcp_grant: Default::default(),
             viewer_grant: Default::default(),
+            tap: None,
         }
     }
 
@@ -1580,6 +1621,85 @@ pub(super) mod tests {
                 .unwrap(),
             Rule::Auto
         );
+        owner.store.shutdown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tap_preview_requires_live_owner_request_and_unchanged_frame() {
+        use crate::{actuation::InputIntent, gate::DeviceWindowState};
+        use serde_json::json;
+        let (_dir, owner, state, connection) = scoped(false);
+        let pkg = "org.example.calculator";
+        let (_, _, mut vd) = crate::actuation::tests::test_display();
+        vd.owner = state.identity_scope.clone();
+        vd.foreground_pkg = Some(pkg.into());
+        owner.insert_vd_entry(vd).unwrap();
+        let mut request = connection.clone();
+        let target = Target::App(pkg, Capability::Tap, false);
+        let win = DeviceWindowState {
+            display_id: 7,
+            screen_on: true,
+            locked: false,
+            ce_unlocked: true,
+            foreground_pkg: pkg.into(),
+            foreground_activity: "private activity".into(),
+            visible_windows: vec![],
+            flag_secure: false,
+        };
+        let intent = InputIntent::observe(&state, 7).unwrap();
+        request.describe_tap(&intent, &win, [35, 73], target, false);
+        assert!(connection.tap.is_none());
+        let commit = request.commit(&state).unwrap();
+        let prompt = request.authorize(&state, Some(b"one"), &commit, "tap", target);
+        let verify = async {
+            let answer = pending(&owner, true).await;
+            let row = owner.approval_list().remove(0);
+            assert_eq!(
+                row["tap_review"],
+                json!({"reason":"policy","display_id":7,
+                "package":pkg,"x":35,"y":73,"tap":"session"})
+            );
+            assert!(!row.to_string().contains("private activity"));
+            let mut selection = json!({"request":answer.request,"sha384":answer.sha384});
+            assert!(state.preview_tap(selection.clone()).await.is_err());
+            selection["display_id"] = json!(0);
+            assert!(owner.preview_tap(selection).await.is_err());
+            let other = json!({"request":answer.request,"sha384":"45".repeat(48)});
+            assert_eq!(
+                owner.preview_tap(other).await.unwrap_err().to_string(),
+                "APPROVAL_MISMATCH"
+            );
+            // Simulate a preview completing while an approval without a frame
+            // was in flight. A second preview cannot replace the baseline.
+            {
+                let mut queue = owner.approvals.pending.lock();
+                let p = queue.get_mut(&answer.request).unwrap();
+                assert!(p.matches_preview([1; 48]));
+                assert!(p.matches_preview([1; 48]));
+                assert!(!p.matches_preview([2; 48]));
+            }
+            for checked in [None, Some([2; 48])] {
+                let allow = pending(&owner, true).await;
+                let err = owner
+                    .approvals
+                    .resolve_locked(&owner.paths, allow, checked)
+                    .unwrap_err();
+                assert_eq!(err.to_string(), "PREVIEW_CHANGED");
+            }
+            assert_eq!(row["tap_review"], owner.approval_list()[0]["tap_review"]);
+            // Denial never needs a new Android capture.
+            owner
+                .resolve_approval(pending(&owner, false).await)
+                .await
+                .unwrap();
+            let stale = json!({"request":answer.request,"sha384":answer.sha384});
+            assert_eq!(
+                owner.preview_tap(stale).await.unwrap_err().to_string(),
+                "APPROVAL_EXPIRED"
+            );
+        };
+        let (outcome, ()) = tokio::join!(prompt, verify);
+        assert!(outcome.unwrap_err().to_string().contains("DECLINED"));
         owner.store.shutdown();
     }
 
