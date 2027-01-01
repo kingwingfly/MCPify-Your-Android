@@ -64,6 +64,19 @@ def fixed_fallback(root, stack, binaries):
         proc.terminate()
         proc.wait(timeout=8)
 
+    def check_lan(expected):
+        before = panel(cfg)["routes"][0].get("links", [])
+        reply = panel(cfg, "check_lan", "fixed", client_uid=os.geteuid())
+        require(reply["routes"][0]["lan_check"] == "checking", "LAN check did not start")
+        for _ in range(100):
+            current = panel(cfg)["routes"][0]
+            if current["lan_check"] != "checking":
+                break
+            time.sleep(.05)
+        require(current["lan_check"] == expected, f"wrong LAN check result, expected {expected}")
+        require(current.get("links", []) == before, "independent probe disturbed a live connection")
+        require("10.96." not in str(current) and "test-phone" not in str(current), "backup endpoint leaked")
+
     def join(role, expect=True):
         client = stack.enter_context(process(proxy, "connect", "--route", "fixed", "--endpoint", role))
         init = call(client, "initialize", INIT, 1)
@@ -78,6 +91,7 @@ def fixed_fallback(root, stack, binaries):
     try:
         distant = Relay(stack, ("10.96.41.9", port), port)
         service = boot("10.96.41.9")
+        check_lan("off_link")
         join("readonly", False)
         require(distant.connections == 0, "off-link fallback contacted")
         stop(service)
@@ -87,11 +101,14 @@ def fixed_fallback(root, stack, binaries):
     addr = ("10.96.40.4", port)
     wrong = Relay(stack, addr, other[1])
     service = boot(addr[0])
+    check_lan("unverified")
     join("readonly", False)
     require(wrong.connections, "wrong phone was never tested")
     wrong.close()
+    check_lan("unreachable")
     print("PASS manual fallback rejects off-link addresses and a different phone")
     relay = Relay(stack, addr, port)
+    check_lan("verified")
     join("readonly")
     stop(service)
     service = boot(addr[0])
@@ -104,6 +121,8 @@ def fixed_fallback(root, stack, binaries):
         time.sleep(.05)
     require(status["using_lan"] and status["has_lan_fallback"] and not status.get("lan_discovery")
             and addr[0] not in str(status), "private address or misleading discovery status")
+    check_lan("verified")
+    print("PASS independent fallback check including stale, unreachable and unauthenticated endpoints")
     print("PASS Gateway cold restart, both roles without USB, ADB or discovery")
     relay.close()
     time.sleep(.25)
@@ -132,6 +151,7 @@ def fixed_fallback(root, stack, binaries):
         require("test-phone" not in str(panel(cfg)), "hosts alias leaked into live route info")
         previous = old.connections
         hosts.write_text("# alias removed\n")
+        check_lan("alias")
         join("readonly", False)
         hosts.write_text(f"{addr[0]} test-phone\n10.96.40.5 test-phone\n")
         join("readonly", False)

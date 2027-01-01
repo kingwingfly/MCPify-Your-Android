@@ -114,6 +114,10 @@ async fn usb_hint_without_multicast() {
                                 .body(Full::new(Bytes::new())),
                         );
                     }
+                    if req.uri().path() == "/internal/identity" {
+                        assert!(!auth.role.allows_act());
+                        return std::future::ready(reply.body(Full::new(Bytes::new())));
+                    }
                     assert_eq!(req.uri().path(), "/internal/agent/lan");
                     if let Some(addr) = *advertised.borrow() {
                         reply = reply.header("x-prism-lan", addr.to_string());
@@ -134,6 +138,12 @@ async fn usb_hint_without_multicast() {
         route.try_address(&client, local, false).await.unwrap();
         assert_eq!(route.active(), Some(local));
         assert_eq!(*route.forwarded_hint.lock(), Some(target));
+        assert_eq!(route.check(&config).await, LanCheck::Verified);
+        assert_eq!(
+            route.active(),
+            Some(local),
+            "check must not switch the route"
+        );
         timeout(Duration::from_secs(3), route.discover(&client, None))
             .await
             .unwrap()

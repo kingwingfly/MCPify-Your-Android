@@ -189,6 +189,8 @@ impl DaemonState {
             .map(|x| x.to_string())
             .into();
         report["lan_addresses"] = serde_json::json!(crate::lan::choices(self));
+        let wifi = self.wifi.lock();
+        report["lan_resume"] = wifi.armed().into();
         let listener = self.lan.borrow();
         report["lan"] = listener.as_ref().map(|l| l.addr.to_string()).into();
         report["lan_discovery"] = listener.as_ref().is_some_and(|l| l.discoverable()).into();

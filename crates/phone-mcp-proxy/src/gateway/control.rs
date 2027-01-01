@@ -9,7 +9,7 @@ use phone_mcp_core::{client_config::ClientFormat, desktop::ConnectedClient, type
 use phone_mcp_core::{
     desktop::{
         Activity, AdbLink, Connection, CurrentTask, Event, MAX_COMMAND, MAX_REPLY, Outcome,
-        ProbeIssue, Request, RouteInfo, SessionGrant, Snapshot, ToolAction,
+        ProbeIssue, Request, RouteInfo, SessionGrant, Snapshot, ToolAction, link::LanCheck,
     },
     enrollment::certificate_expiry,
     pqc::write_secret_file,
@@ -207,6 +207,7 @@ struct Local {
     issue: Option<ProbeIssue>,
     adb_link: Option<AdbLink>,
     using_lan: bool,
+    lan_check: Option<(Instant, LanCheck)>,
 }
 
 impl Local {
@@ -246,6 +247,7 @@ impl Local {
     }
     fn disconnect(&mut self) {
         self.stop.cancel();
+        self.lan_check = None;
         self.stop = CancellationToken::new();
         self.sessions.clear();
         self.tasks.clear();
@@ -398,7 +400,9 @@ impl Session<'_> {
             return None;
         }
         let (action, event) = match value["params"]["name"].as_str()? {
-            "ack_shared_messages" => (ToolAction::ConfirmProgress, Event::ProgressRequested),
+            "claim_shared_messages" | "ack_shared_messages" => {
+                (ToolAction::ConfirmProgress, Event::ProgressRequested)
+            }
             "tap" => (ToolAction::Tap, Event::InputRequested),
             "swipe" => (ToolAction::Swipe, Event::InputRequested),
             "input_text" => (ToolAction::Type, Event::InputRequested),
@@ -499,6 +503,13 @@ impl Route {
             adb: profile.forward.is_some(),
             lan_discovery: profile.discovery.as_ref().is_some_and(|d| d.automatic()),
             has_lan_fallback: profile.discovery.as_ref().is_some_and(|d| d.has_fallback()),
+            lan_check: profile.discovery.as_ref().map(|_| {
+                local
+                    .lan_check
+                    .filter(|(at, _)| at.elapsed() < Duration::from_secs(60))
+                    .map(|(_, result)| result)
+                    .unwrap_or_default()
+            }),
             using_lan: local.using_lan,
             adb_link: local.adb_link,
             issue: local.issue,
@@ -566,6 +577,40 @@ impl Route {
             self.control.record(Event::ViewerOpened);
         }
         Ok(opened)
+    }
+
+    fn check_lan(self: &Arc<Self>, work: &mut JoinSet<()>, uid: u32) -> Outcome {
+        let Some(discovery) = self.profile.discovery.clone() else {
+            return Outcome::Unavailable;
+        };
+        let mut local = self.control.0.lock();
+        if uid != self.profile.uid || local.paused {
+            return Outcome::Unavailable;
+        }
+        if matches!(local.lan_check, Some((_, LanCheck::Checking))) {
+            return Outcome::Ok;
+        }
+        local.lan_check = Some((Instant::now(), LanCheck::Checking));
+        let stop = local.stop.clone();
+        let route = self.clone();
+        work.spawn(async move {
+            let check = async {
+                let Ok(_lease) = route.renewal.try_read() else {
+                    return LanCheck::Busy;
+                };
+                discovery.check(&route.profile.config).await
+            };
+            let result = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return,
+                status = timeout(Duration::from_secs(8), check) => status.unwrap_or(LanCheck::Unreachable),
+            };
+            let mut local = route.control.0.lock();
+            if !stop.is_cancelled() {
+                local.lan_check = Some((Instant::now(), result));
+            }
+        });
+        Outcome::Ok
     }
 
     fn schedule(self: &Arc<Self>, work: &mut JoinSet<()>, force: bool) {
@@ -641,6 +686,7 @@ async fn apply(routes: &[Arc<Route>], req: Request, work: &mut JoinSet<()>) -> O
             return outcome;
         }
         Request::Refresh { route }
+        | Request::CheckLan { route, .. }
         | Request::Disconnect { route }
         | Request::Pause { route }
         | Request::Resume { route }
@@ -653,6 +699,7 @@ async fn apply(routes: &[Arc<Route>], req: Request, work: &mut JoinSet<()>) -> O
     };
     match req {
         Request::Refresh { .. } => route.schedule(work, true),
+        Request::CheckLan { client_uid, .. } => return route.check_lan(work, client_uid),
         Request::Pause { .. } => return route.set_paused(true),
         Request::Resume { .. } => return route.set_paused(false),
         Request::Disconnect { .. } => {
@@ -825,6 +872,28 @@ mod tests {
         assert_eq!(control.clients().await, rows[1..]);
         control.0.lock().disconnect();
         assert!(control.clients().await.is_empty());
+    }
+
+    #[test]
+    fn correlated_result_releases_only_its_panel_task_before_sse_eof() {
+        use serde_json::json;
+        let control = Control::new(false);
+        let session = control.register(ClientRole::Act, Weak::new());
+        let start = |id, name| crate::PendingReply {
+            id: Some(json!(id)),
+            task: session.request(&json!({"id":id,"method":"tools/call","params":{"name":name}})),
+        };
+        let mut waiting = start(1, "wait_for");
+        let mut call = start(2, "tap");
+        call.observe(&json!({"id":1,"result":{}}));
+        call.observe(&json!({"id":2,"method":"elicitation/create"}));
+        assert_eq!(control.0.lock().current().unwrap().concurrent, 2);
+        call.observe(&json!({"id":2,"result":{}}));
+        let remaining = control.0.lock().current().unwrap();
+        assert_eq!(remaining.concurrent, 1);
+        assert_eq!(remaining.action, ToolAction::WaitFor);
+        waiting.observe(&json!({"id":1,"error":{"code":-32000}}));
+        assert!(control.0.lock().current().is_none());
     }
 
     #[test]

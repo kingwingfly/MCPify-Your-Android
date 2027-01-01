@@ -10,6 +10,32 @@ use phone_mcp_core::{
 use tokio_rustls::TlsAcceptor;
 
 #[test]
+fn on_device_stdio_never_accepts_desktop_routing_or_preview_flags() {
+    let args = [
+        "phone-mcp-proxy",
+        "stdio",
+        "--on-device",
+        "--config",
+        "proxy.toml",
+    ];
+    assert!(matches!(
+        Cli::try_parse_from(args).unwrap().command,
+        Commands::Stdio {
+            on_device: true,
+            auto_adb_forward: false,
+            ..
+        }
+    ));
+    for flag in [
+        "--auto-adb-forward",
+        "--adb-serial=demo",
+        "--preview=native",
+    ] {
+        assert!(Cli::try_parse_from(args.into_iter().chain([flag])).is_err());
+    }
+}
+
+#[test]
 fn parses_sse_and_json_responses() {
     let sse = b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
     let msgs = extract_jsonrpc_messages("text/event-stream", sse);
@@ -699,6 +725,7 @@ async fn stdio_recovers_404_once_without_replaying_stale_actions() {
         st.clone(),
         None,
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#.into(),
+        PendingReply::default(),
     )
     .await;
     dispatch_stdio_line(
@@ -707,6 +734,7 @@ async fn stdio_recovers_404_once_without_replaying_stale_actions() {
         st.clone(),
         None,
         r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.into(),
+        PendingReply::default(),
     )
     .await;
     assert_eq!(st.lock().await.session_id.as_deref(), Some("sid-1"));
@@ -725,6 +753,7 @@ async fn stdio_recovers_404_once_without_replaying_stale_actions() {
         st.clone(),
         None,
         r#"{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"tap"}}"#.into(),
+        PendingReply::default(),
     );
     let f2 = dispatch_stdio_line(
         client.clone(),
@@ -732,6 +761,7 @@ async fn stdio_recovers_404_once_without_replaying_stale_actions() {
         st.clone(),
         None,
         r#"{"jsonrpc":"2.0","id":43,"method":"tools/call","params":{"name":"press_key"}}"#.into(),
+        PendingReply::default(),
     );
     tokio::join!(f1, f2);
 
@@ -767,6 +797,7 @@ async fn stdio_recovers_404_once_without_replaying_stale_actions() {
         st,
         None,
         r#"{"jsonrpc":"2.0","id":44,"method":"tools/list"}"#.into(),
+        PendingReply::default(),
     )
     .await;
     let reply: serde_json::Value = serde_json::from_slice(&out_buf.lock().await).unwrap();
@@ -1217,6 +1248,16 @@ async fn review_post_lost_reply_is_not_retried() {
 
 #[test]
 fn only_unambiguous_catalog_requests_can_repeat_after_transport_loss() {
+    let init = br#"{"jsonrpc":"2.0","method":"initialize","id":1}"#;
+    let ready = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    assert!(discovery_envelope(init, false));
+    assert!(!discovery_envelope(init, true));
+    assert!(discovery_envelope(ready, true));
+    assert!(!discovery_envelope(ready, false));
+    assert!(discovery_envelope(
+        br#"{"jsonrpc":"2.0","method":"tools/list","id":1}"#,
+        true
+    ));
     assert!(catalog_query(
         r#"{"jsonrpc":"2.0","method":"tools/list","id":2}"#
     ));
@@ -1228,10 +1269,14 @@ fn only_unambiguous_catalog_requests_can_repeat_after_transport_loss() {
         r#"{"jsonrpc":"2.0","method":"tools/call","method":"tools/list","id":2}"#,
         r#"[{"jsonrpc":"2.0","method":"tools/list","id":2}]"#,
         r#"{"jsonrpc":"2.0","method":"tools/list","id":null}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized","id":null}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized","id":1}"#,
         r#"{"jsonrpc":"2.0","method":"tools/list"}"#,
         r#"{"jsonrpc":"2.0","method":"tools/list","result":{},"id":2}"#,
     ] {
         assert!(!catalog_query(invalid));
+        assert!(!discovery_envelope(invalid.as_bytes(), true));
+        assert!(!discovery_envelope(invalid.as_bytes(), false));
     }
 }
 
@@ -1285,14 +1330,22 @@ fn clean_eof_releases_only_its_own_readonly_session_once() {
 #[test]
 fn interrupted_post_finishes_only_the_outstanding_call_without_an_automatic_retry() {
     use serde_json::{Value, json};
-    let mut pending = PendingReply(Some(json!("abc")));
+    let mut pending = PendingReply {
+        id: Some(json!("abc")),
+        #[cfg(target_os = "linux")]
+        task: None,
+    };
     pending.observe(&json!({"id":"abc","method":"elicitation/create"}));
     pending.observe(&json!({"id":"other","result":{}}));
     let e: Value = serde_json::from_str(&pending.interrupted(ClientRole::Act).unwrap()).unwrap();
     assert_eq!(e["id"], "abc");
     assert_eq!(e["error"]["data"]["uncertain"], true);
     assert_eq!(e["error"]["data"]["auto_retry"], false);
-    let mut sent = PendingReply(Some(json!(1)));
+    let mut sent = PendingReply {
+        id: Some(json!(1)),
+        #[cfg(target_os = "linux")]
+        task: None,
+    };
     sent.observe(&json!({"id":1,"result":{}}));
     assert!(sent.interrupted(ClientRole::Act).is_none());
     assert!(

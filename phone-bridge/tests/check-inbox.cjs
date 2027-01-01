@@ -553,6 +553,54 @@ async function exercise(width, theme) {
     check(!$('#confirmOkBtn').disabled, 'cancelled LAN choice does not block later confirmations')
     renderAgents({...inventory,lan_addresses:[],last_lan:'10.0.0.1:8765'})
     check(!$('#phoneService button[data-addr]'), 'stale last address never offered')
+    const reviewed = {address:lan.lan_addresses[0],review:'ab'.repeat(16)}
+    let finishReview
+    const reviewedLan = {...lan,lan_resume:false}
+    const openLan = () => {
+      renderAgents(reviewedLan)
+      $('#phoneService button[data-addr]').click()
+    }
+    const auto = () => $('#confirmLan [data-resume]')
+    callRpc = (name,args) => {
+      if (name==='inspect_wifi') return new Promise(resolve => { finishReview=resolve })
+      savedLan={name,args}
+      return Promise.resolve({ok:true,data:inventory})
+    }
+    openLan()
+    const stale=finishReview
+    closeConfirm()
+    openLan()
+    stale({ok:true,data:reviewed})
+    await Promise.resolve()
+    check(auto().disabled && !auto().checked && $('#confirmLan [data-wifi-hint]').textContent.includes('Checking'), 'closed review cannot arm a second dialog')
+    finishReview({ok:true,data:reviewed})
+    await Promise.resolve()
+    check(auto().disabled && $('#confirmOkBtn').disabled && !$('#confirmLan').innerHTML.includes(reviewed.review),
+      'inspection cannot choose an interface and the review handle stays out of markup')
+    const radio=all('#confirmLan input[type=radio]')
+    radio[0].click()
+    check(!auto().disabled && !auto().checked, 'resume requires opt in')
+    auto().click()
+    radio[1].click()
+    check(auto().disabled && !auto().checked, 'changing address resets opt in')
+    radio[0].click()
+    auto().click()
+    await runConfirmAction()
+    check(savedLan.name==='start_lan' && savedLan.args.wifi_review===reviewed.review && savedLan.args.address===reviewed.address &&
+      savedLan.args.discover===false, 'discovery independent of Wi-Fi resume')
+    openLan()
+    finishReview({ok:true,data:{}})
+    await Promise.resolve()
+    all('#confirmLan input[type=radio]')[0].click()
+    check(auto().disabled && !$('#confirmOkBtn').disabled && $('#confirmLan [data-wifi-hint]').textContent.includes('manually'),
+      'unavailable inspection leaves manual enable usable')
+    await runConfirmAction()
+    check(!('wifi_review' in savedLan.args), 'no implicit Wi-Fi grant')
+    renderAgents({...inventory,lan_addresses:[],lan_resume:true})
+    check($('#phoneService').textContent.includes('Waiting for Wi-Fi'), 'waiting state visible even without an address')
+    $('#phoneService button[data-addr]').click()
+    await runConfirmAction()
+    check(savedLan.name==='stop_lan' && !Object.keys(savedLan.args).length, 'cancel offline without a stale address')
     callRpc = earlier
   }
   const many = Array.from({length:32}, (_,i) => ({...agent, name:'device-'+i, online:true}))

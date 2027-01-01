@@ -1,8 +1,11 @@
 //! Summarize actual sessions separately from the route's last health check.
 use super::{Palette, Panel, RouteInfo, bold, col, dot, label, row};
-use gpui::{Div, prelude::*, px, rgb};
+use gpui::{Context, Div, prelude::*, px, rgb};
 use phone_mcp_core::{
-    desktop::link::{LinkIssue, LinkPath, LinkPhase, LinkStatus},
+    desktop::{
+        Request,
+        link::{LanCheck, LinkIssue, LinkPath, LinkPhase, LinkStatus},
+    },
     types::ClientRole,
 };
 
@@ -15,6 +18,118 @@ fn uniform(links: &[LinkStatus]) -> Option<LinkStatus> {
 }
 
 impl Panel {
+    pub(super) fn lan_row(
+        &self,
+        r: &RouteInfo,
+        check: LanCheck,
+        t: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let caption = if r.has_lan_fallback {
+            self.tr("备用地址", "Fallback address")
+        } else {
+            self.tr("局域网发现", "LAN discovery")
+        };
+        let (tip, color) = if r.paused {
+            (
+                self.tr("恢复接入后可以检查", "Resume access to check"),
+                t.muted,
+            )
+        } else {
+            match check {
+                LanCheck::Unchecked => (
+                    self.tr(
+                        "可独立验证，不切换当前连接",
+                        "Test without switching live connections",
+                    ),
+                    t.muted,
+                ),
+                LanCheck::Checking => (
+                    self.tr("正在核对手机身份…", "Checking phone identity…"),
+                    t.accent,
+                ),
+                LanCheck::Verified => (
+                    self.tr("刚刚通过只读连接验证", "Read-only check passed just now"),
+                    t.green,
+                ),
+                LanCheck::Alias => (
+                    self.tr(
+                        "请检查 /etc/hosts 中的别名和地址",
+                        "Check the alias and address in /etc/hosts",
+                    ),
+                    t.amber,
+                ),
+                LanCheck::OffLink => (
+                    self.tr(
+                        "地址不在本地网络，请核对 Wi-Fi 和地址",
+                        "Off network · Check Wi-Fi and address",
+                    ),
+                    t.amber,
+                ),
+                LanCheck::NoAdvertisement => (
+                    self.tr(
+                        "未能验证发现地址，可在编辑中填备用地址",
+                        "No verified hint · Set a fallback in Edit",
+                    ),
+                    t.amber,
+                ),
+                LanCheck::Unreachable => (
+                    self.tr(
+                        "无法连接，请核对手机局域网开关和地址",
+                        "Check LAN access and the phone address",
+                    ),
+                    t.amber,
+                ),
+                LanCheck::Unverified => (
+                    self.tr(
+                        "身份未验证，请核对配对和证书",
+                        "Check the pairing and certificate",
+                    ),
+                    t.amber,
+                ),
+                LanCheck::Busy => (
+                    self.tr(
+                        "证书续期中，请稍后再试",
+                        "Renewing certificate · Try again soon",
+                    ),
+                    t.amber,
+                ),
+            }
+        };
+        let cmd = Request::CheckLan {
+            route: r.name.clone(),
+            client_uid: r.client_uid,
+        };
+        let enabled = !self.waiting && !r.paused && check != LanCheck::Checking;
+        row()
+            .h(px(52.))
+            .flex_shrink_0()
+            .gap(px(10.))
+            .px(px(16.))
+            .border_t_1()
+            .border_color(rgb(t.border))
+            .child(bold(caption, 14., t.text).flex_shrink_0())
+            .child(dot(color))
+            .child(label(tip, 14., color).flex_1().min_w_0().truncate())
+            .child(
+                row()
+                    .id("check-lan")
+                    .flex_shrink_0()
+                    .justify_center()
+                    .w(px(106.))
+                    .h(px(32.))
+                    .rounded(px(9.))
+                    .bg(rgb(t.soft))
+                    .when(!enabled, |b| b.opacity(0.55))
+                    .when(enabled, |b| {
+                        b.cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.hover)))
+                            .on_click(cx.listener(move |this, _, _, cx| this.send(cmd.clone(), cx)))
+                    })
+                    .child(bold(self.tr("检查局域网", "Check LAN"), 14., t.accent)),
+            )
+    }
+
     fn path_name(&self, link: LinkStatus) -> &'static str {
         match link.phase {
             LinkPhase::Idle => self.tr("等待请求", "Waiting"),

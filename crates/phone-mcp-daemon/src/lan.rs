@@ -1,5 +1,7 @@
 //! A LAN listener belongs to one owner-selected local address. It never
 //! follows the phone onto a different network without a new owner decision.
+pub(crate) mod wifi;
+
 use crate::state::DaemonState;
 use anyhow::{Context, Result, ensure};
 use phone_mcp_core::{
@@ -10,7 +12,7 @@ use std::{
     net::{SocketAddrV4, UdpSocket},
     sync::Arc,
 };
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 
 pub struct Listener {
     pub tcp: TcpListener,
@@ -82,22 +84,46 @@ impl Listener {
     }
 }
 
+// All publishers hold lan_changes. A waiting Wi-Fi grant reserves this route,
+// so a QR exchange cannot replace it with a one-off listener.
 pub async fn enable(state: &DaemonState, addr: SocketAddrV4, discover: bool) -> Result<()> {
-    let interface = selected(addr, state.config.listen_addr.parse()?, &lan::interfaces()?)?;
+    let mut policy = state.wifi.lock();
     if let Some(active) = state.lan.borrow().as_ref() {
         ensure!(
-            active.addr == addr
-                && active.interface == interface
-                && (!discover || active.discoverable()),
+            active.addr == addr && active.current() && (!discover || active.discoverable()),
             "LAN_ALREADY_ACTIVE"
         );
         return Ok(());
     }
-    let tcp = TcpListener::bind(addr).await.context("LAN_BIND_FAILED")?;
+    ensure!(!policy.armed(), "LAN_ALREADY_ACTIVE");
+    policy.invalidate_review();
+    publish(state, addr, discover, None, true)
+}
+
+fn publish(
+    state: &DaemonState,
+    addr: SocketAddrV4,
+    discover: bool,
+    wifi: Option<u32>,
+    remember: bool,
+) -> Result<()> {
+    let interface = selected(addr, state.config.listen_addr.parse()?, &lan::interfaces()?)?;
+    ensure!(state.lan.borrow().is_none(), "LAN_ALREADY_ACTIVE");
+    let tcp = TcpSocket::new_v4()?;
+    tcp.set_reuseaddr(true)?;
+    if let Some(index) = wifi {
+        ensure!(interface.index() == index, "LAN_ADDRESS_CHANGED");
+        wifi::pin_interface(&tcp, index)?;
+    }
+    tcp.bind(addr.into()).context("LAN_BIND_FAILED")?;
+    let tcp = tcp.listen(1024).context("LAN_BIND_FAILED")?;
     let announcements = discover
         .then(|| lan::sender(addr))
         .transpose()
         .context("LAN_DISCOVERY_FAILED")?;
+    if let (Some(index), Some(socket)) = (wifi, &announcements) {
+        wifi::pin_interface(socket, index)?;
+    }
     let listener = Arc::new(Listener {
         tcp,
         addr,
@@ -105,10 +131,12 @@ pub async fn enable(state: &DaemonState, addr: SocketAddrV4, discover: bool) -> 
         announcements,
     });
     ensure!(listener.current(), "LAN_ADDRESS_CHANGED");
-    write_secret_file(
-        &state.paths.data_dir.join("last-lan.txt"),
-        addr.to_string().as_bytes(),
-    )?;
+    if remember {
+        write_secret_file(
+            &state.paths.data_dir.join("last-lan.txt"),
+            addr.to_string().as_bytes(),
+        )?;
+    }
     state.lan.send_replace(Some(listener));
     Ok(())
 }
@@ -157,6 +185,7 @@ mod tests {
         let addr = "10.96.40.5:18764".parse::<SocketAddrV4>().unwrap();
         assert!(state.lan.borrow().is_none());
         assert!(choices(&state).contains(&addr.to_string()));
+        wifi::isolated_roaming(&state, addr).await;
         let rx = tokio::net::UdpSocket::from_std(lan::receiver(&links).unwrap()).unwrap();
         let mut buf = [0; 128];
         let usb = "127.0.0.1:18764".parse().unwrap();

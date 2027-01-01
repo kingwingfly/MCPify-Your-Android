@@ -17,6 +17,10 @@ pub struct Interface {
 }
 
 impl Interface {
+    pub fn index(self) -> u32 {
+        self.index
+    }
+
     pub fn has_peer(self, ip: Ipv4Addr) -> bool {
         let host = ip.to_bits() & !self.mask;
         ip.is_private()

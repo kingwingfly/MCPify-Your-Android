@@ -1122,7 +1122,13 @@ impl Panel {
                 col()
                     .gap(px(6.))
                     .child(pairing_row)
-                    .child(summary.child(self.live_links(r, t)))
+                    .child(
+                        summary
+                            .child(self.live_links(r, t))
+                            .when_some(r.lan_check, |s, check| {
+                                s.child(self.lan_row(r, check, t, cx))
+                            }),
+                    )
                     .child(current)
                     .when_some(self.clients_for(r), |s, clients| {
                         s.child(self.clients_view(clients, r, t, cx))

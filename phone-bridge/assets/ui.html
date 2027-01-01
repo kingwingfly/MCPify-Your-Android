@@ -1228,6 +1228,11 @@
   .lan-choices label { display: flex; padding: 12px; align-items: center; gap: 12px;
     border-radius: 14px; background: var(--surface-tonal); font-variant-numeric: tabular-nums; }
   .lan-choices input { margin: 0; accent-color: var(--primary); width: 18px; height: 18px; }
+  #confirmLan .access-setting { padding: 12px 2px 2px; gap: 12px; }
+  #confirmLan .access-setting input { flex: none; }
+  #confirmLan .access-setting:has(input:disabled) { color: var(--muted); }
+  #confirmLan [data-wifi-hint] { display: block; min-height: 3.9em; line-height: 1.3; }
+  .lan-choices small { margin-left: auto; color: var(--primary); }
   .access-setting.renewal { border-block: 1px solid var(--border); }
   .access-setting input[type=checkbox] {
     appearance: none; position: relative; width: 48px; height: 28px; border-radius: 24px;
@@ -6699,6 +6704,8 @@
   }
 
   function accessFailure(error) {
+    if (['WIFI_CHANGED','WIFI_UNAVAILABLE','LAN_ADDRESS_CHANGED'].includes(error))
+      return localText('网络已变化或不可用，请重新选择。','Network changed or unavailable. Select the address again.');
     if (error==='POLICY_CHANGED' || error==='AGENT_INACTIVE')
       return localText('身份授权已更改，请重新打开核对。','Access changed. Reopen to review.');
     if (error==='SOURCE_UNAVAILABLE' || error==='DEFINITION_CHANGED')
@@ -8160,17 +8167,20 @@
     const canDiscover = Array.isArray(data.lan_addresses);
     const choices = canDiscover ? data.lan_addresses : [data.last_lan];
     const addresses = choices.filter(a => typeof a === 'string' && /^(?:[0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}$/.test(a));
-    const action = data.lan ? localText('关闭','Stop') : canDiscover ? localText('开启','Enable') : localText('恢复','Resume');
-    const hint = data.lan ? escapeHtml(data.lan) : !addresses.length && canDiscover ? localText('没有可用的内网地址','No local address available') : localText('已关闭','Off');
+    const resume = data.lan_resume === true;
+    const enabled = !!data.lan || resume;
+    const action = enabled ? localText('关闭','Stop') : canDiscover ? localText('开启','Enable') : localText('恢复','Resume');
+    const hint = data.lan ? escapeHtml(data.lan) + (resume ? localText(' · 自动恢复',' · Auto-resume') : '')
+      : resume ? localText('等待原 Wi-Fi 或手机解锁','Waiting for Wi-Fi or unlock') : !addresses.length && canDiscover ? localText('没有可用的内网地址','No local address available') : localText('已关闭','Off');
     const peers = data.agents.filter(a => a.online === true && a.lan_connected === true);
-    const showPeers = data.lan && data.agents.every(a => typeof a.lan_connected === 'boolean');
+    const showPeers = enabled && data.agents.every(a => typeof a.lan_connected === 'boolean');
     return `<div class="agent-server">
       <div class="server-line">
         ${accessIcon('lan')}
         <span class="server-copy">${data.lan_discovery ? localText('局域网 · 可发现','LAN · Discoverable') : localText('局域网连接','Local network')}
           <small>${hint}</small></span>
-        ${data.lan || addresses.length ? `<button class="btn btn-tonal btn-sm" data-addr="${escapeHtml(data.lan || addresses.join(','))}"
-          onclick="changeLan(this,${!!data.lan},${canDiscover})">${action}</button>` : ''}
+        ${enabled || addresses.length ? `<button class="btn btn-tonal btn-sm" data-addr="${escapeHtml(data.lan || addresses.join(','))}"
+          onclick="changeLan(this,${enabled},${canDiscover},${typeof data.lan_resume === 'boolean'},${resume})">${action}</button>` : ''}
       </div>
       ${showPeers ? `<div class="lan-peers">${peers.length
         ? localText('已连接','Connected') + peers.map(a => `<span>${escapeHtml(a.name)}</span>`).join('')
@@ -8201,7 +8211,9 @@
         renderAgents(res.data);
       }
       else if (cmd === 'pair_agent') document.getElementById('agentList').textContent = tr('agent_failure');
-      showToast(res.ok ? tr('agent_saved') : accessFailure(res.error));
+      const saved = cmd==='stop_lan' ? localText('局域网连接已关闭','LAN access stopped') :
+        cmd==='start_lan' ? localText('局域网连接已开启','LAN access enabled') : tr('agent_saved');
+      showToast(res.ok ? saved : accessFailure(res.error));
       if (!res.ok && (res.error==='POLICY_CHANGED' || res.error==='AGENT_INACTIVE')) {
         // Refresh the roster for the next open. Never rebase a stale draft.
         const roster=await callRpc('list_agents',{});
@@ -8278,34 +8290,77 @@
     }
   }
 
-  function changeLan(btn, stop, canDiscover) {
+  function changeLan(btn, stop, canDiscover, canResume, armed) {
     const address = btn.dataset.addr;
-    if (stop || !canDiscover) {
-      openConfirm(btn.textContent.trim(), (stop ? localText('将断开局域网连接','Disconnect LAN sessions') :
-        localText('仅允许已配对的客户端通过此地址连接','Allow paired clients on this address')) + ' · ' + address,
-        () => saveAccess(stop ? 'stop_lan' : 'start_lan', {address}), '', !stop);
+    if (stop) {
+      openConfirm(localText('关闭局域网连接？','Stop LAN access?'), armed ?
+        localText('断开局域网连接并取消自动恢复。','Disconnect LAN sessions and cancel automatic resume.') :
+        localText('断开所有局域网连接。','Disconnect all LAN sessions.'),
+        () => saveAccess('stop_lan', {}));
+      return;
+    }
+    if (!canDiscover) {
+      openConfirm(btn.textContent.trim(), localText('仅允许已配对的客户端通过此地址连接','Allow paired clients on this address') + ' · ' + address,
+        () => saveAccess('start_lan', {address}), '', true);
       return;
     }
     const choices = address.split(',');
     const options = document.createElement('div');
     options.innerHTML = `<div class="lan-choices">${choices.map(addr =>
-      `<label><input type="radio" name="lan-address" value="${escapeHtml(addr)}" ${choices.length === 1 ? 'checked' : ''}>${escapeHtml(addr)}</label>`
+      `<label><input type="radio" name="lan-address" value="${escapeHtml(addr)}" ${choices.length === 1 ? 'checked' : ''}>${escapeHtml(addr)}<small></small></label>`
     ).join('')}</div>
       <label class="access-setting">
         <span><strong>${localText('允许局域网发现','LAN discovery')}</strong>
           <span class="access-sub">${localText('向同一网络通告服务，不含设备名和身份信息。','Announce the service locally without a device name or identity.')}</span></span>
-        <input type="checkbox" role="switch">
-      </label>`;
+        <input type="checkbox" data-discovery role="switch">
+      </label>
+      ${canResume ? `<label class="access-setting">
+        <span><strong>${localText('在此 Wi-Fi 自动恢复','Resume on this Wi-Fi')}</strong>
+          <span class="access-sub" data-wifi-hint aria-live="polite">${localText('正在检查 Wi-Fi…','Checking Wi-Fi…')}</span></span>
+        <input type="checkbox" data-resume role="switch" disabled>
+      </label>` : ''}`;
+    const selected = () => options.querySelector('input[type=radio]:checked')?.value;
+    const toggle = options.querySelector('[data-resume]');
+    let wifi = null;
+    const confirm = () => {
+      const address = selected();
+      const payload = {address, discover:options.querySelector('[data-discovery]').checked};
+      if (toggle?.checked) {
+        if (!wifi || wifi.address !== address) return showToast(accessFailure('WIFI_CHANGED'));
+        payload.wifi_review = wifi.review;
+      }
+      return saveAccess('start_lan', payload);
+    };
     openConfirm(localText('开启局域网连接？','Enable LAN access?'),
-      localText('仅在可信网络开启。只有已配对的客户端可以连接。地址失效或服务重启后关闭。',
-        'Use a trusted network. Only paired clients can connect. Stops on address loss or service restart.'),
-      () => saveAccess('start_lan', {address:options.querySelector('input[type=radio]:checked').value,
-        discover:options.querySelector('input[type=checkbox]').checked}), '', true);
+      localText('仅在可信网络开启。只有已配对的客户端可以连接。服务重启后关闭。',
+        'Use a trusted network. Only paired clients can connect. Stops on service restart.'), confirm, '', true);
     document.getElementById('confirmLan').replaceChildren(options);
     const ok = document.getElementById('confirmOkBtn');
-    ok.disabled = choices.length !== 1;
-    options.addEventListener('change', () => {
-      ok.disabled = !options.querySelector('input[type=radio]:checked');
+    function update() {
+      ok.disabled = !selected();
+      if (!toggle || !wifi) return;
+      toggle.disabled = selected() !== wifi.address;
+      if (toggle.disabled) toggle.checked = false;
+      options.querySelector('[data-wifi-hint]').textContent = toggle.disabled
+        ? localText('选择标有 Wi-Fi 的地址后可用。','Select the address marked Wi-Fi to use this option.')
+        : localText('连回此 Wi-Fi 且手机解锁时恢复。关闭连接或重启服务即可取消。',
+            'Resumes when connected here and unlocked. Stop LAN access or restart the service to cancel.');
+    }
+    update();
+    options.addEventListener('change', update);
+    if (toggle) callRpc('inspect_wifi', {}).then(res => {
+      if (pendingConfirmFn !== confirm || !options.isConnected) return;
+      const info = res.ok && res.data;
+      const index = choices.indexOf(info?.address);
+      if (index < 0 || !/^[0-9a-f]{32}$/.test(info.review)) {
+        options.querySelector('[data-wifi-hint]').textContent =
+          localText('未能核验已保存的个人 Wi-Fi，仍可手动开启局域网。',
+            'Could not verify a saved personal Wi-Fi network. You can still enable LAN manually.');
+        return;
+      }
+      wifi = info;
+      options.querySelectorAll('.lan-choices small')[index].textContent = 'Wi-Fi';
+      update();
     });
   }
 

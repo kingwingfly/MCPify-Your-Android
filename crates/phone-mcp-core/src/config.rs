@@ -547,6 +547,20 @@ fn default_adb_port() -> u16 {
 }
 
 impl ProxyConfig {
+    /// Termux connects to the daemon on this device. Check the actual profile
+    /// again at process startup, even if it was valid when exported.
+    pub fn load_on_device(path: &Path) -> Result<Self> {
+        let cfg = Self::load(path)?;
+        anyhow::ensure!(
+            cfg.target_addr
+                .parse::<std::net::SocketAddrV4>()
+                .is_ok_and(|addr| *addr.ip() == std::net::Ipv4Addr::LOCALHOST && addr.port() != 0)
+                && cfg.adb_serial.is_none(),
+            "--on-device requires a local profile for 127.0.0.1 without an ADB device"
+        );
+        Ok(cfg)
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read proxy config from {}", path.display()))?;
@@ -564,6 +578,23 @@ impl ProxyConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_phone_profiles_must_stay_on_loopback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("proxy.toml");
+        let base = "server_name='local'\nserver_cert_sha384='test'\nca_cert_path='ca'\nreadonly_cert_path='cert'\nreadonly_key_path='key'\n";
+        for (target, valid) in [
+            ("127.0.0.1:8765", true),
+            ("127.0.0.1:0", false),
+            ("192.168.0.4:8765", false),
+            ("localhost:8765", false),
+            ("127.0.0.1:8765'\nadb_serial='demo", false),
+        ] {
+            std::fs::write(&file, format!("{base}target_addr='{target}'\n")).unwrap();
+            assert_eq!(ProxyConfig::load_on_device(&file).is_ok(), valid);
+        }
+    }
 
     #[test]
     fn allowlist_rejects_unscoped_and_unpaired_certificates() {

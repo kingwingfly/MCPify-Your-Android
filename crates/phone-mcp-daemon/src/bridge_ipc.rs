@@ -879,7 +879,7 @@ async fn handle_ui_rpc(
             UiRpcCmd::SetRetention => state.set_retention(payload).await,
             UiRpcCmd::ListApprovalHistory | UiRpcCmd::ClearApprovalHistory | UiRpcCmd::ListLauncherApps |
             UiRpcCmd::ManageSubscriptions | UiRpcCmd::ListAgents | UiRpcCmd::DecideOperation | UiRpcCmd::ListTemporaryGrants | UiRpcCmd::EndTemporaryConnection | UiRpcCmd::EndTemporaryGrants | UiRpcCmd::DecideAgent | UiRpcCmd::SetAgentPolicy |
-            UiRpcCmd::PairAgent | UiRpcCmd::StartLan | UiRpcCmd::StopLan | UiRpcCmd::RotateServer => {
+            UiRpcCmd::InspectWifi | UiRpcCmd::PairAgent | UiRpcCmd::StartLan | UiRpcCmd::StopLan | UiRpcCmd::RotateServer => {
                 if role != PeerRole::Bridge || state.mode != RuntimeMode::Root || state.is_identity_scoped() {
                     bail!("IPC_CMD_FORBIDDEN: signed root Manager required");
                 }
@@ -887,6 +887,7 @@ async fn handle_ui_rpc(
                     bail!("PHONE_LOCKED");
                 }
                 match cmd {
+                    UiRpcCmd::InspectWifi => return crate::lan::wifi::inspect(state).await,
                     UiRpcCmd::ListLauncherApps => {
                         let apps = crate::launcher_apps::list(&state.paths.shell_helper_dex_path).await
                             .map_err(|_| anyhow!("APP_LIST_UNAVAILABLE"))?;
@@ -935,15 +936,23 @@ async fn handle_ui_rpc(
                         crate::authority::local_command(&state.paths,state.mode,&["rotate-server","--sha384",pin],&[]).await?;
                     }
                     UiRpcCmd::PairAgent | UiRpcCmd::StartLan | UiRpcCmd::StopLan => {
-                        let _guard = state.lan_changes.try_lock().context("LAN_BUSY")?;
+                        let _guard = if cmd == UiRpcCmd::StopLan {
+                            state.lan_changes.lock().await
+                        } else {
+                            state.lan_changes.try_lock().context("LAN_BUSY")?
+                        };
                         if cmd == UiRpcCmd::StopLan {
-                            state.lan.send_replace(None);
+                            crate::lan::wifi::stop(state);
                         } else if cmd == UiRpcCmd::PairAgent {
                             crate::pairing::start(state,payload).await?;
                         } else {
                             let addr = payload["address"].as_str().context("LAN_ADDRESS_CHANGED")?.parse()?;
                             let discover = payload["discover"].as_bool().unwrap_or(false);
-                            crate::lan::enable(state,addr,discover).await?;
+                            if let Some(review) = payload.get("wifi_review") {
+                                crate::lan::wifi::arm(state, addr, discover, review.as_str().context("WIFI_CHANGED")?).await?;
+                            } else {
+                                crate::lan::enable(state,addr,discover).await?;
+                            }
                         }
                     }
                     _=>{}
@@ -3032,6 +3041,9 @@ mod regressions {
         let (_dir, mut state) = fixture();
         for cmd in [
             UiRpcCmd::ListLauncherApps,
+            UiRpcCmd::InspectWifi,
+            UiRpcCmd::StartLan,
+            UiRpcCmd::StopLan,
             UiRpcCmd::ListApprovalHistory,
             UiRpcCmd::ClearApprovalHistory,
             UiRpcCmd::DecideOperation,

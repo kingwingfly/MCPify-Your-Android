@@ -149,10 +149,19 @@ impl ActAuthGuard {
 
         // 2. Per-cert token-bucket rate limiter
         if !self.charge(auth.cert_sha384, 1) {
-            return Err(error_response(
+            let mut response = error_response(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate limit exceeded for /mcp/act",
-            ));
+            );
+            // This request was rejected before dispatch. Let discovery wait
+            // for one refill instead of flooding the same certificate.
+            if self.rate_per_sec > 0.0 {
+                let seconds = (1.0 / self.rate_per_sec).ceil() as u64;
+                response
+                    .headers_mut()
+                    .insert(http::header::RETRY_AFTER, seconds.into());
+            }
+            return Err(response);
         }
 
         // 3. Fast-path Content-Length cap check

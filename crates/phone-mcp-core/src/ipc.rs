@@ -60,6 +60,7 @@ pub enum UiRpcCmd {
     SetInboxRead,
     RotateServer,
     PairAgent,
+    InspectWifi,
     StartLan,
     StopLan,
     SetRetention,
@@ -117,6 +118,7 @@ impl UiRpcCmd {
                     | Self::SetInboxRead
                     | Self::RotateServer
                     | Self::PairAgent
+                    | Self::InspectWifi
                     | Self::StartLan
                     | Self::StopLan
                     | Self::SetRetention
@@ -569,6 +571,7 @@ mod tests {
             UiRpcCmd::EndTemporaryConnection,
             UiRpcCmd::EndTemporaryGrants,
             UiRpcCmd::SetRetention,
+            UiRpcCmd::InspectWifi,
             UiRpcCmd::StartLan,
             UiRpcCmd::StopLan,
             UiRpcCmd::PairAgent,

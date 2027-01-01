@@ -187,6 +187,11 @@ pub enum Request {
     Refresh {
         route: String,
     },
+    /// Check only the installed route. The panel cannot supply a destination.
+    CheckLan {
+        route: String,
+        client_uid: u32,
+    },
     Disconnect {
         route: String,
     },
@@ -277,6 +282,8 @@ pub struct RouteInfo {
     pub lan_discovery: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_lan_fallback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_check: Option<link::LanCheck>,
     pub auto_renew: bool,
     #[serde(default)]
     pub using_lan: bool,

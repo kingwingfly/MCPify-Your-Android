@@ -65,6 +65,22 @@ pub enum LinkIssue {
     Access,
 }
 
+/// One owner-requested check. A successful check is not a routing decision.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LanCheck {
+    #[default]
+    Unchecked,
+    Checking,
+    Verified,
+    Alias,
+    OffLink,
+    NoAdvertisement,
+    Unreachable,
+    Unverified,
+    Busy,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinkStatus {

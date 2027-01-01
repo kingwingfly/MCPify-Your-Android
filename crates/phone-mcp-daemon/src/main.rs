@@ -899,10 +899,13 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
                 clients.mark_unchanged();
 
                 tokio::spawn(async move {
-                    let tls_stream = match tokio::time::timeout(
-                        Duration::from_secs(10),
-                        acceptor.accept(tcp),
-                    ).await {
+                    let handshake = tokio::select! {
+                        biased;
+                        _ = parent.cancelled() => return,
+                        _ = lan_cancel.cancelled(), if remote => return,
+                        result = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)) => result,
+                    };
+                    let tls_stream = match handshake {
                         Ok(Ok(s)) => s,
                         Ok(Err(e)) => {
                             tracing::debug!(%peer_addr, error = %e, "mTLS handshake rejected");
@@ -1033,6 +1036,7 @@ async fn cmd_serve(mode: RuntimeMode, paths: ModePaths) -> Result<()> {
     }
 
     cancel.cancel();
+    crate::lan::wifi::stop(&state);
     let _ = state
         .destroy_all_vds(true, VdCloseReason::ClosedByPause)
         .await;

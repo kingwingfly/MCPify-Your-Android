@@ -7,7 +7,10 @@ use http_body_util::Full;
 use hyper::body::Bytes;
 use parking_lot::Mutex;
 use phone_mcp_core::{
-    desktop::{LanFallback, link::LinkPath},
+    desktop::{
+        LanFallback,
+        link::{LanCheck, LinkPath},
+    },
     lan::{self, Interface},
 };
 use std::{
@@ -40,8 +43,11 @@ fn on_link(links: &[Interface], port: u16, source: SocketAddr) -> bool {
 
 /// Private control exchange on this exact TLS stream. No hint in MCP, panel
 /// snapshots, command lines or configuration. Older phones return 404.
-async fn advertised(client: &PqcMtlsClient, server: &mut ActiveUpstream) -> Option<SocketAddr> {
-    let path = "/internal/agent/lan";
+async fn head(
+    client: &PqcMtlsClient,
+    server: &mut ActiveUpstream,
+    path: &str,
+) -> Option<http::HeaderMap> {
     let host = &client.config.server_name;
     let req = Request::head(if server.alpn == "h2" {
         format!("https://{host}{path}")
@@ -55,10 +61,12 @@ async fn advertised(client: &PqcMtlsClient, server: &mut ActiveUpstream) -> Opti
         .await
         .ok()?
         .ok()?;
-    if res.status() != StatusCode::NO_CONTENT {
-        return None;
-    }
-    let mut values = res.headers().get_all("x-prism-lan").iter();
+    (res.status() == StatusCode::NO_CONTENT).then(|| res.into_parts().0.headers)
+}
+
+async fn advertised(client: &PqcMtlsClient, server: &mut ActiveUpstream) -> Option<SocketAddr> {
+    let headers = head(client, server, "/internal/agent/lan").await?;
+    let mut values = headers.get_all("x-prism-lan").iter();
     let address = values.next()?.to_str().ok()?.parse().ok()?;
     values.next().is_none().then_some(address)
 }
@@ -112,6 +120,59 @@ impl Discovery {
 
     pub fn has_fallback(&self) -> bool {
         self.fallback.is_some()
+    }
+
+    // This read-only client has no ADB forward, viewer target publisher or
+    // MCP session. Never populate the live route's cache or wait on its dial.
+    pub(super) async fn check(&self, config: &crate::ProxyConfig) -> LanCheck {
+        let Ok(client) = PqcMtlsClient::new(config.clone(), crate::ClientRole::Readonly, false)
+        else {
+            return LanCheck::Unverified;
+        };
+        let mut server = if self.has_fallback() {
+            // An announcement must not mask a stale manually configured address.
+            let Some(addr) = self.fallback_address().await else {
+                return LanCheck::Alias;
+            };
+            if !lan::interfaces().is_ok_and(|links| on_link(&links, self.port, addr)) {
+                return LanCheck::OffLink;
+            }
+            match timeout(
+                Duration::from_millis(1500),
+                client.handshake(&addr.to_string()),
+            )
+            .await
+            {
+                Ok(Ok(server)) => server,
+                Ok(Err(e)) if e.is::<crate::DialFailure>() => return LanCheck::Unverified,
+                _ => return LanCheck::Unreachable,
+            }
+        } else if self.automatic {
+            // Use only a still-verifiable ADB hint or a fresh announcement.
+            let isolated = Self::new(self.port, true, None);
+            *isolated.forwarded_hint.lock() = *self.forwarded_hint.lock();
+            let Ok(Ok(mut server)) =
+                timeout(Duration::from_secs(5), isolated.discover(&client, None)).await
+            else {
+                return LanCheck::NoAdvertisement;
+            };
+            if advertised(&client, &mut server).await != Some(server.target.addr) {
+                return LanCheck::NoAdvertisement;
+            }
+            server
+        } else {
+            return LanCheck::Unchecked;
+        };
+        // A TCP connection or the client's side of the TLS handshake alone
+        // cannot establish that the phone accepts this read-only identity.
+        if head(&client, &mut server, "/internal/identity")
+            .await
+            .is_some()
+        {
+            LanCheck::Verified
+        } else {
+            LanCheck::Unverified
+        }
     }
 
     async fn fallback_address(&self) -> Option<SocketAddr> {

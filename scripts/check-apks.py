@@ -242,6 +242,7 @@ def check(package, flavor):
         assert not any(tag == "service" and attrs.get("permission") == "android.permission.BIND_INPUT_METHOD"
                        for tag, attrs in manifest), apk.name
         assert b"LauncherCatalog" not in dex
+        assert b"WifiWatch" not in dex
         receivers = [a for tag, a in manifest if tag == "receiver" and a.get("name") == ".ApprovalReceiver"]
         assert len(receivers) == int(approvals)
         assert all(a.get("exported") is False for a in receivers)
@@ -263,7 +264,7 @@ def check(package, flavor):
             assert (b"get_secret" in dex) == (flavor == "noroot")
         for cmd in (b"list_agents", b"list_launcher_apps", b"decide_agent", b"decide_operation", b"end_temporary_grants", b"end_temporary_connection", b"list_temporary_grants", b"list_approval_history",
                     b"clear_approval_history", b"set_agent_policy", b"rotate_server", b"pair_agent",
-                    b"start_lan", b"stop_lan", b"set_retention", b"manage_subscriptions", b"set_inbox_read"):
+                    b"inspect_wifi", b"start_lan", b"stop_lan", b"set_retention", b"manage_subscriptions", b"set_inbox_read"):
             assert (cmd in dex) == (package == "phone-bridge"), (apk.name, cmd)
         listeners = [a for tag, a in manifest if tag == "service" and
                      a.get("permission") == "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"]
@@ -307,6 +308,7 @@ if __name__ == "__main__":
     helper = (ROOT / "phone-vd-host/dist/shell_helper.dex").read_bytes()
     check_no_test_probes(helper)
     assert b"Lio/local/phonemcp/LauncherCatalog;" in helper
+    assert b"Lio/local/phonemcp/WifiWatch;" in helper
     for package in ("phone-bridge", "phone-capture", "phone-vd-host"):
         signer, icons = check(package, "root")
         assert (signer, icons) == check(package, "noroot")
