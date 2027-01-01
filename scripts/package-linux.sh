@@ -19,6 +19,11 @@ if "$arch"; then
     }
 fi
 ./scripts/build-linux.sh "${view[@]}"
+version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+[[ -n "$version" && "$(sed -n 's/^pkgver=//p' packaging/arch/PKGBUILD)" == "$version" ]] || {
+    echo "Linux and workspace versions do not match." >&2
+    exit 1
+}
 out="$PWD/target/packages"
 mkdir -p "$out"
 work=$(mktemp -d)
@@ -43,7 +48,7 @@ if "$arch"; then
 else
     variant=""
     if ((${#view[@]})); then variant="-desktop"; fi
-    package="$out/phone-mcp-gateway-0.1.0-linux-$(uname -m)$variant.tar.gz"
+    package="$out/phone-mcp-gateway-$version-linux-$(uname -m)$variant.tar.gz"
     tar --owner=0 --group=0 --numeric-owner -C "$work/root" -czf "$package" usr
     printf '%s\n' "$package"
 fi

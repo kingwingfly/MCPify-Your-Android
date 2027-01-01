@@ -22,6 +22,8 @@
 
 ## 首次安装
 
+有正式发布包时，可以按[安装说明](packaging/release/INSTALL.md)下载并校验所需组件。手机包可直接交给 `phone-mcp-ctl deploy --repo-dir`。从源码构建时按下文操作。
+
 **已经配对过的手机**可以直接[连接客户端](#连接客户端)。要换版本请看[更新已有设备](#更新已有设备)。下面所有命令都在仓库根目录执行。
 
 两种模式共用第 1 步。手机没有 root 权限时，构建完成后直接跳到[非 root 安装](#非-root-安装)。
@@ -96,6 +98,19 @@ adb shell "su -c '/data/adb/service.d/90-phone-mcpd.sh'"
 **其他使用 systemd 的 Linux 发行版** 可运行 `./scripts/package-linux.sh`，在 `target/packages` 得到本机架构的压缩包。检查包内的 `usr/` 目录后按发行版习惯安装到 `/usr`。依赖由系统提供，使用 USB 时需要 ADB。
 
 安装后执行下文命令时，去掉程序名前的 `./target/release/`。已有手机签发的身份凭据和用户绑定可直接沿用。曾用 Python 共享的用户可停止旧进程，保留 `agents/` 目录，按[常驻 Gateway](#常驻-gateway)导出新的客户端命令。
+
+### 制作发布包
+
+维护者可以在 GitHub Actions 手动运行 **Prism release checks**。它会构建 Linux 桌面和命令行包、Arch 包、ARM64 daemon、独立 DEX 和两种架构的 Termux 归档。六个 APK 使用临时签名验证构建、权限和清单，留在临时运行器里。普通 push 不会触发发布。
+
+正式包在已有三套 Android 签名的 Arch Linux x86_64 构建机生成。准备前述工具、`x86_64-unknown-linux-musl`、makepkg、bsdtar、systemd 和 GnuPG。使用干净且已签名的提交，确认本机持有提交签名者的私钥和已备份的原始 APK 签名文件。缺少签名文件时先恢复备份。脚本会重新编译，核对安装布局、签名和版本，将校验清单、分离签名和[安装说明](packaging/release/INSTALL.md)一起放进 `target/releases/v0.1.0/`。已有目录不会覆盖。
+
+```bash
+python3 scripts/release.py build
+python3 scripts/release.py verify
+```
+
+只有需要上传 GitHub 草稿时才用 `python3 scripts/release.py draft`。需先由维护者确认并推送指向当前提交的签名标签，例如 `v0.1.0`。脚本校验本地和远端标签、产物和清单签名后，用已登录的 `gh` 创建草稿。维护者在 GitHub 核对附件和说明后自行决定何时公开。
 
 ## 连接客户端
 

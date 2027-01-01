@@ -1,4 +1,5 @@
 """Render the same Prism artwork for Android settings, launchers and notifications."""
+import shutil
 import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -63,7 +64,7 @@ def _render(source: Path, key: str) -> bytes:
         input=ET.tostring(svg), stdout=subprocess.PIPE, check=True,
     ).stdout
     return subprocess.run(
-        ["magick", "png:-", "-filter", "Lanczos", "-resize", f"{size}x{size}",
+        [shutil.which("magick") or "convert", "png:-", "-filter", "Lanczos", "-resize", f"{size}x{size}",
          "-depth", "8", "-strip", "PNG32:-"],
         input=png, stdout=subprocess.PIPE, check=True,
     ).stdout

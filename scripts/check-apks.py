@@ -6,9 +6,11 @@ from pathlib import Path
 import struct
 import subprocess
 import tempfile
+import tomllib
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
 APPS = {
     "phone-bridge": ("io.local.phonebridge", "Prism Manager", "棱镜管理"),
     "phone-capture": ("io.local.phonecapture", "Prism Capture", "棱镜采集"),
@@ -59,7 +61,7 @@ def tags(xml):
                 pos = header + first + step * n
                 if data[pos + 15] == 3:
                     attrs[pool[u32(data, pos + 4)]] = pool[u32(data, pos + 16)]
-                elif data[pos + 15] == 1:
+                elif data[pos + 15] in (1, 0x10):
                     attrs[pool[u32(data, pos + 4)]] = u32(data, pos + 16)
                 elif data[pos + 15] == 0x12:
                     attrs[pool[u32(data, pos + 4)]] = bool(u32(data, pos + 16))
@@ -224,6 +226,9 @@ def check(package, flavor):
     cert = check_signers(apk.read_bytes())
     with zipfile.ZipFile(apk) as archive:
         manifest = list(tags(archive.read("AndroidManifest.xml")))
+        header = next(attrs for tag, attrs in manifest if tag == "manifest")
+        assert header["versionName"] == VERSION and header["versionCode"] == 1, apk.name
+        assert header["package"] == APPS[package][0], apk.name
         icons = check_resources(package, archive, manifest)
         launcher = any(a.get("name") == "android.intent.category.LAUNCHER" for _, a in manifest)
         assert launcher == (package == "phone-bridge")

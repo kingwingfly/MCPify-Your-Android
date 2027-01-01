@@ -176,6 +176,8 @@ python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.
 # On Arch x86_64
 ./scripts/package-linux.sh --arch --with-view
 python3 scripts/test-gateway.py --package target/packages/phone-mcp-gateway-0.1.0-36-x86_64.pkg.tar.zst
+# With all three Linux packages, both Termux archives, the daemon, six APKs and DEX built
+python3 scripts/test-release.py
 desktop-file-validate packaging/linux/io.local.phonemcp.{Gateway,Viewer}.desktop
 # Local temporary shell daemon with test certificates and the release CLI
 cargo test -p phone-mcp-daemon --locked --test renewal -- --ignored
@@ -290,6 +292,7 @@ The [emulator test](README.md#模拟器测试) owns its AVD and selects it by se
 ## 5. Hygiene, Versioning & Commit Rules
 
 - Preserve `.cache/*_release_key.pem` and matching certificate and public key files during cleanup. Deleting them changes APK signing identity. Never run a blanket `git clean -xdf` here.
+- Keep release workflows manual and read-only. CI uses disposable APK signers, with no upload of keys or test-signed APKs. Assemble and verify the allowlisted release locally with `scripts/release.py` and the existing three signing identities. Creating a GitHub draft requires an explicit request and a matching signed remote tag. Keep tag creation and publication separate.
 - Use `write_secret_file` for atomic private writes. Keep managed directories at `0700` and private files at `0600` on Unix. Leave caller-selected existing export directories unchanged.
 - Keep TLS exporters, key material, tokens, session IDs, response bodies and captured content out of debug output and logs. See [OWASP guidance on logging](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html#data-to-exclude).
 - Keep daemon `rmcp` events and spans filtered independently of `RUST_LOG`. Use `authority::PkiLock` for daemon PKI directory locks so a descriptor inherited during a concurrent fork cannot prolong a completed operation. Preserve the existing lock order and retry only acquisition where explicitly allowed.

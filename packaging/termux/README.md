@@ -159,6 +159,6 @@ cargo install --locked --version 0.25.1 cargo-zigbuild
 ./scripts/package-termux.sh x86_64
 ```
 
-`target/packages/` 下每种架构各有一份归档和 SHA-256 文件。只分发这两种文件。电脑配对助手留在仓库。首次传输前先检查 Download 里是否已有同名文件。
+`target/packages/` 下每种架构各有一份归档和 SHA-256 文件。只需把这两种文件交给手机。电脑配对助手在仓库和 Android 发布包的 `scripts/pair-termux.sh`。使用发布包时请先把 `phone-mcp-ctl` 加到电脑的 `PATH`。首次传输前先检查 Download 里是否已有同名文件。
 
 [Termux packages](../../.github/workflows/termux.yml) 可以手动触发。它在 Linux 构建两个包，以临时身份测试配对和两个端点，成功后上传 Actions 构建产物。工作流仅有仓库读取权限，公开发布需另行安排。
