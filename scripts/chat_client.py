@@ -87,10 +87,22 @@ def metric(name, elapsed, response):
         outcome = feedback["editor_state"]
     else:
         outcome = "ok"
-    return {"tool": name, "outcome": outcome, "ms": round(elapsed * 1000), "bytes": size}
+    row = {"tool": name, "outcome": outcome, "ms": round(elapsed * 1000), "bytes": size}
+    if name in ("claim_shared_messages", "pull_shared_messages", "ack_shared_messages"):
+        if failed:
+            error = response.get("error") or {}
+            message = str(error.get("message", "")) + " ".join(str(p.get("text", "")) for p in parts)
+            # Never persist error text, which can echo credentials and tool arguments.
+            kinds = ("HTTP 429", "INVALID_BATCH", "LEASE_UNAVAILABLE", "SUBSCRIPTION_UNAVAILABLE",
+                     "ACK_NOT_ALLOWED", "CLAIM_UNAVAILABLE", "ACK_UNAVAILABLE")
+            default = "invalid_params" if error.get("code") == -32602 else "other"
+            row["reason"] = next((k for k in kinds if k in message), default)
+        elif name == "pull_shared_messages":
+            row["reason"] = "leased" if "ack_arguments" in data else "preview"
+    return row
 
 
-def connector(route, role, report):
+def connector(route, role, report, *, tools=TOOLS, binding=None):
     """Transparent stdio forwarding to the generated local test route only."""
     require(re.fullmatch("chat[0-9a-f]{12}", route) and role in ("readonly", "act"), "Invalid chat route")
     command = [
@@ -103,6 +115,9 @@ def connector(route, role, report):
         "--endpoint",
         role,
     ]
+    if binding is not None:
+        require(re.fullmatch(r"b:[0-9a-f]{32}", binding), "Invalid fixture binding")
+        command.extend(["--default-subscription", binding, "--ack-after-summary"])
     pending = {}
     with subprocess.Popen(
         command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
@@ -120,7 +135,7 @@ def connector(route, role, report):
                         name = role
                     elif name in ("manage_virtual_display", "handoff") and op in OPS:
                         name = op
-                    elif name not in TOOLS:
+                    elif name not in tools:
                         name = "unknown"
                     pending[req["id"]] = name, time.monotonic()
                 proc.stdin.write(raw)
@@ -144,7 +159,7 @@ def connector(route, role, report):
             proc.terminate()
 
 
-def codex(project, servers, prompt):
+def codex(project, servers, prompt, *, tools=TOOLS):
     cmd = [
         "codex",
         "exec",
@@ -167,7 +182,7 @@ def codex(project, servers, prompt):
         # codex exec cannot ask a human about destructive_hint tools. Approve
         # only tap on this ephemeral fixture, never a real route or user config.
         require(re.fullmatch("phone-chat[0-9a-f]{12}-(act|readonly)", name), "Unexpected test server")
-        approval = ',tools.tap.approval_mode="approve"' if name.endswith("-act") else ""
+        approval = ',tools.tap.approval_mode="approve"' if name.endswith("-act") and "tap" in tools else ""
         cmd += [
             "-c",
             "mcp_servers."
@@ -201,7 +216,7 @@ def codex(project, servers, prompt):
     return answer, counts
 
 
-def agy(project, servers, prompt):
+def agy(project, servers, prompt, *, tools=TOOLS, audit=None):
     cmd = ["agy", "acp", "--disable-telemetry", "--include-default-customizations=false"]
     answer = []
     with subprocess.Popen(
@@ -230,10 +245,12 @@ def agy(project, servers, prompt):
                     if (
                         isinstance(inputs, dict)
                         and inputs.get("ServerName") in servers
-                        and inputs.get("ToolName") in TOOLS
+                        and inputs.get("ToolName") in tools
                         and once
                     ):
                         decision = {"outcome": "selected", "optionId": once}
+                    if audit is not None:
+                        audit(params.get("toolCall", {}), decision["outcome"], bool(once))
                     send({"id": reply["id"], "result": {"outcome": decision}})
                 elif reply.get("method") == "session/update":
                     update = params.get("update", {})

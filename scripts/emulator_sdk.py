@@ -123,7 +123,7 @@ class Guest:
 
 
 @contextlib.contextmanager
-def emulator(sdk, home, name):
+def emulator(sdk, home, name, *, wifi=None):
     avds = home / "avd"
     avd = avds / f"{name}.avd"
     avd.mkdir(parents=True, exist_ok=True)
@@ -156,10 +156,16 @@ tag.display=Default
     for key in ("DISPLAY", "WAYLAND_DISPLAY", "ANDROID_SERIAL"):
         env.pop(key, None)
     subprocess.run(["adb", "start-server"], timeout=15, check=True, capture_output=True)
+    radio = []
+    if wifi:
+        ssid, password = wifi
+        require(ssid.isascii() and ssid.isalnum() and password.isascii() and password.isalnum(),
+                "Invalid disposable radio settings")
+        radio = ["-netsim-args", f"--wifi-ssid {ssid} --wifi-password {password}"]
     with (home / "emulator.log").open("wb") as log:
         child = subprocess.Popen([sdk / "emulator/emulator", "-avd", name, "-port", str(port),
                                   "-accel", "on", "-gpu", "swiftshader", "-no-audio", "-no-window",
-                                  "-no-snapshot", "-no-boot-anim", "-no-metrics"],
+                                  "-no-snapshot", "-no-boot-anim", "-no-metrics", *radio],
                                  env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                  start_new_session=True)
         guest = Guest(name, port, child)
