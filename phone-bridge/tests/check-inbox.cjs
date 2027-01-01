@@ -1102,6 +1102,21 @@ async function exercise(width, theme) {
   check(decision.allow && decision.request === queue[0].request && decision.sha384 === queue[0].sha384 &&
     !$('#operationList .approval-request'), 'approval bound to exact request and leaf')
   const timed = {...queue[0],duration_options:[...[10,30,60,120,240,480].map(minutes=>({minutes})), 'until_disconnect']}
+  const appRequest = {...timed,operation:{kind:'app_access',package:'org.test.timer',reason:'<img src=x> test',
+    actions:['launch','tap','submit','destroy']}}
+  renderOperations([appRequest])
+  const optionalTap=$('.app-request [value=tap]')
+  check(optionalTap && !$('.app-request img') && $('.app-request').textContent.includes('<img src=x>') &&
+    $('.app-request').textContent.includes('org.test.timer'),'temporary app request displays purpose as text')
+  optionalTap.click()
+  renderOperations([{...appRequest,seconds:40}])
+  check(!optionalTap.checked && $('.app-request [value=submit]').disabled,'countdown preserves narrowed actions')
+  await decideOperation($('#operationList .btn-primary'),true)
+  check(decision.allow && decision.duration.minutes===10 && decision.actions.join(',')==='launch,destroy',
+    'Manager sends only selected actions on this temporary request')
+  renderOperations([appRequest])
+  await decideOperation($('#operationList .btn-tonal'),false)
+  check(!decision.allow && !decision.actions && !decision.duration,'denial grants no capability')
   const pendingPeer = {...timed,request:'ca'.repeat(32)}
   renderOperations([pendingPeer, timed])
   durationRequest = timed.request
@@ -2573,7 +2588,17 @@ async function exercise(width, theme) {
     window.__bridgeHandleBack();
     window.__bridgeHandleBack();
     const first=$('#policyListBody input[value="'+one+'"]');
-    check(first.checked && !$('#policyPause').checked,'existing assignment and running state');
+    check(first.checked && !$('#policyPause').checked && !$('#policyAskUnlisted').checked,'existing assignment, default block');
+    $('#policyAskUnlisted').click();
+    $('#policyListDone').click();
+    await Promise.resolve();
+    check(body.op==='assign' && body.ask_unlisted && !body.paused && body.policies[0]===one,
+      'an identity may ask without changing a shared rule');
+    window.__bridgeHandleBack();
+    $('#policyPause').click();
+    check($('#policyAskUnlisted').disabled && $('#policyAskUnlisted').checked,'pause keeps the inactive opt-in');
+    $('#policyPause').click();
+    $('#policyAskUnlisted').click();
     first.closest('.audit-row').querySelector('button').click();
     $('#policyCopy').click();
     check(!$('#policyDelete').offsetWidth,'a copy cannot delete its source');

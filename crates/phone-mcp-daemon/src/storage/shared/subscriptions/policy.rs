@@ -96,6 +96,11 @@ impl StorageActor {
                 );
                 // Applications are changed only through the reviewed catalog. A
                 // viewer, renewal or message edit cannot install inline rules.
+                ensure!(
+                    policy.permissions.as_ref().is_some_and(|p| p.ask_unlisted)
+                        == current.permissions.as_ref().is_some_and(|p| p.ask_unlisted),
+                    "MANAGE_APP_POLICIES"
+                );
                 let unchanged = policy.packages == current.packages
                     && policy.display() == current.display()
                     && policy.permissions.as_ref().map(|p| &p.apps)
@@ -330,7 +335,7 @@ impl StorageActor {
             }
             p.display_access = Some(display);
             let ack = rules.bindings.values().any(|r| *r != Rule::Deny);
-            p.approval = if display == DisplayAccess::Control || ack {
+            p.approval = if display == DisplayAccess::Control || ack || rules.ask_unlisted {
                 AgentApproval::Phone
             } else {
                 AgentApproval::ReadOnly

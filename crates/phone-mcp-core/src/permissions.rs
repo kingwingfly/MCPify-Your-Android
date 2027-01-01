@@ -29,7 +29,7 @@ impl Rule {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     Launch,
@@ -107,6 +107,9 @@ impl AppRules {
 #[serde(deny_unknown_fields)]
 pub struct Permissions {
     pub apps: BTreeMap<String, AppRules>,
+    // Per identity, independent of any shared policy. Never implies access.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ask_unlisted: bool,
     pub progress: Rule,
     pub bindings: BTreeMap<String, Rule>,
     pub viewer: DisplayAccess,
@@ -118,6 +121,7 @@ impl Permissions {
     pub fn closed() -> Self {
         Self {
             apps: BTreeMap::new(),
+            ask_unlisted: false,
             progress: Rule::Deny,
             bindings: BTreeMap::new(),
             viewer: DisplayAccess::Off,
@@ -126,6 +130,11 @@ impl Permissions {
         }
     }
     pub fn validate(&self, policy: &IdentityPolicy) -> Result<()> {
+        ensure!(
+            !self.ask_unlisted
+                || (policy.approval == AgentApproval::Phone && policy.packages.is_some()),
+            "invalid temporary app access setting"
+        );
         ensure!(
             self.apps.len() <= 64
                 && self.apps.keys().all(|pkg| valid_package(pkg)
@@ -186,6 +195,16 @@ pub fn valid_package(pkg: &str) -> bool {
         && !crate::safety::is_hard_denied_package(pkg)
 }
 impl IdentityPolicy {
+    pub fn can_request_app(&self, has_manager: bool) -> bool {
+        has_manager
+            && self.approval == AgentApproval::Phone
+            && self.packages.is_some()
+            && self
+                .permissions
+                .as_ref()
+                .is_some_and(|rules| rules.ask_unlisted)
+    }
+
     pub fn message_allows(&self, package: &str) -> bool {
         self.permissions.as_ref().map_or_else(
             || self.allows(package),

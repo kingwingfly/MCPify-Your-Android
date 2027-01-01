@@ -1127,6 +1127,13 @@
   .policy-pick input:checked { background:var(--primary); border-color:var(--primary); }
   .policy-pick input:checked::after { content:""; width:10px; height:5px; transform:translateY(-1px) rotate(-45deg);
     border:solid var(--primary-ink); border-width:0 0 2px 2px; }
+  #policyListBody .access-setting + .access-setting { border-top:1px solid var(--border); }
+  .app-request { display:grid; gap:6px; margin:10px 0; overflow-wrap:anywhere; }
+  .app-request strong { margin-top:6px; }
+  .app-request > bdi:first-child { font-weight:600; }
+  .app-request-choices { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(145px,100%),1fr)); gap:0 10px; }
+  .app-request-action { display:flex; align-items:center; gap:8px; min-height:44px; }
+  .app-request-action input { flex:none; }
   .policy-state { font-size:.9375rem; color:var(--muted); padding:5px 2px 12px; }
   .access-shortcuts button:active, .audit-row:active { background:var(--surface-tonal); }
   .access-shortcuts .glyph { flex:none; width:20px; height:20px; }
@@ -5877,7 +5884,8 @@
   })[level];
   function accessSummary(policy) {
     const level = displayLevel(policy);
-    const display = !hasAppPolicies && level === 'control' ? approvalLabel(policy?.approval === 'allowed_apps' ? 'allowed_apps' : 'phone',true) : displayLabel(level);
+    const display = level==='off' && policy?.permissions?.ask_unlisted ? localText('应用可申请','Apps on request') :
+      !hasAppPolicies && level === 'control' ? approvalLabel(policy?.approval === 'allowed_apps' ? 'allowed_apps' : 'phone',true) : displayLabel(level);
     const count = policy?.shared_threads?.length || 0;
     if (!count) return display;
     return display + ' · ' + localText(count+' 个会话', count === 1 ? '1 chat' : count+' chats');
@@ -6015,10 +6023,11 @@
       ${hasAppPolicies?`<div class="scope-apps linked-policies">
         <button class="scope-link" onclick="openAppLibrary(this)">
           <span>${localText('应用策略','App policies')}</span>
-          <span class="scope-count">${item.apps_paused?localText('已暂停','Paused'):displayLabel(displayLevel(policy))}</span>${accessIcon('next')}
+          <span class="scope-count">${item.apps_paused?localText('已暂停','Paused'):model.ask_unlisted&&displayLevel(policy)==='off'?localText('可申请','Ask'):displayLabel(displayLevel(policy))}</span>${accessIcon('next')}
         </button>
         <span class="access-sub policy-summary">${item.app_policies?.length?escapeHtml(item.app_policies.join(' · ')):
-          existingAppScope(item)||localText('未关联策略，点击选择或新建。','Choose or create a policy to grant access.')}</span>
+          existingAppScope(item)||(model.ask_unlisted?localText('无常驻权限','No standing access'):localText('未关联策略，点击选择或新建。','Choose or create a policy to grant access.'))}</span>
+        ${model.ask_unlisted?`<span class="access-sub">${localText('其他应用可申请临时访问','May request temporary access to other apps')}</span>`:''}
       </div>`:`${scopeSegments('display-access',display,levels,displayLevel(policy))}
       <div class="scope-apps">
         <button class="scope-link add-scope" onclick="openAppPicker(this)"><span>${localText('选择应用','Choose apps')}</span><span class="scope-count"></span>${accessIcon('next')}</button>
@@ -6047,7 +6056,7 @@
     permissions.viewer_destroy=permissions.viewer==='control' && card.querySelector('.viewer-destroy input').checked;
     const acknowledge=permissions.progress!=='deny'||Object.values(permissions.bindings).some(r=>r!=='deny');
     const packages=card.linkedPolicy?(card.linkedPolicy.packages??null):Object.keys(permissions.apps);
-    return {packages,auto_renew:card.querySelector('.renew').checked,approval:display_access==='control'||acknowledge?'phone':'read_only',
+    return {packages,auto_renew:card.querySelector('.renew').checked,approval:display_access==='control'||acknowledge||permissions.ask_unlisted?'phone':'read_only',
       shared_threads,display_access,acknowledge,permissions};
   }
 
@@ -6180,7 +6189,8 @@
     const view=displayLabel('view');
     const apps=Object.entries(p.apps);
     if(packages==null)apps.push([null,uniformRules('session')]);
-    const rows=blocked?note(level==='off'?displayLabel('off'):localText('未允许任何应用','No apps allowed')):
+    const rows=blocked?note(p.ask_unlisted ? localText('无常驻权限','No standing access') :
+      level==='off'?displayLabel('off'):localText('未允许任何应用','No apps allowed')):
       apps.map(([pkg,rules])=>{
         const {actions,desktop}=effectiveApp(rules,control,p.viewer,pkg);
         const title=pkg?appLabelFor(pkg,appLabels?.get(pkg)):localText('其他应用','Other apps');
@@ -6210,7 +6220,8 @@
           line(names.get(id)||(consumerGroups?localText('绑定 ','Binding '):localText('绑定例外 ','Override '))+(i+1),labels[rule])).join('')+'</div>';
       }
     }
-    return section('allowed_apps',localText('应用与副屏','Apps & displays'),rows+restrictions)+desktop+
+    const ask=p.ask_unlisted?line(localText('未列出的应用','Unlisted apps'),localText('需临时申请','Ask for temporary access')):'';
+    return section('allowed_apps',localText('应用与副屏','Apps & displays'),rows+ask+restrictions)+desktop+
       section('messages',localText('捕获的消息','Captured messages'),messages);
   }
 
@@ -6704,11 +6715,11 @@
   function policySelection(page) {
     if(!page.row)return null;
     return {op:'assign',sha384:page.pin,policies:[...policyEl('ListBody').querySelectorAll('.policy-check:checked')].map(el=>el.value).sort(),
-      paused:policyEl('Pause').checked};
+      paused:policyEl('Pause').checked,ask_unlisted:policyEl('AskUnlisted').checked};
   }
   function policySelectionDirty(page) {
     const selection=policySelection(page);
-    return !!selection && (page.row.paused!==selection.paused || JSON.stringify([...page.row.policies].sort())!==JSON.stringify(selection.policies));
+    return !!selection && (page.row.paused!==selection.paused || !!page.row.ask_unlisted!==selection.ask_unlisted || JSON.stringify([...page.row.policies].sort())!==JSON.stringify(selection.policies));
   }
   function updateAppSelection() {
     const page=appLibrary;
@@ -6719,12 +6730,14 @@
     if(page.row) {
       const selection=policySelection(page);
       const count=selection.policies.length, existing=existingAppScope(page.actor);
+      policyEl('AskUnlisted').disabled=selection.paused;
       if(existing) {
         policyEl('Selected').textContent=existing+localText('。关联策略或暂停后，原应用授权会被替换。',
           '. Assigning a policy or pausing replaces this access.');
         return;
       }
       policyEl('Selected').textContent=selection.paused?localText('暂停后保留已选策略，电脑投屏会关闭。','Keeps assignments and switches desktop viewing off.'):
+        selection.ask_unlisted?localText('已选 '+count+' 份策略。其他应用需先申请临时访问。',count+' selected. Other apps require phone approval.'):
         count?localText('已选 '+count+' 份策略，未列出的应用禁止访问。',count+' selected. All other apps are blocked.'):
         localText('没有选中的策略，所有应用禁止访问。','No policies selected. All apps are blocked.');
     }
@@ -6747,6 +6760,9 @@
     }).join('');
     box.innerHTML=(page.row?`<label class="access-setting"><strong>${localText('暂停应用访问','Pause app access')}</strong>
        <input type="checkbox" id="policyPause" role="switch" onchange="updateAppSelection()" ${page.row.paused?'checked':''}></label>
+       <label class="access-setting"><span><strong>${localText('允许申请未列出的应用','Allow requests for unlisted apps')}</strong>
+         <span class="access-sub">${localText('只对当前身份生效。批准后仅限申请的连接，不改变策略。','Applies to this identity. Approval lasts at most until disconnect and leaves policies unchanged.')}</span></span>
+         <input type="checkbox" id="policyAskUnlisted" role="switch" aria-label="${localText('允许申请未列出的应用','Allow requests for unlisted apps')}" onchange="updateAppSelection()" ${page.row.ask_unlisted?'checked':''}></label>
        <div class="policy-state" id="policySelected"></div>`:'')+
        (rows || `<p class="access-sub">${localText('先新建一份策略，再为需要的身份选择它。','Create a policy, then select it on each identity that needs it.')}</p>`);
     box.scrollTop=0;
@@ -6847,7 +6863,7 @@
         button.textContent=localText('解除关联','Unassign');
         button.onclick=()=>{
           if(page!==appLibrary || !page.removing || page.editor.id!==id || !rows.contains(row))return;
-          reviewAppChange({op:'assign',sha384:user.sha384,paused:user.paused,policies:user.policies.filter(p=>p!==id)},
+          reviewAppChange({op:'assign',sha384:user.sha384,paused:user.paused,ask_unlisted:!!user.ask_unlisted,policies:user.policies.filter(p=>p!==id)},
             localText('解除关联','Unassign')+' · '+original.title);
         };
         row.append(button);
@@ -6887,6 +6903,7 @@
     let html=impact.affected.map(r=>{
       let text=r.paused?localText('暂停中','Paused'):displayLabel(r.was)+' → '+displayLabel(r.now);
       if(r.viewer_was!==r.viewer_now)text+=' · '+localText('桌面投屏','Desktop viewer')+' '+displayLabel(r.viewer_was)+' → '+displayLabel(r.viewer_now);
+      if(r.ask_unlisted||r.was_ask_unlisted)text+=' · '+localText('未列出的应用','Unlisted apps')+' '+(r.paused?localText('已暂停','Paused'):r.ask_unlisted?localText('需申请','Ask'):localText('禁止','Blocked'));
       if(r.was_unrestricted)text+=' · '+localText('收回列表外权限','Removing unrestricted access');
       return row(r.name,text);
     }).join('');
@@ -8546,6 +8563,7 @@
 
   function operationLabel(tool) {
     return ({
+      request_app_access:localText('申请临时访问应用','Temporary app access'),
       claim_shared_messages: localText('领取并确认消息','Claim and confirm messages'),
       ack_shared_messages: localText('确认订阅进度','Confirm subscription progress'),
       create:localText('新建副屏','Create display'),destroy:localText('销毁副屏','Destroy display'),reopen:localText('重开应用','Reopen app'),
@@ -8776,10 +8794,35 @@
       <div class="tap-screen" hidden></div></section>`;
   }
 
+  function appRequestOptions(op) {
+    const optional=['tap','swipe','text','key','submit','destroy'];
+    if(!op.package || !op.reason || !Array.isArray(op.actions) || !op.actions.includes('launch') ||
+       op.actions.some(a=>a!=='launch'&&!optional.includes(a)))return '';
+    const rows=optional.filter(a=>op.actions.includes(a)).map(a=>`<label class="app-request-action">
+      <input type="checkbox" value="${a}" checked onchange="updateRequestActions(this)">${escapeHtml(actionNames()[a])}</label>`).join('');
+    return `<section class="app-request">
+      <bdi dir="ltr">${escapeHtml(op.package)}</bdi>
+      <div class="access-sub">${localText('客户端填写的用途','Purpose provided by client')}</div>
+      <bdi dir="auto">${escapeHtml(op.reason)}</bdi>
+      <strong>${localText('启动并查看副屏','Launch and view on a virtual display')}</strong>
+      ${rows?`<div class="app-request-choices">${rows}</div>`:''}
+      <span class="access-sub">${localText('仅限本次操作连接，敏感操作仍需确认。长期访问请在此身份的应用策略中设置。','Only this session. Sensitive actions still ask. For lasting access, edit this identity’s app policies.')}</span>
+    </section>`;
+  }
+
+  function updateRequestActions(input) {
+    const box=input.closest('.app-request');
+    const submit=box.querySelector('input[value=submit]');
+    if(submit){
+      submit.disabled=!box.querySelector('input:is([value=tap],[value=text],[value=key]):checked');
+      if(submit.disabled)submit.checked=false;
+    }
+  }
+
   function operationCard(item) {
     if (!/^[0-9a-f]{64}$/.test(item.request) || !/^[0-9a-f]{96}$/.test(item.sha384)) return '';
     const op = item.operation || {};
-    const session = op.kind === 'session' || op.kind === 'viewer' || op.kind==='unidentified_tap_session';
+    const session = op.kind === 'session' || op.kind === 'viewer' || op.kind==='unidentified_tap_session' || op.kind==='app_access';
     const tool = operationLabel(op.tool);
     const packageDisplay = escapeHtml(op.package || '') + ' · #' + Number(op.display_id);
     if (op.kind === 'help' || op.kind === 'assisting') {
@@ -8820,7 +8863,12 @@
     let detail;
     const picker = session ? grantDurationControl(item.duration_options) : '';
     const app=op.package?escapeHtml(appLabelFor(op.package))+' · ':'';
-    if(op.kind==='unidentified_tap_session'){
+    let options='';
+    if(op.kind==='app_access'){
+      options=appRequestOptions(op);
+      if(!options||!picker)return '';
+      detail=operationLabel('request_app_access');
+    } else if(op.kind==='unidentified_tap_session'){
       if(!Number.isInteger(op.display_id)||op.display_id<=0||!op.package)return '';
       detail=packageDisplay+' · '+actionNames().unidentified_tap+' · '+unknownTapWarning()+' '+
         localText('仅限本次连接和当前副屏，接手后失效。','Only this connection and display. Ends on takeover.');
@@ -8856,7 +8904,7 @@
       <div class="rule-top"><strong class="agent-name">${escapeHtml(item.name)}</strong>
         <span class="time-left" data-until="${Date.now()+Number(item.seconds)*1000}">${Math.max(0,Number(item.seconds))} s</span></div>
       <div class="rule-summary">${op.kind==='viewer'||op.viewer?localText('桌面投屏','Desktop viewer'):'MCP'} · ${detail}</div>
-      ${tapExplanation(item)}
+      ${options}${tapExplanation(item)}
       ${picker}
       <div class="btn-row">
         <button class="btn btn-tonal" onclick="decideOperation(this,false)">${localText('拒绝','Deny')}</button>
@@ -8952,6 +9000,10 @@
       const decision = helpAction ? {help_action:helpAction} : {allow,source:'manager'};
       const slider = allow && !helpAction && card.querySelector('.grant-slider');
       if (slider) decision.duration = grantDuration(slider);
+      if(allow && card.querySelector('.app-request')) {
+        const selected=Array.from(card.querySelectorAll('.app-request input:checked'),el=>el.value);
+        decision.actions=['launch',...selected];
+      }
       const res = await callRpc('decide_operation', {request, sha384:pin, ...decision});
       if (res.ok) {
         renderOperations(res.data.operations);
@@ -9133,6 +9185,7 @@
   }
 
   function scopeCaption(g) {
+    if(g.kind==='temporary_app')return g.package+' · '+localText('临时访问','Temporary access')+' · '+(g.actions||[]).map(a=>actionNames()[a]).join(' · ');
     if(g.kind==='unidentified_tap')return g.package+' · #'+g.display_id+' · '+actionNames().unidentified_tap;
     return g.kind==='app'?g.package:g.kind==='progress'?
       localText('确认订阅进度','Confirm progress'):localText('副屏管理','Display management');

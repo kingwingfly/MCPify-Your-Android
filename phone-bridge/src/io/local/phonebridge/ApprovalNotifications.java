@@ -217,6 +217,11 @@ final class ApprovalNotifications {
         Notification.Builder notification = privateCard(zh, review)
                 .setContentTitle(prompt.title(zh))
                 .setContentText(prompt.name + " · " + prompt.source(zh) + " · " + prompt.pin.substring(0, 12));
+        if (prompt.appRequest()) {
+            String text = prompt.appSummary(zh);
+            notification.setContentText(text).setStyle(new Notification.BigTextStyle().bigText(
+                    text + "\nMCP · " + prompt.pin.substring(0, 12)));
+        }
         if (prompt.kind == ApprovalPrompt.Kind.ASSISTING) {
             // Opening or dismissing the card never restores remote access.
             return notification.setOngoing(true)
@@ -248,7 +253,8 @@ final class ApprovalNotifications {
                     .putExtra("io.local.phonebridge.DURATION_REQUEST", prompt.request);
             PendingIntent choose = PendingIntent.getActivity(context, id, picker,
                     PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_CANCEL_CURRENT);
-            notification.addAction(action(zh ? "选时长" : "Duration", choose));
+            String label = prompt.appRequest() ? (zh ? "调整" : "Review") : (zh ? "选时长" : "Duration");
+            notification.addAction(action(label, choose));
         }
         String allow = prompt.allowAction();
         if (allow != null) {

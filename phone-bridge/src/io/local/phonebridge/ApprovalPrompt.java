@@ -21,6 +21,7 @@ final class ApprovalPrompt {
     private final boolean onPhone;
     private final String chatPackage;
     private final String detail;
+    private final List<Object> requestedActions;
     final boolean chooseDuration;
     private final boolean viewer;
 
@@ -31,6 +32,7 @@ final class ApprovalPrompt {
         this.deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
         this.chatPackage = MiniJson.getString(op, "package");
         this.displayId = MiniJson.getInt(op, "display_id", 0);
+        this.requestedActions = "app_access".equals(MiniJson.getString(op, "kind")) ? MiniJson.getList(op,"actions") : null;
         this.kind = classify(op, once);
         this.chooseDuration = this.kind == Kind.SESSION && choices;
         this.mainInput = "main_screen_input".equals(MiniJson.getString(op, "reason"));
@@ -72,6 +74,15 @@ final class ApprovalPrompt {
 
     private Kind classify(Map<String, Object> op, boolean once) {
         String type = MiniJson.getString(op, "kind");
+        if ("app_access".equals(type)) {
+            if (!Boolean.TRUE.equals(op.get("quick_allow")) || chatPackage==null || chatPackage.length()>40
+                    || requestedActions==null || !requestedActions.contains("launch")) return Kind.REVIEW;
+            for (Object action : requestedActions) {
+                if (!"launch".equals(action) && !"tap".equals(action) && !"swipe".equals(action)
+                        && !"destroy".equals(action)) return Kind.REVIEW;
+            }
+            return Kind.SESSION;
+        }
         if ("session".equals(type)) return Kind.SESSION;
         if ("help".equals(type)) return Kind.HELP;
         if ("assisting".equals(type)) return Kind.ASSISTING;
@@ -122,11 +133,28 @@ final class ApprovalPrompt {
         }
     }
 
+    boolean appRequest() { return requestedActions != null; }
+
+    // Only the validated package and fixed capability labels go to the
+    // private notification. The client-supplied purpose stays in Manager.
+    String appSummary(boolean zh) {
+        StringBuilder text = new StringBuilder(chatPackage);
+        text.append(zh ? "\n启动并查看" : "\nLaunch and view");
+        if (requestedActions.contains("tap")) text.append(zh ? " · 点按" : " · Tap");
+        if (requestedActions.contains("swipe")) text.append(zh ? " · 滑动" : " · Swipe");
+        if (requestedActions.contains("text")) text.append(zh ? " · 输入" : " · Type");
+        if (requestedActions.contains("key")) text.append(zh ? " · 按键" : " · Keys");
+        if (requestedActions.contains("submit")) text.append(zh ? " · 提交" : " · Submit");
+        if (requestedActions.contains("destroy")) text.append(zh ? " · 关闭副屏" : " · End display");
+        return text.toString();
+    }
+
     String source(boolean zh) {
         return viewer ? (zh ? "桌面投屏" : "Viewer") : "MCP";
     }
 
     String title(boolean zh) {
+        if (appRequest()) return name + (zh ? " 申请临时访问应用" : " requests temporary app access");
         String action;
         switch (kind) {
             case HELP:
@@ -193,6 +221,12 @@ final class ApprovalPrompt {
             Map<String, Object> op = MiniJson.getMap(row, "operation");
             String kind = MiniJson.getString(op, "kind");
             int seconds = MiniJson.getInt(row, "seconds", 0);
+            if ("app_access".equals(kind)) {
+                String pkg = MiniJson.getString(op,"package");
+                List<Object> actions = MiniJson.getList(op,"actions");
+                if (pkg==null || pkg.length()>255 || !pkg.matches("[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+")
+                        || actions==null || !actions.contains("launch")) continue;
+            }
             boolean help = "help".equals(kind), privateDisplay = "assisting".equals(kind);
             if (help || privateDisplay) {
                 String reason = MiniJson.getString(op, "reason");
@@ -205,7 +239,7 @@ final class ApprovalPrompt {
             if (request == null || !request.matches("[0-9a-f]{64}") ||
                     pin == null || !pin.matches("[0-9a-f]{96}") ||
                     name == null || name.isEmpty() || (!privateDisplay && (seconds < 1 || seconds > 56)) ||
-                    !(help || privateDisplay || "once".equals(kind) || "session".equals(kind) || "viewer".equals(kind) ||
+                    !(help || privateDisplay || "app_access".equals(kind) || "once".equals(kind) || "session".equals(kind) || "viewer".equals(kind) ||
                       "unidentified_tap_session".equals(kind) || "tap".equals(kind) || "double_tap".equals(kind) ||
                       "swipe".equals(kind) || "input".equals(kind))) continue;
             List<Object> choices = MiniJson.getList(row, "duration_options");

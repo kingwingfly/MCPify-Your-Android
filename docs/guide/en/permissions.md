@@ -1,6 +1,6 @@
 # Decide who can do what
 
-Open **Remote → Identities** in Manager on your phone. Pair only starts with no app, viewer or message access. A route name such as `desk` belongs to the computer. The phone recognizes the paired identity. Clients sharing it have the same scope and displays. Pair separately for independent revocation.
+Open **Remote → Identities** in Manager on your phone. Pair only starts with no app, viewer or message access. A route name such as `desk` belongs to the computer. The phone recognizes the paired identity. Clients sharing it use the same app policies and display pool. Temporary approvals are scoped to the connection and session. Pair separately for independent revocation.
 
 **Who approves requests?** The phone service holds each pending request. Manager presents a notification and returns your choice to the service for validation. You can act on the notification while the Manager screen is closed. Pairing establishes an identity. The rules below determine which actions need further approval. Your MCP client may also ask before calling tools.
 
@@ -16,7 +16,17 @@ Under App policies, create a policy, select apps, check their package names and 
 | Watch or control on Linux | Grant Desktop viewer separately. App rules still apply to control |
 | Read captured messages | Join a [binding](delivery.md) separately. No app control required |
 
-An app outside the linked policies stays unavailable. Several policies can apply to an identity if their packages do not overlap. Edits affect everyone using a policy. To change just one identity, copy the policy for that identity first. Unlink all references before deleting it. Use By app to see who has access. Review existing command-line grants first, since linking a policy replaces the previous scope.
+Apps outside the linked policies are blocked by default. Several policies can apply to an identity if their packages do not overlap. Edits affect everyone using a policy. To change just one identity, copy the policy for that identity first. Unlink all references before deleting it. Use By app to see who has access. Review existing command-line grants first, since linking a policy replaces the previous scope.
+
+## Let a client ask for an extra app
+
+Suppose an agent normally uses only Calculator, and you want it to check Clock today. Open the identity’s **Apps & displays → App policies**, turn on **Allow requests for unlisted apps**, review the change and save. The switch applies only to this identity. Pausing app access also pauses requests.
+
+1. Ask the agent to open Clock. It requests the exact package and the actions it needs. The request itself leaves the app closed.
+2. Check the identity, package and actions on your phone. For ordinary requests, choose **Allow 10 min** in the notification. Choose **Review** to read the client’s explanation, remove actions or change the duration. Requests for typing, key presses or submission require review in Manager.
+3. The approved Act session can now launch and see Clock. Include **Destroy display** if you want it to clean up. Access ends on expiry, disconnect or revocation. You can close a remaining display on the phone.
+
+The Readonly endpoint, desktop viewer and other clients cannot reuse this approval. Listed apps keep their existing restrictions. Protected apps such as banking apps and password managers remain blocked. For ongoing access, edit the app policy separately.
 
 ## Why Automatic can still ask
 

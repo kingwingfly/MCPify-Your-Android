@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -80,55 +80,74 @@ pub struct CachedSnapshot {
     created_at: Instant,
 }
 
+// Share invalidation across all sessions. Snapshots from an unlisted app
+// are visible only to the session holding that exact temporary grant.
+struct SnapshotRow {
+    ticket: Option<[u8; 16]>,
+    snapshot: CachedSnapshot,
+}
+
 #[derive(Clone, Default)]
 pub struct SnapshotCache {
-    inner: Arc<Mutex<VecDeque<CachedSnapshot>>>,
+    inner: Arc<Mutex<VecDeque<SnapshotRow>>>,
+    temporary: Option<Arc<BTreeMap<String, [u8; 16]>>>,
 }
 
 impl SnapshotCache {
+    pub(crate) fn scope(&mut self, tickets: BTreeMap<String, [u8; 16]>) {
+        self.temporary = (!tickets.is_empty()).then(|| Arc::new(tickets));
+    }
+
+    fn ticket(&self, pkg: &str) -> Option<[u8; 16]> {
+        self.temporary.as_ref()?.get(pkg).copied()
+    }
+
     pub fn insert(&self, snapshot: CachedSnapshot) {
         let mut guard = self.inner.lock();
         let now = Instant::now();
-        guard.retain(|s| now.duration_since(s.created_at) <= SNAPSHOT_TTL);
+        guard.retain(|s| now.duration_since(s.snapshot.created_at) <= SNAPSHOT_TTL);
         while guard.len() >= MAX_CACHED_SNAPSHOTS {
             guard.pop_front();
         }
-        guard.push_back(snapshot);
+        guard.push_back(SnapshotRow {
+            ticket: self.ticket(&snapshot.foreground_pkg),
+            snapshot,
+        });
     }
 
-    pub fn get(&self, snapshot_id: &str) -> Option<CachedSnapshot> {
+    fn find(&self, matches: impl Fn(&CachedSnapshot) -> bool) -> Option<CachedSnapshot> {
         let mut guard = self.inner.lock();
         let now = Instant::now();
-        guard.retain(|s| now.duration_since(s.created_at) <= SNAPSHOT_TTL);
-        guard.iter().find(|s| s.snapshot_id == snapshot_id).cloned()
-    }
-
-    pub fn latest(&self) -> Option<CachedSnapshot> {
-        let mut guard = self.inner.lock();
-        let now = Instant::now();
-        guard.retain(|s| now.duration_since(s.created_at) <= SNAPSHOT_TTL);
-        guard.back().cloned()
-    }
-
-    pub fn latest_for_display(&self, display_id: u32) -> Option<CachedSnapshot> {
-        let mut guard = self.inner.lock();
-        let now = Instant::now();
-        guard.retain(|s| now.duration_since(s.created_at) <= SNAPSHOT_TTL);
+        guard.retain(|s| now.duration_since(s.snapshot.created_at) <= SNAPSHOT_TTL);
         guard
             .iter()
             .rev()
-            .find(|s| s.display_id == display_id)
-            .cloned()
+            .find(|row| {
+                row.ticket == self.ticket(&row.snapshot.foreground_pkg) && matches(&row.snapshot)
+            })
+            .map(|row| row.snapshot.clone())
+    }
+
+    pub fn get(&self, snapshot_id: &str) -> Option<CachedSnapshot> {
+        self.find(|s| s.snapshot_id == snapshot_id)
+    }
+
+    pub fn latest(&self) -> Option<CachedSnapshot> {
+        self.find(|_| true)
+    }
+
+    pub fn latest_for_display(&self, display_id: u32) -> Option<CachedSnapshot> {
+        self.find(|s| s.display_id == display_id)
     }
 
     pub fn clear_display(&self, display_id: u32) {
-        let mut guard = self.inner.lock();
-        guard.retain(|s| s.display_id != display_id);
+        self.inner
+            .lock()
+            .retain(|s| s.snapshot.display_id != display_id);
     }
 
     pub fn clear_non_primary_displays(&self) {
-        let mut guard = self.inner.lock();
-        guard.retain(|s| s.display_id == 0);
+        self.inner.lock().retain(|s| s.snapshot.display_id == 0);
     }
 }
 

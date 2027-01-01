@@ -19,6 +19,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from chat_client import metric, run_model, verify_flow
+from emulator_agent import CLOCK
 from emulator_input import CHAT, CHAT_APK
 from emulator_manager import navigate
 from emulator_sdk import CACHE, GuestCommandError, emulator, prepare
@@ -239,7 +240,8 @@ class ChatGuest:
 
     def start(self, stack, client):
         self.service = "chat"
-        self.gateway(stack, self.start_phone(stack, client))
+        self.port = self.start_phone(stack, client)
+        self.gateway(stack, self.port)
         if not client:
             actions = {"manage_virtual_display", "launch_app", "handoff", "tap", "batch"}
             self.act = self.connect(stack, "act", actions)
@@ -343,6 +345,7 @@ class ChatGuest:
                 shell("input keyevent KEYCODE_HOME")
                 return raw, pin
             self.check_app_picker(new_identity=name)
+            self.check_app_request(name, raw)
             self.admin(f"{authority} decide --action revoke --name {name} --sha384 {pin}")
             remaining = tomllib.loads(self.admin(f"cat {self.base}/pki/allowed_clients.toml").decode())
             require(len(remaining["app_catalog"]["assignments"]) == 1, "Revoked assignment persisted")
@@ -352,6 +355,70 @@ class ChatGuest:
             print("PASS  ADB pairing alert opened Manager for review and cleared on rejection")
             self.check_app_picker()
         shell("input keyevent KEYCODE_HOME")
+
+    def check_app_request(self, name, grant):
+        """Only the second identity on the disposable phone can ask for DeskClock."""
+        self.guest.verify()
+        self.guest.shell("input keyevent KEYCODE_HOME; sleep .5")
+        profile = self.home / name
+        bundle = profile / "grant.json"
+        bundle.write_bytes(grant)
+        subprocess.run([BIN / "phone-mcp-ctl", "--pki-dir", profile / "pki", "agent", "install",
+                        "--grant", bundle, "--sha384", digest(grant)], check=True, timeout=20, capture_output=True)
+        config = profile / "proxy.toml"
+        raw = config.read_text()
+        require("127.0.0.1:8765" in raw, "Unexpected local target")
+        config.write_text(raw.replace("127.0.0.1:8765", "127.0.0.1:" + self.port))
+        seq = itertools.count(1)
+        with ExitStack() as stack:
+            def connect(role):
+                client = stack.enter_context(process(PROXY, "stdio", "--config", config, "--endpoint", role,
+                                                     "--preview", "silent"))
+                require("result" in call(client, "initialize", INIT, next(seq)), "Request fixture initialize")
+                call(client, "notifications/initialized", {})
+                tools = call(client, "tools/list", {}, next(seq))["result"]["tools"]
+                require(any(t["name"] == "request_app_access" for t in tools) == (role == "act"),
+                        "App requests must be Act only")
+                return client
+
+            def tool(client, method, *, denied=None, **args):
+                # Act connections using one certificate share the 30/minute budget.
+                # Pace the fixture even when the VM answers instantly. Never replay a call.
+                if client is not reader:
+                    time.sleep(2.1)
+                reply = call(client, "tools/call", {"name": method, "arguments": args}, next(seq), timeout=65)
+                require("HTTP 429" not in json.dumps(reply), "App request fixture hit the Act rate limit")
+                error = "error" in reply or reply.get("result", {}).get("isError")
+                if denied:
+                    require(error, f"Expected refusal for {method}")
+                    require(denied in json.dumps(reply), f"Missing {denied} refusal for {method}")
+                    return
+                require(not error, f"Temporary access failed at {method}")
+                return json.loads(reply["result"]["content"][0]["text"])
+
+            first, other, reader = connect("act"), connect("act"), connect("readonly")
+            manage, request = "manage_virtual_display", "request_app_access"
+            for pkg in (CHAT, "io.local.phonebridge"):
+                tool(first, request, package=pkg, actions=["launch"], reason="test", denied="APP_NOT_REQUESTABLE")
+            tool(first, manage, op="create", package=CLOCK, denied="request_app_access")
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(self.action, "allow 10 min", "temporary app access", name)
+                approval = tool(first, request, package=CLOCK, actions=["launch", "destroy"], reason="Read test clock")
+                future.result()
+            require(approval["actions"] == ["launch", "destroy"] and not approval["launched"], "Wrong temporary actions")
+            tool(other, manage, op="create", package=CLOCK, denied="request_app_access")
+            launch = tool(first, manage, op="create", package=CLOCK, width=720, height=1280, dpi=300, observe="tree_or_image")
+            did = launch["virtual_display"]["display_id"]
+            require(did > 0, "Missing temporary display")
+            status = dict(op="status", display_id=did, package=CLOCK, observe="tree_or_image")
+            observed = tool(first, manage, **status)
+            require(observed["launch"]["ready"], "Clock did not reach the foreground")
+            require(observed.get("screen", {}).get("foreground_pkg") == CLOCK, "Temporary screen missing")
+            tool(other, manage, **status, denied="TEMPORARY_APP_ACCESS_REQUIRED")
+            tool(reader, "get_screen_tree", display_id=did, denied="APP_NOT_ALLOWED")
+            tool(first, "press_key", display_id=did, key="back", denied="ACTION_NOT_ALLOWED")
+            tool(first, manage, op="destroy", display_id=did)
+            print("PASS  Scoped DeskClock request, phone approval, Act observation, other client and Readonly denied")
 
     def check_app_picker(self, new_identity=None):
         """Use the signed Manager on the disposable guest. Keep the primary identity unchanged."""
@@ -397,6 +464,11 @@ class ChatGuest:
             # Require the actual checkbox on the new identity's sheet.
             rows("view and edit prism-test", new_identity)
             tap("prism-test", "android.widget.CheckBox")
+            # The switch and its explanatory label can both be exposed.
+            key = "allow requests for unlisted apps"
+            x, y, r, b = rows(key)[key]
+            require(0 <= x < r <= 900 and 0 <= y < b <= 1860, "Unexpected request switch bounds")
+            shell(f"input tap {(x+r)//2} {(y+b)//2}; sleep .5")
             tap("review changes")
             rows("confirm")
             tap("confirm")
@@ -408,7 +480,10 @@ class ChatGuest:
             leaves = [c for c in record["clients"] if c["label"] == new_identity]
             require(len(leaves) == 2 and all(c["policy"]["packages"] == [CHAT]
                     and c["policy"]["permissions"]["viewer"] == "off"
+                    and c["policy"]["permissions"]["ask_unlisted"]
                     and not c["policy"]["acknowledge"] for c in leaves), "Unexpected effective assignment")
+            require(not any(c["policy"]["permissions"].get("ask_unlisted") for c in record["clients"]
+                            if c["label"] == "prism-test"), "Shared policy leaked opt-in")
             return
         tap("live access")
         rows("no temporary access")
@@ -527,12 +602,12 @@ class ChatGuest:
             if node.get("text") and (widget is None or node.get("class") == widget)
         ]
 
-    def action(self, label, hint):
+    def action(self, label, hint, identity="prism-test"):
         shell = self.guest.shell
         shell("cmd statusbar expand-notifications; sleep .65")
         for _ in range(3):
             rows = [(k, b) for k, pkg, b in self.items() if pkg == "com.android.systemui"]
-            cards = [b for k, b in rows if "prism-test" in k]
+            cards = [b for k, b in rows if identity in k]
             buttons = [b for k, b in rows if k == label]
             if len(cards) == len(buttons) == 1 and any(hint in k for k, _ in rows):
                 x, y, r, b = buttons[0]

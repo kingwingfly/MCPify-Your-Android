@@ -58,6 +58,8 @@ enum Change {
         sha384: String,
         policies: BTreeSet<String>,
         paused: bool,
+        #[serde(default)]
+        ask_unlisted: bool,
     },
 }
 
@@ -69,7 +71,7 @@ fn revision(clients: &AllowedClients) -> Result<String> {
     Ok(sha384_hex(&serde_json::to_vec(clients)?))
 }
 
-fn project(old: &IdentityPolicy, apps: Apps) -> Result<IdentityPolicy> {
+fn project(old: &IdentityPolicy, apps: Apps, ask_unlisted: bool) -> Result<IdentityPolicy> {
     let level = access(&apps);
     let mut p = old.clone();
     let mut rules = p.permissions.take().unwrap_or_else(|| {
@@ -90,7 +92,8 @@ fn project(old: &IdentityPolicy, apps: Apps) -> Result<IdentityPolicy> {
     rules.viewer_destroy &= rules.viewer == DisplayAccess::Control;
     let ack = rules.progress != Rule::Deny || rules.bindings.values().any(|r| *r != Rule::Deny);
     p.acknowledge = Some(ack);
-    p.approval = if ack || level == DisplayAccess::Control {
+    rules.ask_unlisted = ask_unlisted;
+    p.approval = if ask_unlisted || ack || level == DisplayAccess::Control {
         AgentApproval::Phone
     } else {
         AgentApproval::ReadOnly
@@ -176,7 +179,7 @@ pub(crate) fn initialize(paths: &ModePaths) -> Result<()> {
             link.policies.insert(id);
             link.paused = p.display() == DisplayAccess::Off;
         }
-        let next = project(p, cat.resolve(&link)?)?;
+        let next = project(p, cat.resolve(&link)?, false)?;
         cat.assignments.insert(scope.to_string(), link);
         publish_pair(&mut clients, scope, &next);
         changed = true;
@@ -195,7 +198,7 @@ fn list(clients: &AllowedClients) -> Result<Value> {
         .filter(|c| c.role == ClientRole::Act)
         .map(|c| {
             let link = cat.assignments.get(c.scope()).cloned().unwrap_or_default();
-            json!({"name":c.label,"sha384":c.sha384,"policies":link.policies,"paused":link.paused,
+            json!({"name":c.label,"sha384":c.sha384,"policies":link.policies,"paused":link.paused, "ask_unlisted": link.ask_unlisted,
             "current":c.is_current(),"policy_revision":c.policy.revision().to_string()})
         })
         .collect();
@@ -230,9 +233,14 @@ fn plan(clients: &mut AllowedClients, change: Change) -> Result<Value> {
             sha384,
             policies,
             paused,
+            ask_unlisted,
         } => {
             let scope = exact(&clients.clients, &sha384)?;
-            let link = Assignment { policies, paused };
+            let link = Assignment {
+                policies,
+                paused,
+                ask_unlisted,
+            };
             ensure!(
                 cat.assignments.get(&scope) != Some(&link),
                 "APP_POLICY_UNCHANGED"
@@ -317,10 +325,11 @@ fn plan(clients: &mut AllowedClients, change: Change) -> Result<Value> {
             before = Some(effective(old));
             after = Some(apps.clone());
         }
-        let next = project(old, apps)?;
+        let next = project(old, apps, link.ask_unlisted && !link.paused)?;
         affected.push(
             json!({"name":leaf.label,"was":old.display(),"now":next.display(),
             "viewer_was":old.viewer_access(),"viewer_now":next.viewer_access(),"paused":link.paused,
+            "ask_unlisted":link.ask_unlisted, "was_ask_unlisted":old.can_request_app(true),
             "was_unrestricted":old.packages.is_none() && old.display()!=DisplayAccess::Off}),
         );
         publish_pair(clients, &scope, &next);

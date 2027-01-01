@@ -325,6 +325,7 @@ type ActPeer = (u64, Peer<RoleServer>, Option<String>);
 pub struct DaemonState {
     // Set only from the policy entry matched by the authenticated TLS leaf.
     identity_scope: Option<String>,
+    temporary_apps: Option<approval::TemporaryApps>,
     activity: Arc<SyncMutex<HashMap<String, access::Activity>>>,
     approvals: Arc<approval::Queue>,
     pub(crate) launcher: crate::launcher_apps::Launcher,
@@ -406,10 +407,11 @@ pub fn sanitize_vd_name(raw: Option<&str>) -> String {
 
 impl DaemonState {
     pub fn for_identity(&self, identity_scope: Option<String>) -> Self {
-        Self {
-            identity_scope,
-            ..self.clone()
-        }
+        let mut next = self.clone();
+        next.identity_scope = identity_scope;
+        next.temporary_apps = None;
+        next.snapshots.scope(Default::default());
+        next
     }
 
     pub fn identity_scope(&self) -> Option<&str> {
@@ -492,6 +494,7 @@ impl DaemonState {
 
         Ok(Self {
             identity_scope: None,
+            temporary_apps: None,
             activity: Default::default(),
             approvals: Default::default(),
             launcher: Default::default(),

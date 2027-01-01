@@ -98,7 +98,7 @@ node phone-bridge/tests/check-inbox.cjs phone-bridge/dist/phone-bridge-root.apk
 ./scripts/test-emulator.sh --wifi --skip-build --soak-seconds 7200
 # GPUI on private headless GNOME Wayland, with a real guest and two simulated ADB paths.
 ./scripts/test-emulator.sh --viewer
-# Signed Manager pairing decisions, isolated root handback and synthetic chat.
+# Signed Manager pairing, temporary app requests, isolated root handback and synthetic chat.
 # Only the verified x86_64 musl guest test runner uses the sibling daemon for
 # authority decisions. The normal daemon must execute its own binary.
 ./scripts/test-emulator.sh --chat

@@ -30,6 +30,9 @@ public class Notification {
         }
     }
 
+    public static class BigTextStyle extends Style {
+        public BigTextStyle bigText(CharSequence text) { return this; }
+    }
     public static class MessagingStyle extends Style {
         public MessagingStyle(Person user) {}
         public MessagingStyle setConversationTitle(CharSequence title) { return this; }

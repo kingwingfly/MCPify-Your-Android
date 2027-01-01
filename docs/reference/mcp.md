@@ -37,11 +37,23 @@
 
 **未确认的工作可能再次分配。** 断线、超时、撤权或服务重启会让旧领取失效。若已经输出总结却没来得及确认，下一位仍可能读到同一批。已确认的位置会保留。Gateway 不会自行领取、定时启动 Agent 或代交回执。
 
+## 临时申请未列出的应用
+
+启用[按身份申请](../guide/zh/permissions.md)后，`phone://status` 的 `can_request_app_access` 为真，Act 端提供 `request_app_access`。仅为机主明确要求的应用任务发起。例如，要查看时钟并在结束时关闭副屏，可以传入以下参数。
+
+```json
+{"package":"com.android.deskclock","actions":["launch","destroy"],"reason":"查看时钟，完成后关闭测试副屏"}
+```
+
+- `launch` 必选，包含启动和查看。其他可选动作有 `tap`、`swipe`、`text`、`key`、`submit`、`destroy`。申请 `submit` 还须选择相应输入动作。用途限 120 个字符，请勿填写聊天内容和凭据。
+- 批准不会自动启动应用。先核对返回的 `actions`，机主可能只批准了其中一部分。`seconds` 为剩余秒数，`null` 表示本连接断开前有效。拒绝、超时或限流后停止，不要自动重试。每个身份同时最多一条待审批操作，应用申请间隔至少 30 秒。
+- 使用同一个 Act 连接和 MCP 会话调用 `manage_virtual_display`，创建时带上 `package` 和 `observe`。需要再次观察时，传 `{"op":"status","display_id":7,"package":"com.android.deskclock","observe":"tree_or_image"}`，用实际副屏编号替换 `7`。临时批准不授予 Readonly、投屏、接手或消息访问权限。
+
 ## 通过 MCP 操作副屏
 
 只填 `package` 时，副屏按应用的桌面入口启动。Android 可能把已有的后台任务移到副屏，保留上次停留的页面。先确认当前页面，再操作其中的控件。手机主屏正在使用该应用时，副屏会拒绝启动。
 
-创建副屏后，给每个工具传返回的 `display_id`。如果创建时指定了应用，或调用了 `launch_app`，先看 `launch.ready`。为真表示两次检查都确认目标应用在前台，具体按钮可能还没出现。为假时按提示调用 `wait_for`，不要重复启动应用。
+创建副屏后，给每个工具传返回的 `display_id`。如果创建时指定了应用，或调用了 `launch_app`，先看 `launch.ready`。为真表示两次检查都确认目标应用在前台，具体按钮可能还没出现。为假时按 `launch.next` 调用 `wait_for` 或在原操作会话查询副屏状态，避免重复启动。
 
 需要立即看画面时，可以把启动和第一次观察合成一次调用。比如在操作端调用 `manage_virtual_display`，传入以下参数。
 

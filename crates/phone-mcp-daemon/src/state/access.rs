@@ -87,7 +87,11 @@ impl DaemonState {
         if self.identity_scope.is_none() {
             return Ok(IdentityPolicy::default());
         }
-        Ok(self.identity_entry()?.policy)
+        let entry = self.identity_entry()?;
+        match &self.temporary_apps {
+            Some(apps) => apps.policy(self, &entry),
+            None => Ok(entry.policy),
+        }
     }
 
     pub(crate) fn identity_entry(&self) -> Result<AllowedClientEntry> {
@@ -112,6 +116,9 @@ impl DaemonState {
             .is_ok_and(|p| p.packages.is_none() && p.permissions.is_none())
     }
     pub fn check_app(&self, pkg: &str) -> Result<()> {
+        if let Some(apps) = &self.temporary_apps {
+            apps.bind(pkg);
+        }
         ensure!(
             self.identity_policy()?.allows(pkg) && !self.phone_holds_app(pkg),
             "APP_NOT_ALLOWED"
@@ -119,6 +126,9 @@ impl DaemonState {
         Ok(())
     }
     pub fn check_window_apps(&self, w: &DeviceWindowState) -> Result<()> {
+        if let Some(apps) = &self.temporary_apps {
+            apps.bind(&w.foreground_pkg);
+        }
         let policy = self.identity_policy()?;
         let allowed = |pkg: &str| policy.allows(pkg) && !self.phone_holds_app(pkg);
         ensure!(
@@ -126,7 +136,8 @@ impl DaemonState {
                 && w.visible_windows
                     .iter()
                     .filter(|v| v.display_id == w.display_id && v.is_on_screen)
-                    .all(|v| allowed(&v.package)),
+                    .all(|v| allowed(&v.package)
+                        && (v.package == w.foreground_pkg || !self.temporary_app(&v.package))),
             "APP_NOT_ALLOWED"
         );
         Ok(())

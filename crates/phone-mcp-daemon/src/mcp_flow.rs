@@ -641,6 +641,7 @@ pub(super) async fn batch(
         if let Err(e) = access.rule(state, target) {
             let mut stop = Stop::before(reason(&e.to_string()));
             if stop.reason == "ACTION_NOT_ALLOWED"
+                && !state.temporary_app(&p.expected_package)
                 && let Some(client) = access.subscription_client()
             {
                 stop.permission =

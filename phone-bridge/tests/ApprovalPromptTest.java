@@ -57,6 +57,16 @@ public final class ApprovalPromptTest {
 
     public static void main(String[] args) {
         final String once = ApprovalReceiver.ALLOW_ONCE;
+        Map<String,Object> request = new HashMap<>(Map.of("kind","app_access","package","org.test.clock",
+                "quick_allow",true,"actions",List.of("launch","tap","destroy"),"reason","PRIVATE_PURPOSE"));
+        ApprovalPrompt temporary = verify(request, ApprovalReceiver.ALLOW);
+        check(temporary.title(false).contains("demo") && temporary.appSummary(false).contains("org.test.clock")
+                && temporary.appSummary(false).contains("Tap") && !temporary.appSummary(false).contains("PRIVATE_PURPOSE"));
+        request.put("actions",List.of("launch","text"));
+        verify(request, null);
+        request.put("actions",List.of("launch"));
+        request.put("quick_allow",false);
+        verify(request, null);
         verify(Map.of("kind", "session"), ApprovalReceiver.ALLOW);
         ApprovalPrompt unlabelled = verify(Map.of("kind","unidentified_tap_session","package",QQ,"display_id",7),null);
         check(unlabelled.title(false).contains("Unidentified taps") && !unlabelled.chooseDuration);

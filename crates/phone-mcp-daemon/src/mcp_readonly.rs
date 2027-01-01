@@ -730,6 +730,7 @@ impl ServerHandler for ReadonlyMcpServer {
                     "approval_pending": self.state.approval_pending(),
                     "approval": policy.approval.managed(self.state.has_manager()),
                     "display_access": policy.display(),
+                    "can_request_app_access":policy.can_request_app(self.state.has_manager()),
                     "available_actions": crate::mcp_access::enabled_actions(policy,self.state.has_manager()),
                     "manager_path": self.state.supports_help().then(||crate::mcp_access::manager_path(&entry.label)),
                     "acknowledge": self.state.has_manager() && policy.can_ack(),

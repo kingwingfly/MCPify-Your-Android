@@ -32,6 +32,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 mod preview;
+mod temporary;
+pub(super) use temporary::TemporaryApps;
 
 const DECISION_TIMEOUT: Duration = Duration::from_secs(55);
 // The first choice is also the compatibility default for older Managers.
@@ -55,6 +57,7 @@ enum Session {
 enum Scope {
     Pool,
     App(String),
+    TemporaryApp(String, Vec<Capability>),
     UnidentifiedTap(String, u32, VdTarget),
     Progress(String),
 }
@@ -139,6 +142,7 @@ enum Verdict {
     Session {
         duration: GrantDuration,
         until: Option<Instant>,
+        actions: Option<Vec<Capability>>,
     },
 }
 
@@ -168,6 +172,12 @@ pub(crate) struct ConnectionPermit {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Operation {
+    AppAccess {
+        package: String,
+        actions: Vec<Capability>,
+        reason: String,
+        quick_allow: bool,
+    },
     UnidentifiedTapSession {
         package: String,
         display_id: u32,
@@ -221,13 +231,19 @@ impl Operation {
     fn is_session(&self) -> bool {
         matches!(
             self,
-            Self::Session { .. } | Self::Viewer { .. } | Self::UnidentifiedTapSession { .. }
+            Self::Session { .. }
+                | Self::Viewer { .. }
+                | Self::AppAccess { .. }
+                | Self::UnidentifiedTapSession { .. }
         )
     }
 
     fn display(&self) -> Option<u32> {
         match self {
-            Self::Session { .. } | Self::Viewer { .. } | Self::Once { .. } => None,
+            Self::Session { .. }
+            | Self::Viewer { .. }
+            | Self::AppAccess { .. }
+            | Self::Once { .. } => None,
             Self::UnidentifiedTapSession { display_id, .. }
             | Self::Tap { display_id, .. }
             | Self::DoubleTap { display_id, .. }
@@ -268,6 +284,8 @@ struct Pending {
     client: Arc<AllowedClientEntry>,
     operation: Operation,
     tap: Option<Arc<preview::Tap>>,
+    // Only for the owner to review this exact operation on its original connection.
+    temporary_apps: Option<TemporaryApps>,
     previewed: Option<[u8; 48]>,
     expires: Instant,
     response: oneshot::Sender<(Verdict, Option<Source>)>,
@@ -276,6 +294,7 @@ struct Pending {
 #[derive(Default)]
 pub(super) struct Queue {
     pending: Mutex<BTreeMap<String, Pending>>,
+    app_requests: Mutex<BTreeMap<String, Instant>>,
     // ADB enrollment is reviewed separately. It must never appear in an
     // agent's operations, authorization history or connection status.
     pairing_pending: AtomicBool,
@@ -294,6 +313,7 @@ pub(crate) struct Decision {
     notification_once: bool,
     source: Option<Source>,
     duration: Option<GrantDuration>,
+    actions: Option<Vec<Capability>>,
 }
 
 impl Decision {
@@ -307,6 +327,33 @@ impl Decision {
             !self.notification_once || (self.allow && operation.allow_once()),
             "APPROVAL_MISMATCH"
         );
+        let actions = match operation {
+            Operation::AppAccess {
+                actions,
+                quick_allow,
+                ..
+            } if self.allow => {
+                match self.source {
+                    Some(Source::Manager) if self.actions.is_some() => {}
+                    Some(Source::Notification)
+                        if *quick_allow
+                            && self.actions.is_none()
+                            && self.duration.is_none_or(|d| d == GRANT_CHOICES[0]) => {}
+                    _ => anyhow::bail!("APPROVAL_MISMATCH"),
+                }
+                let selected = self.actions.as_ref().unwrap_or(actions);
+                ensure!(
+                    temporary::valid_actions(selected)
+                        && selected.iter().all(|a| actions.contains(a)),
+                    "APPROVAL_MISMATCH"
+                );
+                Some(selected.clone())
+            }
+            _ => {
+                ensure!(self.actions.is_none(), "APPROVAL_MISMATCH");
+                None
+            }
+        };
         if !self.allow || !operation.is_session() {
             ensure!(self.duration.is_none(), "APPROVAL_MISMATCH");
             return Ok(if self.allow {
@@ -323,7 +370,11 @@ impl Decision {
             }
             GrantDuration::UntilDisconnect => None,
         };
-        Ok(Verdict::Session { duration, until })
+        Ok(Verdict::Session {
+            duration,
+            until,
+            actions,
+        })
     }
 }
 
@@ -452,12 +503,14 @@ impl DaemonState {
             let scopes = group.iter().map(|g| {
                 let (kind, package, display) = match &g.scope {
                     Scope::App(pkg) => ("app", Some(pkg.as_str()), None),
+                    Scope::TemporaryApp(pkg, _) => ("temporary_app", Some(pkg.as_str()), None),
                     Scope::UnidentifiedTap(pkg, id, _) => ("unidentified_tap", Some(pkg.as_str()), Some(id)),
                     Scope::Progress(_) => ("progress", None, None),
                     Scope::Pool => ("pool", None, None),
                 };
                 serde_json::json!({"viewer": g.session == Session::Viewer, "kind": kind, "package":package,
                     "display_id":display,
+                    "actions":if let Scope::TemporaryApp(_, actions)= &g.scope {Some(actions)} else {None},
                     "seconds":g.until.map(|t| (t-now).as_secs().max(1))})
             }).collect::<Vec<_>>();
             rows.push(serde_json::json!({"name":client.label,"sha384":first.pin,
@@ -712,6 +765,9 @@ impl DaemonState {
         let track_display = matches!(operation, Operation::UnidentifiedTapSession { .. });
         let mut display_change = None;
         let action = match &operation {
+            Operation::AppAccess { .. } => Action::Session {
+                tool: "request_app_access".into(),
+            },
             Operation::UnidentifiedTapSession { changed, .. } => {
                 display_change = Some(changed.clone());
                 Action::Session {
@@ -741,12 +797,23 @@ impl DaemonState {
                 queue.len() < 16 && !queue.values().any(|p| p.client.sha384 == client.sha384),
                 "PHONE_APPROVAL_PENDING: check Prism Manager"
             );
+            if matches!(operation, Operation::AppAccess { .. }) {
+                let now = Instant::now();
+                let mut last = self.approvals.app_requests.lock();
+                last.retain(|_, then| now.duration_since(*then) < Duration::from_secs(30));
+                ensure!(
+                    !last.contains_key(client.scope()) && last.len() < 128,
+                    "APP_REQUEST_RATE_LIMITED"
+                );
+                last.insert(client.scope().to_owned(), now);
+            }
             queue.insert(
                 request.clone(),
                 Pending {
                     client: client.clone(),
                     operation,
                     tap: connection.tap.clone(),
+                    temporary_apps: self.temporary_apps.clone(),
                     previewed: None,
                     expires,
                     response,
@@ -784,7 +851,10 @@ impl DaemonState {
         }
         current(&self.paths, client)?;
         waiting.outcome = Outcome::Allowed;
-        if let Verdict::Session { duration, until } = verdict {
+        if let Verdict::Session {
+            duration, until, ..
+        } = verdict
+        {
             waiting.duration = Some(duration);
             let marker = Arc::new(());
             waiting.marker = Some(marker.clone());
@@ -962,7 +1032,9 @@ impl ConnectionPermit {
             );
             current(&state.paths, client)?;
             ensure!(
-                client.policy.can_control() || state.has_manager() && client.policy.can_ack(),
+                client.policy.can_control()
+                    || state.has_manager() && client.policy.can_ack()
+                    || client.policy.can_request_app(state.has_manager()),
                 "AGENT_READ_ONLY"
             );
             ensure!(
@@ -1005,7 +1077,21 @@ impl ConnectionPermit {
     }
 
     pub fn rule(&self, state: &DaemonState, target: Target<'_>) -> Result<Rule> {
-        let p = &self.client.as_ref().context("AGENT_REQUIRED")?.policy;
+        let client = self.client.as_ref().context("AGENT_REQUIRED")?;
+        let effective;
+        let p = if let Some(apps) = &state.temporary_apps {
+            ensure!(apps.matches(self), "AGENT_AUTHORIZATION_CHANGED");
+            match target {
+                Target::App(pkg, ..) | Target::Drag(pkg) | Target::UnidentifiedTap(pkg, ..) => {
+                    apps.bind(pkg)
+                }
+                _ => (),
+            }
+            effective = apps.policy(state, client)?;
+            &effective
+        } else {
+            &client.policy
+        };
         let rule = match target {
             Target::UnidentifiedTap(pkg, ..) => {
                 ensure!(p.can_control(), "DISPLAY_CONTROL_DISABLED");
@@ -1046,7 +1132,10 @@ impl ConnectionPermit {
                 rules.swipe.intersect(tap)
             }
             Target::Help(pkg) => {
-                ensure!(p.can_control() && p.allows(pkg), "APP_NOT_ALLOWED");
+                ensure!(
+                    client.policy.can_control() && client.policy.allows(pkg),
+                    "APP_NOT_ALLOWED"
+                );
                 ensure!(
                     p.rules(state.has_manager(), pkg).allows_help(),
                     "ACTION_NOT_ALLOWED"
@@ -1251,6 +1340,13 @@ impl ConnectionPermit {
         let mut grant = slot.try_lock().context("PHONE_APPROVAL_PENDING")?;
         let now = Instant::now();
         grant.retain(|g| g.live(now, state));
+        if let Scope::TemporaryApp(pkg, _) = &scope {
+            ensure!(
+                !grant.iter().any(|g| g.session == session
+                    && matches!(&g.scope, Scope::TemporaryApp(name, _) if name == pkg)),
+                "APP_ACCESS_ALREADY_GRANTED"
+            );
+        }
         if let Some(g) = grant
             .iter()
             .find(|g| g.session == session && g.scope == scope)
@@ -1262,9 +1358,15 @@ impl ConnectionPermit {
         ensure!(allow_prompt, "APPROVAL_EXPIRED");
         ensure!(grant.len() < 96, "GRANT_LIMIT");
         let ticket = random_bytes::<16>()?;
-        let Verdict::Session { until, .. } = self.wait_for_owner(state, operation, &policy).await?
+        let Verdict::Session { until, actions, .. } =
+            self.wait_for_owner(state, operation, &policy).await?
         else {
             anyhow::bail!("APPROVAL_MISMATCH");
+        };
+        let scope = match (scope, actions) {
+            (Scope::TemporaryApp(pkg, _), Some(actions)) => Scope::TemporaryApp(pkg, actions),
+            (Scope::TemporaryApp(..), _) | (_, Some(_)) => anyhow::bail!("APPROVAL_MISMATCH"),
+            (scope, None) => scope,
         };
         commit.limit(until);
         let granted = Arc::new(Grant {
@@ -1409,6 +1511,260 @@ pub(super) mod tests {
         let permit =
             ConnectionPermit::new(CancellationToken::new(), Some(clients.clients[0].clone()));
         (dir, owner, state, permit)
+    }
+
+    fn set_requests(state: &DaemonState, enabled: bool, paused: bool) -> ConnectionPermit {
+        use crate::app_policies::manage;
+        use serde_json::json;
+        let paths = &state.paths;
+        let list = manage(paths, json!({"op":"list"})).unwrap();
+        let row = &list["identities"][0];
+        let change = json!({"op":"assign","sha384":row["sha384"],"policies":row["policies"],
+            "paused":paused,"ask_unlisted":enabled});
+        let revision = &list["revision"];
+        let review = manage(
+            paths,
+            json!({"op":"preview","change":change,"revision":revision}),
+        )
+        .unwrap();
+        manage(
+            paths,
+            json!({"op":"commit","change":change,"revision":revision,"review":review["review"]}),
+        )
+        .unwrap();
+        ConnectionPermit::new(
+            CancellationToken::new(),
+            Some(state.identity_entry().unwrap()),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unlisted_access_is_narrowed_by_owner_and_expires_at_dispatch() {
+        use Capability::*;
+        let (_dir, owner, state, off) = scoped(false);
+        let pkg = "org.example.temporary";
+        let id = Some(b"only-this-session".as_slice());
+        assert!(
+            off.request_app(
+                &state,
+                id,
+                &off.commit(&state).unwrap(),
+                pkg.into(),
+                vec![Launch],
+                "test".into()
+            )
+            .await
+            .is_err()
+        );
+        crate::app_policies::initialize(&state.paths).unwrap();
+        let first = set_requests(&state, true, false);
+        let other = ConnectionPermit::new(
+            CancellationToken::new(),
+            Some(state.identity_entry().unwrap()),
+        );
+        let commit = first.commit(&state).unwrap();
+        let ask = |pkg: &str, actions| {
+            first.request_app(&state, id, &commit, pkg.into(), actions, "test".into())
+        };
+        for pkg in [
+            "org.example.calculator",
+            "io.local.vdhost",
+            "com.ccb.example",
+            "invalid",
+            "x.y/z",
+        ] {
+            assert!(ask(pkg, vec![Launch]).await.is_err());
+        }
+        for actions in [
+            vec![],
+            vec![Tap],
+            vec![Launch, Launch],
+            vec![Launch, Submit],
+        ] {
+            assert!(ask(pkg, actions).await.is_err());
+        }
+        assert!(owner.approval_list().is_empty());
+        let approve = async {
+            let mut invalid = pending(&owner, true).await;
+            assert_eq!(owner.approval_list()[0]["operation"]["kind"], "app_access");
+            invalid.actions = Some(vec![Launch, Key]);
+            assert!(owner.resolve_approval(invalid).await.is_err());
+            let mut quick = pending(&owner, true).await;
+            quick.source = Some(Source::Notification);
+            assert!(owner.resolve_approval(quick).await.is_err());
+            let mut selected = pending(&owner, true).await;
+            selected.actions = Some(vec![Launch, Tap]);
+            owner.resolve_approval(selected).await.unwrap();
+        };
+        let result = tokio::join!(ask(pkg, vec![Launch, Tap, Text, Destroy]), approve)
+            .0
+            .unwrap();
+        assert_eq!(result["actions"], serde_json::json!(["launch", "tap"]));
+        assert_eq!(result["launched"], false);
+        assert!(state.check_app(pkg).is_err());
+        assert!(ask(pkg, vec![Launch, Destroy]).await.is_err());
+        assert!(
+            other
+                .request_app(
+                    &state,
+                    id,
+                    &other.commit(&state).unwrap(),
+                    "other.app".into(),
+                    vec![Launch],
+                    "test".into()
+                )
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("RATE_LIMITED")
+        );
+        let mut call = state.clone();
+        let dispatch = first.commit(&state).unwrap();
+        let separate = first.commit(&state).unwrap();
+        let mut permanent = state.clone();
+        first.scope_apps(&mut permanent, id, &separate);
+        permanent.check_app("org.example.calculator").unwrap();
+        first.scope_apps(&mut call, id, &dispatch);
+        call.check_app(pkg).unwrap();
+        assert!(
+            call.for_identity(state.identity_scope.clone())
+                .check_app(pkg)
+                .is_err()
+        );
+        assert!(other.rule(&call, Target::App(pkg, Tap, false)).is_err());
+        assert_eq!(
+            first.rule(&call, Target::App(pkg, Tap, false)).unwrap(),
+            Rule::Auto
+        );
+        assert_eq!(
+            call.identity_policy()
+                .unwrap()
+                .rules(true, pkg)
+                .unidentified_tap_rule(),
+            Rule::Once
+        );
+        assert!(first.rule(&call, Target::App(pkg, Tap, true)).is_err());
+        assert!(first.rule(&call, Target::Help(pkg)).is_err());
+        for cap in [Destroy, Text, Key, Swipe, Submit] {
+            assert!(first.rule(&call, Target::App(pkg, cap, false)).is_err());
+        }
+        let mut wrong = state.clone();
+        first.scope_apps(
+            &mut wrong,
+            Some(b"different"),
+            &first.commit(&state).unwrap(),
+        );
+        assert!(wrong.check_app(pkg).is_err());
+        other.scope_apps(&mut wrong, id, &other.commit(&state).unwrap());
+        assert!(wrong.check_app(pkg).is_err());
+        call.snapshots.insert(crate::screen_tree::make_snapshot(
+            "temporary".into(),
+            1,
+            12,
+            pkg.into(),
+            720,
+            1280,
+            vec![],
+        ));
+        assert!(call.snapshots.get("temporary").is_some());
+        assert!(state.snapshots.latest_for_display(12).is_none());
+        assert!(wrong.snapshots.get("temporary").is_none());
+        assert!(
+            call.for_identity(state.identity_scope.clone())
+                .snapshots
+                .latest()
+                .is_none()
+        );
+        state.snapshots.clear_display(12);
+        assert!(call.snapshots.get("temporary").is_none());
+        let live = owner.list_temporary_grants().unwrap();
+        assert_eq!(live["connections"][0]["grants"][0]["kind"], "temporary_app");
+        assert_eq!(
+            live["connections"][0]["grants"][0]["actions"],
+            result["actions"]
+        );
+        dispatch.run(|| Ok(())).unwrap();
+        tokio::time::advance(Duration::from_secs(601)).await;
+        assert!(call.check_app(pkg).is_err());
+        assert!(dispatch.run(|| Ok(())).is_err());
+        separate.run(|| Ok(())).unwrap();
+        assert!(
+            owner.list_temporary_grants().unwrap()["connections"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ask_only_can_never_authorize_by_itself_and_pause_revokes_it() {
+        use Capability::*;
+        let (_dir, owner, state, _) = setup(AgentApproval::ReadOnly);
+        let link = set_requests(&state, true, false);
+        let pkg = "org.example.clock";
+        let id = Some(b"only".as_slice());
+        assert!(!link.controls_display() && !state.can_view_displays());
+        let commit = link.commit(&state).unwrap();
+        assert!(link.rule(&state, Target::Pool).is_err());
+        let request = || {
+            link.request_app(
+                &state,
+                id,
+                &commit,
+                pkg.into(),
+                vec![Launch, Destroy],
+                "test".into(),
+            )
+        };
+        let deny = async {
+            owner
+                .resolve_approval(pending(&owner, false).await)
+                .await
+                .unwrap();
+        };
+        assert!(
+            tokio::join!(request(), deny)
+                .0
+                .unwrap_err()
+                .to_string()
+                .contains("DECLINED")
+        );
+        tokio::time::advance(Duration::from_secs(31)).await;
+        let approve = async {
+            let mut too_long = pending(&owner, true).await;
+            too_long.source = Some(Source::Notification);
+            too_long.duration = Some(GrantDuration::Minutes(30));
+            assert!(owner.resolve_approval(too_long).await.is_err());
+            let mut yes = pending(&owner, true).await;
+            yes.source = Some(Source::Notification);
+            owner.resolve_approval(yes).await.unwrap();
+        };
+        assert!(tokio::join!(request(), approve).0.is_ok());
+        let mut active = state.clone();
+        link.scope_apps(&mut active, id, &commit);
+        active.check_app(pkg).unwrap();
+        assert!(!link.can_watch(&active));
+        assert!(!state.can_view_displays());
+        let paused = set_requests(&state, true, true);
+        assert!(link.check(&state).is_err());
+        assert!(active.check_app(pkg).is_err());
+        assert!(paused.check(&state).is_err());
+        let resumed = set_requests(&state, true, false);
+        assert!(resumed.check(&state).is_ok());
+        assert!(state.check_app(pkg).is_err());
+        tokio::time::advance(Duration::from_secs(31)).await;
+        let locked = async {
+            let mut stale = pending(&owner, true).await;
+            stale.source = Some(Source::Notification);
+            set_requests(&state, false, false);
+            assert!(owner.resolve_approval(stale).await.is_err());
+            resumed.stop.cancel();
+        };
+        let commit = resumed.commit(&state).unwrap();
+        let late =
+            resumed.request_app(&state, id, &commit, pkg.into(), vec![Launch], "test".into());
+        assert!(tokio::join!(late, locked).0.is_err());
+        assert!(owner.approval_list().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -2003,6 +2359,7 @@ pub(super) mod tests {
                         notification_once: false,
                         source: Some(Source::Manager),
                         duration: None,
+                        actions: None,
                     };
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;

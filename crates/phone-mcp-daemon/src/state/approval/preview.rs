@@ -175,14 +175,20 @@ impl DaemonState {
         pin: &str,
         encode: bool,
     ) -> Result<([u8; 48], Value)> {
-        let (client, tap, until) = {
+        let (client, tap, until, temporary_apps) = {
             let pending = self.approvals.pending.lock();
             let p = pending.get(request).context("APPROVAL_EXPIRED")?;
-            (p.client.clone(), p.live_tap(pin)?.clone(), p.expires)
+            (
+                p.client.clone(),
+                p.live_tap(pin)?.clone(),
+                p.expires,
+                p.temporary_apps.clone(),
+            )
         };
         current(&self.paths, &client)?;
         ensure!(!crate::gate::probe_keyguard_locked().await, "PHONE_LOCKED");
-        let state = self.for_identity(Some(client.scope().to_owned()));
+        let mut state = self.for_identity(Some(client.scope().to_owned()));
+        state.temporary_apps = temporary_apps;
         // Never hold a queue, dispatch, or PKI lock during Android calls.
         let result = tokio::time::timeout_at(
             until.min(Instant::now() + Duration::from_secs(4)),

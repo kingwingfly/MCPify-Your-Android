@@ -26,6 +26,8 @@ pub struct AppPolicy {
 pub struct Assignment {
     pub policies: BTreeSet<String>,
     pub paused: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ask_unlisted: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -73,6 +75,12 @@ impl AppCatalog {
     }
 
     pub fn validate(&self, clients: &[AllowedClientEntry]) -> Result<()> {
+        ensure!(
+            clients.iter().all(
+                |c| !c.policy.can_request_app(true) || self.assignments.contains_key(c.scope())
+            ),
+            "APP_POLICY_MISMATCH"
+        );
         if self.is_empty() {
             return Ok(());
         }
@@ -108,7 +116,8 @@ impl AppCatalog {
                 let p = &leaf.policy;
                 ensure!(
                     p.display_access == Some(access(&apps))
-                        && p.permissions.as_ref().is_some_and(|r| r.apps == apps)
+                        && p.permissions.as_ref().is_some_and(|r| r.apps == apps
+                            && r.ask_unlisted == (link.ask_unlisted && !link.paused))
                         && p.packages
                             .as_ref()
                             .is_some_and(|list| list.iter().eq(apps.keys())),

@@ -54,6 +54,19 @@ pub(crate) enum Observe {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RequestAppAccessParams {
+    /// Exact Android package for the user-requested task.
+    package: String,
+    /// Include launch (includes screen observation). Request only the actions needed.
+    #[schemars(length(min = 1, max = 7))]
+    actions: Vec<Cap>,
+    /// Short plain-language purpose shown to the phone owner. No message text or secrets.
+    #[schemars(length(min = 1, max = 120))]
+    reason: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ManageVirtualDisplayParams {
     /// Operation: "create", "status", "list", "destroy", or "destroy_all".
     pub op: VirtualDisplayOp,
@@ -78,7 +91,7 @@ pub struct ManageVirtualDisplayParams {
     /// Optional Android activity component paired with `package` on op="create".
     #[serde(default)]
     pub activity: Option<String>,
-    /// Only for create with package. Use tree_or_image for the first screen in this reply. Omit to skip reading.
+    /// For create with package or temporary app status with package and display_id. Use tree_or_image to inspect.
     pub(crate) observe: Option<Observe>,
 }
 
@@ -289,6 +302,7 @@ impl Launch {
                 .as_u64()
                 .and_then(|id| u32::try_from(id).ok())
             && let Some(pkg) = screen["foreground_pkg"].as_str()
+            && !state.temporary_app(pkg)
             && let Ok(arguments) = state.input_help(
                 id,
                 Some(pkg),
@@ -341,6 +355,10 @@ async fn launch_status(
         screen: None,
         image: None,
     };
+    if window.is_none() && state.temporary_app(package) {
+        reply.status["next"] = "manage_virtual_display".into();
+        reply.status["arguments"] = serde_json::json!({"op":"status","package":package,"display_id":display_id,"observe":"tree_or_image"});
+    }
     if let (Some(mode), Some(capture)) = (observe, window) {
         let permit = ctx
             .extensions
@@ -402,6 +420,10 @@ impl ActMcpServer {
         let policy = state.identity_policy().ok();
         let control =
             state.is_identity_scoped() && policy.as_ref().is_some_and(|p| p.can_control());
+        let ask = state.is_identity_scoped()
+            && policy
+                .as_ref()
+                .is_some_and(|p| p.can_request_app(state.has_manager()));
         let ack_allowed = state.is_identity_scoped()
             && state.has_manager()
             && policy.as_ref().is_some_and(|p| p.can_ack());
@@ -411,11 +433,13 @@ impl ActMcpServer {
         }
         for tool in tool_router.list_all() {
             let can = |action| {
-                policy
+                ask || policy
                     .as_ref()
                     .is_some_and(|p| p.may_use(state.has_manager(), action))
             };
             let enabled = match tool.name.as_ref() {
+                "request_app_access" => ask,
+                "handoff" => control,
                 "tap" => can(Cap::Tap),
                 "swipe" | "read_scroll_feed" => can(Cap::Swipe),
                 "press_key" => can(Cap::Key),
@@ -429,8 +453,8 @@ impl ActMcpServer {
             if !enabled
                 || !matches!(
                     tool.name.as_ref(),
-                    "ack_shared_messages" | "claim_shared_messages"
-                ) && !(control
+                    "ack_shared_messages" | "claim_shared_messages" | "request_app_access"
+                ) && !((control || ask)
                     && matches!(
                         tool.name.as_ref(),
                         "manage_virtual_display"
@@ -498,6 +522,14 @@ impl ActMcpServer {
                     | Target::UnidentifiedTap(pkg, ..) => Some(pkg),
                     _ => None,
                 };
+                if pkg.is_some_and(|pkg| self.state.temporary_app(pkg)) {
+                    return McpError::invalid_request(
+                        "ACTION_NOT_ALLOWED: outside the temporary grant. Stop without requesting additional actions.",
+                        Some(
+                            serde_json::json!({"reason":"ACTION_NOT_ALLOWED","next":"stop","auto_retry":false,"uncertain":false}),
+                        ),
+                    );
+                }
                 return Setting::denied(&client.policy, self.state.has_manager(), target)
                     .error(&self.state, pkg);
             }
@@ -534,6 +566,11 @@ impl ActMcpServer {
             if !phone_mcp_core::safety::is_capture_denied_package(pkg)
                 && self.state.identity_policy().is_ok_and(|p| !p.allows(pkg))
             {
+                if phone_mcp_core::permissions::valid_package(pkg) && self.state.identity_policy()
+                    .is_ok_and(|p| p.can_request_app(self.state.has_manager())) {
+                    return McpError::invalid_request("APP_NOT_ALLOWED: use request_app_access for temporary access to this app",
+                        Some(serde_json::json!({"next":"request_app_access","package":pkg,"auto_retry":false})));
+                }
                 Setting::Apps.error(&self.state, None)
             } else {
                 input_error(error)
@@ -821,8 +858,49 @@ impl ActMcpServer {
     }
 
     #[tool(
+        name = "request_app_access",
+        description = "Ask the phone owner once for an unlisted app needed for an explicit screen task. Include launch and minimum actions. Never request listed, protected or denied apps. This does not launch. Check approved actions before proceeding. Grant works only in this Act session. Stop on refusal or timeout.",
+        annotations(
+            title = "Request temporary app access",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn request_app_access(
+        &self,
+        Parameters(p): Parameters<RequestAppAccessParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let access = ctx
+            .extensions
+            .get::<ConnectionPermit>()
+            .ok_or_else(|| McpError::invalid_request("AGENT_REQUIRED", None))?;
+        let session = ctx
+            .extensions
+            .get::<http::request::Parts>()
+            .and_then(|p| p.headers.get("mcp-session-id"))
+            .map(|v| v.as_bytes());
+        let approved = access
+            .request_app(
+                &self.state,
+                session,
+                &Self::commit_permit(&ctx)?,
+                p.package,
+                p.actions,
+                p.reason,
+            )
+            .await
+            .map_err(input_error)?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            approved.to_string(),
+        )]))
+    }
+
+    #[tool(
         name = "manage_virtual_display",
-        description = "For screen tasks start with op=create, package and observe=tree_or_image to launch and inspect in ONE call. Use the returned screen and attached image before requesting another read. Omit observe to launch only. Check launch.ready, never repeat an uncertain launch. List or destroy only your displays. Limit 3, idle timeout 600s. Pause or lock policy changes may retire IDs.",
+        description = "For screen tasks start with op=create, package and observe=tree_or_image to launch and inspect in ONE call. Use the returned screen and attached image before requesting another read. Omit observe to launch only. Check launch.ready, never repeat an uncertain launch. For temporary app access, read again with op=status, package, display_id and observe=tree_or_image in this Act session. List or destroy only your displays. Limit 3, idle timeout 600s. Pause or lock policy changes may retire IDs.",
         annotations(
             title = "Manage Off-Screen VirtualDisplays (Pool up to 3)",
             read_only_hint = false,
@@ -836,6 +914,23 @@ impl ActMcpServer {
         Parameters(p): Parameters<ManageVirtualDisplayParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
+        if p.op == VirtualDisplayOp::Status && p.observe.is_some() {
+            let package = p
+                .package
+                .as_deref()
+                .filter(|pkg| self.state.temporary_app(pkg))
+                .ok_or_else(|| McpError::invalid_request("TEMPORARY_APP_ACCESS_REQUIRED", None))?;
+            let id = p
+                .display_id
+                .filter(|id| *id > 0 && self.state.is_active_vd(*id))
+                .ok_or_else(|| McpError::invalid_params("DISPLAY_ID_REQUIRED", None))?;
+            self.state.check_app(package).map_err(input_error)?;
+            let launch = launch_status(&self.state, &ctx, id, package, p.observe).await?;
+            return Ok(launch.initial(
+                &self.state,
+                serde_json::json!({"display_id":id,"changed":false}),
+            ));
+        }
         if p.observe.is_some()
             && (p.op != VirtualDisplayOp::Create
                 || p.package.as_deref().is_none_or(|p| p.trim().is_empty()))
@@ -2048,6 +2143,7 @@ impl ServerHandler for ActMcpServer {
         let permit = access
             .commit(&self.state)
             .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        let session = parts.headers.get("mcp-session-id").cloned();
         // Carry the original policy generation through elicitation and the SQLite queue.
         context.extensions.insert(permit.clone());
         context.extensions.insert(access.clone());
@@ -2096,9 +2192,19 @@ impl ServerHandler for ActMcpServer {
             result = async {
                 access.check(&self.state).map_err(input_error)?;
                 let feedback = request.arguments.as_ref().is_some_and(|args| args.contains_key("feedback"));
-                let call=rmcp::handler::server::tool::ToolCallContext::new(self,request,context);
+                let project_access = display_tool && request.name != "handoff"
+                    && access.subscription_client().is_some_and(|c| c.policy.can_request_app(self.state.has_manager()));
+                let mut scoped;
+                let server = if project_access {
+                    scoped = self.clone();
+                    access.scope_apps(&mut scoped.state, session.as_ref().map(|v|v.as_bytes()), &permit);
+                    &scoped
+                } else {self};
+                let call=rmcp::handler::server::tool::ToolCallContext::new(server,request,context);
                 let result = self.tool_router.call(call).await?;
-                if feedback {
+                if project_access {
+                    permit.run(|| access.check(&server.state)).map_err(input_error)?;
+                } else if feedback {
                     access.check(&self.state).map_err(|_|McpError::invalid_request(
                         "AGENT_AUTHORIZATION_CHANGED: action may have executed, verify before continuing", None
                     ))?;
@@ -2118,7 +2224,7 @@ impl ServerHandler for ActMcpServer {
     #[allow(deprecated)]
     fn get_info(&self) -> McpServerConfig {
         McpServerConfig::new(ServerCapabilities::builder().enable_tools().enable_logging().build())
-                .with_instructions("For chat summaries use the Readonly shared conversation tools. If unavailable, explain that the owner must select chats when binding this identity to a subscription in Prism Manager. Do not create displays, open apps or search local files as a fallback. For explicit screen tasks create your own display with package and observe=tree_or_image. Check launch.ready before acting. If false use wait_for. Otherwise inspect the returned screen when present. Pass display_id and the latest layout_id for coordinates when present. Use feedback for compact changes or feedback={image:true} for visual verification. Check editor focus with the same tap using feedback={condition:editor,wait_ms:700}. If typing is needed but the editor tree is unavailable, stop tapping. Use the returned main_screen_input handoff once. Do not ask again after handback. While help_requested or owner_assisting, stop input and follow the returned handoff wait arguments. After last_help=returned use the returned reopen arguments once if provided, adding observe=tree_or_image. Verify completed work on the new screen. Follow error.data.next. On review_access explain the missing permission and manager_path to the owner. For a missing tool check Readonly phone://status for this identity. Never repeat confirmed or uncertain writes. Stop on denied, unavailable or expired approval. Do not ask for help to bypass a denial. Phone-wide actions are reserved for the owner.")
+                .with_instructions("For chat summaries use the Readonly shared conversation tools. If unavailable, explain that the owner must select chats when binding this identity to a subscription in Prism Manager. Do not create displays, open apps or search local files as a fallback. For explicit screen tasks create your own display with package and observe=tree_or_image. If error.data.next is request_app_access, ask once for the minimum actions and check the result. Check launch.ready before acting. If false follow launch.next. Otherwise inspect the returned screen when present. Pass display_id and the latest layout_id for coordinates when present. Use feedback for compact changes or feedback={image:true} for visual verification. Check editor focus with the same tap using feedback={condition:editor,wait_ms:700}. If typing is needed but the editor tree is unavailable, stop tapping. Use the returned main_screen_input handoff once. Do not ask again after handback. While help_requested or owner_assisting, stop input and follow the returned handoff wait arguments. After last_help=returned use the returned reopen arguments once if provided, adding observe=tree_or_image. Verify completed work on the new screen. Follow error.data.next. On review_access explain the missing permission and manager_path to the owner. For a missing tool check Readonly phone://status for this identity. Never repeat confirmed or uncertain writes. Stop on denied, unavailable or expired approval. Do not ask for help to bypass a denial. Phone-wide actions are reserved for the owner.")
     }
 
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {

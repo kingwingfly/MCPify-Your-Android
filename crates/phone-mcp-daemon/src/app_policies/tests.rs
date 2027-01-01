@@ -18,7 +18,7 @@ impl Lab {
         let paths = ModePaths::for_mode(RuntimeMode::Root, Some(dir.path()));
         paths.ensure_dirs().unwrap();
         let mut clients = AllowedClients::default();
-        let base = project(&IdentityPolicy::default(), Apps::new()).unwrap();
+        let base = project(&IdentityPolicy::default(), Apps::new(), false).unwrap();
         clients.add_pair("north", &pin("01"), &pin("11"), base.clone(), None, None);
         clients.add_pair("south", &pin("02"), &pin("22"), base, None, None);
         clients.save(&paths.allowed_clients_path).unwrap();
@@ -237,6 +237,7 @@ fn explicit_lists_start_independent_and_unknown_apps_stay_denied() {
         let mut p = project(
             &leaf.policy,
             Apps::from([(APP.into(), AppRules::uniform(Rule::Once))]),
+            false,
         )
         .unwrap();
         p.auto_renew = true;
