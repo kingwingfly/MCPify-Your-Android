@@ -25,8 +25,10 @@ def exercise(root):
     release.assemble(root, commit, pins)
     with tarfile.open(root / release.ANDROID) as bundle:
         names = set(bundle.getnames())
+        if "artwork/connections.svg" not in names:
+            raise RuntimeError("Missing offline connection diagram")
         for locale in ("zh", "en"):
-            for page in ("start", "termux", "root", "shell"):
+            for page in ("overview", "start", "termux", "root", "shell"):
                 if f"docs/guide/{locale}/{page}.md" not in names:
                     raise RuntimeError("Missing offline installation instructions")
         if any("node_modules/" in name or ".vitepress/" in name for name in names):

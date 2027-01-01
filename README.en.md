@@ -6,7 +6,17 @@
 
 [User guide](https://kingwingfly.github.io/MCPify-Your-Android/en/) · [First task](docs/guide/en/start.md) · [Get Prism](docs/guide/en/build.md) · [Troubleshooting](docs/guide/en/faq.md)
 
-<p align="center"><img src="artwork/meadow.svg" width="480" alt="The Prism robot beside a virtual display showing 7 × 8 = 56 in Calculator"></p>
+## How it connects
+
+<p align="center"><img src="artwork/connections.svg" width="580" alt="Linux clients use Gateway over ADB or LAN. Termux connects locally. The phone service coordinates permissions, virtual displays and notifications."></p>
+
+**On Linux**, Gateway offers MCP tools to clients like Codex and agy. It reaches the phone over USB, wireless debugging or the local network. The panel and viewer are optional.
+
+**On the phone**, a Termux client starts a local proxy on demand. Once paired, it can work with the computer disconnected.
+
+**The phone decides what to allow.** `phone-mcpd` checks identity and permissions. Manager handles settings and approvals, Display shows bubbles and picture-in-picture, and Capture receives notifications with your consent. Only Manager has a launcher icon.
+
+[See how the components work together](docs/guide/en/overview.md)
 
 ## Try these two requests
 
@@ -25,27 +35,9 @@ The first task needs only Calculator access. The second needs only the notificat
 - **Coordinate multiple agents.** The lunchtime report can pick up where the morning report ended. Separate tasks can also keep independent progress.
 - **Control access.** Pair users and devices separately. Reuse common app permissions with policies.
 
-## How it connects
-
-```text
-MCP clients such as Codex and agy
-          ↓
- Linux Gateway or on-device Termux proxy
-          ↓  encrypted connection
- Prism service on Android
-```
-
-The phone service, `phone-mcpd`, manages pairing, permissions, displays and messages. Gateway serves MCP clients on the computer. The graphical panel and viewer are optional. If your client runs on the phone, the computer can go offline after pairing.
-
-| Phone component | What it does |
-| --- | --- |
-| <img src="artwork/manager.svg" width="32" alt=""> **Prism Manager** | Check status, pair devices, review requests and manage your inbox |
-| <img src="artwork/display.svg" width="32" alt=""> **Prism Display** | Show a bubble or picture-in-picture view on the phone |
-| <img src="artwork/capture.svg" width="32" alt=""> **Prism Capture** | Receive notifications with your permission and accept text shared through Android |
-
-Only Manager has a launcher icon.
-
 ## Get started
+
+**Both modes support phone approvals, app policies and sharing notifications.** Root uses a boot script. Without root, start the service through ADB or Shizuku after each reboot. Grant full Android shell access only to trusted devices and apps.
 
 Prism is in development. Check [Releases](https://github.com/kingwingfly/MCPify-Your-Android/releases) for available packages. If there is no matching release, [build on Linux](docs/guide/en/build.md).
 
@@ -57,7 +49,7 @@ Prism is in development. Check [Releases](https://github.com/kingwingfly/MCPify-
 | Client on the phone | [Native Termux, PRoot and chroot](docs/guide/en/termux.md) |
 | Already paired | [Set up Codex, agy, Claude Code, dsh and other clients](docs/guide/en/clients.md) |
 
-**Start with USB and Calculator.** Once the root service is installed, add the device in Prism Gateway. Compare fingerprints and approve Pair only on the phone. Allow just launch, tap and display destruction for Calculator. Export the MCP config and try the first request above.
+**Start with USB and Calculator.** Once the phone service is installed, add the device in Prism Gateway. Compare fingerprints and approve Pair only on the phone. Allow just launch, tap and display destruction for Calculator. Export the MCP config and try the first request above.
 
 [Follow the steps to get 56 →](docs/guide/en/start.md)
 
@@ -73,12 +65,12 @@ Prism is in development. Check [Releases](https://github.com/kingwingfly/MCPify-
 | Environment | Verification |
 | --- | --- |
 | Rooted ARM64 Android 17 | Pairing, approvals, displays, bubbles and capture tested on hardware |
-| Android 16 without root | Shizuku, capture and bubbles tested on an emulator. Full ARM64 hardware validation is pending. Phone approvals and message sharing are unavailable |
+| Android 16 without root | Phone approvals, message sharing, takeover, viewer and LAN tested on an emulator. ARM64 hardware testing is still pending |
 | Linux x86_64 | Tested on GNOME Wayland and headless Linux. The viewer also supports X11 |
 | Termux and Linux guests | Native agy and Arch chroot tested on hardware. PRoot connection commands tested in isolation |
 | macOS | Build scripts available. This round of testing covered Linux only |
 
-Some apps expose no verifiable editor. Weixin text input can fail on a virtual display. Use [owner takeover](docs/guide/en/displays.md) if necessary. Protected windows pause remote video.
+Bubble support and background behavior vary by phone. [Use the viewer or MCP alone](docs/guide/en/displays.md) if bubbles are missing. Some apps expose no verifiable editor. Weixin text input can fail on a virtual display. Use [owner takeover](docs/guide/en/displays.md) if necessary. Protected windows pause remote video.
 
 ## Further reading
 

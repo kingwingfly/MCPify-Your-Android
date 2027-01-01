@@ -1,6 +1,6 @@
 # Use a client on the phone
 
-For a rooted ARM64 phone already running Prism. Run agy directly in Termux, or Codex in PRoot or chroot. The client starts a local stdio proxy. You need a trusted computer with administrative ADB access once to relay the public pairing files. You can then unplug USB and turn off both wireless debugging and LAN access.
+Start the [root](root.md) or [non-root](shell.md) service on your ARM64 phone first. Run agy directly in Termux, or Codex in PRoot or chroot. The client starts a local stdio proxy. You need a trusted computer with administrative ADB access once to relay the public pairing files. Once paired and running independently, you can unplug USB and turn off both wireless debugging and Prism LAN access. Without root, start through Shizuku and restart the service after a phone reboot.
 
 ```text
 agy or Codex → stdio → phone-mcp-proxy → local mTLS → phone-mcpd
@@ -32,9 +32,12 @@ The default name is `termux-agy`. To request a different identity use a fresh di
 
 In the source root or extracted Android bundle on Linux, use an installed `phone-mcp-ctl` or a [local build](build.md). For multiple ADB devices set `ANDROID_SERIAL` first.
 
-```sh
-./scripts/pair-termux.sh
-```
+Run **one command on Linux** to relay the public request. The script defaults to root.
+
+| Phone service | Linux command |
+| --- | --- |
+| Without root | `./scripts/pair-termux.sh --mode shell` |
+| Root | `./scripts/pair-termux.sh --mode root` |
 
 1. Compare the full request SHA-384 and identity on the computer and in Termux. Enter `yes` only if they match.
 2. Verify the same request in Manager → Remote → Identities → Requests. Approve Pair only. Press Enter on the computer.
@@ -49,6 +52,8 @@ After success remove this request’s `prism-request.json` and `prism-grant.json
 ## 3 · Grant access and start agy
 
 In Manager → Remote → Identities, open `termux-agy`. Pair only can show zero tools or `ACT_UNAVAILABLE`. Assign an [app policy](permissions.md) for Calculator or join a [binding](delivery.md) for notifications. Leave Desktop viewer off.
+
+Back in **Termux**, create a project, write its agy configuration and launch agy.
 
 ```sh
 mkdir -p "$HOME/phone" &&
@@ -76,7 +81,7 @@ In Debian run `cd /work && codex`. Verify the project before trusting it. For an
 
 ## 5 · A separate Arch chroot
 
-As the ordinary chroot user, extract the ARM64 archive into `$HOME/.local/share/prism/termux-arch` and repeat steps 1 and 2 with `sh setup.sh request termux-arch` and `./scripts/pair-termux.sh termux-arch`. If Download is unavailable, set `PRISM_TRANSFER` to the directory used to exchange the two public files. Keep keys in the private chroot home.
+As the ordinary chroot user, extract the ARM64 archive into `$HOME/.local/share/prism/termux-arch` and repeat steps 1 and 2 with `sh setup.sh request termux-arch` and the corresponding Linux command, `./scripts/pair-termux.sh --mode root termux-arch` or `./scripts/pair-termux.sh --mode shell termux-arch`. If Download is unavailable, set `PRISM_TRANSFER` to the directory used to exchange the two public files. Keep keys in the private chroot home. After installing the grant, run these commands inside the chroot to configure both clients in one project.
 
 ```sh
 mkdir -p "$HOME/phone" &&

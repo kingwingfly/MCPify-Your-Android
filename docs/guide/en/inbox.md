@@ -1,6 +1,6 @@
 # Summarize captured notifications
 
-Prism Capture receives notifications that Android delivers to it. Muted chats, summaries and bundled notifications can leave gaps. The agent can work without opening the chat app. Sharing below requires the root flavor.
+Prism Capture receives notifications that Android delivers to it. Muted chats, summaries and bundled notifications can leave gaps. The agent can work without opening the chat app. Both installations let you manage sharing in Manager.
 
 ## Check one record first
 

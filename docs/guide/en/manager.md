@@ -2,6 +2,13 @@
 
 After installing the three phone components, open **Prism Manager** from the launcher. Management, capture and display run separately. You can leave the management UI in the background.
 
+## First launch
+
+Allow **Prism Manager to post notifications** in Android app settings. This lets you open pairing requests, approve sessions and take over from notifications. You can leave notification access for Capture off if you only want approval alerts.
+
+- **Root** — Wait for the boot script to start the phone service. If Manager stays disconnected, [check its status](root.md).
+- **Without root** — Complete [phone component pairing](shell.md) in Settings → Manager pairing, then start the service with Shizuku or ADB. The code pairs local components only. For a computer or Termux, review each client request in Remote → Identities → Requests.
+
 ## Overview and settings
 
 Overview shows connection progress before displaying check results. Tap the status area to retry or open Settings → Diagnostics → Environment. Today's count includes retained notifications for the phone’s local day. Notes and shared text are excluded. Tap a count to see details.

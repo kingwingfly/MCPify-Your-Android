@@ -1,6 +1,6 @@
 # Add an MCP client
 
-After [saving a route](gateway.md), select it in Prism Gateway, choose **MCP config**, pick a client and copy the output. Over SSH, the profile owner can run this instead. For another user replace `"$(id -u)"` with the UID running the client.
+After [saving a route](gateway.md), select it in Prism Gateway, choose **MCP config**, pick a client and copy the output. In a **Linux or SSH terminal**, the profile owner can print the Codex configuration for route `desk` with this command. It leaves project files untouched. For another user replace `"$(id -u)"` with the UID running the client.
 
 ```bash
 phone-mcp-proxy gateway --config "$HOME/.config/phone-mcp/gateway.toml" \

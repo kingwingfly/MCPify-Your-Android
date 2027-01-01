@@ -10,7 +10,15 @@ A screen without a usable UI tree can trigger Unidentified tap. Sending, submitt
 
 ## No approval notification
 
-Check Manager’s notification permission, Android lock-screen visibility and background restrictions. Unlock and open Remote → Requests to see pending decisions. After a timeout, check current state before trying again, especially for sends. The non-root flavor has no Manager approvals.
+Manager sends approval notifications in both modes. Check its connection in Overview, notification permission, Android lock-screen visibility and background restrictions. Unlock and open Remote → Identities → Requests. After a timeout, check what happened before trying again, especially for sends.
+
+## A non-root phone went offline after a reboot
+
+Start Shizuku through wireless debugging or ADB, then start the service from Manager. Run `phone-mcp-ctl status --mode shell` **on Linux** to distinguish a stopped service from a missing Manager signer or an unpaired component. Follow [non-root recovery](shell.md) for the affected item and keep your existing keys and pairings.
+
+## Android has no bubble setting
+
+Check Manager → Remote → Displays for an active task. You can use MCP or the [Linux viewer](displays.md) to observe a running display. Prism Display handles bubbles. Manager approval notifications and Capture notification access have their own settings.
 
 ## Weixin is visible but typing fails
 
@@ -22,7 +30,7 @@ Owner unread and binding backlog are separate counts. Ordinary reading changes n
 
 ## Do I need wireless debugging after unplugging?
 
-An ADB route requires USB or wireless debugging. On a trusted Wi-Fi network a paired rooted phone can [connect directly](network.md). Run Check LAN in the panel first. LAN defaults to off after a phone service restart. [Termux](termux.md) on the phone uses loopback.
+An ADB route requires USB or wireless debugging. On a trusted Wi-Fi network a paired phone with an independently running service can [connect directly](network.md). Run Check LAN in the panel first. LAN defaults to off after a phone service restart. [Termux](termux.md) on the phone uses loopback.
 
 ## Report an issue
 

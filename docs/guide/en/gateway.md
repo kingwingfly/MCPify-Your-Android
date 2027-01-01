@@ -4,23 +4,30 @@ Gateway serves MCP clients on the computer and holds a phone-issued profile. Its
 
 ## Pair once
 
-As your regular user, run `phone-mcp-view --panel` and follow the [Calculator walkthrough](start.md) to pair and save a route. Choose Existing config if you already have `proxy.toml`. Without a desktop, connect one authorized ADB phone and submit a request to the root Manager.
+Run these commands **on Linux** as the regular account that will hold the pairing keys. Start the [phone service](overview.md) first. On a desktop, open the panel with `phone-mcp-view --panel` and follow the [Calculator walkthrough](start.md). Select Existing config if you already have `proxy.toml`.
+
+**Over SSH or without a desktop**, connect one authorized ADB phone. The following commands generate the local identity keys and submit a pairing request. `pair-usb` detects the installed Manager flavor automatically.
 
 ```bash
+# Restrict new files to your account
 umask 077
 profile="$HOME/.config/phone-mcp/agents/workstation"
 phone-mcp-ctl --pki-dir "$profile/pki" agent pair-usb --name workstation
 ```
 
-Compare the complete fingerprint on the computer and in Manager → Remote → Identities → Requests. Approve Pair only. Keep the same ADB connection and fetch the grant in the original terminal.
+Compare the complete fingerprint on the computer and in Manager → Remote → Identities → Requests. Approve Pair only. Keep the same ADB connection and fetch the grant in the original terminal to create `$profile/proxy.toml`.
 
 ```bash
 phone-mcp-ctl --pki-dir "$profile/pki" agent pair-usb --name workstation --collect
 ```
 
+### A new computer without ADB access
+
+With the service running and Manager connected, use the panel’s QR option on a trusted local network. Open the link with a trusted scanner on the phone. Verify the name, address and full request fingerprint before approving. On the computer, enter the first 16 hex digits of the service certificate fingerprint shown in Manager. **Approval enables the phone’s LAN listener.** Keep the QR code private. Initial phone installation still requires a trusted ADB computer.
+
 ## Add a route
 
-Skip this step if the panel saved a route. For manual setup add the following to `~/.config/phone-mcp/gateway.toml`. Paths are relative to that file. For a non-root phone, substitute the [enrolled profile path](shell.md).
+Skip this step if the panel saved a route. For manual setup add the following to `~/.config/phone-mcp/gateway.toml`. Paths are relative to that file. Adjust `profile` if you chose another name.
 
 ```toml
 [[route]]
@@ -34,10 +41,11 @@ transport = "adb"
 
 ## Start Gateway
 
-For a source build, run in the foreground as the profile owner. Open another terminal to [configure your client](clients.md).
+**Source builds, archives and systems without systemd** can run Gateway in the foreground. Keep that terminal open. In another terminal with the same tools on its path, [configure your client](clients.md).
 
 ```bash
 cfg="$HOME/.config/phone-mcp/gateway.toml"
+# Restrict access to the file and validate it before starting Gateway
 chmod 600 "$cfg"
 phone-mcp-proxy gateway --config "$cfg" --check
 phone-mcp-proxy gateway --config "$cfg"
@@ -46,6 +54,7 @@ phone-mcp-proxy gateway --config "$cfg"
 If you installed the system package, you can use the systemd user service instead. Stop the foreground instance for this route first. Run the following as your regular user. The default config directory is `$XDG_CONFIG_HOME/phone-mcp` or `~/.config/phone-mcp`.
 
 ```bash
+# Reload the unit, start it now and on login, then check its status
 systemctl --user daemon-reload
 systemctl --user enable --now phone-mcp-gateway.service
 systemctl --user status phone-mcp-gateway.service

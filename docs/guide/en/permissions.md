@@ -1,6 +1,8 @@
 # Decide who can do what
 
-Open **Remote → Identities** in root Manager. Pair only starts with no app, viewer or message access. A route name such as `desk` belongs to the computer. The phone recognizes the paired identity. Clients sharing it have the same scope and displays. Pair separately for independent revocation.
+Open **Remote → Identities** in Manager on your phone. Pair only starts with no app, viewer or message access. A route name such as `desk` belongs to the computer. The phone recognizes the paired identity. Clients sharing it have the same scope and displays. Pair separately for independent revocation.
+
+**Who approves requests?** The phone service holds each pending request. Manager presents a notification and returns your choice to the service for validation. You can act on the notification while the Manager screen is closed. Pairing establishes an identity. The rules below determine which actions need further approval. Your MCP client may also ask before calling tools.
 
 ## Create an app policy
 

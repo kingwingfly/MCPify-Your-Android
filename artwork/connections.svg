@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 580 406" width="580" height="406" role="img" aria-labelledby="title desc">
+  <title id="title">Prism · Linux and Termux</title>
+  <desc id="desc">Linux clients use Gateway over ADB or LAN. Termux clients use a proxy on localhost. Both reach the Android daemon, which coordinates Manager, Display and Capture.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="5" refY="3" orient="auto-start-reverse">
+      <path d="M0 0 6 3 0 6Z" fill="#32756e"/>
+    </marker>
+    <style>
+      text { font-family: system-ui, sans-serif; text-anchor: middle; fill: #133f3c; font-size: 19px }
+      .title { font-weight: 680; font-size: 22px }
+      .route { font-size: 18px; fill: #275e59 }
+      .path { fill: none; stroke: #32756e; stroke-width: 2.4; marker-end: url(#arrow) }
+    </style>
+  </defs>
+  <rect width="580" height="406" rx="22" fill="#f1f8f6"/>
+  <g fill="#fff" stroke="#bcd9d4" stroke-width="1.5">
+    <rect x="18" y="18" width="262" height="126" rx="16"/>
+    <rect x="300" y="18" width="262" height="126" rx="16"/>
+  </g>
+  <text class="title" x="149" y="49">Linux</text>
+  <text class="title" x="431" y="49">Termux</text>
+  <text x="149" y="77">Codex · agy · …</text>
+  <text x="431" y="77">agy · Codex · …</text>
+  <path fill="#d8eeea" d="M19 91H279V128Q279 143 264 143H34Q19 143 19 128ZM301 91H561V128Q561 143 546 143H316Q301 143 301 128Z"/>
+  <text x="149" y="124" font-weight="600">MCP Gateway</text>
+  <text x="431" y="124" font-weight="600">MCP proxy</text>
+  <path class="path" d="M149 145V165Q149 196 180 196H215V219"/>
+  <path class="path" d="M431 145V165Q431 196 400 196H365V219"/>
+  <text class="route" x="79" y="180">ADB / LAN</text>
+  <text class="route" x="501" y="180">127.0.0.1</text>
+  <g fill="#32756e">
+    <path d="M283 172v-4a7 7 0 0 1 14 0v4" stroke="#32756e" stroke-width="3" fill="none"/>
+    <rect x="279" y="172" width="22" height="16" rx="4"/>
+  </g>
+  <text class="route" x="290" y="209" font-weight="600">mTLS</text>
+  <rect x="18" y="223" width="544" height="75" rx="15" fill="#095e56"/>
+  <text x="290" y="251" style="fill:#b6f1db">Android</text>
+  <text class="title" x="290" y="281" style="fill:white">phone-mcpd</text>
+  <path class="path" marker-start="url(#arrow)" d="M107 302V331"/>
+  <path class="path" marker-start="url(#arrow)" d="M290 302V331"/>
+  <path class="path" marker-start="url(#arrow)" d="M473 302V331"/>
+  <g stroke-width="1.5">
+    <rect x="18" y="336" width="178" height="52" rx="13" fill="#e3f3e6" stroke="#abd7bc"/>
+    <rect x="202" y="336" width="176" height="52" rx="13" fill="#e5efff" stroke="#b2cfed"/>
+    <rect x="384" y="336" width="178" height="52" rx="13" fill="#fff1d9" stroke="#efcf95"/>
+  </g>
+  <g font-weight="650">
+    <text x="107" y="369">Manager</text>
+    <text x="290" y="369">Display</text>
+    <text x="473" y="369">Capture</text>
+  </g>
+</svg>

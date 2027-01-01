@@ -10,7 +10,7 @@ Suppose the desktop agent writes the morning digest and an agent on the phone wr
 
 ## Take turns
 
-1. In root Manager → Inbox → Subscriptions → ＋, create “Work chats”. Select existing conversations and save.
+1. In Manager → Inbox → Subscriptions → ＋, create “Work chats”. Select existing conversations and save.
 2. Create a binding called `daily` under it. The default is From now. Include history adds retained records to the backlog. It has no members yet.
 3. Use Add identity twice under the **same** `daily`. Choose the readable conversations for each device. Allow Claim & acknowledge for both, initially Per session. Members get authorized records still pending at the time they join and subsequent arrivals.
 4. [Export client settings](clients.md) for both clients, select the same default binding and enable acknowledgment after a successful summary. Alternatively, ask directly.

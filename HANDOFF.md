@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-- 手机签发身份，两张叶证书共用权限与副屏归属。Linux 的路由只接受指定 UID。桌面无审批窗口，root 由 Manager 审批，非 root 以 Android shell 为信任边界。
+- 手机签发身份，两张叶证书共用权限与副屏归属。Linux 的路由只接受指定 UID。桌面无审批窗口。root 和非 root 都由已核验的 Manager 发通知，服务端裁决。非 root 须信任完整 Android Shell 权限的持有者。
 - [订阅、绑定与成员](docs/decisions/message-delivery.md)分别管理来源、进度与授权。只读预览不产生回执。共享进度通过领取和确认推进。上下线和临时授权按连接区分。
 - [应用策略](docs/decisions/app-policies.md)可在多个身份之间复用。受保护应用的未识别单击另有规则。桌面控制、MCP、进度授权和机主接手分别裁决。
 - Gateway 支持 USB 优先、已授权无线 ADB、手动备用地址、局域网发现及 GPUI 面板。自动恢复受当前 Wi-Fi 和解锁状态限制，服务重启后清除。
@@ -12,6 +12,7 @@
 
 ## 升级边界
 
+- 非 root 升级请用新版 `deploy --mode shell` 核验已安装的 Manager 并登记签名。保留配对，缺失时按[非 root 安装说明](docs/guide/zh/shell.md)单独修复。`agent pair-usb` 自动匹配模式，Termux 申请助手需显式传 `--mode shell`。
 - 旧桌面 CA 签发的机主配对已停用。新设备由手机初始化 CA，已有证书目录禁止重复初始化。单体 Manager 的分享队列在分拆前需清空或同步，通知监听现归 Capture。
 - 升级保留三套 APK 签名材料与数据库。daemon、独立 DEX、Manager 和 Display 涉及协议变动时必须一起验证。新签名需机主核对旧指纹和新包摘要。
 - 仅从旧版首次切换到共用进度模型时重置旧订阅、成员、消费进度和直接共享授权。现有 `consumer_state` 的内容保留。旧 `subscription_state` 只作重置标志，启动时先撤回共享权限，再丢弃旧表。新账本写到 `consumer_state`。保留原 `events`、机主未读、配对与应用授权。新订阅默认无成员，加入时不预选会话。
@@ -23,8 +24,8 @@
 
 | 环境 | 结果与限制 |
 | --- | --- |
-| 本次文档整理 | Rust 工作区 335 项通过、7 项默认忽略，独立 GPUI 36 项通过。六份 APK 清单、签名、图标和语言检查通过。Linux 代理 `ldd` 无 GUI 与媒体库。未跑 macOS |
-| Android 16 一次性模拟器 | Shizuku、通知、气泡、Android 组件配对、编辑器与接手、多个身份并发领取、断线与重启已有回归。模拟消息和正式环境保持隔离 |
+| 非 root 审批适配 | Rust 工作区 337 项通过、7 项默认忽略，独立 GPUI 36 项通过。六份 APK 清单、签名、图标和语言检查通过。Linux 代理 `ldd` 无 GUI 与媒体库。未跑 macOS |
+| Android 16 一次性模拟器 | 非 root 完整部署、Shizuku 冷启动恢复、角色隔离、气泡和通知通过。`--shell-owner` 另测审批、编辑器与接手、并发领取、回环客户端、投屏和 Wi-Fi 恢复。仅用模拟消息。root 模式复测审批与接手 |
 | Android 17 ARM64 真机 | root 版配对、通知审批、单连接撤权、手机接手、气泡、局域网直连、计算器与模拟消息已验证。非 root 真机未完成 |
 | Linux GNOME Wayland | 共享路由、自动投屏、置顶菜单、断线恢复、USB 优先和局域网备用已验证。关闭查看器保留副屏 |
 | 客户端 | agy 动态刷新工具可用。Codex 可能需要新会话。Termux 本机及 Arch chroot 验证过连接，PRoot 验证导出的命令 |

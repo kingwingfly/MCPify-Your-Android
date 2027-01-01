@@ -6,6 +6,7 @@ const base = '/MCPify-Your-Android/'
 const site = 'https://kingwingfly.github.io' + base
 const sections = [
   ['上手', 'Get started', [
+    ['overview', '组件与运行方式', 'How Prism works'],
     ['start', '第一次使用', 'Your first task'],
     ['build', '获取安装文件', 'Get the software'],
     ['root', 'Root 安装与更新', 'Root installation and updates'],

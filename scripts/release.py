@@ -24,7 +24,7 @@ SIGNERS = {"phone-bridge": "bridge", "phone-capture": "capture", "phone-vd-host"
 ANDROID = f"prism-android-{VERSION}-aarch64.tar.gz"
 INSTALL_NOTES = ("INSTALL.md", "INSTALL.en.md")
 # Keep the Android bundle independent of site build output and local files.
-GUIDES = ("start", "build", "root", "shell", "gateway", "network", "clients", "termux",
+GUIDES = ("overview", "start", "build", "root", "shell", "gateway", "network", "clients", "termux",
           "manager", "permissions", "displays", "inbox", "delivery", "faq")
 
 
@@ -73,7 +73,7 @@ def packages():
 def offline_docs():
     return [
         Path("README.md"), Path("README.en.md"),
-        *(Path("artwork") / f"{name}.svg" for name in ("manager", "capture", "display", "meadow")),
+        *(Path("artwork") / f"{name}.svg" for name in ("manager", "capture", "display", "meadow", "connections")),
         *(Path("docs/guide") / lang / f"{page}.md" for lang in ("zh", "en") for page in GUIDES),
     ]
 

@@ -110,6 +110,23 @@ node phone-bridge/tests/check-inbox.cjs phone-bridge/dist/phone-bridge-root.apk
 
 ```
 
+### Non-root phone approvals
+
+Run from the Linux repository root. Each command uses a disposable Android guest, the signed non-root Manager and the shell service. Use the prerequisites in the [emulator guide](emulator.md). No physical device or model login is required.
+
+```bash
+# Pending actions, previews, editor checks and takeover
+./scripts/test-emulator.sh --shell-owner --chat --editor
+# Shared progress, competing clients and restarts
+./scripts/test-emulator.sh --shell-owner --delivery
+# An on-device client without a Gateway
+./scripts/test-emulator.sh --shell-owner --on-device
+# Linux viewer and reconnection in an isolated graphical session
+./scripts/test-emulator.sh --shell-owner --viewer
+# Manual LAN access, Wi-Fi loss, unlock and cancellation
+./scripts/test-emulator.sh --shell-owner --wifi
+```
+
 ## Opt-in physical tests
 
 ```bash

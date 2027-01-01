@@ -20,7 +20,7 @@ npm --prefix docs run preview
 
 1. 同时写中文与英文，给两份 README 或已有章节添加入口。`index.md` 仅定义网站首页元数据。网站把中文路径映射到项目根，英文保留 `/en/`。
 2. 在 [VitePress 配置](../.vitepress/config.mts) 的 `sections` 添加目录项，在 [发布脚本](../../scripts/release.py) 的 `GUIDES` 添加同名条目。若文中需要新的本地图片，也加到 `offline_docs()`。这个白名单避免把缓存、构建目录或临时文件装进发布包。
-3. [链接检查](../../scripts/check-docs.py) 验证本地链接、章节、双语配对和离线依赖。[浏览器测试](../tests/site.mjs) 检查构建后的导航、翻译链接、窄屏、搜索与主题。打包逻辑变更另跑 `python3 scripts/test-release.py`。
+3. [链接检查](../../scripts/check-docs.py) 验证本地链接、章节、双语配对和离线依赖。[浏览器测试](../tests/site.mjs) 检查构建后的导航、翻译链接、窄屏、搜索、主题和架构图加载。两份 README 与中英文概览共用 [connections.svg](../../artwork/connections.svg)，离线发布包也会验证这张图。打包逻辑变更另跑 `python3 scripts/test-release.py`。
 4. [主题](../.vitepress/theme/Home.vue) 和工具版本独立于 Rust 工程。当前锁定 VitePress 2 预发布版。升级时保留锁文件，复查 `npm --prefix docs audit` 与浏览器回归。
 
 ## 上线

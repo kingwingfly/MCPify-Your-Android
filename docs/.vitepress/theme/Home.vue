@@ -6,11 +6,11 @@ const { lang } = useData()
 const en = computed(() => lang.value === 'en')
 const go = (page: string) => withBase((en.value ? '/en/' : '/') + page + '.html')
 const features = computed(() => en.value ? [
-  ['display', 'displays', 'Watch a task', 'Follow the agent on a virtual display. Open a bubble on your phone to take over.'],
+  ['display', 'displays', 'Watch a task', 'Watch a virtual display on Linux or in a phone bubble. Take over whenever you need to.'],
   ['capture', 'inbox', 'Catch up on messages', 'Choose which notifications to share. Let multiple agents pick up where the last one stopped.'],
   ['manager', 'permissions', 'Choose what to allow', 'Grant access by app and action. Review requests on your phone and end a session at any time.']
 ] : [
-  ['display', 'displays', '在副屏看它操作', '应用在独立副屏运行。电脑上可以看投屏，手机上点开气泡就能接手。'],
+  ['display', 'displays', '在副屏看它操作', '应用在独立副屏运行。用电脑投屏或手机气泡查看进度，随时可以接手。'],
   ['capture', 'inbox', '从通知整理摘要', '选几个想看的会话，让不同设备上的助手共用进度，接着上次的地方读。'],
   ['manager', 'permissions', '你决定它能做什么', '按应用设置点按、输入等权限。在手机上核对请求，随时结束授权。']
 ])
@@ -60,7 +60,8 @@ onMounted(() => { season.value = Math.floor(((new Date().getMonth() + 10) % 12) 
     <section class="paths">
       <div>
         <h2>{{ en ? 'Choose your setup' : '选择你的使用环境' }}</h2>
-        <p>{{ en ? 'Start with the phone. Already paired? Go straight to your client.' : '第一次使用先装手机端。已有配对，可以直接配置客户端。' }}</p>
+        <p>{{ en ? 'Both modes support phone approvals. Choose how to start the service, then connect a client.' : '两种模式都能在手机审批。先选手机服务的启动方式，再连接客户端。' }}</p>
+        <a :href="go('overview')">{{ en ? 'How the pieces fit together' : '看架构图，了解每个组件' }} →</a><br>
         <a :href="go('clients')">{{ en ? 'MCP client settings' : '配置 MCP 客户端' }} →</a>
       </div>
       <ul>

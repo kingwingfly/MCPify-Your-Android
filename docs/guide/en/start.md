@@ -4,18 +4,20 @@ Ask your agent to multiply 7 by 8 in Calculator. You can check the result on the
 
 ## Choose a setup
 
+New to Prism? [See the diagram and component guide](overview.md). The current phone package targets ARM64. The apps require Android 12 (API 31) or later. After installation, check whether your phone supports virtual displays.
+
 | What you have | Start here |
 | --- | --- |
-| Rooted ARM64 phone and a Linux computer | [Install the phone service](root.md), then follow this page |
-| Phone without root | [Use Android shell and Shizuku](shell.md). Manage identities from the computer and skip the Manager approvals below |
-| Root service installed, client on the phone | [Termux, PRoot or chroot](termux.md). The computer can go offline after pairing |
-| Existing profile or an SSH session | [Headless Gateway](gateway.md) with your own `proxy.toml` |
+| Rooted phone with boot script support | [Install the root service](root.md) |
+| Phone without root | [Install the shell service and pair the phone components](shell.md) |
+| Service running, client on the phone | [Termux, PRoot or chroot](termux.md). Use the phone-local identity in step 2 |
+| SSH or no graphical desktop | [Pair and start Gateway from the terminal](gateway.md). Resume at step 2 |
 
-The walkthrough uses a **rooted phone, Linux desktop and USB**. Install the phone service first. Connect one authorized ADB device and run the desktop tools as your regular user.
+The walkthrough below uses a **Linux desktop and USB**. It works with both phone installations. Check that Manager is connected and only one authorized ADB device is attached. Reuse your identity and route if already paired.
 
 ## 1 · Pair the computer
 
-Run `phone-mcp-view --panel`. Choose **Add device → ADB pairing**, select the phone and name the identity `workstation`. On the phone open Prism Manager → **Remote → Identities → Requests**. Compare the entire request fingerprint on both screens. Approve **Pair only** if they match.
+On the **Linux desktop**, run `phone-mcp-view --panel` as your regular user to open Gateway. Choose **Add device → ADB pairing**, select the phone and name the identity `workstation`. On the phone open Prism Manager → **Remote → Identities → Requests**. Compare the entire request fingerprint on both screens. Approve **Pair only** if they match.
 
 Once the panel retrieves the grant, name the route `desk`. Select the Linux user that will run the client. Enable both **Readonly and Act**, review and save. [Start the Gateway](gateway.md). A paired identity with no permissions can have zero tools.
 
@@ -32,7 +34,7 @@ Select `desk` → **MCP config** in Gateway. Choose your client and merge the ou
 
 > Open Calculator on a virtual display and press 7 × 8 =. Tell me the result. Keep the display open until I confirm.
 
-Check the identity and app on the phone, then allow the session. After verifying **56**, ask the agent to end that Calculator display. If the bubble is missing, check Android notification and bubble settings. To close just the desktop window, click ×.
+Check the identity and app on the phone, then allow the session. After verifying **56**, ask the agent to end that Calculator display. If your [phone lacks bubbles](displays.md), check the result in the viewer or client. To close just the desktop window, click ×.
 
 ## Next steps
 

@@ -46,7 +46,7 @@ try {
     const other = origin + base + (lang ? '' : 'en/')
     const names = new Set(pages.map(name => root + name))
     for (const name of pages) {
-      if (remote && !['', 'start.html', 'termux.html', 'delivery.html'].includes(name)) continue
+      if (remote && !['', 'overview.html', 'start.html', 'build.html', 'shell.html', 'termux.html', 'delivery.html'].includes(name)) continue
       await page.setViewportSize({ width: 1366, height: 900 })
       const response = await page.goto(root + name, { waitUntil: 'load' })
       assert.equal(response.status(), 200, name)
@@ -54,6 +54,13 @@ try {
       const expected = lang ? 'en' : 'zh-CN'
       assert.equal(await page.locator('html').getAttribute('lang'), expected, name)
       assert.equal(await page.locator('h1').count(), 1, name)
+      if (name === 'overview.html') {
+        const diagram = page.locator('.vp-doc img').first()
+        await diagram.scrollIntoViewIfNeeded()
+        await diagram.evaluate(img => img.decode())
+        assert(await diagram.evaluate(img => img.naturalWidth > 0 && img.alt.length > 0),
+          'missing connection diagram or accessible description')
+      }
       const alternate = page.locator('header a[lang]').first()
       assert.equal(await alternate.evaluate(link => link.href), other + name, 'translation of ' + name)
       const links = await page.locator('a:not([lang])').evaluateAll(nodes => nodes.map(node => node.href.split('#')[0]))
@@ -71,6 +78,8 @@ try {
     }
     await page.setViewportSize({ width: 1280, height: 800 })
     await page.goto(root, { waitUntil: 'networkidle' })
+    assert.equal(await page.locator('.paths a[href$="/overview.html"]').evaluate(link => link.href),
+      root + 'overview.html')
     await page.locator('a.try').click()
     await page.waitForURL(root + 'start.html')
     const dark = () => page.locator('html').evaluate(el => el.classList.contains('dark'))

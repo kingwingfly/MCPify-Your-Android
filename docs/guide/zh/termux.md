@@ -1,19 +1,19 @@
 # 在手机上运行 MCP 客户端
 
-适用于已经运行 root 版 Prism 服务的 ARM64 手机。用 Termux 直接启动 agy，也可以从 PRoot 里的 Codex 使用同一份工具。手机上无需安装 Rust、桌面 Gateway 或投屏窗口。
+先在 ARM64 手机上启动 [root](root.md) 或[非 root](shell.md) 手机服务。用 Termux 直接启动 agy，也可以从 PRoot 里的 Codex 使用同一份工具。手机上无需安装 Rust、桌面 Gateway 或投屏窗口。
 
 ```text
 agy 或 Codex ── stdio ── phone-mcp-proxy ── 本机 mTLS ── phone-mcpd
                                              127.0.0.1:8765
 ```
 
-客户端按需启动只读和操作两个进程。`--on-device` 只接受 `127.0.0.1` 上的服务，停用 ADB 转发和桌面预览。手机仍核对配对证书和每次操作的权限。一次性登记需要一台已获管理 ADB 授权的电脑。之后可以关闭无线调试、拔掉 USB、关闭 Prism 的局域网连接。
+客户端按需启动只读和操作两个进程。`--on-device` 只接受 `127.0.0.1` 上的服务，停用 ADB 转发和桌面预览。手机仍核对配对证书和每次操作的权限。一次性登记需要一台已获管理 ADB 授权的电脑。完成配对且服务能独立运行后，可以关闭无线调试、拔掉 USB、关闭 Prism 的局域网连接。非 root 手机建议用 Shizuku 启动，重启手机后需再启动服务。
 
 ## 1. 把程序放进 Termux
 
 使用电脑构建的 `prism-termux-0.1.0-aarch64.tar.gz` 和同名 `.sha256`，放到手机的 Download 文件夹。版本升级时换成对应的文件名。若 Termux 尚不能访问下载目录，先运行 [`termux-setup-storage`](https://github.com/termux/termux-tools/blob/master/scripts/termux-setup-storage.in) 并完成系统授权。用 [Termux 的私有主目录](https://github.com/termux/termux-packages/wiki/Termux-execution-environment) 存放程序和配对身份。
 
-以下命令适用于首次安装。先核对可信构建端公布的 SHA-256。随包校验文件还可以检查传输是否完整。
+以下命令在 **手机原生 Termux 终端** 执行，首次安装时创建私有目录、校验文件、解包并生成申请。先核对可信构建端公布的 SHA-256。随包校验文件还可以检查传输是否完整。
 
 ```sh
 umask 077
@@ -32,14 +32,17 @@ sh setup.sh request
 
 ## 2. 在电脑提交申请，在手机批准
 
-在 Linux 仓库根目录执行以下命令。需要已安装的 `phone-mcp-ctl` 或本仓库 [Linux 构建](build.md)。若 ADB 有多个目标，先用 `ANDROID_SERIAL` 选中对应的手机。
+在 **Linux 电脑** 的仓库或 Android 发布包根目录提交申请。需要已安装的 `phone-mcp-ctl` 或本仓库 [Linux 构建](build.md)。若 ADB 有多个目标，先用 `ANDROID_SERIAL` 选中对应的手机。
 
-```sh
-./scripts/pair-termux.sh
-```
+按手机服务的实际模式**只执行其中一行**。这个脚本默认使用 root。
+
+| 手机安装方式 | 电脑端命令 |
+| --- | --- |
+| 非 root | `./scripts/pair-termux.sh --mode shell` |
+| Root | `./scripts/pair-termux.sh --mode root` |
 
 1. 确认电脑显示的身份名与申请时一致，逐位对照 Termux 和电脑上的完整申请 SHA-384，匹配后在电脑输入 `yes`。
-2. 在 Prism Manager 的 **远程访问 → 配对身份 → 待处理请求** 核对同一份申请。选 **仅配对 / Pair only**，批准后再回电脑按回车。
+2. 在 Prism Manager 的 **远程访问 → 配对身份 → 待审批** 核对同一份申请。选 **仅配对 / Pair only**，批准后再回电脑按回车。
 3. 电脑显示 **Grant SHA-384** 后，回到 Termux 执行下行。核对完整授权摘要，匹配才输入 `yes`。
 
 ```sh
@@ -92,7 +95,7 @@ cd /work && codex
 
 ## 5. 在独立的 Arch chroot 里使用
 
-如果 agy 和 Codex 都装在 chroot 里，可以在 chroot 的普通用户下用同一份 ARM64 工具单独申请身份。按第 1、2 步在该用户的私有目录 `$HOME/.local/share/prism/termux-arch` 解包，把申请命令改为 `sh setup.sh request termux-arch`，电脑运行 `./scripts/pair-termux.sh termux-arch`。如果终端看不到 Download，把 `PRISM_TRANSFER` 设为可交换公开申请和授权的目录，或由机主单独转交两个公开文件。私钥留在 chroot 的用户目录。
+如果 agy 和 Codex 都装在 chroot 里，可以在 chroot 的普通用户下用同一份 ARM64 工具单独申请身份。按第 1、2 步在该用户的私有目录 `$HOME/.local/share/prism/termux-arch` 解包，把申请命令改为 `sh setup.sh request termux-arch`，电脑按服务模式运行 `./scripts/pair-termux.sh --mode root termux-arch` 或 `./scripts/pair-termux.sh --mode shell termux-arch`。如果终端看不到 Download，把 `PRISM_TRANSFER` 设为可交换公开申请和授权的目录，或由机主单独转交两个公开文件。私钥留在 chroot 的用户目录。
 
 获批安装后，在 chroot 里执行一次以下命令。两份配置分别保存在项目下的 `.agents` 和 `.codex`。
 

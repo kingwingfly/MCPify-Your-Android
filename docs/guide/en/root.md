@@ -1,16 +1,21 @@
 # Install on a rooted phone
 
-Use this path for ARM64 Android with `su` and `service.d` provided by Magisk, KernelSU or APatch. For a phone without root, [use Shizuku](shell.md). The two flavors share package IDs, so only one can be installed.
+Use this path for ARM64 phones running Android 12 or later with `su` and `service.d` provided by Magisk, KernelSU or APatch. For a phone without root, [use Shizuku](shell.md). The two flavors share package IDs, so only one can be installed.
 
 ## First installation
 
-[Get the files](build.md) and open a terminal in the source tree or extracted phone archive. Connect one authorized ADB device and allow the trusted computer to run `su`. After `adb devices`, check that only your intended phone is in the `device` state before continuing.
+[Get the files](build.md) and open a **Linux terminal** in the source tree or extracted phone archive. Connect one authorized ADB device and allow the trusted computer to run `su`. After `adb devices`, check that only your intended phone is in the `device` state before continuing.
 
 ```bash
+# Identify the phone and check its state before continuing
 adb devices
+# Install three apps, the service, the standalone DEX and the boot script
 phone-mcp-ctl deploy --repo-dir . --mode root --no-restart
+# Only on a fresh installation, generate the phone's keys
 phone-mcp-ctl agent init
+# Run the boot script now to start the service on the phone
 adb shell "su -c '/data/adb/service.d/90-phone-mcpd.sh'"
+# Check the service and component connections
 phone-mcp-ctl status --mode root
 ```
 
@@ -30,7 +35,7 @@ Keep the phone unlocked and [try Calculator](start.md). If Android keeps suspend
 
 ## Update an existing installation
 
-Save your work and end active displays. Check that the APKs come from the same signing identities. Preserve phone data, computer profiles and your own signing files. Deploy the daemon, DEX and APKs from a matching build.
+Save your work and end active displays. Check that the APKs come from the same signing identities. Preserve phone data, computer profiles and your own signing files. In the **Linux terminal** at the source or Android bundle root, deploy the daemon, DEX and APKs from one build. The first command restarts the service. The second checks its status.
 
 ```bash
 phone-mcp-ctl deploy --repo-dir . --mode root

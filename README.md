@@ -6,7 +6,17 @@
 
 [使用指南](https://kingwingfly.github.io/MCPify-Your-Android/) · [第一次使用](docs/guide/zh/start.md) · [下载与构建](docs/guide/zh/build.md) · [常见问题](docs/guide/zh/faq.md)
 
-<p align="center"><img src="artwork/meadow.svg" width="480" alt="棱镜小机器人和一块显示 7 × 8 = 56 的计算器副屏"></p>
+## 它怎样连接
+
+<p align="center"><img src="artwork/connections.svg" width="580" alt="电脑上的客户端经 Gateway 和 ADB 或局域网连接手机。Termux 客户端可在手机上直连。手机服务统一管理权限、副屏和通知。"></p>
+
+**在电脑上用**，Gateway 向 Codex、agy 等客户端提供 MCP 工具，通过 USB、无线调试或局域网联系手机。图形面板和投屏窗口都可选。
+
+**在手机上用**，Termux 客户端按需启动本地代理，直接连手机服务。配对后可以拔线，不需要电脑常驻。
+
+**两条路径都由手机裁决。** `phone-mcpd` 核对身份和权限。Manager 让你改设置、批请求，Display 显示气泡和画中画，Capture 经授权接收通知。只有 Manager 在桌面显示图标。
+
+[各组件的分工和两种启动方式](docs/guide/zh/overview.md)
 
 ## 可以试试这两句话
 
@@ -25,27 +35,9 @@
 - **让多个助手分工**　早报和午报可以接着同一份进度读，也可以独立处理。
 - **按需授权**　不同用户和设备可以分别配对。常用的应用权限可以保存为策略，重复使用。
 
-## 它怎样连接
-
-```text
-Codex、agy 等 MCP 客户端
-          ↓
- Linux Gateway 或 Termux 本机代理
-          ↓  加密连接
- Android 手机上的 Prism 服务
-```
-
-手机服务 `phone-mcpd` 管理配对、权限、副屏和消息。电脑上的 Gateway 为客户端提供 MCP，图形面板和投屏都可选。客户端也在手机上时，无需电脑常驻。
-
-| 手机组件 | 什么时候用 |
-| --- | --- |
-| <img src="artwork/manager.svg" width="32" alt=""> **Prism Manager · 棱镜管理** | 打开它看状态、配对、审批和管理收件箱 |
-| <img src="artwork/display.svg" width="32" alt=""> **Prism Display · 棱镜副屏** | 在手机上显示气泡和画中画 |
-| <img src="artwork/capture.svg" width="32" alt=""> **Prism Capture · 棱镜采集** | 经你授权后接收通知，也能接收 Android 文本分享 |
-
-只有 Manager 在应用列表显示启动图标。
-
 ## 从哪一步开始
+
+**有无 root 都可以在手机审批、管理应用权限和分享通知。** Root 版通过开机脚本运行。非 root 版通过 ADB 或 Shizuku 启动，重启后需重新启动服务。请只给可信设备和应用授予完整的 Android Shell 权限。
 
 目前是开发版。可在 [Releases](https://github.com/kingwingfly/MCPify-Your-Android/releases) 查看发布情况。没有对应安装包时，先[在 Linux 上构建](docs/guide/zh/build.md)。
 
@@ -57,7 +49,7 @@ Codex、agy 等 MCP 客户端
 | 客户端和服务都在手机上 | [原生 Termux、PRoot 和 chroot](docs/guide/zh/termux.md) |
 | 手机已配对 | [配置 Codex、agy、Claude Code、dsh 等客户端](docs/guide/zh/clients.md) |
 
-**第一次推荐用 USB 和计算器。** 安装好 root 服务后，在 Prism Gateway 添加设备，核对指纹并在手机上选择「仅配对」。然后只给计算器开放启动、点按、销毁副屏三项操作。导出 MCP 配置，试试上面的第一句话。
+**第一次推荐用 USB 和计算器。** 安装好手机服务后，在 Prism Gateway 添加设备，核对指纹并在手机上选择「仅配对」。然后只给计算器开放启动、点按、销毁副屏三项操作。导出 MCP 配置，试试上面的第一句话。
 
 [按步骤算出 56 →](docs/guide/zh/start.md)
 
@@ -73,12 +65,12 @@ Codex、agy 等 MCP 客户端
 | 环境 | 验证情况 |
 | --- | --- |
 | ARM64 Android 17 · root | 真机验证过配对、审批、副屏、气泡和采集 |
-| Android 16 · 非 root | 模拟器验证过 Shizuku、采集和气泡。ARM64 非 root 真机仍待完整验证，缺少手机审批和消息共享 |
+| Android 16 · 非 root | 模拟器已验证手机审批、共享消息、副屏接手、投屏和局域网。ARM64 非 root 真机待验证 |
 | Linux x86_64 | GNOME Wayland 和无桌面环境已验证。投屏也支持 X11 |
 | Termux 与 Linux 客体 | 原生 agy 和 Arch chroot 有真机记录，PRoot 的连接命令做过隔离验证 |
 | macOS | 提供构建脚本，本轮只验证 Linux |
 
-部分应用不会公开可验证的输入框。微信副屏可能无法输入文字，必要时请[在手机接手](docs/guide/zh/displays.md)。受保护的窗口会暂停远程画面。
+气泡和后台运行取决于手机系统。没有气泡时可试[电脑投屏或只用 MCP](docs/guide/zh/displays.md)。部分应用不会公开可验证的输入框。微信副屏可能无法输入文字，必要时请[在手机接手](docs/guide/zh/displays.md)。受保护的窗口会暂停远程画面。
 
 ## 进一步了解
 

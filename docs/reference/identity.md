@@ -2,6 +2,8 @@
 
 首次接入推荐在[面板或终端申请配对](../guide/zh/gateway.md)，由机主在手机核对并批准。本页从源码根目录运行。安装系统包后可以省去 `./target/release/`。
 
+`agent pair-usb` 根据手机上安装的 Manager 自动选择模式。也可显式传入 `--mode root` 或 `--mode shell` 限定版本。提交到取回期间若版本或手机更换，操作会停止。以下 **在手机上执行管理操作** 的 ADB 子命令默认使用 root。非 root 手机请在子命令后加 `--mode shell`，例如 `agent submit --mode shell`、`agent collect --mode shell`。生成本地申请和安装已获批准的凭据不需要这个参数。
+
 ## 管理员直接登记
 
 `agent enroll` 使用可信管理 ADB 直接登记身份。此入口与在手机批准的 `agent pair-usb` 不同。交给普通客户端前先在手机核对有效权限和应用范围。
@@ -16,11 +18,11 @@ profile="$HOME/.config/phone-mcp/agents/workstation-a"
 
 已登记的账号直接复用 `$profile/proxy.toml`。如果连接了多台手机，登记时用 `--serial` 选择目标。
 
-在 Gateway 面板通过 ADB 申请配对，或用 `agent pair-usb`、`agent submit` 提交申请时，root 版 Manager 会提醒机主核对申请。点通知只会打开待审批列表。请比较手机和电脑上的名称与完整指纹，确认一致后再批准。若关闭了通知，可直接打开「远程访问 → 配对身份 → 待审批」。上面的管理员命令 `agent enroll` 直接登记，不产生待审批申请。
+在 Gateway 面板通过 ADB 申请配对，或用 `agent pair-usb`、`agent submit` 提交申请时，Manager 会提醒机主核对申请。点通知只会打开待审批列表。请比较手机和电脑上的名称与完整指纹，确认一致后再批准。若关闭了通知，可直接打开「远程访问 → 配对身份 → 待审批」。上面的管理员命令 `agent enroll` 直接登记，不产生待审批申请。
 
 ## 新电脑扫码接入
 
-适用于已初始化手机 CA 的 root 版和可信局域网。**确认扫码授权会打开手机的局域网监听。** 想保持关闭时，请用下一节的文件配对。
+适用于已经初始化手机 CA 且 Manager 已连接的两种版本。请在可信局域网内进行。**确认扫码授权会打开手机的局域网监听。** 想保持关闭时，请用下一节的文件配对。
 
 在新电脑上将 `192.168.1.23` 换成本机局域网 IPv4 地址。电脑会生成两把客户端私钥，并在临时端口等待手机连接。
 
@@ -37,7 +39,7 @@ profile="$HOME/.config/phone-mcp/agents/office"
 
 ## 另一台电脑通过隧道接入
 
-把管理用的 root ADB 权限留给手机主人。远端电脑需要一条由主人提供的专用隧道，把本机回环端口转发到手机的 `127.0.0.1:8765`。以下步骤只交换申请和批准文件，双方通过另一条可信渠道核对命令输出的 SHA-384 摘要。
+管理用的 ADB 权限由手机主人保管。远端电脑需要一条由主人提供的专用隧道，把本机回环端口转发到手机的 `127.0.0.1:8765`。以下步骤只交换申请和批准文件，双方通过另一条可信渠道核对命令输出的 SHA-384 摘要。
 
 1. 新电脑生成本地密钥，将 `$profile/pki/request.json` 交给主人。
 
@@ -58,7 +60,7 @@ profile="$HOME/.config/phone-mcp/agents/workstation-b"
 ./target/release/phone-mcp-ctl agent collect --name workstation-b --sha384 REQUEST_DIGEST --output grant.json
 ```
 
-已有管理权限的主人也可直接用 `agent approve` 代替上述提交、手机确认和取回步骤。请始终把有 root 权限的 ADB 电脑视为管理员。
+已有管理权限的主人也可直接用 `agent approve` 代替上述提交、手机确认和取回步骤。可运行 root 命令的电脑，以及非 root 部署中拥有完整 Shell 权限的工具，都具有管理能力。
 
 3. 新电脑核对批准文件摘要，替换 `GRANT_DIGEST`，安装证书并导出使用现有隧道的配置。
 

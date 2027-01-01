@@ -11,7 +11,9 @@ USB is enough to start. Switching transports keeps your app and message permissi
 
 ## Test before unplugging
 
-1. On a trusted network open root Manager → Settings → Phone service → Local network. Select the private IPv4 address reachable from the computer. Leave discovery off initially.
+Both root and non-root installations support direct connections. If your non-root service is running in a foreground ADB terminal, switch to a Shizuku launch before unplugging.
+
+1. On a trusted network open Manager on your phone → Settings → Phone service → Local network. Select the private IPv4 address reachable from the computer. Leave discovery off initially.
 2. In Gateway → Edit → Fallback address enter the IP or an alias from the computer’s `/etc/hosts`, such as `my-phone`. Omit the port. The alias must point to one private IPv4 address on the local subnet. Gateway reads the file each time without DNS.
 3. Review, save and restart Gateway. Choose **Check LAN**. The panel uses a separate Readonly connection to verify the paired phone while your current session stays in place. Once it works, unplug. Inspect the new path in the panel or look for a LAN badge on the identity in Manager.
 

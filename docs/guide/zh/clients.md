@@ -1,6 +1,6 @@
 # 添加 MCP 客户端
 
-[保存路由](gateway.md)后，在 Prism Gateway 选中路由，点「MCP 配置」，选择客户端并复制。通过 SSH 使用时，也可以在持有配置的账号执行以下命令。跨用户时把 `"$(id -u)"` 换成运行客户端的 UID。
+[保存路由](gateway.md)后，在 Prism Gateway 选中路由，点「MCP 配置」，选择客户端并复制。也可由持有配置的账号在 **Linux 电脑或 SSH 终端** 执行以下命令，打印 `desk` 路由的 Codex 项目配置。它不会写入项目。跨用户时把 `"$(id -u)"` 换成运行客户端的 UID。
 
 ```bash
 phone-mcp-proxy gateway --config "$HOME/.config/phone-mcp/gateway.toml" \
